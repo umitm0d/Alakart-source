@@ -3539,6 +3539,38 @@
       text-align: center;
       background: radial-gradient(circle at top center, rgba(0, 255, 136, 0.05), transparent 70%);
     }
+
+    .hero-install-btn {
+      display: none; /* JS ile, kurulu değilse görünür yapılır */
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin: 0 auto 20px;
+      padding: 14px 28px;
+      max-width: 420px;
+      width: 100%;
+      border: none;
+      border-radius: 14px;
+      background: var(--gradient);
+      color: #06120c;
+      font-family: inherit;
+      font-size: 1rem;
+      font-weight: 800;
+      letter-spacing: 0.2px;
+      cursor: pointer;
+      box-shadow: 0 8px 24px rgba(0, 255, 136, 0.28);
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    .hero-install-btn i {
+      font-size: 1.15rem;
+    }
+    .hero-install-btn:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 10px 30px rgba(0, 255, 136, 0.4);
+    }
+    .hero-install-btn:active {
+      transform: translateY(0);
+    }
     
     .hero h2 {
       font-size: 2rem;
@@ -4252,6 +4284,10 @@ body.low-perf .alarm-text {
   </header>
 
 <div class="hero">
+  <button class="hero-install-btn" id="heroInstallBtn">
+    <i class="fas fa-download"></i>
+    <span>ÜmitMod Store'u Cihazına İndir</span>
+  </button>
   <h2>Önemli ‼️</h2>
   <p style="font-style: italic; color: var(--text-muted); font-size: 13px; margin-top: 15px; border-left: 2px solid var(--accent-primary); padding-left: 10px;">
 Tv box cihazlarda  Araç kategorisine eklediğim veyahut play store mağazasında da bulunan tarayıcı uygulaması olan<span class="alarm-text">⚠️BROWSEHERE WEB TARAYICISI ⚠️
@@ -4706,6 +4742,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ==================== PWA KURULUMU (Ana Ekrana Ekle / Uygulamayı Yükle) ====================
     let deferredInstallPrompt = null;
     const installAppBadge = document.getElementById('installAppBadge');
+    const heroInstallBtn = document.getElementById('heroInstallBtn');
 
     function isIosDevice() {
       return /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.MSStream;
@@ -4722,25 +4759,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       // Android/Chrome/Desktop: aşağıdaki 'beforeinstallprompt' olayı gelirse gösterilecek
     }
+    if (heroInstallBtn && !isRunningStandalone() && isIosDevice()) {
+      heroInstallBtn.style.display = 'flex';
+    }
+
+    // Çıkış butonunun yanındaki ve hero'daki "Uygulamayı Yükle/İndir" butonlarını göster/gizle
+    function updateInstallButtonVisibility() {
+      const shouldShow = !isRunningStandalone() && (deferredInstallPrompt || isIosDevice());
+      const btn = document.getElementById('authInstallBtn');
+      if (btn) btn.style.display = shouldShow ? 'inline-flex' : 'none';
+      if (heroInstallBtn) heroInstallBtn.style.display = shouldShow ? 'flex' : 'none';
+    }
 
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       deferredInstallPrompt = e;
       if (installAppBadge) installAppBadge.style.display = 'flex';
+      updateInstallButtonVisibility();
     });
 
     window.addEventListener('appinstalled', () => {
       deferredInstallPrompt = null;
       if (installAppBadge) installAppBadge.style.display = 'none';
+      updateInstallButtonVisibility();
       showToast('✅ Uygulama ana ekrana yüklendi', 'success');
     });
 
-    installAppBadge?.addEventListener('click', async () => {
+    // Ana ekrana ekleme istemini tetikler (header rozeti, çıkış butonu yanındaki buton ve hero butonu tarafından çağrılır)
+    async function triggerInstallPrompt() {
       if (deferredInstallPrompt) {
         // Android / Chrome / Edge / masaüstü: gerçek yükleme istemi
         deferredInstallPrompt.prompt();
         const choice = await deferredInstallPrompt.userChoice;
         deferredInstallPrompt = null;
+        updateInstallButtonVisibility();
         if (choice.outcome === 'accepted') {
           showToast('⬇️ Uygulama yükleniyor...', 'success');
         }
@@ -4750,7 +4802,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } else {
         showToast('Tarayıcı menüsünden "Ana ekrana ekle / Uygulamayı yükle" seçeneğini deneyin', 'error');
       }
-    });
+    }
+
+    installAppBadge?.addEventListener('click', triggerInstallPrompt);
+    heroInstallBtn?.addEventListener('click', triggerInstallPrompt);
 
     document.addEventListener('DOMContentLoaded', async () => {
       // Statik görsel/video kaynaklarını hemen ata
@@ -5723,8 +5778,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             await saveUserProfile(user);
             if (user.email === ADMIN_EMAIL) loadAdminPanel();
             watchUserStatus(user);
+            watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
           } else {
             renderAuthUI(user, false, false);
+            stopWatchingCommentedApps();
+            // Giriş yoksa cihazdaki (varsa eski) yerel listeye geri dön
+            commentedAppIds = await dbGet('commentedAppIds', []);
           }
         });
       } catch (e) {
@@ -5890,12 +5949,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <img src="${escapeHtml(safePhotoUrl(user.photoURL))}" alt="" style="width:28px; height:28px; border-radius:50%; object-fit:cover; ${safePhotoUrl(user.photoURL) ? '' : 'display:none;'}">
             <span style="font-size:12.5px; color:#e0e0e8; max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(user.displayName || user.email || 'Kullanıcı')}</span>
             ${user.email === ADMIN_EMAIL ? '<button id="authAdminBtn" title="Onay Paneli" style="background:none; border:1px solid rgba(0,255,136,0.3); color:#00ff88; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;"><i class="fas fa-user-shield"></i></button>' : ''}
+            <button id="authInstallBtn" title="Uygulamayı Yükle" style="display:none; background:none; border:1px solid rgba(0,255,136,0.35); color:#00ff88; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;">
+              <i class="fas fa-download"></i>
+            </button>
             <button id="authSignOutBtn" title="Çıkış yap" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;">
               <i class="fas fa-right-from-bracket"></i>
             </button>
           </div>`;
         document.getElementById('authSignOutBtn')?.addEventListener('click', signOutUser);
         document.getElementById('authAdminBtn')?.addEventListener('click', toggleAdminPanel);
+        document.getElementById('authInstallBtn')?.addEventListener('click', triggerInstallPrompt);
+        updateInstallButtonVisibility();
       } else {
         box.innerHTML = '';
       }
@@ -6117,10 +6181,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           ts: Date.now()
         });
         pushCommentNotification(appId, ref.key); // herkese "yorum yazıldı" bildirimi gönder
-        if (!commentedAppIds.some(c => String(c) === String(appId))) {
-          commentedAppIds.push(appId);
-          await dbSet('commentedAppIds', commentedAppIds);
-        }
+        await markAppAsCommented(appId); // users/{uid}/commentedApps altına yaz (cihazlar arası senkron)
         return true;
       } catch (e) {
         console.error('Yorum gönderilemedi:', e);
@@ -6446,11 +6507,66 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Favori Sistemi
     let favorites = [];
-    // Kullanıcının kendi yorum yaptığı uygulamaların id'leri (cihazda tutulur; bildirim filtresi için)
+    // Kullanıcının kendi yorum yaptığı uygulamaların id'leri.
+    // Giriş yapmış kullanıcılar için Firebase'de users/{uid}/commentedApps altında tutulur
+    // (cihazlar arası senkron); giriş yoksa cihazda (IndexedDB) tutulur.
     let commentedAppIds = [];
+    let commentedAppsRef = null;
 
     async function initCommentedApps() {
+      // Önce cihazdaki (varsa) listeyi göster, Firebase hazır olunca üzerine yazılır
       commentedAppIds = await dbGet('commentedAppIds', []);
+    }
+
+    // Giriş yapan kullanıcı için users/{uid}/commentedApps düğümünü canlı dinlemeye başlar.
+    // Bu sayede aynı hesapla başka bir cihazdan (telefon/tablet) girildiğinde liste otomatik senkronize olur.
+    async function watchCommentedApps(user) {
+      if (commentedAppsRef) { commentedAppsRef.off(); commentedAppsRef = null; }
+      if (!firebaseReady || !user) return;
+      commentedAppsRef = firebaseDB.ref('users/' + user.uid + '/commentedApps');
+
+      // Tek seferlik göç: cihazda eski (giriş öncesi) yerel liste varsa Firebase'e taşı
+      try {
+        const localIds = await dbGet('commentedAppIds', []);
+        if (localIds.length > 0) {
+          const updates = {};
+          localIds.forEach(id => { updates[id] = true; });
+          await commentedAppsRef.update(updates);
+          await dbDelete('commentedAppIds'); // taşındıktan sonra yereli temizle
+        }
+      } catch (e) {
+        console.error('commentedApps göçü başarısız:', e);
+      }
+
+      commentedAppsRef.on('value', snap => {
+        const val = snap.val() || {};
+        commentedAppIds = Object.keys(val); // { appId: true, ... } -> [appId, ...]
+      });
+    }
+
+    function stopWatchingCommentedApps() {
+      if (commentedAppsRef) { commentedAppsRef.off(); commentedAppsRef = null; }
+    }
+
+    // Bir uygulamayı "yorum yapıldı" olarak işaretler.
+    // Giriş yapılmışsa Firebase'e (cihazlar arası senkron), değilse sadece cihaza kaydeder.
+    async function markAppAsCommented(appId) {
+      if (currentUser && firebaseReady) {
+        try {
+          await firebaseDB.ref('users/' + currentUser.uid + '/commentedApps/' + appId).set(true);
+          if (!commentedAppIds.some(c => String(c) === String(appId))) {
+            commentedAppIds.push(appId);
+          }
+          return;
+        } catch (e) {
+          console.error('commentedApps Firebase\'e yazılamadı:', e);
+        }
+      }
+      // Giriş yapılmamışsa (veya yazma başarısız olduysa) cihazda tut
+      if (!commentedAppIds.some(c => String(c) === String(appId))) {
+        commentedAppIds.push(appId);
+        await dbSet('commentedAppIds', commentedAppIds);
+      }
     }
 
     // Bir uygulamanın yorum bildirimi bu kullanıcıya gösterilmeli mi? — sadece favorilediği
