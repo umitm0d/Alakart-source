@@ -3,6 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data: blob: https:; connect-src 'self' https://*.firebaseio.com https://*.firebasedatabase.app wss://*.firebaseio.com wss://*.firebasedatabase.app https://*.googleapis.com; frame-src 'self' https://umitstore-4ed52.firebaseapp.com; object-src 'none'; base-uri 'self'; form-action 'self';" />
+  <!-- HTML'in kendisi bir GitHub Pages statik dosyası olduğu için tarayıcı
+       (service worker'dan bağımsız olarak) HTTP cache'inde bir süre eski
+       kopyayı tutabilir. Bu iki meta etiketi, tarayıcıya sayfayı önbelleğe
+       almamasını/her seferinde ağdan taze çekmesini söyler. Sunucu tarafı
+       Cache-Control header'ı bunu geçersiz kılabilir ama bu ek bir güvenlik
+       katmanı sağlar. -->
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
   
@@ -6415,8 +6424,57 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
             registration.update().catch(() => {});
+            checkForHtmlUpdate();
           }
         });
+
+        // ---- HTML dosyası güncelleme algılama ----
+        // registration.update() SADECE sw.js dosyasını kontrol eder; kendi
+        // HTML dosyamız (Umitm0dstore.html/index.html) service worker
+        // tarafından hiç önbelleklenmiyor olsa da, GitHub Pages'in HTTP
+        // Cache-Control header'ları veya tarayıcının kendi disk cache'i
+        // yüzünden "sayfayı güncelledim ama açık sekmeler görmüyor" durumu
+        // oluşabiliyor. Bunu tespit etmek için sayfanın kendi HTML boyutunu
+        // (kaba bir "sürüm parmak izi" olarak) ilk yüklemede saklıyor,
+        // sonra periyodik/visibility olaylarında taze bir kopyayla
+        // karşılaştırıyoruz. Fark varsa kullanıcıya sormadan otomatik
+        // yenilemek yerine kibarca bir toast ile "Yeni sürüm mevcut,
+        // yenile" seçeneği sunuyoruz (kullanıcı form doldururken vs.
+        // aniden yenilenmesin diye).
+        let umitInitialHtmlLength = document.documentElement.outerHTML.length;
+        let umitHtmlUpdateNoticeShown = false;
+        async function checkForHtmlUpdate() {
+          if (umitHtmlUpdateNoticeShown) return;
+          try {
+            const res = await fetch(window.location.href, { cache: 'no-store' });
+            if (!res.ok) return;
+            const text = await res.text();
+            // Kaba karşılaştırma: uzunluk farklıysa (herhangi bir içerik
+            // değişikliği neredeyse her zaman uzunluğu değiştirir) güncelleme
+            // var say. Tam hash almak gereksiz maliyetli olurdu.
+            if (Math.abs(text.length - umitInitialHtmlLength) > 5) {
+              umitHtmlUpdateNoticeShown = true;
+              showHtmlUpdateToast();
+            }
+          } catch (e) {
+            // Ağ hatası vs. - sessizce yoksay, bir sonraki kontrolde tekrar dener
+          }
+        }
+        function showHtmlUpdateToast() {
+          const bar = document.createElement('div');
+          bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:999998;background:#1a7f4e;color:#fff;padding:10px 14px;font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;box-shadow:0 2px 8px rgba(0,0,0,0.3);';
+          const updateSvg = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;vertical-align:-4px;margin-right:6px;"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>';
+          bar.innerHTML = '<span>' + updateSvg + 'Ümit gelişmeye devam ediyor, yeni versiyon için yenile.</span>';
+          const btn = document.createElement('button');
+          btn.textContent = 'Yenile';
+          btn.style.cssText = 'background:#fff;color:#1a7f4e;border:none;padding:6px 14px;border-radius:6px;font-weight:bold;';
+          btn.onclick = () => window.location.reload();
+          bar.appendChild(btn);
+          document.body.prepend(bar);
+        }
+        // İlk yüklemeden birkaç dakika sonra da bir kez kontrol et
+        // (kullanıcı sekmeyi hiç arka plana atıp geri gelmese bile).
+        setTimeout(checkForHtmlUpdate, 5 * 60 * 1000);
 
         // Aktif Service Worker'a mesaj gönder
         if (registration.active) {
@@ -6481,21 +6539,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Tarayıcı bildirimi göster
-    function showBrowserNotification(title, body, url, id, onClickAction) {
+    async function showBrowserNotification(title, body, url, id, onClickAction) {
       debugLog('showBrowserNotification çağrıldı, izin: ' + Notification.permission);
       if (Notification.permission === 'granted') {
-        try {
-          const notification = new Notification(title, {
-            body: body,
-            icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-            badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-            vibrate: [200, 100, 200, 100, 200],
-            tag: 'umitmod-' + id,
-            requireInteraction: false,
-            silent: false
-          });
-          debugLog('new Notification() başarılı oluşturuldu');
+        const options = {
+          body: body,
+          icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+          badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+          vibrate: [200, 100, 200, 100, 200],
+          tag: 'umitmod-' + id,
+          requireInteraction: false,
+          silent: false,
+          data: { clickId: 'notif_' + id }
+        };
 
+        // Service Worker kayıtlıysa (bu sitede PWA kurulumu için kayıtlı),
+        // tarayıcılar (Chrome dahil) "new Notification()" constructor'ını
+        // reddedip ServiceWorkerRegistration.showNotification() zorunlu kılıyor.
+        // Önce SW varsa onu dene, yoksa/hata verirse eski yönteme düş.
+        try {
+          if ('serviceWorker' in navigator) {
+            const registration = await navigator.serviceWorker.getRegistration();
+            if (registration) {
+              await registration.showNotification(title, options);
+              debugLog('registration.showNotification() ile gösterildi');
+              // Tıklama olayı service worker tarafında (notificationclick) yakalanmalı;
+              // burada onClickAction'ı window mesajıyla tetikleyebilmek için sakla.
+              pendingNotificationClickActions['notif_' + id] = { onClickAction, url };
+              return;
+            }
+          }
+        } catch (err) {
+          debugLog('registration.showNotification() HATA: ' + err.message + ' - eski yönteme düşülüyor');
+        }
+
+        // Fallback: eski yöntem (Service Worker yoksa)
+        try {
+          const notification = new Notification(title, options);
+          debugLog('new Notification() başarılı oluşturuldu (fallback)');
           notification.onclick = function() {
             window.focus();
             if (onClickAction) {
@@ -6505,23 +6586,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             }
             notification.close();
           };
-          notification.onerror = function(e) {
-            debugLog('Notification onerror tetiklendi: ' + JSON.stringify(e));
-          };
-          notification.onshow = function() {
-            debugLog('Notification onshow tetiklendi (tarayıcı gösterdi)');
-          };
-
-          // 10 saniye sonra otomatik kapat
-          setTimeout(() => {
-            notification.close();
-          }, 10000);
+          setTimeout(() => notification.close(), 10000);
         } catch (err) {
           debugLog('new Notification() HATA FIRLATTI: ' + err.message);
         }
       } else if (Notification.permission === 'default') {
         debugLog('izin default, tekrar isteniyor');
-        // İzin yoksa tekrar iste
         Notification.requestPermission().then(permission => {
           if (permission === 'granted') {
             showBrowserNotification(title, body, url, id, onClickAction);
@@ -6531,6 +6601,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         debugLog('izin denied, bildirim gösterilemiyor');
       }
     }
+    // Service worker showNotification() ile gösterilen bildirimlere tıklanınca
+    // service worker 'notificationclick' event'inde postMessage ile bize haber verir;
+    // bu haritada ilgili callback'i saklıyoruz.
+    const pendingNotificationClickActions = {};
 
     // Bildirim Sistemi
     async function fetchNotifications() {
@@ -6993,6 +7067,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // Service Worker'a okunan bildirimleri gönder
           if (event.ports && event.ports[0]) {
             event.ports[0].postMessage(readNotifications);
+          }
+        }
+        // registration.showNotification() ile gösterilen bir bildirime tıklandığında
+        // sw.js bize bu mesajı gönderiyor (bkz. showBrowserNotification).
+        if (event.data.type === 'NOTIFICATION_CLICK' && event.data.clickId) {
+          const pending = pendingNotificationClickActions[event.data.clickId];
+          if (pending) {
+            window.focus();
+            if (pending.onClickAction) {
+              pending.onClickAction();
+            } else if (pending.url) {
+              window.open(pending.url, '_blank');
+            }
+            delete pendingNotificationClickActions[event.data.clickId];
           }
         }
       });
