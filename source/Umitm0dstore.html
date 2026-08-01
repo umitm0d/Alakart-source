@@ -5605,7 +5605,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
            x5-playsinline 
            disablePictureInPicture 
            preload="auto"
-           muted
            style="will-change: transform; transform: translateZ(0);"
            aria-label="ÜmitTV Teaser Videosu">
       Tarayıcınız video etiketini desteklemiyor.
@@ -6351,9 +6350,59 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // hiç tetiklenmiyordu. sw.js dosyasını index.html ile AYNI klasöre
         // koymanız gerekiyor (ör. GitHub Pages'te Umitstore.html'in yanına).
         const swUrl = 'sw.js';
-        const registration = await navigator.serviceWorker.register(swUrl);
+        // updateViaCache: 'none' -> tarayıcı sw.js dosyasının kendisini HTTP
+        // cache'inden DEĞİL, her seferinde ağdan taze çeksin. Bu olmadan,
+        // GitHub Pages'in cache header'ları yüzünden tarayıcı güncellenmiş
+        // sw.js dosyasını uzun süre fark etmeyebilir ve yukarıdaki tüm
+        // güncelleme mekanizması hiç tetiklenmez.
+        const registration = await navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' });
         console.log('✅ Service Worker kayıtlandı');
-        
+
+        // ---- Yeni versiyon algılama + otomatik yenileme ----
+        // Sorun: sw.js içinde self.skipWaiting() çağrılıyor ve yeni SW
+        // "activate" oluyor, ANCAK bu tek başına açık sekmeyi yenilemez.
+        // Tarayıcı yeni bir SW indirdiğinde (deploy sonrası dosya değiştiği
+        // için) onu "waiting" durumunda tutar; kullanıcı sayfayı manuel
+        // kapatıp açana kadar eski SW ve eski cache'lenmiş kaynaklar
+        // kullanılmaya devam eder. Aşağıdaki kod, yeni SW kontrol altına
+        // geçer geçmez (controllerchange) sayfayı bir kez otomatik yeniler.
+        let umitSwRefreshing = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (umitSwRefreshing) return;
+          umitSwRefreshing = true;
+          console.log('🔄 Yeni Service Worker etkinleşti, sayfa yenileniyor...');
+          window.location.reload();
+        });
+
+        // Yeni bir SW bulunduğunda (indirilip "installing" durumuna
+        // geçtiğinde) onu bekletmeden hemen devreye almasını iste.
+        // sw.js zaten kendi içinde skipWaiting() çağırıyor olsa da,
+        // bazı tarayıcılarda (ör. arka planda açık kalmış sekmeler)
+        // bu tetiklemeyi burada da tekrar etmek güvenlik ağı sağlıyor.
+        if (registration.waiting) {
+          registration.waiting.postMessage({ type: 'SKIP_WAITING' });
+        }
+        registration.addEventListener('updatefound', () => {
+          const newWorker = registration.installing;
+          if (!newWorker) return;
+          newWorker.addEventListener('statechange', () => {
+            if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+              console.log('📦 Yeni sürüm indirildi, etkinleştiriliyor...');
+              newWorker.postMessage({ type: 'SKIP_WAITING' });
+            }
+          });
+        });
+
+        // Sayfa her ön plana geldiğinde (kullanıcı uygulamaya geri döndüğünde)
+        // güncelleme olup olmadığını sunucudan kontrol et. Bu, PWA'nın uzun
+        // süre kapatılmadan arka planda kalması durumunda yeni deploy'un
+        // hemen fark edilmesini sağlar.
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            registration.update().catch(() => {});
+          }
+        });
+
         // Aktif Service Worker'a mesaj gönder
         if (registration.active) {
           registration.active.postMessage({ type: 'FORCE_CHECK' });
