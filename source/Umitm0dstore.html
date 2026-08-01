@@ -7477,11 +7477,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         const deviceId = await getDeviceId();
         const ref = firebaseDB.ref(`ratings/${appId}/${deviceId}`);
-        await ref.set({ stars, ts: Date.now() });
+        const now = Date.now();
+        // İlk kez puan veriliyorsa (bu cihaz için kayıt yoksa) rateLimits'i de
+        // aynı atomik update() içinde yazıyoruz — rules bu ikisinin birlikte
+        // yazıldığını (now değeri eşleşerek) doğruluyor. Var olan bir puanı
+        // güncellerken (kullanıcı fikrini değiştirip yıldızı değiştirdiğinde)
+        // rate limit uygulanmıyor, bu yüzden rateLimits'e tekrar yazmıyoruz.
+        const existingSnap = await ref.once('value');
+        const isFirstRating = !existingSnap.exists();
+        if (isFirstRating && currentUser) {
+          const updates = {};
+          updates[`ratings/${appId}/${deviceId}`] = { stars, ts: now };
+          updates[`rateLimits/${currentUser.uid}/rating`] = firebase.database.ServerValue.TIMESTAMP;
+          await firebaseDB.ref().update(updates);
+        } else {
+          await ref.set({ stars, ts: now });
+        }
         pushRatingNotification(appId, stars); // herkese "puan verildi" bildirimi gönder
         return await fetchAppRatingSummary(appId);
       } catch (e) {
         console.error('Puan gönderilemedi:', e);
+        if (e && e.message && e.message.indexOf('PERMISSION_DENIED') !== -1) {
+          showToast('Çok hızlı puan veriyorsun, biraz bekle (30 sn)', 'error');
+        }
         return null;
       }
     }
@@ -7524,19 +7542,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       try {
         const ref = firebaseDB.ref('comments/' + appId).push();
-        await ref.set({
+        const now = Date.now();
+        // ÖNEMLİ: Yorum verisi ile rateLimits/{uid}/comment timestamp'i AYNI
+        // update() çağrısında, tek bir atomik yazma olarak gönderiliyor.
+        // Firebase Rules'daki 30 saniyelik spam koruması, iki değerin de
+        // aynı anda (server timestamp 'now' ile) yazıldığını doğruluyor;
+        // ayrı iki write yapılsaydı rules bu ilişkiyi kontrol edemezdi.
+        const updates = {};
+        updates['comments/' + appId + '/' + ref.key] = {
           uid: currentUser.uid,
           name: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
           email: currentUser.email || '',
           photoURL: currentUser.photoURL || '',
           text: text.slice(0, 500),
-          ts: Date.now()
-        });
+          ts: now
+        };
+        updates['rateLimits/' + currentUser.uid + '/comment'] = firebase.database.ServerValue.TIMESTAMP;
+        await firebaseDB.ref().update(updates);
         pushCommentNotification(appId, ref.key); // herkese "yorum yazıldı" bildirimi gönder
         await markAppAsCommented(appId); // users/{uid}/commentedApps altına yaz (cihazlar arası senkron)
         return true;
       } catch (e) {
         console.error('Yorum gönderilemedi:', e);
+        if (e && e.message && e.message.indexOf('PERMISSION_DENIED') !== -1) {
+          showToast('Çok hızlı yorum gönderiyorsun, biraz bekle (30 sn)', 'error');
+        }
         return false;
       }
     }
@@ -10348,7 +10378,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (photo) payload.photoURL = photo;
           if (forumSelectedNewAttach) payload.attachment = forumSelectedNewAttach;
 
-          await newTopicRef.set(payload);
+          // ÖNEMLİ: Konu verisi ile rateLimits/{uid}/forumTopic timestamp'i
+          // AYNI update() çağrısında yazılıyor (bkz. submitComment'teki not).
+          const topicUpdates = {};
+          topicUpdates['forumTopics/' + newTopicRef.key] = payload;
+          topicUpdates['rateLimits/' + currentUser.uid + '/forumTopic'] = firebase.database.ServerValue.TIMESTAMP;
+          await firebaseDB.ref().update(topicUpdates);
           await pushForumNotification('topic', newTopicRef.key, title);
           forumAwardPoints(currentUser.uid, 'topicsOpened');
 
@@ -10358,7 +10393,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       } catch (e) {
         console.error('Konu kaydedilemedi:', e);
-        errorEl.textContent = editingId ? 'Konu güncellenemedi, tekrar dene.' : 'Konu oluşturulamadı, tekrar dene.';
+        if (e && e.message && e.message.indexOf('PERMISSION_DENIED') !== -1 && !editingId) {
+          errorEl.textContent = 'Çok hızlı konu açıyorsun, biraz bekle (30 sn).';
+        } else {
+          errorEl.textContent = editingId ? 'Konu güncellenemedi, tekrar dene.' : 'Konu oluşturulamadı, tekrar dene.';
+        }
       } finally {
         this.disabled = false;
         this.innerHTML = editingId ? '<i class="fas fa-check"></i> Değişiklikleri Kaydet' : '<i class="fas fa-paper-plane"></i> Konuyu Yayınla';
@@ -10429,7 +10468,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       `;
       textView.insertAdjacentElement('afterend', box);
       const editable = box.querySelector('.forum-post-edit-textarea');
-      editable.innerHTML = post.text || '';
+      // ÖNEMLİ: post.text normalde zaten forumSanitizeHtml'den geçmiş olarak
+      // kaydediliyor, ANCAK burada tekrar sanitize ediyoruz (savunma derinliği).
+      // Sebep: Firebase Rules bir noktada bypass edilirse (ör. REST API ile
+      // doğrudan yazma, ileride eklenecek başka bir yazma yolu, ya da rules'da
+      // gözden kaçan bir açık) DB'de temizlenmemiş HTML bulunabilir; bu durumda
+      // bile burada innerHTML'e ham veri basılmasın diye tekrar temizliyoruz.
+      editable.innerHTML = forumSanitizeHtml(post.text || '');
       editable.focus();
       box.querySelector('.forum-post-edit-cancel').addEventListener('click', () => {
         box.remove();
@@ -10536,8 +10581,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (forumSelectedReplyAttach) payload.attachment = forumSelectedReplyAttach;
         if (forumPendingQuote) payload.quote = forumPendingQuote;
 
+        // ÖNEMLİ: Cevap verisi ile rateLimits/{uid}/forumPost timestamp'i AYNI
+        // update() çağrısında yazılıyor (bkz. submitComment'teki not).
+        const postUpdates = {};
+        postUpdates['forumPosts/' + currentForumTopicId + '/' + postRef.key] = payload;
+        postUpdates['rateLimits/' + currentUser.uid + '/forumPost'] = firebase.database.ServerValue.TIMESTAMP;
+
         // Asıl mesaj gönderimi — bu başarısız olursa gerçekten hata göster
-        await postRef.set(payload);
+        await firebaseDB.ref().update(postUpdates);
         forumInvalidateReplyCount(currentForumTopicId);
 
         // Mesaj gönderildi: girdiyi hemen temizle, en son cevaba geç
@@ -10566,7 +10617,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       } catch (e) {
         console.error('Cevap gönderilemedi:', e);
-        showToast('Cevap gönderilemedi, tekrar dene.', 'error');
+        if (e && e.message && e.message.indexOf('PERMISSION_DENIED') !== -1) {
+          showToast('Çok hızlı cevap yazıyorsun, biraz bekle (30 sn)', 'error');
+        } else {
+          showToast('Cevap gönderilemedi, tekrar dene.', 'error');
+        }
       } finally {
         this.disabled = false;
       }
