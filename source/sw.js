@@ -105,7 +105,7 @@ async function showSystemNotification(notif) {
       silent: false,
       timestamp: Date.now(),
       data: {
-        url: notif.url || self.registration.scope,
+        url: notif.url || '/',
         id: notif.id,
         name: notif.name
       }
@@ -119,42 +119,21 @@ async function showSystemNotification(notif) {
   }
 }
 
-// Sayfa tarafından (Umitm0dstore.html -> showBrowserNotification) çağrılan
-// registration.showNotification() ile gösterilen bildirimler de bu event'i
-// tetikler. data.clickId varsa (forum/yorum/puan bildirimleri bunu kullanıyor),
-// ana sayfaya postMessage ile haber veriyoruz ki doğru içeriğe yönlendirsin.
 self.addEventListener('notificationclick', event => {
   console.log('[SW] 🖱️ Bildirim tıklandı');
   event.notification.close();
 
-  const clickId = event.notification.data && event.notification.data.clickId;
-  const fallbackUrl = (event.notification.data && event.notification.data.url) || self.registration.scope;
-
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clients => {
-      if (clickId) {
-        // Açık bir sekme varsa, ona mesaj gönderip odakla - sayfa kendi içinde yönlendirir
-        for (const client of clients) {
-          if ('focus' in client) {
-            client.postMessage({ type: 'NOTIFICATION_CLICK', clickId: clickId });
-            return client.focus();
-          }
-        }
-        // Açık sekme yoksa yeni pencere aç
-        if (self.clients.openWindow) {
-          return self.clients.openWindow(fallbackUrl);
-        }
-        return;
-      }
-
-      // clickId yoksa (arka plan API bildirimleri) eski davranış: odakla veya aç
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
+      // Açık sekme varsa odakla
       for (const client of clients) {
         if ('focus' in client) {
           return client.focus();
         }
       }
+      // Yoksa aç
       if (self.clients.openWindow) {
-        return self.clients.openWindow(fallbackUrl);
+        return self.clients.openWindow('/');
       }
     })
   );
@@ -168,13 +147,6 @@ self.addEventListener('message', event => {
   if (event.data.type === 'FORCE_CHECK') {
     console.log('[SW] 🔄 Zorla kontrol');
     checkForNewNotifications();
-  }
-  // Sayfa tarafı (Umitm0dstore.html), yeni bir sürüm "waiting" durumundayken
-  // bunu hemen etkinleştirmesini istemek için bu mesajı gönderiyor. Bu,
-  // kullanıcı sekmeyi kapatıp açmadan yeni deploy'un devreye girmesini sağlar.
-  if (event.data.type === 'SKIP_WAITING') {
-    console.log('[SW] ⏭️ skipWaiting çağrılıyor (sayfa isteği üzerine)');
-    self.skipWaiting();
   }
 });
 
