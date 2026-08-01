@@ -8,7 +8,14 @@
   <!-- APK İndirme için Önemli Meta Etiketler -->
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ÜmitMod Store" />
   <meta name="theme-color" content="#0a0a0f" />
+
+  <!-- PWA: Android'de "Uygulamayı Yükle" ve iOS'ta "Ana Ekrana Ekle" için gerekli -->
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/IMG_20260801_113837_146.jpg" />
+  <link rel="icon" type="image/jpeg" href="https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/IMG_20260801_113837_146.jpg" />
   
   <title>ÜmitMod Store</title>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
@@ -4236,6 +4243,10 @@ body.low-perf .alarm-text {
         <i class="fas fa-tachometer-alt"></i>
         <span id="perfText">Yüksek Performans</span>
       </div>
+      <div class="badge" id="installAppBadge" style="display:none; cursor:pointer; border:1px solid rgba(0,255,136,0.4);">
+        <i class="fas fa-download"></i>
+        <span>Uygulamayı Yükle</span>
+      </div>
     </div>
     <div id="authBox" style="margin-left:10px;"></div>
   </header>
@@ -4692,6 +4703,55 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // ==================== PWA KURULUMU (Ana Ekrana Ekle / Uygulamayı Yükle) ====================
+    let deferredInstallPrompt = null;
+    const installAppBadge = document.getElementById('installAppBadge');
+
+    function isIosDevice() {
+      return /iphone|ipad|ipod/i.test(navigator.userAgent) && !window.MSStream;
+    }
+    function isRunningStandalone() {
+      return (window.navigator.standalone === true) || window.matchMedia('(display-mode: standalone)').matches;
+    }
+
+    // Zaten yüklenmiş/ana ekrandan açılmışsa butonu hiç gösterme
+    if (installAppBadge && !isRunningStandalone()) {
+      if (isIosDevice()) {
+        // iOS/Safari 'beforeinstallprompt' desteklemiyor; manuel talimat gösteriyoruz
+        installAppBadge.style.display = 'flex';
+      }
+      // Android/Chrome/Desktop: aşağıdaki 'beforeinstallprompt' olayı gelirse gösterilecek
+    }
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      if (installAppBadge) installAppBadge.style.display = 'flex';
+    });
+
+    window.addEventListener('appinstalled', () => {
+      deferredInstallPrompt = null;
+      if (installAppBadge) installAppBadge.style.display = 'none';
+      showToast('✅ Uygulama ana ekrana yüklendi', 'success');
+    });
+
+    installAppBadge?.addEventListener('click', async () => {
+      if (deferredInstallPrompt) {
+        // Android / Chrome / Edge / masaüstü: gerçek yükleme istemi
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        if (choice.outcome === 'accepted') {
+          showToast('⬇️ Uygulama yükleniyor...', 'success');
+        }
+      } else if (isIosDevice()) {
+        // iOS/Safari'de otomatik istem yok; kullanıcıyı manuel adıma yönlendir
+        showToast('📲 Paylaş simgesine dokun, sonra "Ana Ekrana Ekle" seçeneğini seç', 'success');
+      } else {
+        showToast('Tarayıcı menüsünden "Ana ekrana ekle / Uygulamayı yükle" seçeneğini deneyin', 'error');
+      }
+    });
+
     document.addEventListener('DOMContentLoaded', async () => {
       // Statik görsel/video kaynaklarını hemen ata
       loadStaticAssets();
@@ -4709,6 +4769,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Tüm IndexedDB verilerini yükle
       await initReadNotifications();
       await initFavorites();
+      await initCommentedApps();
       await initCurrentSort();
       await initViewMode();
       await initLowPerfMode();
@@ -4727,6 +4788,101 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const NOTIFICATION_API = 'https://tinyurl.com/Umitm0djson';
     let notificationData = [];
     let readNotifications = [];
+    // Yorum bildirimleri (Firebase 'commentFeed' düğümünden canlı gelir)
+    let commentNotifications = [];
+    let commentFeedRef = null;
+
+    // Okunan bildirim id'lerini string olarak karşılaştırır (admin JSON'daki sayısal id'lerle
+    // Firebase push-key tabanlı yorum bildirimi id'lerini aynı mantıkla karşılaştırabilmek için)
+    function isNotifRead(id) {
+      return readNotifications.some(r => String(r) === String(id));
+    }
+    async function markNotifRead(id) {
+      if (!isNotifRead(id)) {
+        readNotifications.push(id);
+        await dbSet('readNotifications', readNotifications);
+        return true;
+      }
+      return false;
+    }
+
+    // Statik admin bildirimleri + canlı yorum bildirimlerini tek bir listede birleştirir
+    // (yorum bildirimleri sadece favori ya da daha önce yorum yapılmış uygulamalar için gösterilir)
+    function getAllNotificationItems() {
+      const appItems = notificationData.map(item => ({ ...item, type: 'app' }));
+      const commentItems = commentNotifications
+        .filter(c => isRelevantAppForNotifications(c.appId))
+        .map(c => ({
+          id: 'c_' + c.commentId,
+          type: 'comment',
+          name: `${c.userName} yorum yazdı`,
+          description: `${c.appName} için yeni bir yorum yazdı — okumak için tıklayınız`,
+          timestamp: c.ts,
+          new: true,
+          appId: c.appId,
+          commentId: c.commentId
+        }));
+      return [...appItems, ...commentItems];
+    }
+
+    // Yeni bir yorum atıldığında tüm kullanıcılara görünecek bildirim kaydını oluşturur
+    async function pushCommentNotification(appId, commentId) {
+      if (!firebaseReady || !currentUser) return;
+      try {
+        const app = allApps.find(a => a.id === appId);
+        await firebaseDB.ref('commentFeed').push({
+          appId: String(appId),
+          appName: (app && app.name) ? app.name : 'Uygulama',
+          commentId: String(commentId),
+          uid: currentUser.uid,
+          userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
+          ts: Date.now()
+        });
+      } catch (e) {
+        console.error('Yorum bildirimi gönderilemedi:', e);
+      }
+    }
+
+    // commentFeed düğümünü canlı dinlemeye başlar (sadece onaylı ve banlı olmayan kullanıcılar için)
+    function initCommentNotifications() {
+      if (!firebaseReady || commentFeedRef) return;
+      let firstSnapshot = true;
+      commentFeedRef = firebaseDB.ref('commentFeed').limitToLast(50);
+      commentFeedRef.on('value', snap => {
+        const val = snap.val() || {};
+        const previousIds = new Set(commentNotifications.map(c => c.id));
+        const updated = Object.entries(val)
+          .map(([id, c]) => ({ id, ...c }))
+          .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+        if (!firstSnapshot) {
+          const freshOnes = updated.filter(c => !previousIds.has(c.id));
+          freshOnes.forEach(c => {
+            // Kendi attığımız yorumun bildirimini kendimize göstermeyelim
+            if (currentUser && c.uid === currentUser.uid) return;
+            // Sadece favori ya da daha önce yorum yaptığımız uygulamalar için gerçek bildirim göster
+            if (!isRelevantAppForNotifications(c.appId)) return;
+            const title = `💬 ${c.userName} yorum yazdı`;
+            const body = `${c.appName} için yeni bir yorum yazdı — okumak için tıklayınız`;
+            showBrowserNotification(title, body, null, 'c_' + c.commentId, () => {
+              closeNotificationPanel();
+              goToAppComment(c.appId, c.commentId);
+            });
+          });
+        }
+        firstSnapshot = false;
+        commentNotifications = updated;
+        updateNotificationUI();
+      });
+    }
+
+    function stopCommentNotifications() {
+      if (commentFeedRef) {
+        commentFeedRef.off();
+        commentFeedRef = null;
+      }
+      commentNotifications = [];
+    }
     
     // IndexedDB'den okunan bildirimleri yükle
     async function initReadNotifications() {
@@ -5010,7 +5166,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Tarayıcı bildirimi göster
-    function showBrowserNotification(title, body, url, id) {
+    function showBrowserNotification(title, body, url, id, onClickAction) {
       if (Notification.permission === 'granted') {
         const notification = new Notification(title, {
           body: body,
@@ -5024,7 +5180,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         
         notification.onclick = function() {
           window.focus();
-          if (url) {
+          if (onClickAction) {
+            onClickAction();
+          } else if (url) {
             window.open(url, '_blank');
           }
           notification.close();
@@ -5038,7 +5196,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // İzin yoksa tekrar iste
         Notification.requestPermission().then(permission => {
           if (permission === 'granted') {
-            showBrowserNotification(title, body, url, id);
+            showBrowserNotification(title, body, url, id, onClickAction);
           }
         });
       }
@@ -5077,8 +5235,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     function updateNotificationUI() {
-      const unreadCount = notificationData.filter(item => 
-        item.new && !readNotifications.includes(item.id)
+      const allItems = getAllNotificationItems();
+      const unreadCount = allItems.filter(item =>
+        item.new && !isNotifRead(item.id)
       ).length;
 
       const badge = document.getElementById('notificationBadge');
@@ -5102,8 +5261,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     function renderNotifications() {
       const listContainer = document.getElementById('notificationList');
-      
-      if (notificationData.length === 0) {
+      const allItems = getAllNotificationItems();
+
+      if (allItems.length === 0) {
         listContainer.innerHTML = `
           <div class="notification-empty">
             <i class="fas fa-bell-slash"></i>
@@ -5114,9 +5274,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       // Bildirimleri önce okunmamışlara göre, sonra timestamp'e göre sırala
-      const sortedData = [...notificationData].sort((a, b) => {
-        const aUnread = a.new && !readNotifications.includes(a.id);
-        const bUnread = b.new && !readNotifications.includes(b.id);
+      const sortedData = [...allItems].sort((a, b) => {
+        const aUnread = a.new && !isNotifRead(a.id);
+        const bUnread = b.new && !isNotifRead(b.id);
         
         // Önce okunmamışları göster
         if (aUnread && !bUnread) return -1;
@@ -5127,11 +5287,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return new Date(b.timestamp) - new Date(a.timestamp);
         }
         // Timestamp yoksa id'ye göre ters sıra
-        return b.id - a.id;
+        return String(b.id).localeCompare(String(a.id));
       });
 
       listContainer.innerHTML = sortedData.map((item, index) => {
-        const isUnread = item.new && !readNotifications.includes(item.id);
+        const isUnread = item.new && !isNotifRead(item.id);
+        const isComment = item.type === 'comment';
         
         // Tarih/saat formatı
         let timeText = '';
@@ -5161,26 +5322,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             });
           }
         }
+
+        const safeName = escapeHtml(item.name || '');
+        const safeDesc = escapeHtml(item.description || '');
         
         return `
-          <div class="notification-item ${isUnread ? 'unread' : ''}" data-id="${item.id}" data-url="${item.url}" tabindex="-1">
+          <div class="notification-item ${isUnread ? 'unread' : ''}" data-id="${escapeHtml(item.id)}" data-type="${isComment ? 'comment' : 'app'}" ${isComment ? `data-app-id="${escapeHtml(item.appId)}" data-comment-id="${escapeHtml(item.commentId)}"` : `data-url="${escapeHtml(item.url || '')}"`} tabindex="-1">
             <div class="notification-item-header">
               <div class="notification-item-title">
-                ${item.name}
+                ${isComment ? '<i class="fas fa-comment-dots" style="margin-right:6px; opacity:0.8;"></i>' : ''}${safeName}
                 ${item.new ? '<span class="notification-new-badge">Yeni</span>' : ''}
               </div>
             </div>
-            <div class="notification-item-desc">${item.description}</div>
+            <div class="notification-item-desc">${safeDesc}</div>
+            ${!isComment ? `
             <div class="notification-item-meta">
               <div class="notification-item-category">
                 <i class="fas fa-tag"></i>
-                ${item.category}
+                ${escapeHtml(item.category || '')}
               </div>
               <div class="notification-item-size">
                 <i class="fas fa-download"></i>
-                ${item.size} MB
+                ${escapeHtml(String(item.size || ''))} MB
               </div>
-            </div>
+            </div>` : ''}
             ${timeText ? `<div class="notification-item-time"><i class="far fa-clock"></i> ${timeText}</div>` : ''}
           </div>
         `;
@@ -5196,19 +5361,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       
       notificationItems.forEach(item => {
         const handleNotification = async function() {
-          const id = parseInt(this.dataset.id);
-          const url = this.dataset.url;
+          const id = this.dataset.id;
+          const type = this.dataset.type;
           
           // Okundu olarak işaretle
-          if (!readNotifications.includes(id)) {
-            readNotifications.push(id);
-            await dbSet('readNotifications', readNotifications);
-            updateNotificationUI();
-          }
+          const wasUnread = await markNotifRead(id);
+          if (wasUnread) updateNotificationUI();
 
-          // URL'yi aç
-          if (url) {
-            window.open(url, '_blank');
+          if (type === 'comment') {
+            // Yorumun yapıldığı uygulamanın detayına git ve yorumlar bölümüne kaydır
+            const appId = this.dataset.appId;
+            const commentId = this.dataset.commentId;
+            closeNotificationPanel();
+            goToAppComment(appId, commentId);
+          } else {
+            const url = this.dataset.url;
+            if (url) window.open(url, '_blank');
           }
         };
         
@@ -5220,6 +5388,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           }
         });
       });
+    }
+
+    // Bildirimden tıklanınca ilgili uygulamanın detayını açar ve yorum bölümüne odaklanır
+    function goToAppComment(appId, commentId) {
+      const app = allApps.find(a => String(a.id) === String(appId));
+      if (!app) {
+        showToast('Uygulama bulunamadı, kaldırılmış olabilir', 'error');
+        return;
+      }
+      showAppDetail(app);
+      // Yorumlar Firebase'den asenkron yüklendiği için kısa bir gecikmeyle kaydır/vurgula
+      setTimeout(() => {
+        const commentsList = document.getElementById('commentsList');
+        if (commentsList) commentsList.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const targetComment = document.querySelector(`[data-comment-id="${CSS.escape(String(commentId))}"]`);
+        if (targetComment) {
+          targetComment.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          targetComment.style.transition = 'background-color 0.3s';
+          targetComment.style.backgroundColor = 'rgba(0,255,136,0.18)';
+          setTimeout(() => { targetComment.style.backgroundColor = ''; }, 2500);
+        }
+      }, 500);
     }
 
     // Bildirim panelini aç/kapat
@@ -5305,10 +5495,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       
       // Focus olduğunda okundu olarak işaretle
       const focusedItem = notificationItems[index];
-      const id = parseInt(focusedItem.dataset.id);
-      if (!readNotifications.includes(id)) {
-        readNotifications.push(id);
-        await dbSet('readNotifications', readNotifications);
+      const id = focusedItem.dataset.id;
+      const wasUnread = await markNotifRead(id);
+      if (wasUnread) {
         focusedItem.classList.remove('unread');
         updateNotificationUI();
       }
@@ -5461,7 +5650,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Mobil toast bildirimi göster
     function showNotificationToast() {
       const isMobile = window.innerWidth <= 768;
-      if (isMobile && notificationData.some(item => item.new && !readNotifications.includes(item.id))) {
+      if (isMobile && getAllNotificationItems().some(item => item.new && !isNotifRead(item.id))) {
         const toast = document.getElementById('notificationToast');
         toast.classList.add('show');
         
@@ -5554,6 +5743,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const approved = val.approved === true;
         const banned = val.banned === true;
         renderAuthUI(user, approved, banned);
+        if (approved && !banned) {
+          initCommentNotifications();
+        } else {
+          stopCommentNotifications();
+          updateNotificationUI();
+        }
       });
     }
 
@@ -5653,7 +5848,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           gatePending.innerHTML = `
             <i class="fas fa-ban" style="color:#ff5b5b; font-size:22px; margin-bottom:8px; display:block;"></i>
             Hesabın engellendi.<br>
-            <span style="color:#6a6a78; font-size:11.5px;">${user.email}</span><br>
+            <span style="color:#6a6a78; font-size:11.5px;">${escapeHtml(user.email || '')}</span><br>
             Bu hesapla ÜmitMod Store'a erişemezsin.
             <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
           `;
@@ -5673,7 +5868,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           gatePending.innerHTML = `
             <i class="fas fa-clock" style="color:#ffb020; font-size:22px; margin-bottom:8px; display:block;"></i>
             Hesabın onay bekliyor.<br>
-            <span style="color:#6a6a78; font-size:11.5px;">${user.email}</span><br>
+            <span style="color:#6a6a78; font-size:11.5px;">${escapeHtml(user.email || '')}</span><br>
             Onaylandığında otomatik olarak içeri gireceksin.
             <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
           `;
@@ -5692,8 +5887,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (user && approved && !banned) {
         box.innerHTML = `
           <div class="auth-user" style="display:flex; align-items:center; gap:8px;">
-            <img src="${user.photoURL || ''}" alt="" style="width:28px; height:28px; border-radius:50%; object-fit:cover; ${user.photoURL ? '' : 'display:none;'}">
-            <span style="font-size:12.5px; color:#e0e0e8; max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${user.displayName || user.email || 'Kullanıcı'}</span>
+            <img src="${escapeHtml(safePhotoUrl(user.photoURL))}" alt="" style="width:28px; height:28px; border-radius:50%; object-fit:cover; ${safePhotoUrl(user.photoURL) ? '' : 'display:none;'}">
+            <span style="font-size:12.5px; color:#e0e0e8; max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(user.displayName || user.email || 'Kullanıcı')}</span>
             ${user.email === ADMIN_EMAIL ? '<button id="authAdminBtn" title="Onay Paneli" style="background:none; border:1px solid rgba(0,255,136,0.3); color:#00ff88; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;"><i class="fas fa-user-shield"></i></button>' : ''}
             <button id="authSignOutBtn" title="Çıkış yap" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;">
               <i class="fas fa-right-from-bracket"></i>
@@ -5743,12 +5938,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         list.innerHTML = entries.map(([uid, u]) => {
           const approved = u.approved === true;
           const banned = u.banned === true;
+          const safeUserName = escapeHtml(u.name || 'İsimsiz');
+          const safeUserEmail = escapeHtml(u.email || '');
+          const safeUserPhoto = safePhotoUrl(u.photoURL);
           return `
             <div style="display:flex; align-items:center; gap:10px; background:rgba(255,255,255,0.04); border-radius:12px; padding:10px 12px; ${banned ? 'opacity:0.6;' : ''}">
-              <img src="${u.photoURL || ''}" alt="" style="width:36px; height:36px; border-radius:50%; object-fit:cover; ${u.photoURL ? '' : 'display:none;'} background:#333;">
+              <img src="${escapeHtml(safeUserPhoto)}" alt="" style="width:36px; height:36px; border-radius:50%; object-fit:cover; ${safeUserPhoto ? '' : 'display:none;'} background:#333;">
               <div style="flex:1; min-width:0;">
-                <div style="color:#e0e0e8; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.name || 'İsimsiz'}</div>
-                <div style="color:#8a8a98; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.email || ''}</div>
+                <div style="color:#e0e0e8; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeUserName}</div>
+                <div style="color:#8a8a98; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeUserEmail}</div>
               </div>
               <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px;">
                 <span style="font-size:11px; padding:4px 8px; border-radius:8px; ${banned ? 'background:rgba(255,80,80,0.15); color:#ff5b5b;' : approved ? 'background:rgba(0,255,136,0.15); color:#00ff88;' : 'background:rgba(255,176,32,0.15); color:#ffb020;'}">${banned ? 'Engelli' : approved ? 'Onaylı' : 'Bekliyor'}</span>
@@ -5918,6 +6116,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           text: text.slice(0, 500),
           ts: Date.now()
         });
+        pushCommentNotification(appId, ref.key); // herkese "yorum yazıldı" bildirimi gönder
+        if (!commentedAppIds.some(c => String(c) === String(appId))) {
+          commentedAppIds.push(appId);
+          await dbSet('commentedAppIds', commentedAppIds);
+        }
         return true;
       } catch (e) {
         console.error('Yorum gönderilemedi:', e);
@@ -6243,6 +6446,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Favori Sistemi
     let favorites = [];
+    // Kullanıcının kendi yorum yaptığı uygulamaların id'leri (cihazda tutulur; bildirim filtresi için)
+    let commentedAppIds = [];
+
+    async function initCommentedApps() {
+      commentedAppIds = await dbGet('commentedAppIds', []);
+    }
+
+    // Bir uygulamanın yorum bildirimi bu kullanıcıya gösterilmeli mi? — sadece favorilediği
+    // ya da daha önce kendisinin yorum yaptığı uygulamalar için "evet" döner.
+    function isRelevantAppForNotifications(appId) {
+      const key = String(appId);
+      return favorites.some(f => String(f) === key) || commentedAppIds.some(c => String(c) === key);
+    }
     
     // Favorileri IndexedDB'den yükle
     async function initFavorites() {
@@ -6267,6 +6483,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         isAdding = true;
       }
       await dbSet('favorites', favorites);
+      updateNotificationUI(); // favori değişince yorum bildirimi filtresini de güncelle
       
       // Toast bildirimi göster - çıkarıldıysa kırmızı, eklendiyse yeşil
       showToast(message, toastType);
@@ -6492,6 +6709,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       };
     }
     
+    // Kullanıcıdan gelen (veya DB'den okunan) metni HTML bağlamında güvenli göstermek için escape eder.
+    // Sadece "<" değil; "&", ">", tırnak ve kesme işareti de kaçırılır ki hem etiket hem attribute
+    // context'inde (örn. onerror="..." veya "><script> gibi) enjeksiyon mümkün olmasın.
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    // photoURL alanı DB'de serbest bir string olarak tutuluyor (REST API ile doğrudan de yazılabilir).
+    // Bu yüzden sadece https:// ile başlayan, tırnak/açı parantezi içermeyen değerleri kabul ediyoruz;
+    // aksi halde attribute'u tamamen boş bırakıyoruz.
+    function safePhotoUrl(url) {
+      if (typeof url !== 'string') return '';
+      const trimmed = url.trim();
+      if (!/^https:\/\/[^\s"'<>]+$/i.test(trimmed)) return '';
+      return trimmed;
+    }
+
     function renderCommentsList(listEl, comments, appId) {
       if (comments.length === 0) {
         listEl.innerHTML = '<div style="font-size:12px; color:var(--text-secondary);">Henüz yorum yok — ilk yorumu sen yaz!</div>';
@@ -6500,12 +6739,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const isAdmin = currentUser && currentUser.email === ADMIN_EMAIL;
       listEl.innerHTML = comments.map(c => {
         const date = new Date(c.ts).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
-        const safeName = String(c.name).replace(/</g, '&lt;');
-        const safeText = String(c.text).replace(/</g, '&lt;');
-        const photo = c.photoURL ? `<img src="${c.photoURL}" alt="" style="width:20px; height:20px; border-radius:50%; object-fit:cover; margin-right:6px; vertical-align:middle;">` : '';
+        const safeName = escapeHtml(c.name);
+        const safeText = escapeHtml(c.text);
+        const safeUrl = safePhotoUrl(c.photoURL);
+        const photo = safeUrl ? `<img src="${escapeHtml(safeUrl)}" alt="" style="width:20px; height:20px; border-radius:50%; object-fit:cover; margin-right:6px; vertical-align:middle;">` : '';
         const deleteBtn = isAdmin ? `<button class="commentDeleteBtn" data-comment-id="${c.id}" title="Yorumu sil" style="background:none; border:none; color:#ff5b5b; cursor:pointer; font-size:11px; padding:2px 4px; margin-left:6px;"><i class="fas fa-trash"></i></button>` : '';
         return `
-          <div style="background: rgba(255,255,255,0.04); border-radius: 10px; padding: 8px 10px;">
+          <div data-comment-id="${escapeHtml(c.id)}" style="background: rgba(255,255,255,0.04); border-radius: 10px; padding: 8px 10px;">
             <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px; color: var(--primary); margin-bottom:4px;">
               <span style="display:flex; align-items:center;">${photo}${safeName}</span>
               <span style="display:flex; align-items:center; color: var(--text-secondary);">${date}${deleteBtn}</span>
