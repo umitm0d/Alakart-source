@@ -105,7 +105,7 @@ async function showSystemNotification(notif) {
       silent: false,
       timestamp: Date.now(),
       data: {
-        url: notif.url || '/',
+        url: notif.url || self.registration.scope,
         id: notif.id,
         name: notif.name
       }
@@ -128,7 +128,7 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
 
   const clickId = event.notification.data && event.notification.data.clickId;
-  const fallbackUrl = (event.notification.data && event.notification.data.url) || '/';
+  const fallbackUrl = (event.notification.data && event.notification.data.url) || self.registration.scope;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clients => {
