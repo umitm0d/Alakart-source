@@ -4511,6 +4511,26 @@ body.low-perf .alarm-text {
     }
     .forum-post-user img { width: 22px; height: 22px; border-radius: 50%; object-fit: cover; }
     .forum-post-time { font-size: 11px; color: var(--text-secondary); }
+    .forum-post-index-col { display:flex; flex-direction:column; align-items:flex-end; gap:2px; }
+    .forum-post-index { font-size: 11px; font-weight:700; color: var(--primary); opacity:0.85; }
+    .forum-pagination {
+      display:flex; align-items:center; justify-content:center; gap:6px;
+      flex-wrap: wrap;
+      max-width: 760px; margin: 4px auto 10px; padding: 0 16px;
+    }
+    .forum-page-btn {
+      min-width: 30px; height: 30px; padding: 0 8px;
+      display:flex; align-items:center; justify-content:center;
+      background: rgba(255,255,255,0.05);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 8px;
+      color: var(--text-secondary);
+      font-size: 12.5px; font-weight:600;
+      cursor: pointer;
+    }
+    .forum-page-btn:hover { border-color: rgba(0,255,136,0.35); color: var(--text); }
+    .forum-page-btn.active { background: rgba(0,255,136,0.15); border-color: rgba(0,255,136,0.5); color: var(--primary); }
+    .forum-page-btn:disabled { opacity:0.35; cursor:default; pointer-events:none; }
     .forum-post-text { font-size: 13.5px; color: var(--text); line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
     .forum-attachment-chip {
       display: inline-flex; align-items: center; gap: 8px;
@@ -4680,10 +4700,21 @@ body.low-perf .alarm-text {
       text-align: center;
     }
     .forum-link-warn-box i.fa-triangle-exclamation { font-size: 30px; color: #ffb020; margin-bottom: 10px; }
+    .forum-link-warn-url-row {
+      display: flex; align-items: center; gap: 6px; margin: 10px 0 16px;
+    }
     .forum-link-warn-url {
       background: rgba(255,255,255,0.06); border-radius: 8px; padding: 8px 10px;
-      font-size: 12px; color: var(--text-secondary); word-break: break-all; margin: 10px 0 16px;
+      font-size: 12px; color: var(--text-secondary); word-break: break-all;
+      flex: 1; text-align: left;
     }
+    .forum-link-warn-copy-btn {
+      flex-shrink: 0; width: 34px; height: 34px; border-radius: 8px;
+      background: rgba(0,255,136,0.1); border: 1px solid rgba(0,255,136,0.3);
+      color: var(--primary); display: flex; align-items: center; justify-content: center;
+      cursor: pointer; font-size: 13px;
+    }
+    .forum-link-warn-copy-btn.copied { background: rgba(0,255,136,0.25); color: #fff; }
     .forum-link-warn-actions { display: flex; gap: 10px; }
     .forum-link-warn-actions button {
       flex: 1; padding: 11px; border-radius: 10px; font-size: 13.5px; font-weight: 600; cursor: pointer;
@@ -5067,6 +5098,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       </div>
       <div id="forumTopicHeader" class="forum-topic-header"></div>
       <div id="forumPostsList" class="forum-posts-list"></div>
+      <div id="forumPagination" class="forum-pagination" style="display:none;"></div>
       <div class="forum-reply-box" id="forumReplyBox">
         <div id="forumQuotePreview" class="forum-quote-preview" style="display:none;">
           <div><i class="fas fa-quote-left"></i> <b id="forumQuotePreviewName"></b>: <span id="forumQuotePreviewText"></span></div>
@@ -9395,10 +9427,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // ---------- Cevapları canlı dinle ----------
+    const FORUM_POSTS_PAGE_SIZE = 10;
+    let forumCurrentPage = 0; // 0 = henüz belirlenmedi -> son sayfaya atla
+    let forumLastPostsList = [];
     function listenForumPosts(topicId) {
       if (forumPostsRef) forumPostsRef.off();
       const listEl = document.getElementById('forumPostsList');
       listEl.innerHTML = `<div class="forum-empty"><i class="fas fa-spinner fa-spin"></i> Cevaplar yükleniyor...</div>`;
+      forumCurrentPage = 0;
       forumPostsRef = firebaseDB.ref('forumPosts/' + topicId).limitToLast(200);
       forumPostsRef.on('value', snap => {
         const val = snap.val() || {};
@@ -9407,18 +9443,61 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
-    function renderForumPosts(posts) {
+    function forumGoToPage(page) {
+      const totalPages = Math.max(1, Math.ceil(forumLastPostsList.length / FORUM_POSTS_PAGE_SIZE));
+      forumCurrentPage = Math.min(Math.max(1, page), totalPages);
+      renderForumPosts(forumLastPostsList);
+      const listEl = document.getElementById('forumPostsList');
+      if (listEl) listEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    function renderForumPagination(totalPosts) {
+      const pagEl = document.getElementById('forumPagination');
+      if (!pagEl) return;
+      const totalPages = Math.max(1, Math.ceil(totalPosts / FORUM_POSTS_PAGE_SIZE));
+      if (totalPages <= 1) { pagEl.style.display = 'none'; pagEl.innerHTML = ''; return; }
+      pagEl.style.display = 'flex';
+      let html = `<button class="forum-page-btn" data-fpage="prev" ${forumCurrentPage <= 1 ? 'disabled' : ''}><i class="fas fa-chevron-left"></i></button>`;
+      const windowSize = 3;
+      let start = Math.max(1, forumCurrentPage - 1);
+      let end = Math.min(totalPages, start + windowSize - 1);
+      start = Math.max(1, Math.min(start, end - windowSize + 1));
+      if (start > 1) html += `<button class="forum-page-btn" data-fpage="1">1</button>${start > 2 ? '<span style="color:var(--text-secondary);">…</span>' : ''}`;
+      for (let i = start; i <= end; i++) {
+        html += `<button class="forum-page-btn ${i === forumCurrentPage ? 'active' : ''}" data-fpage="${i}">${i}</button>`;
+      }
+      if (end < totalPages) html += `${end < totalPages - 1 ? '<span style="color:var(--text-secondary);">…</span>' : ''}<button class="forum-page-btn" data-fpage="${totalPages}">${totalPages}</button>`;
+      html += `<button class="forum-page-btn" data-fpage="next" ${forumCurrentPage >= totalPages ? 'disabled' : ''}><i class="fas fa-chevron-right"></i></button>`;
+      pagEl.innerHTML = html;
+      pagEl.querySelectorAll('.forum-page-btn[data-fpage]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const v = btn.dataset.fpage;
+          if (v === 'prev') forumGoToPage(forumCurrentPage - 1);
+          else if (v === 'next') forumGoToPage(forumCurrentPage + 1);
+          else forumGoToPage(Number(v));
+        });
+      });
+    }
+
+    function renderForumPosts(allPosts) {
       const listEl = document.getElementById('forumPostsList');
       if (!listEl) return;
-      if (posts.length === 0) {
+      forumLastPostsList = allPosts;
+      if (allPosts.length === 0) {
         listEl.innerHTML = `<div class="forum-empty" style="padding:30px 20px;"><i class="fas fa-comment-dots" style="font-size:22px; display:block; margin-bottom:8px; opacity:0.5;"></i>Henüz cevap yok — ilk cevabı sen yaz!</div>`;
+        renderForumPagination(0);
         return;
       }
-      listEl.innerHTML = posts.map(p => {
+      const totalPages = Math.max(1, Math.ceil(allPosts.length / FORUM_POSTS_PAGE_SIZE));
+      const wasOnLastOrUnset = !forumCurrentPage || forumCurrentPage >= totalPages;
+      if (!forumCurrentPage || forumCurrentPage > totalPages) forumCurrentPage = totalPages;
+      const pageStart = (forumCurrentPage - 1) * FORUM_POSTS_PAGE_SIZE;
+      const posts = allPosts.slice(pageStart, pageStart + FORUM_POSTS_PAGE_SIZE);
+      listEl.innerHTML = posts.map((p, i) => {
         const photo = safePhotoUrl(p.photoURL);
         const pts = forumGetCachedPoints(p.uid);
-        forumEnsurePointsLoaded(p.uid, () => renderForumPosts(posts));
-        forumEnsureAdminUidLoaded(p.uid, () => renderForumPosts(posts));
+        forumEnsurePointsLoaded(p.uid, () => renderForumPosts(allPosts));
+        forumEnsureAdminUidLoaded(p.uid, () => renderForumPosts(allPosts));
         const frameCls = forumRankFrameClass(pts, p.uid);
         const avatar = photo ? `<img class="${frameCls}" style="border-radius:50%;" src="${escapeHtml(photo)}" alt="">` : `<i class="fas fa-user-circle ${frameCls}" style="font-size:18px; border-radius:50%;"></i>`;
         const date = new Date(p.ts || 0).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
@@ -9426,11 +9505,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const quoteHtml = p.quote ? `<div class="forum-post-quote"><i class="fas fa-quote-left"></i> <b>${escapeHtml(p.quote.userName || 'Kullanıcı')}</b>: ${escapeHtml(p.quote.text || '')}</div>` : '';
         const postLikeCount = Number(p.likeCount || 0);
         const postLiked = !!(currentUser && p.likes && p.likes[currentUser.uid]);
+        const postNumber = pageStart + i + 1;
         return `
           <div class="forum-post-card" data-post-id="${escapeHtml(p.id)}">
             <div class="forum-post-head">
               <div class="forum-post-user">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
-              <div class="forum-post-time">${date}</div>
+              <div class="forum-post-index-col">
+                <span class="forum-post-index">#${postNumber}</span>
+                <span class="forum-post-time">${date}</span>
+              </div>
             </div>
             ${quoteHtml}
             <div class="forum-post-text">${forumSanitizeHtml(p.text || '')}</div>
@@ -9464,8 +9547,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
       });
 
-      // En son cevaba doğru kaydır
-      setTimeout(() => { listEl.scrollTop = listEl.scrollHeight; }, 50);
+      renderForumPagination(allPosts.length);
+
+      // Son sayfadaysak (en güncel cevaplar) en alta kaydır
+      if (wasOnLastOrUnset) {
+        setTimeout(() => { listEl.scrollIntoView({ behavior: 'auto', block: 'end' }); }, 50);
+      }
     }
     document.getElementById('forumTopicHeader')?.addEventListener('click', function(e) {
       const chip = e.target.closest('.forum-attachment-chip');
@@ -9673,14 +9760,56 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (e.target === this) forumHideLinkWarning();
     });
     document.getElementById('forumLinkWarnProceed')?.addEventListener('click', () => {
-      if (forumPendingLinkHref) window.open(forumPendingLinkHref, '_blank', 'noopener,noreferrer');
+      const href = forumPendingLinkHref;
       forumHideLinkWarning();
+      if (!href) return;
+      try {
+        // Mobil tarayıcı/webview'lerde window.open bazen engellenebiliyor;
+        // gerçek bir <a> elemanına tıklamak çok daha güvenilir çalışıyor.
+        const a = document.createElement('a');
+        a.href = href;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } catch (e) {
+        console.error('Link açılamadı, aynı sekmede deneniyor:', e);
+        try { window.location.href = href; } catch (e2) { showToast('Link açılamadı', 'error'); }
+      }
+    });
+    document.getElementById('forumLinkWarnCopy')?.addEventListener('click', async function() {
+      if (!forumPendingLinkHref) return;
+      try {
+        await navigator.clipboard.writeText(forumPendingLinkHref);
+      } catch (e) {
+        // Clipboard API yoksa/izin yoksa eski yöntemle dene
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = forumPendingLinkHref;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch (e2) {
+          showToast('Link kopyalanamadı', 'error');
+          return;
+        }
+      }
+      this.classList.add('copied');
+      this.innerHTML = '<i class="fas fa-check"></i>';
+      showToast('Link kopyalandı', 'success');
+      setTimeout(() => { this.classList.remove('copied'); this.innerHTML = '<i class="fas fa-copy"></i>'; }, 1500);
     });
     // Forum içeriği render edilen tüm alanlarda linklere tıklamayı yakalar (event delegation)
     document.addEventListener('click', function(e) {
       const link = e.target.closest('.forum-ext-link, .forum-topic-header a, .forum-post-text a, #forumPostsList a');
-      if (!link || !link.href) return;
+      if (!link || !link.getAttribute('href')) return;
       e.preventDefault();
+      const rawHref = link.getAttribute('href').trim();
+      if (!/^https?:\/\//i.test(rawHref)) { showToast('Geçersiz bağlantı', 'error'); return; }
       forumShowLinkWarning(link.href);
     });
 
@@ -9892,25 +10021,34 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (photo) payload.photoURL = photo;
         if (forumSelectedReplyAttach) payload.attachment = forumSelectedReplyAttach;
         if (forumPendingQuote) payload.quote = forumPendingQuote;
+
+        // Asıl mesaj gönderimi — bu başarısız olursa gerçekten hata göster
         await postRef.set(payload);
-        forumAwardPoints(currentUser.uid, 'postsWritten');
 
-        // Konunun lastActivityAt ve replyCount alanlarını güncelle
-        const topicSnap = await firebaseDB.ref('forumTopics/' + currentForumTopicId).once('value');
-        const topic = topicSnap.val();
-        if (topic) {
-          await firebaseDB.ref('forumTopics/' + currentForumTopicId).update({
-            lastActivityAt: now,
-            replyCount: Number(topic.replyCount || 0) + 1
-          });
-          await pushForumNotification('reply', currentForumTopicId, topic.title || '');
-        }
-
+        // Mesaj gönderildi: girdiyi hemen temizle, en son cevaba geç
         textEl.innerHTML = '';
         forumSelectedReplyAttach = null;
         document.getElementById('forumReplyAttachName').textContent = '';
         document.getElementById('forumReplyAttachInput').value = '';
         clearForumQuoteReply();
+        forumCurrentPage = 0; // yeni cevapla birlikte son sayfaya atla
+
+        // İkincil işlemler (puan, konu güncelleme, bildirim) — bunlar başarısız olsa bile
+        // mesaj zaten gönderildiği için kullanıcıya "gönderilemedi" hatası GÖSTERİLMEZ.
+        try {
+          forumAwardPoints(currentUser.uid, 'postsWritten');
+          const topicSnap = await firebaseDB.ref('forumTopics/' + currentForumTopicId).once('value');
+          const topic = topicSnap.val();
+          if (topic) {
+            await firebaseDB.ref('forumTopics/' + currentForumTopicId).update({
+              lastActivityAt: now,
+              replyCount: Number(topic.replyCount || 0) + 1
+            });
+            await pushForumNotification('reply', currentForumTopicId, topic.title || '');
+          }
+        } catch (secondaryErr) {
+          console.error('Cevap gönderildi fakat ikincil güncelleme başarısız:', secondaryErr);
+        }
       } catch (e) {
         console.error('Cevap gönderilemedi:', e);
         showToast('Cevap gönderilemedi, tekrar dene.', 'error');
@@ -10086,7 +10224,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <i class="fas fa-triangle-exclamation"></i>
       <div style="font-size:15px; font-weight:700; margin-bottom:4px;">Bu bağlantıya gitmek üzeresin</div>
       <div style="font-size:12.5px; color:var(--text-secondary);">Forum içeriği kullanıcılar tarafından paylaşılır. Zararlı veya sahte bir site olabilir.</div>
-      <div class="forum-link-warn-url" id="forumLinkWarnUrl"></div>
+      <div class="forum-link-warn-url-row">
+        <div class="forum-link-warn-url" id="forumLinkWarnUrl"></div>
+        <button type="button" class="forum-link-warn-copy-btn" id="forumLinkWarnCopy" title="Linki kopyala"><i class="fas fa-copy"></i></button>
+      </div>
       <div class="forum-link-warn-actions">
         <button id="forumLinkWarnCancel">Vazgeç</button>
         <button id="forumLinkWarnProceed">Evet, git</button>
