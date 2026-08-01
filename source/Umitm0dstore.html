@@ -4099,8 +4099,40 @@ body.low-perf .alarm-text {
     <!-- Firebase SDK (İndirme Sayacı + Puanlama/Yorum için) -->
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-database-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-auth-compat.js"></script>
 </head>
 <body>
+  <!-- ==================== AUTH GATE (Zorunlu Google Girişi) ==================== -->
+  <div id="authGate" style="position:fixed; inset:0; z-index:99999; background:#0a0a0f; display:flex; align-items:center; justify-content:center; flex-direction:column; gap:22px; padding:24px; text-align:center;">
+    <img id="authGateLogo" src="" alt="" style="width:84px; height:84px; border-radius:20px; display:none; box-shadow:0 8px 30px rgba(0,255,136,0.25);">
+    <div>
+      <div style="font-size:22px; font-weight:800; background:linear-gradient(135deg,#00ff88,#8a2be2); -webkit-background-clip:text; background-clip:text; color:transparent; margin-bottom:6px;">ÜmitMod Store</div>
+      <div style="font-size:13px; color:#9a9aa8;">Devam etmek için Google ile giriş yapmalısın</div>
+    </div>
+    <button id="authGateSignInBtn" style="display:flex; align-items:center; gap:10px; background:rgba(255,255,255,0.06); border:1px solid rgba(0,255,136,0.35); color:#e0e0e8; border-radius:14px; padding:14px 26px; font-size:15px; font-weight:600; cursor:pointer;">
+      <i class="fab fa-google" style="color:#00ff88; font-size:18px;"></i> Google ile Giriş Yap
+    </button>
+    <div id="authGateError" style="display:none; color:#ff6b6b; font-size:12.5px; max-width:320px;"></div>
+    <div id="authGatePending" style="display:none; color:#e0e0e8; font-size:13px; max-width:320px; line-height:1.6;"></div>
+    <div id="authGateLoading" style="display:none; color:#9a9aa8; font-size:12.5px;">
+      <i class="fas fa-spinner fa-spin"></i> Kontrol ediliyor...
+    </div>
+  </div>
+
+  <!-- Admin Onay Paneli (sadece ADMIN_EMAIL'e görünür) -->
+  <div id="adminPanel" style="display:none; position:fixed; inset:0; z-index:100000; background:rgba(0,0,0,0.85); align-items:flex-start; justify-content:center; padding:20px; overflow-y:auto;">
+    <div style="width:100%; max-width:480px; background:#121218; border-radius:18px; border:1px solid rgba(0,255,136,0.25); padding:20px; margin-top:40px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
+        <h3 style="color:#fff; font-size:16px;"><i class="fas fa-user-shield" style="color:#00ff88;"></i> Kullanıcı Onayları</h3>
+        <button id="adminPanelClose" style="background:none; border:none; color:#9a9aa8; font-size:18px; cursor:pointer;"><i class="fas fa-times"></i></button>
+      </div>
+      <div id="adminPanelList" style="display:flex; flex-direction:column; gap:10px;">
+        <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="appContent" style="display:none;">
   <!-- Performans Modu Sorgu Modal -->
   <div class="perf-modal" id="perfModal">
     <div class="perf-modal-content">
@@ -4205,6 +4237,7 @@ body.low-perf .alarm-text {
         <span id="perfText">Yüksek Performans</span>
       </div>
     </div>
+    <div id="authBox" style="margin-left:10px;"></div>
   </header>
 
 <div class="hero">
@@ -4437,7 +4470,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <i class="fas fa-comments"></i> Yorumlar
           </h4>
           <div class="comment-form">
-            <input type="text" id="commentName" class="comment-input comment-input-name" placeholder="Adın (opsiyonel)" maxlength="40">
             <input type="text" id="commentText" class="comment-input comment-input-text" placeholder="Yorumunu yaz..." maxlength="500">
             <button id="submitCommentBtn" class="comment-submit-btn">
               Gönder
@@ -5482,10 +5514,301 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         firebase.initializeApp(firebaseConfig);
         firebaseDB = firebase.database();
         firebaseReady = true;
+        initAuth();
       } catch (e) {
         console.error('Firebase başlatılamadı:', e);
       }
     }
+
+    // ==================== FIREBASE AUTH (Google ile Giriş + Onay Sistemi) ====================
+    let firebaseAuth = null;
+    let currentUser = null;
+    const ADMIN_EMAIL = 'umitm0d1@gmail.com';
+
+    function initAuth() {
+      try {
+        firebaseAuth = firebase.auth();
+        firebaseAuth.onAuthStateChanged(async user => {
+          currentUser = user;
+          if (user) {
+            await saveUserProfile(user);
+            if (user.email === ADMIN_EMAIL) loadAdminPanel();
+            watchUserStatus(user);
+          } else {
+            renderAuthUI(user, false, false);
+          }
+        });
+      } catch (e) {
+        console.error('Firebase Auth başlatılamadı:', e);
+      }
+    }
+
+    // Kullanıcının approved ve banned alanlarını canlı dinler, herhangi biri değişince ekranı günceller
+    let userStatusRef = null;
+    function watchUserStatus(user) {
+      if (!firebaseReady || !user) return;
+      if (userStatusRef) userStatusRef.off();
+      userStatusRef = firebaseDB.ref('users/' + user.uid);
+      userStatusRef.on('value', snap => {
+        const val = snap.val() || {};
+        const approved = val.approved === true;
+        const banned = val.banned === true;
+        renderAuthUI(user, approved, banned);
+      });
+    }
+
+    async function signInWithGoogle() {
+      if (!firebaseAuth) { console.warn('Auth hazır değil'); return; }
+      const provider = new firebase.auth.GoogleAuthProvider();
+      try {
+        await firebaseAuth.signInWithPopup(provider);
+      } catch (e) {
+        // Popup engellenirse (özellikle mobil/TV Box'ta) yönlendirme moduna düş
+        if (e.code === 'auth/popup-blocked' || e.code === 'auth/cancelled-popup-request' || e.code === 'auth/operation-not-supported-in-this-environment') {
+          try { await firebaseAuth.signInWithRedirect(provider); }
+          catch (e2) { console.error('Google girişi başarısız:', e2); alert('Giriş yapılamadı: ' + e2.message); }
+        } else if (e.code !== 'auth/popup-closed-by-user') {
+          console.error('Google girişi başarısız:', e);
+          alert('Giriş yapılamadı: ' + e.message);
+        }
+      }
+    }
+
+    async function signOutUser() {
+      if (!firebaseAuth) return;
+      try { await firebaseAuth.signOut(); }
+      catch (e) { console.error('Çıkış yapılamadı:', e); }
+    }
+
+    // Kullanıcı profilini RTDB'ye yaz (favoriler/indirme geçmişi bu uid'e bağlanabilir)
+    // İlk girişte approved: false ile oluşturulur, admin dışındaki hesaplar onay bekler
+    async function saveUserProfile(user) {
+      if (!firebaseReady || !user) return;
+      try {
+        const ref = firebaseDB.ref('users/' + user.uid);
+        const snap = await ref.once('value');
+        const existing = snap.val();
+        const isAdmin = user.email === ADMIN_EMAIL;
+        const updates = {
+          name: user.displayName || '',
+          email: user.email || '',
+          photoURL: user.photoURL || '',
+          lastLogin: Date.now()
+        };
+        if (!existing) {
+          updates.approved = isAdmin; // admin otomatik onaylı, diğerleri bekler
+          updates.requestedAt = Date.now();
+        } else if (isAdmin && existing.approved !== true) {
+          updates.approved = true; // admin her zaman onaylı kalsın
+        }
+        await ref.update(updates);
+      } catch (e) {
+        console.error('Kullanıcı profili kaydedilemedi:', e);
+      }
+    }
+
+    // Kullanıcının onay durumunu kontrol eder
+    async function checkApproval(user) {
+      if (!firebaseReady || !user) return false;
+      try {
+        const snap = await firebaseDB.ref('users/' + user.uid + '/approved').once('value');
+        return snap.val() === true;
+      } catch (e) {
+        console.error('Onay durumu kontrol edilemedi:', e);
+        return false;
+      }
+    }
+
+    // Kullanıcının banlı olup olmadığını kontrol eder
+    async function checkBanned(user) {
+      if (!firebaseReady || !user) return false;
+      try {
+        const snap = await firebaseDB.ref('users/' + user.uid + '/banned').once('value');
+        return snap.val() === true;
+      } catch (e) {
+        console.error('Ban durumu kontrol edilemedi:', e);
+        return false;
+      }
+    }
+
+    // Header'daki giriş/çıkış alanını ve gate durumunu günceller
+    function renderAuthUI(user, approved, banned) {
+      const gate = document.getElementById('authGate');
+      const content = document.getElementById('appContent');
+      const gateLoading = document.getElementById('authGateLoading');
+      const gateError = document.getElementById('authGateError');
+      const gateSignInBtn = document.getElementById('authGateSignInBtn');
+      const gatePending = document.getElementById('authGatePending');
+
+      if (gateLoading) gateLoading.style.display = 'none';
+      if (gateError) gateError.style.display = 'none';
+
+      if (user && banned) {
+        // Kullanıcı banlanmış: hiçbir şeye erişemesin
+        if (gate) gate.style.display = 'flex';
+        if (content) content.style.display = 'none';
+        if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+        if (gatePending) {
+          gatePending.style.display = 'block';
+          gatePending.innerHTML = `
+            <i class="fas fa-ban" style="color:#ff5b5b; font-size:22px; margin-bottom:8px; display:block;"></i>
+            Hesabın engellendi.<br>
+            <span style="color:#6a6a78; font-size:11.5px;">${user.email}</span><br>
+            Bu hesapla ÜmitMod Store'a erişemezsin.
+            <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
+          `;
+          document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
+        }
+      } else if (user && approved) {
+        // Giriş yapılmış VE onaylanmış: gate'i kaldır, içeriği göster
+        if (gate) gate.style.display = 'none';
+        if (content) content.style.display = '';
+      } else if (user && !approved) {
+        // Giriş yapılmış ama onay bekliyor
+        if (gate) gate.style.display = 'flex';
+        if (content) content.style.display = 'none';
+        if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+        if (gatePending) {
+          gatePending.style.display = 'block';
+          gatePending.innerHTML = `
+            <i class="fas fa-clock" style="color:#ffb020; font-size:22px; margin-bottom:8px; display:block;"></i>
+            Hesabın onay bekliyor.<br>
+            <span style="color:#6a6a78; font-size:11.5px;">${user.email}</span><br>
+            Onaylandığında otomatik olarak içeri gireceksin.
+            <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
+          `;
+          document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
+        }
+      } else {
+        // Hiç giriş yapılmamış: sadece giriş butonu görünür
+        if (gate) gate.style.display = 'flex';
+        if (content) content.style.display = 'none';
+        if (gateSignInBtn) gateSignInBtn.style.display = 'flex';
+        if (gatePending) gatePending.style.display = 'none';
+      }
+
+      const box = document.getElementById('authBox');
+      if (!box) return;
+      if (user && approved && !banned) {
+        box.innerHTML = `
+          <div class="auth-user" style="display:flex; align-items:center; gap:8px;">
+            <img src="${user.photoURL || ''}" alt="" style="width:28px; height:28px; border-radius:50%; object-fit:cover; ${user.photoURL ? '' : 'display:none;'}">
+            <span style="font-size:12.5px; color:#e0e0e8; max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${user.displayName || user.email || 'Kullanıcı'}</span>
+            ${user.email === ADMIN_EMAIL ? '<button id="authAdminBtn" title="Onay Paneli" style="background:none; border:1px solid rgba(0,255,136,0.3); color:#00ff88; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;"><i class="fas fa-user-shield"></i></button>' : ''}
+            <button id="authSignOutBtn" title="Çıkış yap" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;">
+              <i class="fas fa-right-from-bracket"></i>
+            </button>
+          </div>`;
+        document.getElementById('authSignOutBtn')?.addEventListener('click', signOutUser);
+        document.getElementById('authAdminBtn')?.addEventListener('click', toggleAdminPanel);
+      } else {
+        box.innerHTML = '';
+      }
+    }
+
+    // ==================== ADMIN ONAY PANELİ ====================
+    function toggleAdminPanel() {
+      const panel = document.getElementById('adminPanel');
+      if (!panel) return;
+      const isOpen = panel.style.display === 'flex';
+      if (isOpen) {
+        panel.style.display = 'none';
+      } else {
+        panel.style.display = 'flex';
+        loadAdminPanel();
+      }
+    }
+
+    document.getElementById('adminPanelClose')?.addEventListener('click', () => {
+      const panel = document.getElementById('adminPanel');
+      if (panel) panel.style.display = 'none';
+    });
+
+    async function loadAdminPanel() {
+      if (!firebaseReady) return;
+      const list = document.getElementById('adminPanelList');
+      if (!list) return;
+      try {
+        const snap = await firebaseDB.ref('users').once('value');
+        const users = snap.val() || {};
+        const entries = Object.entries(users)
+          .filter(([uid, u]) => u.email !== ADMIN_EMAIL)
+          .sort((a, b) => (b[1].requestedAt || 0) - (a[1].requestedAt || 0));
+
+        if (entries.length === 0) {
+          list.innerHTML = '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Henüz kullanıcı yok.</div>';
+          return;
+        }
+
+        list.innerHTML = entries.map(([uid, u]) => {
+          const approved = u.approved === true;
+          const banned = u.banned === true;
+          return `
+            <div style="display:flex; align-items:center; gap:10px; background:rgba(255,255,255,0.04); border-radius:12px; padding:10px 12px; ${banned ? 'opacity:0.6;' : ''}">
+              <img src="${u.photoURL || ''}" alt="" style="width:36px; height:36px; border-radius:50%; object-fit:cover; ${u.photoURL ? '' : 'display:none;'} background:#333;">
+              <div style="flex:1; min-width:0;">
+                <div style="color:#e0e0e8; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.name || 'İsimsiz'}</div>
+                <div style="color:#8a8a98; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.email || ''}</div>
+              </div>
+              <div style="display:flex; flex-direction:column; align-items:flex-end; gap:6px;">
+                <span style="font-size:11px; padding:4px 8px; border-radius:8px; ${banned ? 'background:rgba(255,80,80,0.15); color:#ff5b5b;' : approved ? 'background:rgba(0,255,136,0.15); color:#00ff88;' : 'background:rgba(255,176,32,0.15); color:#ffb020;'}">${banned ? 'Engelli' : approved ? 'Onaylı' : 'Bekliyor'}</span>
+                <div style="display:flex; gap:6px;">
+                  <button data-uid="${uid}" data-action="${approved ? 'revoke' : 'approve'}" class="adminActionBtn" style="background:${approved ? 'rgba(255,80,80,0.12)' : 'rgba(0,255,136,0.15)'}; border:none; color:${approved ? '#ff6b6b' : '#00ff88'}; border-radius:8px; padding:6px 10px; font-size:11.5px; cursor:pointer; white-space:nowrap;">
+                    ${approved ? 'Kaldır' : 'Onayla'}
+                  </button>
+                  <button data-uid="${uid}" data-ban-action="${banned ? 'unban' : 'ban'}" class="adminBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11.5px; cursor:pointer; white-space:nowrap;">
+                    ${banned ? 'Affet' : 'Yasakla'}
+                  </button>
+                </div>
+              </div>
+            </div>`;
+        }).join('');
+
+        list.querySelectorAll('.adminActionBtn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-uid');
+            const action = btn.getAttribute('data-action');
+            try {
+              await firebaseDB.ref('users/' + uid + '/approved').set(action === 'approve');
+              loadAdminPanel();
+            } catch (e) {
+              console.error('Onay güncellenemedi:', e);
+            }
+          });
+        });
+
+        list.querySelectorAll('.adminBanBtn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-uid');
+            const banAction = btn.getAttribute('data-ban-action');
+            try {
+              await firebaseDB.ref('users/' + uid + '/banned').set(banAction === 'ban');
+              loadAdminPanel();
+            } catch (e) {
+              console.error('Ban durumu güncellenemedi:', e);
+            }
+          });
+        });
+      } catch (e) {
+        console.error('Admin paneli yüklenemedi:', e);
+        list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi.</div>';
+      }
+    }
+
+    document.getElementById('authGateSignInBtn')?.addEventListener('click', async () => {
+      const gateLoading = document.getElementById('authGateLoading');
+      const gateError = document.getElementById('authGateError');
+      if (gateError) gateError.style.display = 'none';
+      if (gateLoading) gateLoading.style.display = 'block';
+
+      try {
+        await signInWithGoogle();
+      } catch (e) {
+        // signInWithGoogle zaten kendi içinde hataları yönetiyor
+      } finally {
+        if (gateLoading) gateLoading.style.display = 'none';
+      }
+    });
 
     // Belirli bir uygulamanın indirme sayısını 1 artırır ve günceller
     async function incrementDownloadCount(appId) {
@@ -5578,13 +5901,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    // Yorum ekler
-    async function submitComment(appId, name, text) {
+    // Yorum ekler (giriş yapan kullanıcının Google adı/emaili otomatik kullanılır)
+    async function submitComment(appId, text) {
       if (!firebaseReady) return false;
+      if (!currentUser) {
+        showToast('Yorum yapmak için giriş yapmalısın', 'error');
+        return false;
+      }
       try {
         const ref = firebaseDB.ref('comments/' + appId).push();
         await ref.set({
-          name: (name || 'Anonim').slice(0, 40),
+          uid: currentUser.uid,
+          name: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
+          email: currentUser.email || '',
+          photoURL: currentUser.photoURL || '',
           text: text.slice(0, 500),
           ts: Date.now()
         });
@@ -5601,10 +5931,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         const snap = await firebaseDB.ref('comments/' + appId).limitToLast(50).once('value');
         const val = snap.val() || {};
-        return Object.values(val).sort((a, b) => b.ts - a.ts);
+        return Object.entries(val)
+          .map(([id, c]) => ({ id, ...c }))
+          .sort((a, b) => b.ts - a.ts);
       } catch (e) {
         console.error('Yorumlar alınamadı:', e);
         return [];
+      }
+    }
+
+    // Yorumu siler (sadece admin çağırmalı)
+    async function deleteComment(appId, commentId) {
+      if (!firebaseReady) return false;
+      try {
+        await firebaseDB.ref('comments/' + appId + '/' + commentId).remove();
+        return true;
+      } catch (e) {
+        console.error('Yorum silinemedi:', e);
+        return false;
       }
     }
 
@@ -6124,11 +6468,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       
       const comments = await fetchComments(appId);
-      renderCommentsList(listEl, comments);
+      renderCommentsList(listEl, comments, appId);
       
       const submitBtn = document.getElementById('submitCommentBtn');
       submitBtn.onclick = async () => {
-        const nameInput = document.getElementById('commentName');
         const textInput = document.getElementById('commentText');
         const text = textInput.value.trim();
         if (!text) {
@@ -6136,38 +6479,58 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return;
         }
         submitBtn.disabled = true;
-        const ok = await submitComment(appId, nameInput.value.trim(), text);
+        const ok = await submitComment(appId, text);
         submitBtn.disabled = false;
         if (ok) {
           textInput.value = '';
           showToast('💬 Yorumun eklendi', 'success');
           const refreshed = await fetchComments(appId);
-          renderCommentsList(listEl, refreshed);
+          renderCommentsList(listEl, refreshed, appId);
         } else {
           showToast('Yorum gönderilemedi', 'error');
         }
       };
     }
     
-    function renderCommentsList(listEl, comments) {
+    function renderCommentsList(listEl, comments, appId) {
       if (comments.length === 0) {
         listEl.innerHTML = '<div style="font-size:12px; color:var(--text-secondary);">Henüz yorum yok — ilk yorumu sen yaz!</div>';
         return;
       }
+      const isAdmin = currentUser && currentUser.email === ADMIN_EMAIL;
       listEl.innerHTML = comments.map(c => {
         const date = new Date(c.ts).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
         const safeName = String(c.name).replace(/</g, '&lt;');
         const safeText = String(c.text).replace(/</g, '&lt;');
+        const photo = c.photoURL ? `<img src="${c.photoURL}" alt="" style="width:20px; height:20px; border-radius:50%; object-fit:cover; margin-right:6px; vertical-align:middle;">` : '';
+        const deleteBtn = isAdmin ? `<button class="commentDeleteBtn" data-comment-id="${c.id}" title="Yorumu sil" style="background:none; border:none; color:#ff5b5b; cursor:pointer; font-size:11px; padding:2px 4px; margin-left:6px;"><i class="fas fa-trash"></i></button>` : '';
         return `
           <div style="background: rgba(255,255,255,0.04); border-radius: 10px; padding: 8px 10px;">
-            <div style="display:flex; justify-content:space-between; font-size:11px; color: var(--primary); margin-bottom:4px;">
-              <span>${safeName}</span>
-              <span style="color: var(--text-secondary);">${date}</span>
+            <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px; color: var(--primary); margin-bottom:4px;">
+              <span style="display:flex; align-items:center;">${photo}${safeName}</span>
+              <span style="display:flex; align-items:center; color: var(--text-secondary);">${date}${deleteBtn}</span>
             </div>
             <div style="font-size:13px; color: var(--text);">${safeText}</div>
           </div>
         `;
       }).join('');
+
+      if (isAdmin) {
+        listEl.querySelectorAll('.commentDeleteBtn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const commentId = btn.getAttribute('data-comment-id');
+            if (!confirm('Bu yorumu silmek istediğine emin misin?')) return;
+            const ok = await deleteComment(appId, commentId);
+            if (ok) {
+              showToast('Yorum silindi', 'success');
+              const refreshed = await fetchComments(appId);
+              renderCommentsList(listEl, refreshed, appId);
+            } else {
+              showToast('Yorum silinemedi', 'error');
+            }
+          });
+        });
+      }
     }
     
     function closeAppDetail() {
@@ -7194,7 +7557,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         e.preventDefault();
 
         const inviteCode = 'umitmod';
-        const appUrl = 'tg://join?invite=' + inviteCode;
+        const appUrl = 'tg://resolve?domain=' + inviteCode;
         const webUrl = 'https://t.me/' + inviteCode;
         
         // Telegram uygulamasını açmayı dene
@@ -7316,5 +7679,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     </div>
   </div>
   
+  </div>
 </body>
 </html>
