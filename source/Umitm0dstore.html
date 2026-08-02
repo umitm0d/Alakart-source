@@ -8067,24 +8067,50 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const url = data.secure_url;
         if (!url) throw new Error('Cloudinary geçerli bir resim adresi döndürmedi.');
 
-        await currentUser.updateProfile({ photoURL: url });
-        await firebaseDB.ref('users/' + currentUser.uid).update({ photoURL: url });
-        renderAuthUI(currentUser, true, false);
-        // Forumdaki (konu/yorum kartları, konu başlığı) önbelleğe alınmış eski fotoğrafı
-        // güncel değerle değiştir ki kullanıcı sayfayı yenilemeden yeni fotoğrafını görsün.
-        if (typeof forumUserPhotoCache !== 'undefined') {
-          forumUserPhotoCache[currentUser.uid] = url;
-          if (typeof renderForumTopicsList === 'function') renderForumTopicsList();
-          if (typeof currentForumTopicId !== 'undefined' && currentForumTopicId && typeof forumTopicsCache !== 'undefined') {
-            const t = forumTopicsCache.find(x => x.id === currentForumTopicId);
-            if (t && typeof renderForumTopicHeader === 'function') renderForumTopicHeader(t);
-            if (typeof forumLastPostsList !== 'undefined' && typeof renderForumPosts === 'function') renderForumPosts(forumLastPostsList);
-          }
-        }
+        await applyProfilePhotoUrl(url);
         return { ok: true, url };
       } catch (e) {
         console.error('Profil resmi yüklenemedi:', e);
         return { ok: false, error: (e && e.message) ? e.message : 'Yükleme başarısız, tekrar dene.' };
+      }
+    }
+
+    // Profil fotoğrafını verilen URL'e ayarlar (auth profili + DB + forumdaki
+    // önbelleğe alınmış eski fotoğrafları günceller). Hem Cloudinary yüklemesi
+    // hem de "Google fotoğrafımı kullan" akışı bu ortak fonksiyonu kullanır.
+    async function applyProfilePhotoUrl(url) {
+      await currentUser.updateProfile({ photoURL: url });
+      await firebaseDB.ref('users/' + currentUser.uid).update({ photoURL: url });
+      renderAuthUI(currentUser, true, false);
+      // Forumdaki (konu/yorum kartları, konu başlığı) önbelleğe alınmış eski fotoğrafı
+      // güncel değerle değiştir ki kullanıcı sayfayı yenilemeden yeni fotoğrafını görsün.
+      if (typeof forumUserPhotoCache !== 'undefined') {
+        forumUserPhotoCache[currentUser.uid] = url;
+        if (typeof renderForumTopicsList === 'function') renderForumTopicsList();
+        if (typeof currentForumTopicId !== 'undefined' && currentForumTopicId && typeof forumTopicsCache !== 'undefined') {
+          const t = forumTopicsCache.find(x => x.id === currentForumTopicId);
+          if (t && typeof renderForumTopicHeader === 'function') renderForumTopicHeader(t);
+          if (typeof forumLastPostsList !== 'undefined' && typeof renderForumPosts === 'function') renderForumPosts(forumLastPostsList);
+        }
+      }
+    }
+
+    // Google hesabıyla giriş yapan kullanıcı, yüklediği (Cloudinary) profil resmini
+    // silip yeniden Google'daki profil fotoğrafını kullanmak isteyebilir.
+    async function useGoogleProfilePhoto() {
+      if (!currentUser) return { ok: false, error: 'Giriş yapmalısın.' };
+      try {
+        const googleProvider = (currentUser.providerData || []).find(p => p && p.providerId === 'google.com' && p.photoURL);
+        const googleProviderPhoto = googleProvider ? googleProvider.photoURL : '';
+        const safeGooglePhoto = safePhotoUrl(googleProviderPhoto);
+        if (!safeGooglePhoto) {
+          return { ok: false, error: 'Google hesabında profil fotoğrafı bulunamadı.' };
+        }
+        await applyProfilePhotoUrl(safeGooglePhoto);
+        return { ok: true, url: safeGooglePhoto };
+      } catch (e) {
+        console.error('Google fotoğrafı ayarlanamadı:', e);
+        return { ok: false, error: (e && e.message) ? e.message : 'Google fotoğrafı ayarlanamadı, tekrar dene.' };
       }
     }
 
@@ -8118,6 +8144,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const photo = safePhotoUrl(currentUser.photoURL);
       const isAdmin = currentUser.email === ADMIN_EMAIL;
       const rankBadge = isAdmin ? '<span class="rank-badge rank-admin">★ ADMİN ★</span>' : forumRankBadgeHtml(points, uid);
+      // Google ile giriş yapıldıysa, providerData içinde Google'ın kendi profil fotoğrafı
+      // saklı kalır — currentUser.photoURL Cloudinary URL'iyle üzerine yazılmış olsa bile.
+      const googleProviderEntry = (currentUser.providerData || []).find(p => p && p.providerId === 'google.com' && p.photoURL);
+      const googleProviderPhoto = safePhotoUrl(googleProviderEntry ? googleProviderEntry.photoURL : '');
+      const googlePhoto = (googleProviderPhoto && googleProviderPhoto !== photo) ? googleProviderPhoto : '';
 
       const nameSection = nameChanged ? `
         <div style="background:rgba(255,255,255,0.04); border-radius:12px; padding:12px;">
@@ -8170,6 +8201,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           </div>
         </div>
         <div id="profilePhotoStatus" style="color:#9a9aa8; font-size:11px; margin-top:-8px;">JPEG, PNG veya GIF · en fazla 2MB</div>
+        ${googlePhoto ? `<button id="profilePhotoUseGoogleBtn" style="align-self:flex-start; display:flex; align-items:center; gap:7px; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.12); color:#e0e0e8; font-size:12px; padding:7px 12px; border-radius:10px; cursor:pointer;"><i class="fab fa-google" style="color:#4285F4;"></i> Google profil resmimi kullan</button>` : ''}
         <div style="display:flex; align-items:center; gap:8px; background:rgba(255,210,63,0.08); border:1px solid rgba(255,210,63,0.25); border-radius:12px; padding:10px 12px;">
           <i class="fas fa-star" style="color:#ffd23f;"></i>
           <span style="color:#e0e0e8; font-size:13px;">Puanın: <b style="color:#fff;">${points}</b></span>
@@ -8187,6 +8219,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       document.getElementById('profilePhotoEditBtn')?.addEventListener('click', () => {
         document.getElementById('profilePhotoInput')?.click();
+      });
+      document.getElementById('profilePhotoUseGoogleBtn')?.addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        const status = document.getElementById('profilePhotoStatus');
+        btn.style.pointerEvents = 'none';
+        if (status) status.textContent = 'Google fotoğrafı ayarlanıyor...';
+        const result = await useGoogleProfilePhoto();
+        if (result.ok) {
+          showToast('Profil resmi Google fotoğrafın olarak ayarlandı', 'success');
+          loadProfileModal();
+        } else {
+          if (status) status.textContent = result.error || 'Google fotoğrafı ayarlanamadı, tekrar dene.';
+          btn.style.pointerEvents = '';
+        }
       });
       document.getElementById('profilePhotoInput')?.addEventListener('change', async (e) => {
         const file = e.target.files && e.target.files[0];
