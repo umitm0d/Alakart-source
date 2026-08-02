@@ -4404,6 +4404,49 @@ body.low-perf .alarm-text {
       display: flex; align-items: center; gap: 6px;
       flex-shrink: 0;
     }
+    .forum-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 10px 16px 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+    }
+    .forum-tabs::-webkit-scrollbar { display: none; }
+    .forum-tab-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      padding: 10px 14px 12px;
+      font-size: 13.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+      display: flex; align-items: center; gap: 7px;
+      flex-shrink: 0;
+      border-bottom: 2px solid transparent;
+      transition: all 0.2s;
+    }
+    .forum-tab-btn i { font-size: 13px; }
+    .forum-tab-btn.active {
+      color: var(--primary);
+      border-bottom-color: var(--primary);
+    }
+    .forum-pinned-section {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 12px 16px 0;
+    }
+    .forum-section-heading {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 13px;
+      font-weight: 800;
+      color: #ffb020;
+      padding: 6px 2px 10px;
+      letter-spacing: 0.2px;
+    }
+    .forum-section-heading.regular { color: var(--primary); }
+    .forum-section-heading i { font-size: 13px; }
     .forum-cats {
       display: flex;
       gap: 8px;
@@ -5445,6 +5488,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <button class="forum-new-topic-btn" id="forumNewTopicBtn">
           <i class="fas fa-plus"></i> Yeni Konu
         </button>
+      </div>
+
+      <div class="forum-tabs" id="forumTabsList">
+        <button class="forum-tab-btn active" data-ftab="recent"><i class="fas fa-comment-dots"></i> Son Mesajlar</button>
+        <button class="forum-tab-btn" data-ftab="latest"><i class="fas fa-list-ul"></i> Son Konular</button>
+        <button class="forum-tab-btn" data-ftab="trend"><i class="fas fa-fire"></i> Trend</button>
+      </div>
+
+      <div class="forum-pinned-section" id="forumPinnedSection" style="display:none;">
+        <div class="forum-section-heading"><i class="fas fa-thumbtack"></i> Sabit Konular</div>
+        <div id="forumPinnedList" class="forum-topics-list" style="padding:0; margin:0 0 6px;"></div>
       </div>
 
       <div class="forum-cats" id="forumCatsList">
@@ -10368,6 +10422,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let forumTopicsCache = [];
     let forumTopicsRef = null;
     let forumCurrentCat = 'all';
+    let forumCurrentTab = 'recent';
     let currentForumTopicId = null;
     let forumPostsRef = null;
     let forumSelectedNewAttach = null;   // { name, type, size, data } - yeni konu için
@@ -10680,6 +10735,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return !!(currentUser && firebaseReady);
     }
 
+    // ---------- Üst sekmeler (Son Mesajlar / Son Konular / Trend) ----------
+    document.querySelectorAll('.forum-tab-btn').forEach(btn => {
+      btn.addEventListener('click', function() {
+        document.querySelectorAll('.forum-tab-btn').forEach(b => b.classList.remove('active'));
+        this.classList.add('active');
+        forumCurrentTab = this.dataset.ftab;
+        renderForumTopicsList();
+      });
+    });
+
     // ---------- Kategori filtre butonları ----------
     document.querySelectorAll('.forum-cat-btn').forEach(btn => {
       btn.addEventListener('click', function() {
@@ -10712,60 +10777,67 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
-    function renderForumTopicsList() {
-      const container = document.getElementById('forumTopicsList');
-      if (!container) return;
-      let topics = forumTopicsCache;
-      if (forumCurrentCat !== 'all') topics = topics.filter(t => t.category === forumCurrentCat);
-      topics = sortForumTopics(topics);
-
-      if (topics.length === 0) {
-        container.innerHTML = `<div class="forum-empty"><i class="fas fa-comment-slash" style="font-size:26px; display:block; margin-bottom:10px; opacity:0.5;"></i>Bu kategoride henüz konu yok.<br>İlk konuyu sen aç!</div>`;
-        return;
+    // Aktif sekmeye göre sıralama: son mesajlar (son etkileşim), son konular (en yeni açılan), trend (beğeni+cevap).
+    function sortForumTopicsByTab(topics, tab) {
+      const list = [...topics];
+      if (tab === 'latest') {
+        return list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
       }
+      if (tab === 'trend') {
+        return list.sort((a, b) => {
+          const aScore = Number(a.likeCount || 0) * 2 + forumGetCachedReplyCount(a.id, Number(a.replyCount || 0));
+          const bScore = Number(b.likeCount || 0) * 2 + forumGetCachedReplyCount(b.id, Number(b.replyCount || 0));
+          if (bScore !== aScore) return bScore - aScore;
+          return (b.createdAt || 0) - (a.createdAt || 0);
+        });
+      }
+      // 'recent' (Son Mesajlar) -> en son etkileşim gören konu üstte
+      return list.sort((a, b) => (b.lastActivityAt || b.createdAt || 0) - (a.lastActivityAt || a.createdAt || 0));
+    }
 
-      container.innerHTML = topics.map(t => {
-        const iconRaw = FORUM_CATEGORY_ICONS[t.category] || 'fa-comment';
-        const iconClass = iconRaw.startsWith('fa-brands') ? iconRaw : ('fas ' + iconRaw);
-        const photo = safePhotoUrl(t.photoURL);
-        const pts = forumGetCachedPoints(t.uid);
-        forumEnsurePointsLoaded(t.uid, renderForumTopicsList);
-        forumEnsureAdminUidLoaded(t.uid, renderForumTopicsList);
-        const replyCount = forumGetCachedReplyCount(t.id, Number(t.replyCount || 0));
-        forumEnsureReplyCountLoaded(t.id, renderForumTopicsList);
-        const frameCls = forumRankFrameClass(pts, t.uid);
-        const avatar = photo
-          ? `<img class="forum-topic-avatar ${frameCls}" src="${escapeHtml(photo)}" alt="">`
-          : `<div class="forum-topic-avatar ${frameCls}" style="display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:14px;"></i></div>`;
-        const date = new Date(t.createdAt || 0).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
-        const canEdit = forumCanEditTopic(t);
-        const canDelete = forumCanDeleteTopic();
-        const actions = (canEdit || canDelete) ? `<div class="forum-topic-actions">
-            ${canEdit ? `<button class="forum-action-icon-btn forum-edit-topic-btn" data-topic-id="${escapeHtml(t.id)}" title="Konuyu düzenle"><i class="fas fa-pen"></i></button>` : ''}
-            ${canDelete ? `<button class="forum-action-icon-btn forum-delete-topic-btn" data-topic-id="${escapeHtml(t.id)}" title="Konuyu sil"><i class="fas fa-trash"></i></button>` : ''}
-          </div>` : '';
-        return `
-          <div class="forum-topic-card ${t.pinned ? 'pinned' : ''}" data-topic-id="${escapeHtml(t.id)}" tabindex="0" role="button" aria-label="${escapeHtml(t.title || 'Konu')}">
-            ${avatar}
-            <div class="forum-topic-main">
-              <div class="forum-topic-top-row">
-                ${t.pinned ? '<span class="forum-pin-badge"><i class="fas fa-thumbtack"></i> Sabit</span>' : ''}
-                <span class="forum-cat-chip"><i class="${iconClass}"></i> ${escapeHtml(t.category || '')}</span>
-                ${t.locked ? '<span class="forum-cat-chip" style="background:rgba(255,91,91,0.15); color:#ff8080;"><i class="fas fa-lock"></i> Kilitli</span>' : ''}
-                ${actions}
-              </div>
-              <div class="forum-topic-title">${escapeHtml(t.title || '')}</div>
-              <div class="forum-topic-meta">
-                <span><i class="fas fa-user"></i> ${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</span>
-                <span><i class="far fa-clock"></i> ${date}</span>
-                <span><i class="fas fa-reply"></i> ${replyCount} cevap</span>
-                <span><i class="fas fa-heart" style="color:#ff4757;"></i> ${Number(t.likeCount || 0)}</span>
-              </div>
+    function forumTopicCardHtml(t) {
+      const iconRaw = FORUM_CATEGORY_ICONS[t.category] || 'fa-comment';
+      const iconClass = iconRaw.startsWith('fa-brands') ? iconRaw : ('fas ' + iconRaw);
+      const photo = safePhotoUrl(t.photoURL);
+      const pts = forumGetCachedPoints(t.uid);
+      forumEnsurePointsLoaded(t.uid, renderForumTopicsList);
+      forumEnsureAdminUidLoaded(t.uid, renderForumTopicsList);
+      const replyCount = forumGetCachedReplyCount(t.id, Number(t.replyCount || 0));
+      forumEnsureReplyCountLoaded(t.id, renderForumTopicsList);
+      const frameCls = forumRankFrameClass(pts, t.uid);
+      const avatar = photo
+        ? `<img class="forum-topic-avatar ${frameCls}" src="${escapeHtml(photo)}" alt="">`
+        : `<div class="forum-topic-avatar ${frameCls}" style="display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:14px;"></i></div>`;
+      const date = new Date(t.createdAt || 0).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+      const canEdit = forumCanEditTopic(t);
+      const canDelete = forumCanDeleteTopic();
+      const actions = (canEdit || canDelete) ? `<div class="forum-topic-actions">
+          ${canEdit ? `<button class="forum-action-icon-btn forum-edit-topic-btn" data-topic-id="${escapeHtml(t.id)}" title="Konuyu düzenle"><i class="fas fa-pen"></i></button>` : ''}
+          ${canDelete ? `<button class="forum-action-icon-btn forum-delete-topic-btn" data-topic-id="${escapeHtml(t.id)}" title="Konuyu sil"><i class="fas fa-trash"></i></button>` : ''}
+        </div>` : '';
+      return `
+        <div class="forum-topic-card ${t.pinned ? 'pinned' : ''}" data-topic-id="${escapeHtml(t.id)}" tabindex="0" role="button" aria-label="${escapeHtml(t.title || 'Konu')}">
+          ${avatar}
+          <div class="forum-topic-main">
+            <div class="forum-topic-top-row">
+              ${t.pinned ? '<span class="forum-pin-badge"><i class="fas fa-thumbtack"></i> Sabit</span>' : ''}
+              <span class="forum-cat-chip"><i class="${iconClass}"></i> ${escapeHtml(t.category || '')}</span>
+              ${t.locked ? '<span class="forum-cat-chip" style="background:rgba(255,91,91,0.15); color:#ff8080;"><i class="fas fa-lock"></i> Kilitli</span>' : ''}
+              ${actions}
+            </div>
+            <div class="forum-topic-title">${escapeHtml(t.title || '')}</div>
+            <div class="forum-topic-meta">
+              <span><i class="fas fa-user"></i> ${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</span>
+              <span><i class="far fa-clock"></i> ${date}</span>
+              <span><i class="fas fa-reply"></i> ${replyCount} cevap</span>
+              <span><i class="fas fa-heart" style="color:#ff4757;"></i> ${Number(t.likeCount || 0)}</span>
             </div>
           </div>
-        `;
-      }).join('');
+        </div>
+      `;
+    }
 
+    function forumWireTopicCardEvents(container) {
       container.querySelectorAll('.forum-edit-topic-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -10779,7 +10851,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           deleteForumTopic(btn.dataset.topicId);
         });
       });
-
       container.querySelectorAll('.forum-topic-card').forEach(card => {
         card.addEventListener('click', () => openForumTopicById(card.dataset.topicId));
         card.addEventListener('keydown', (e) => {
@@ -10789,6 +10860,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           }
         });
       });
+    }
+
+    function renderForumTopicsList() {
+      const container = document.getElementById('forumTopicsList');
+      const pinnedContainer = document.getElementById('forumPinnedList');
+      const pinnedSection = document.getElementById('forumPinnedSection');
+      if (!container) return;
+
+      let topics = forumTopicsCache;
+      if (forumCurrentCat !== 'all') topics = topics.filter(t => t.category === forumCurrentCat);
+
+      const pinned = topics.filter(t => t.pinned);
+      const regular = sortForumTopicsByTab(topics.filter(t => !t.pinned), forumCurrentTab);
+
+      // Sabit Konular bloğu (her zaman en yeni pinlenen üstte)
+      if (pinnedSection && pinnedContainer) {
+        if (pinned.length === 0) {
+          pinnedSection.style.display = 'none';
+          pinnedContainer.innerHTML = '';
+        } else {
+          pinnedSection.style.display = 'block';
+          const sortedPinned = [...pinned].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          pinnedContainer.innerHTML = sortedPinned.map(forumTopicCardHtml).join('');
+          forumWireTopicCardEvents(pinnedContainer);
+        }
+      }
+
+      if (regular.length === 0) {
+        container.innerHTML = pinned.length === 0
+          ? `<div class="forum-empty"><i class="fas fa-comment-slash" style="font-size:26px; display:block; margin-bottom:10px; opacity:0.5;"></i>Bu kategoride henüz konu yok.<br>İlk konuyu sen aç!</div>`
+          : '';
+        return;
+      }
+
+      const tabLabel = forumCurrentTab === 'latest' ? 'Son Konular' : (forumCurrentTab === 'trend' ? 'Trend Konular' : 'Son Mesajlar');
+      const tabIcon = forumCurrentTab === 'latest' ? 'fa-list-ul' : (forumCurrentTab === 'trend' ? 'fa-fire' : 'fa-comment-dots');
+      container.innerHTML = `<div class="forum-section-heading regular"><i class="fas ${tabIcon}"></i> ${tabLabel}</div>` +
+        regular.map(forumTopicCardHtml).join('');
+      forumWireTopicCardEvents(container);
     }
 
     // ---------- Bildirimden veya listeden konuya gitme ----------
