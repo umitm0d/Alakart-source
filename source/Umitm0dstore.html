@@ -331,6 +331,39 @@
       transform: rotate(90deg);
       outline: none;
     }
+
+    .notification-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .notification-action-btn {
+      background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.12);
+      color: var(--text-secondary);
+      font-size: 13px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      padding: 6px 9px;
+      border-radius: 8px;
+      white-space: nowrap;
+    }
+
+    .notification-action-btn:hover,
+    .notification-action-btn:focus {
+      color: var(--primary);
+      border-color: rgba(0,255,136,0.4);
+      background: rgba(0,255,136,0.08);
+      outline: none;
+    }
+
+    .notification-action-btn.danger:hover,
+    .notification-action-btn.danger:focus {
+      color: #ff6b6b;
+      border-color: rgba(255,80,80,0.4);
+      background: rgba(255,80,80,0.08);
+    }
     
     .notification-item {
       background: rgba(255, 255, 255, 0.05);
@@ -5191,9 +5224,13 @@ body.low-perf .alarm-text {
   <div class="notification-panel" id="notificationPanel">
     <div class="notification-header">
       <h3>📬 Bildirimler</h3>
-      <button class="notification-close" id="closeNotifications" tabindex="-1" aria-label="Kapat">
-        <i class="fas fa-times"></i>
-      </button>
+      <div class="notification-header-actions">
+        <button class="notification-action-btn" id="notifMarkAllReadBtn" title="Tümünü okundu işaretle" tabindex="-1"><i class="fas fa-check-double"></i></button>
+        <button class="notification-action-btn danger" id="notifDeleteAllBtn" title="Tümünü sil" tabindex="-1"><i class="fas fa-trash"></i></button>
+        <button class="notification-close" id="closeNotifications" tabindex="-1" aria-label="Kapat">
+          <i class="fas fa-times"></i>
+        </button>
+      </div>
     </div>
     <label class="filter-checkbox" id="notifScopeToggleWrap" style="padding:10px 16px; font-size:12.5px; color:var(--text-secondary); border-bottom:1px solid rgba(255,255,255,0.06);">
       <input type="checkbox" id="notifScopeFavOnly">
@@ -6061,6 +6098,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const NOTIFICATION_API = 'https://tinyurl.com/Umitm0djson';
     let notificationData = [];
     let readNotifications = [];
+    // Kullanıcının "Tümünü Sil" ile panelden kalıcı olarak kaldırdığı bildirim id'leri
+    let dismissedNotifications = [];
     // Yorum/puan bildirim kapsamı tercihi: true = sadece favori/yorumladığım uygulamalar,
     // false (varsayılan) = herkesin yorum/puanı bildirim olarak düşer
     let notifFavOnlyScope = false;
@@ -6171,7 +6210,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           new: true,
           topicId: f.topicId
         }));
-      return [...appItems, ...commentItems, ...ratingItems, ...forumItems];
+      return [...appItems, ...commentItems, ...ratingItems, ...forumItems].filter(item => !isNotifDismissed(item.id));
+    }
+
+    // Şu an listede görünen tüm bildirimleri okundu olarak işaretler
+    async function markAllNotificationsRead() {
+      const allItems = getAllNotificationItems();
+      const unreadIds = allItems.filter(item => item.new && !isNotifRead(item.id)).map(item => item.id);
+      if (unreadIds.length === 0) return;
+      const now = Date.now();
+      unreadIds.forEach(id => readNotifications.push({ id, ts: now }));
+      await dbSet('readNotifications', readNotifications);
+      updateNotificationUI();
+    }
+
+    // Şu an listede görünen tüm bildirimleri panelden kalıcı olarak siler
+    async function deleteAllNotifications() {
+      const allItems = getAllNotificationItems();
+      if (allItems.length === 0) return;
+      const ids = allItems.map(item => String(item.id));
+      dismissedNotifications = [...new Set([...dismissedNotifications, ...ids])];
+      await dbSet('dismissedNotifications', dismissedNotifications);
+      updateNotificationUI();
     }
 
     // Yeni bir yorum atıldığında tüm kullanıcılara görünecek bildirim kaydını oluşturur
@@ -6377,8 +6437,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // IndexedDB'den okunan bildirimleri yükle
     async function initReadNotifications() {
       readNotifications = await dbGet('readNotifications', []);
+      dismissedNotifications = await dbGet('dismissedNotifications', []);
       // Her açılışta 7 günden eski okunmuş bildirimleri temizle
       await pruneOldReadNotifications();
+    }
+
+    function isNotifDismissed(id) {
+      return dismissedNotifications.some(d => String(d) === String(id));
     }
 
     // Service Worker ve Push Notification Desteği
@@ -6917,6 +6982,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         e.preventDefault();
         closeNotificationPanel();
       }
+    });
+
+    document.getElementById('notifMarkAllReadBtn')?.addEventListener('click', async () => {
+      await markAllNotificationsRead();
+      showToast('Tüm bildirimler okundu olarak işaretlendi', 'success');
+    });
+    document.getElementById('notifDeleteAllBtn')?.addEventListener('click', async () => {
+      if (!confirm('Tüm bildirimleri silmek istediğine emin misin?')) return;
+      await deleteAllNotifications();
+      showToast('Tüm bildirimler silindi', 'success');
     });
     
     // Bildirim navigasyonu - TV BOX İÇİN OPTİMİZE EDİLDİ
@@ -7588,11 +7663,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const snap = await firebaseDB.ref('users').once('value');
         const users = snap.val() || {};
         const entries = Object.entries(users)
-          .filter(([uid, u]) => u.email !== ADMIN_EMAIL)
+          .filter(([uid, u]) => u.email !== ADMIN_EMAIL && u.approved !== true)
           .sort((a, b) => (b[1].requestedAt || 0) - (a[1].requestedAt || 0));
 
         if (entries.length === 0) {
-          list.innerHTML = '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Henüz kullanıcı yok.</div>';
+          list.innerHTML = '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Onay bekleyen kullanıcı yok.</div>';
           return;
         }
 
@@ -7759,6 +7834,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const PROFILE_PHOTO_MAX_BYTES = 2 * 1024 * 1024;
     const PROFILE_PHOTO_ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/gif'];
 
+    // Depolama isteği ağ/CORS/tarayıcı-engelleme sorunuyla asılı kalırsa arayüz sonsuza kadar
+    // "Yükleniyor..." demesin diye üst sınır bir zaman aşımı uygulanıyor.
+    const PROFILE_PHOTO_UPLOAD_TIMEOUT_MS = 20000;
+    function withTimeout(promise, ms, timeoutMessage) {
+      return Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error(timeoutMessage)), ms))
+      ]);
+    }
+
     async function uploadProfilePhoto(file) {
       if (!currentUser) return { ok: false, error: 'Giriş yapmalısın.' };
       if (!firebaseStorageReady) return { ok: false, error: 'Resim yükleme şu an kullanılamıyor.' };
@@ -7771,15 +7856,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         const ext = file.type === 'image/png' ? 'png' : (file.type === 'image/gif' ? 'gif' : 'jpg');
         const storageRef = firebaseStorage.ref('profilePhotos/' + currentUser.uid + '/avatar.' + ext);
-        await storageRef.put(file, { contentType: file.type });
-        const url = await storageRef.getDownloadURL();
+        await withTimeout(
+          storageRef.put(file, { contentType: file.type }),
+          PROFILE_PHOTO_UPLOAD_TIMEOUT_MS,
+          'Yükleme zaman aşımına uğradı. Bağlantını veya tarayıcı engelleme (Brave Shields vb.) ayarlarını kontrol edip tekrar dene.'
+        );
+        const url = await withTimeout(
+          storageRef.getDownloadURL(),
+          PROFILE_PHOTO_UPLOAD_TIMEOUT_MS,
+          'Resim adresi alınamadı, tekrar dene.'
+        );
         await currentUser.updateProfile({ photoURL: url });
         await firebaseDB.ref('users/' + currentUser.uid).update({ photoURL: url });
         renderAuthUI(currentUser, true, false);
         return { ok: true, url };
       } catch (e) {
         console.error('Profil resmi yüklenemedi:', e);
-        return { ok: false, error: 'Yükleme başarısız, tekrar dene.' };
+        return { ok: false, error: (e && e.message && e.message.includes('zaman aşımı')) ? e.message : 'Yükleme başarısız, tekrar dene.' };
       }
     }
 
@@ -7886,6 +7979,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.getElementById('profilePhotoInput')?.addEventListener('change', async (e) => {
         const file = e.target.files && e.target.files[0];
         const status = document.getElementById('profilePhotoStatus');
+        const editBtn = document.getElementById('profilePhotoEditBtn');
         if (!file) return;
         const allowedTypes = ['image/jpeg', 'image/png', 'image/gif'];
         if (!allowedTypes.includes(file.type)) {
@@ -7899,13 +7993,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return;
         }
         if (status) status.textContent = 'Yükleniyor...';
-        const result = await uploadProfilePhoto(file);
-        e.target.value = '';
-        if (result.ok) {
-          showToast('Profil resmi güncellendi', 'success');
-          loadProfileModal();
-        } else if (status) {
-          status.textContent = result.error || 'Yükleme başarısız, tekrar dene.';
+        if (editBtn) editBtn.style.pointerEvents = 'none';
+        try {
+          const result = await uploadProfilePhoto(file);
+          e.target.value = '';
+          if (result.ok) {
+            showToast('Profil resmi güncellendi', 'success');
+            loadProfileModal();
+          } else if (status) {
+            status.textContent = result.error || 'Yükleme başarısız, tekrar dene.';
+          }
+        } finally {
+          if (editBtn) editBtn.style.pointerEvents = '';
         }
       });
 
@@ -7984,12 +8083,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const list = document.getElementById('adminUsersPanelList');
       if (!list) return;
       try {
-        const [usersSnap, lastSeenSnap] = await Promise.all([
-          firebaseDB.ref('users').once('value'),
-          firebaseDB.ref('lastSeen').once('value')
-        ]);
-        const users = usersSnap.val() || {};
-        const lastSeenMap = lastSeenSnap.val() || {};
+        // 'users' ve 'lastSeen' ayrı okunuyor: biri (ör. izin/kural sorunu ile) başarısız olursa
+        // diğeri yine de gösterilsin diye tek bir Promise.all yerine bağımsız try/catch kullanılıyor.
+        let users = {};
+        try {
+          const usersSnap = await firebaseDB.ref('users').once('value');
+          users = usersSnap.val() || {};
+        } catch (usersErr) {
+          console.error('users düğümü okunamadı:', usersErr);
+          list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi. (users okunamadı — Firebase kurallarını kontrol et)</div>';
+          return;
+        }
+        let lastSeenMap = {};
+        try {
+          const lastSeenSnap = await firebaseDB.ref('lastSeen').once('value');
+          lastSeenMap = lastSeenSnap.val() || {};
+        } catch (lastSeenErr) {
+          console.error('lastSeen düğümü okunamadı (izin sorunu olabilir), son görülme zamanları gösterilmeyecek:', lastSeenErr);
+        }
         const entries = Object.entries(users).map(([uid, u]) => {
           const online = !!(onlineUsersCache && onlineUsersCache[uid]);
           const lastSeenTs = lastSeenMap[uid] || null;
@@ -8005,21 +8116,63 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
 
         list.innerHTML = entries.map(u => {
+          const isSelf = u.email === ADMIN_EMAIL;
+          const approved = u.approved === true;
+          const banned = u.banned === true;
           const safeName = escapeHtml(u.name || u.email || 'İsimsiz');
           const safePhoto = safePhotoUrl(u.photoURL);
           const statusText = u.online ? 'Çevrimiçi' : formatRelativeTimeTr(u.lastSeenTs);
           const statusColor = u.online ? '#00ff88' : '#8a8a98';
           const dotColor = u.online ? '#00ff88' : '#4a4a55';
           const dotGlow = u.online ? 'box-shadow:0 0 6px #00ff88;' : '';
+          const membershipBadge = isSelf ? '' : `<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:6px; ${banned ? 'background:rgba(255,80,80,0.15); color:#ff5b5b;' : approved ? 'background:rgba(0,255,136,0.15); color:#00ff88;' : 'background:rgba(255,176,32,0.15); color:#ffb020;'}">${banned ? 'Engelli' : approved ? 'Onaylı' : 'Bekliyor'}</span>`;
+          const actionBtns = isSelf ? '' : `
+              <div style="display:flex; gap:6px; margin-top:8px;">
+                <button data-uid="${u.uid}" data-action="${approved ? 'revoke' : 'approve'}" class="presenceActionBtn" style="background:${approved ? 'rgba(255,80,80,0.12)' : 'rgba(0,255,136,0.15)'}; border:none; color:${approved ? '#ff6b6b' : '#00ff88'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
+                  ${approved ? 'Kaldır' : 'Onayla'}
+                </button>
+                <button data-uid="${u.uid}" data-ban-action="${banned ? 'unban' : 'ban'}" class="presenceBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
+                  ${banned ? 'Affet' : 'Yasakla'}
+                </button>
+              </div>`;
           return `
-            <div style="display:flex; align-items:center; gap:10px; background:rgba(255,255,255,0.04); border-radius:12px; padding:10px 12px;">
-              <img src="${escapeHtml(safePhoto)}" alt="" style="width:36px; height:36px; border-radius:50%; object-fit:cover; ${safePhoto ? '' : 'display:none;'} background:#333;">
-              <div style="flex:1; min-width:0;">
-                <div style="color:#e0e0e8; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeName}${u.email === ADMIN_EMAIL ? ' <span style="color:#ffd23f;">★</span>' : ''}</div>
-                <div style="color:${statusColor}; font-size:11px; display:flex; align-items:center; margin-top:2px;"><span style="width:8px; height:8px; border-radius:50%; background:${dotColor}; display:inline-block; margin-right:5px; ${dotGlow}"></span>${statusText}</div>
+            <div style="background: rgba(255,255,255,0.04); border-radius:12px; padding:10px 12px; ${banned ? 'opacity:0.7;' : ''}">
+              <div style="display:flex; align-items:center; gap:10px;">
+                <img src="${escapeHtml(safePhoto)}" alt="" style="width:36px; height:36px; border-radius:50%; object-fit:cover; ${safePhoto ? '' : 'display:none;'} background:#333;">
+                <div style="flex:1; min-width:0;">
+                  <div style="color:#e0e0e8; font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:flex; align-items:center;">${safeName}${isSelf ? ' <span style="color:#ffd23f; margin-left:4px;">★</span>' : ''}${membershipBadge}</div>
+                  <div style="color:${statusColor}; font-size:11px; display:flex; align-items:center; margin-top:2px;"><span style="width:8px; height:8px; border-radius:50%; background:${dotColor}; display:inline-block; margin-right:5px; ${dotGlow}"></span>${statusText}</div>
+                </div>
               </div>
+              ${actionBtns}
             </div>`;
         }).join('');
+
+        list.querySelectorAll('.presenceActionBtn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-uid');
+            const action = btn.getAttribute('data-action');
+            try {
+              await firebaseDB.ref('users/' + uid + '/approved').set(action === 'approve');
+              loadAdminUsersPresence();
+            } catch (e) {
+              console.error('Onay güncellenemedi:', e);
+            }
+          });
+        });
+
+        list.querySelectorAll('.presenceBanBtn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-uid');
+            const banAction = btn.getAttribute('data-ban-action');
+            try {
+              await firebaseDB.ref('users/' + uid + '/banned').set(banAction === 'ban');
+              loadAdminUsersPresence();
+            } catch (e) {
+              console.error('Ban durumu güncellenemedi:', e);
+            }
+          });
+        });
       } catch (e) {
         console.error('Kullanıcı listesi yüklenemedi:', e);
         list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi.</div>';
@@ -8256,13 +8409,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Normal kullanıcılar bir yorumu en fazla 1 kez düzenleyebilir; admin bu sınıra tabi değildir
+    const COMMENT_EDIT_LIMIT = 1;
+
     // Yorumu düzenler — sadece yorumun sahibi veya admin çağırabilir (silme yetkisi admin'e özel kalır)
-    async function editComment(appId, commentId, newText) {
+    async function editComment(appId, commentId, newText, prevEditCount) {
       if (!firebaseReady) return false;
       try {
         await firebaseDB.ref('comments/' + appId + '/' + commentId).update({
           text: String(newText).slice(0, 500),
-          edited: true
+          edited: true,
+          editCount: (prevEditCount || 0) + 1
         });
         return true;
       } catch (e) {
@@ -8942,8 +9099,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const safeUrl = safePhotoUrl(c.photoURL);
         const photo = safeUrl ? `<img src="${escapeHtml(safeUrl)}" alt="" style="width:20px; height:20px; border-radius:50%; object-fit:cover; margin-right:6px; vertical-align:middle;">` : '';
         const isOwner = !!(currentUser && c.uid === currentUser.uid);
-        // Silme yetkisi sadece admin'de; sahibi (admin dahil) kendi yorumunu düzenleyebilir
-        const editBtn = isOwner ? `<button class="commentEditBtn" data-comment-id="${escapeHtml(c.id)}" title="Yorumu düzenle" style="background:none; border:none; color:#4fa8ff; cursor:pointer; font-size:11px; padding:2px 4px; margin-left:6px;"><i class="fas fa-pen"></i></button>` : '';
+        // Silme yetkisi sadece admin'de; sahibi (admin dahil) kendi yorumunu düzenleyebilir.
+        // Normal kullanıcı (admin olmayan) yorumunu en fazla COMMENT_EDIT_LIMIT kez düzenleyebilir; hakkı bitince buton gizlenir.
+        const commentEditsUsed = Number(c.editCount || 0);
+        const canEditComment = isOwner && (isAdmin || commentEditsUsed < COMMENT_EDIT_LIMIT);
+        const editBtn = canEditComment ? `<button class="commentEditBtn" data-comment-id="${escapeHtml(c.id)}" title="Yorumu düzenle" style="background:none; border:none; color:#4fa8ff; cursor:pointer; font-size:11px; padding:2px 4px; margin-left:6px;"><i class="fas fa-pen"></i></button>` : '';
         const deleteBtn = isAdmin ? `<button class="commentDeleteBtn" data-comment-id="${escapeHtml(c.id)}" title="Yorumu sil" style="background:none; border:none; color:#ff5b5b; cursor:pointer; font-size:11px; padding:2px 4px; margin-left:6px;"><i class="fas fa-trash"></i></button>` : '';
         const editedTag = c.edited ? '<span style="color:#6a6a78; font-size:10px; margin-left:4px;">(düzenlendi)</span>' : '';
         return `
@@ -8977,7 +9137,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           saveBtn.addEventListener('click', async () => {
             const newText = (input.value || '').trim();
             if (!newText) { showToast('Yorum boş olamaz', 'error'); return; }
-            const ok = await editComment(appId, commentId, newText);
+            const isAdminNow = currentUser && currentUser.email === ADMIN_EMAIL;
+            const editsUsed = Number(original.editCount || 0);
+            if (!isAdminNow && editsUsed >= COMMENT_EDIT_LIMIT) {
+              showToast('Bu yorumu düzenleme hakkın kalmadı', 'error');
+              return;
+            }
+            const ok = await editComment(appId, commentId, newText, editsUsed);
             if (ok) {
               showToast('Yorum güncellendi', 'success');
               const refreshed = await fetchComments(appId);
@@ -10310,6 +10476,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function forumCanDeletePost(p) {
       return forumIsAdmin();
     }
+    // Normal kullanıcılar bir cevabı en fazla FORUM_POST_EDIT_LIMIT kez düzenleyebilir; admin sınırsızdır
+    const FORUM_POST_EDIT_LIMIT = 2;
+    function forumPostEditsLeft(p) {
+      if (forumIsAdmin()) return Infinity;
+      return FORUM_POST_EDIT_LIMIT - Number((p && p.editCount) || 0);
+    }
 
     // ---------- Küfür / argo kelime filtresi ----------
     const FORUM_BANNED_WORDS = [
@@ -10667,7 +10839,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const postLikeCount = Number(p.likeCount || 0);
         const postLiked = !!(currentUser && p.likes && p.likes[currentUser.uid]);
         const postNumber = pageStart + i + 1;
-        const canEditPost = forumCanEditPost(p);
+        const canEditPost = forumCanEditPost(p) && forumPostEditsLeft(p) > 0;
         const canDeletePost = forumCanDeletePost(p);
         return `
           <div class="forum-post-card" data-post-id="${escapeHtml(p.id)}">
@@ -11160,6 +11332,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ---------- Cevabı düzenle (sahibi veya admin) ----------
     function startForumEditPost(post) {
       if (!forumCanEditPost(post)) { showToast('Bu cevabı düzenleme yetkin yok', 'error'); return; }
+      if (forumPostEditsLeft(post) <= 0) { showToast('Bu cevabı düzenleme hakkın kalmadı (en fazla ' + FORUM_POST_EDIT_LIMIT + ' kez)', 'error'); return; }
       const card = document.querySelector(`.forum-post-card[data-post-id="${post.id}"]`);
       if (!card) return;
       const textView = card.querySelector('[data-post-text-view]');
@@ -11188,8 +11361,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!plainLen) { showToast('Mesaj boş olamaz', 'error'); return; }
         if (plainLen > 4000) { showToast('Mesaj en fazla 4000 karakter olabilir', 'error'); return; }
         if (forumContainsProfanity(newText)) { showToast('Küfür/argo içeren mesaj gönderilemez', 'error'); return; }
+        if (forumPostEditsLeft(post) <= 0) { showToast('Bu cevabı düzenleme hakkın kalmadı', 'error'); return; }
         try {
-          await firebaseDB.ref('forumPosts/' + currentForumTopicId + '/' + post.id).update({ text: newText, edited: true });
+          await firebaseDB.ref('forumPosts/' + currentForumTopicId + '/' + post.id).update({ text: newText, edited: true, editCount: Number(post.editCount || 0) + 1 });
           showToast('Cevap güncellendi', 'success');
           box.remove();
           textView.style.display = '';
