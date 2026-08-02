@@ -5811,6 +5811,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // string ile) yeniliyoruz.
     const APP_BUILD_VERSION = '__APP_BUILD_VERSION__';
     let pendingAppUpdateVersion = null; // Kullanıcı yazarken bekletilen güncelleme
+    // APP_BUILD_VERSION build sırasında enjekte edilmediyse (ör. dosya elle
+    // düzenlenip yükleniyorsa), version.json tabanlı kontrol hiçbir zaman
+    // çalışmaz. Bu durumda sayfanın kendi HTTP ETag/Last-Modified başlığını
+    // izleyerek sunucuda değişiklik olup olmadığını anlıyoruz — build adımı
+    // GEREKTİRMEZ, elle deploy edilen kurulumlarda da otomatik güncellemeyi
+    // sağlar.
+    let appHtmlTag = null;
 
     // Kullanıcı şu an bir konu/yorum/cevap yazıyor mu? (içerik dolu editörler + açık modal formları)
     function isUserComposingContent() {
@@ -5846,27 +5853,50 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (pendingAppUpdateVersion) setTimeout(tryApplyPendingAppUpdate, 300);
     }, true);
 
+    function announceAppUpdate(remoteVersion) {
+      console.log('[Update] Yeni sürüm bulundu:', remoteVersion, '(mevcut:', APP_BUILD_VERSION + ')');
+      pendingAppUpdateVersion = remoteVersion;
+      if (isUserComposingContent()) {
+        showToast('Ümit yenilik ekledi! İşin bitince otomatik güncellenecek 🚀', 'downloading');
+      } else {
+        showToast('Ümit yenilik ekledi, güncelleniyor...', 'downloading');
+        setTimeout(applyAppUpdateNow, 1200);
+      }
+    }
+
     async function checkForAppUpdate() {
       const versionLooksUnset = !APP_BUILD_VERSION || APP_BUILD_VERSION.indexOf('__') === 0 || APP_BUILD_VERSION.indexOf('APP_BUILD') !== -1;
-      if (versionLooksUnset) return; // build enjeksiyonu yapılmadıysa devre dışı
-      try {
-        const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
-        if (!res.ok) return;
-        const data = await res.json();
-        const remoteVersion = (data && data.version) ? String(data.version).trim() : '';
-        const localVersion = String(APP_BUILD_VERSION).trim();
-        if (remoteVersion && remoteVersion !== localVersion) {
-          console.log('[Update] Yeni sürüm bulundu:', remoteVersion, '(mevcut:', localVersion + ')');
-          pendingAppUpdateVersion = remoteVersion;
-          if (isUserComposingContent()) {
-            showToast('Ümit yenilik ekledi! İşin bitince otomatik güncellenecek 🚀', 'downloading');
-          } else {
-            showToast('Ümit yenilik ekledi, güncelleniyor...', 'downloading');
-            setTimeout(applyAppUpdateNow, 1200);
+      if (!versionLooksUnset) {
+        // Build sırasında sürüm enjekte edilmiş: version.json ile karşılaştır (mevcut yöntem)
+        try {
+          const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            const remoteVersion = (data && data.version) ? String(data.version).trim() : '';
+            const localVersion = String(APP_BUILD_VERSION).trim();
+            if (remoteVersion && remoteVersion !== localVersion) announceAppUpdate(remoteVersion);
           }
+        } catch (err) {
+          console.log('[Update] Sürüm kontrolü başarısız (bu normal olabilir):', err.message);
+        }
+        return;
+      }
+
+      // Build enjeksiyonu yapılmadıysa (APP_BUILD_VERSION hâlâ placeholder ise):
+      // sayfanın kendi dosyasına HEAD isteği atıp ETag/Last-Modified başlığını
+      // önceki ölçümle kıyaslıyoruz. Sunucuda dosya değiştiyse başlık da değişir.
+      try {
+        const res = await fetch(window.location.pathname, { method: 'HEAD', cache: 'no-store' });
+        if (!res.ok) return;
+        const tag = res.headers.get('etag') || res.headers.get('last-modified');
+        if (!tag) return; // sunucu bu başlıkları hiç vermiyorsa sessizce çık
+        if (appHtmlTag === null) { appHtmlTag = tag; return; } // ilk ölçüm - referans olarak sakla
+        if (tag !== appHtmlTag) {
+          appHtmlTag = tag;
+          announceAppUpdate(tag);
         }
       } catch (err) {
-        console.log('[Update] Sürüm kontrolü başarısız (bu normal olabilir):', err.message);
+        console.log('[Update] ETag kontrolü başarısız (bu normal olabilir):', err.message);
       }
     }
     
