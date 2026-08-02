@@ -5823,14 +5823,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }, true);
 
     async function checkForAppUpdate() {
-      if (APP_BUILD_VERSION === '__APP_BUILD_VERSION__') return; // build enjeksiyonu yapılmadıysa devre dışı
+      const versionLooksUnset = !APP_BUILD_VERSION || APP_BUILD_VERSION.indexOf('__') === 0 || APP_BUILD_VERSION.indexOf('APP_BUILD') !== -1;
+      if (versionLooksUnset) return; // build enjeksiyonu yapılmadıysa devre dışı
       try {
         const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
         if (!res.ok) return;
         const data = await res.json();
-        if (data && data.version && data.version !== APP_BUILD_VERSION) {
-          console.log('[Update] Yeni sürüm bulundu:', data.version, '(mevcut:', APP_BUILD_VERSION + ')');
-          pendingAppUpdateVersion = data.version;
+        const remoteVersion = (data && data.version) ? String(data.version).trim() : '';
+        const localVersion = String(APP_BUILD_VERSION).trim();
+        if (remoteVersion && remoteVersion !== localVersion) {
+          console.log('[Update] Yeni sürüm bulundu:', remoteVersion, '(mevcut:', localVersion + ')');
+          pendingAppUpdateVersion = remoteVersion;
           if (isUserComposingContent()) {
             showToast('Ümit yenilik ekledi! İşin bitince otomatik güncellenecek 🚀', 'downloading');
           } else {
@@ -8067,6 +8070,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         await currentUser.updateProfile({ photoURL: url });
         await firebaseDB.ref('users/' + currentUser.uid).update({ photoURL: url });
         renderAuthUI(currentUser, true, false);
+        // Forumdaki (konu/yorum kartları, konu başlığı) önbelleğe alınmış eski fotoğrafı
+        // güncel değerle değiştir ki kullanıcı sayfayı yenilemeden yeni fotoğrafını görsün.
+        if (typeof forumUserPhotoCache !== 'undefined') {
+          forumUserPhotoCache[currentUser.uid] = url;
+          if (typeof renderForumTopicsList === 'function') renderForumTopicsList();
+          if (typeof currentForumTopicId !== 'undefined' && currentForumTopicId && typeof forumTopicsCache !== 'undefined') {
+            const t = forumTopicsCache.find(x => x.id === currentForumTopicId);
+            if (t && typeof renderForumTopicHeader === 'function') renderForumTopicHeader(t);
+            if (typeof forumLastPostsList !== 'undefined' && typeof renderForumPosts === 'function') renderForumPosts(forumLastPostsList);
+          }
+        }
         return { ok: true, url };
       } catch (e) {
         console.error('Profil resmi yüklenemedi:', e);
@@ -10561,6 +10575,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }).catch(() => { forumPointsFetching.delete(uid); });
     }
 
+    // ---- Güncel profil fotoğrafı ----
+    // Konu/yorum kayıtlarındaki photoURL, o gönderi yapıldığı andaki fotoğrafı donduruyor
+    // (geçmiş veri). Kullanıcı profil resmini sonradan değiştirirse forumda hep güncel görünsün
+    // diye, gösterirken users/{uid}/photoURL'den canlı değeri çekip kayıttaki değerin üzerine yazıyoruz.
+    let forumUserPhotoCache = {};
+    const forumUserPhotoFetching = new Set();
+    function forumGetLivePhoto(uid, fallbackPhoto) {
+      if (uid && forumUserPhotoCache[uid] !== undefined) return forumUserPhotoCache[uid] || fallbackPhoto;
+      return fallbackPhoto;
+    }
+    function forumEnsurePhotoLoaded(uid, onLoaded) {
+      if (!uid || !firebaseReady) return;
+      if (forumUserPhotoCache[uid] !== undefined) return;
+      if (forumUserPhotoFetching.has(uid)) return;
+      forumUserPhotoFetching.add(uid);
+      firebaseDB.ref('users/' + uid + '/photoURL').once('value').then(snap => {
+        forumUserPhotoCache[uid] = snap.val() || '';
+        forumUserPhotoFetching.delete(uid);
+        if (onLoaded) onLoaded();
+      }).catch(() => { forumUserPhotoFetching.delete(uid); });
+    }
+
     // ---- Gerçek cevap sayısı ----
     // topic.replyCount alanı geçmişte bazı durumlarda gerçek cevap sayısıyla senkron kalmayabiliyor
     // (ör. eski konular / manuel silmeler). Bu yüzden listede gösterilen sayıyı, forumPosts/{topicId}
@@ -10839,7 +10875,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function forumTopicCardHtml(t) {
       const iconRaw = FORUM_CATEGORY_ICONS[t.category] || 'fa-comment';
       const iconClass = iconRaw.startsWith('fa-brands') ? iconRaw : ('fas ' + iconRaw);
-      const photo = safePhotoUrl(t.photoURL);
+      const photo = safePhotoUrl(forumGetLivePhoto(t.uid, t.photoURL));
+      forumEnsurePhotoLoaded(t.uid, renderForumTopicsList);
       const pts = forumGetCachedPoints(t.uid);
       forumEnsurePointsLoaded(t.uid, renderForumTopicsList);
       forumEnsureAdminUidLoaded(t.uid, renderForumTopicsList);
@@ -10975,7 +11012,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function renderForumTopicHeader(t) {
       const el = document.getElementById('forumTopicHeader');
       if (!el) return;
-      const photo = safePhotoUrl(t.photoURL);
+      const photo = safePhotoUrl(forumGetLivePhoto(t.uid, t.photoURL));
+      forumEnsurePhotoLoaded(t.uid, () => { if (currentForumTopicId === t.id) renderForumTopicHeader(t); });
       const pts = forumGetCachedPoints(t.uid);
       forumEnsurePointsLoaded(t.uid, () => { if (currentForumTopicId === t.id) renderForumTopicHeader(t); });
       forumEnsureAdminUidLoaded(t.uid, () => { if (currentForumTopicId === t.id) renderForumTopicHeader(t); });
@@ -11107,7 +11145,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pageStart = (forumCurrentPage - 1) * FORUM_POSTS_PAGE_SIZE;
       const posts = allPosts.slice(pageStart, pageStart + FORUM_POSTS_PAGE_SIZE);
       listEl.innerHTML = posts.map((p, i) => {
-        const photo = safePhotoUrl(p.photoURL);
+        const photo = safePhotoUrl(forumGetLivePhoto(p.uid, p.photoURL));
+        forumEnsurePhotoLoaded(p.uid, () => renderForumPosts(allPosts));
         const pts = forumGetCachedPoints(p.uid);
         forumEnsurePointsLoaded(p.uid, () => renderForumPosts(allPosts));
         forumEnsureAdminUidLoaded(p.uid, () => renderForumPosts(allPosts));
