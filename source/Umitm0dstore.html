@@ -6074,16 +6074,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Okunan bildirim id'lerini string olarak karşılaştırır (admin JSON'daki sayısal id'lerle
     // Firebase push-key tabanlı yorum bildirimi id'lerini aynı mantıkla karşılaştırabilmek için)
+    // Not: readNotifications artık {id, ts} nesneleri olarak tutulur (ts = okunma zamanı),
+    // böylece haftalık otomatik temizlik yapılabiliyor. Eski formattaki düz id dizileriyle de uyumludur.
     function isNotifRead(id) {
-      return readNotifications.some(r => String(r) === String(id));
+      return readNotifications.some(r => String(typeof r === 'object' && r !== null ? r.id : r) === String(id));
     }
     async function markNotifRead(id) {
       if (!isNotifRead(id)) {
-        readNotifications.push(id);
+        readNotifications.push({ id: id, ts: Date.now() });
         await dbSet('readNotifications', readNotifications);
         return true;
       }
       return false;
+    }
+
+    // Okunmuş bildirimleri 7 günden eski olanları listeden kalıcı olarak siler (yer kaplamasın diye)
+    const READ_NOTIF_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 1 hafta
+    async function pruneOldReadNotifications() {
+      const now = Date.now();
+      const before = readNotifications.length;
+      // Eski formattaki (düz string/number) kayıtları yeni formata çevir ki süresi işlemeye başlasın
+      readNotifications = readNotifications.map(r => (typeof r === 'object' && r !== null) ? r : { id: r, ts: now });
+      readNotifications = readNotifications.filter(r => (now - (r.ts || now)) < READ_NOTIF_MAX_AGE_MS);
+      if (readNotifications.length !== before) {
+        await dbSet('readNotifications', readNotifications);
+      }
     }
 
     // Statik admin bildirimleri + canlı yorum/puan bildirimlerini tek bir listede birleştirir
@@ -6334,6 +6349,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // IndexedDB'den okunan bildirimleri yükle
     async function initReadNotifications() {
       readNotifications = await dbGet('readNotifications', []);
+      // Her açılışta 7 günden eski okunmuş bildirimleri temizle
+      await pruneOldReadNotifications();
     }
 
     // Service Worker ve Push Notification Desteği
@@ -6426,7 +6443,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               const n = new Notification('📬 ' + notif.name, {
                 body: notif.description,
                 icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-                vibrate: [300, 100, 300]
+                vibrate: [350, 120, 350, 120, 350]
               });
               n.onclick = () => { window.focus(); n.close(); };
             }
@@ -6446,7 +6463,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           body: body,
           icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
           badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-          vibrate: [200, 100, 200, 100, 200],
+          vibrate: [350, 120, 350, 120, 350],
           tag: 'umitmod-' + id,
           requireInteraction: false,
           silent: false
@@ -6508,11 +6525,79 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Yeni bildirim geldiğinde: yüksek sesli çift tonlu bildirim sesi + şiddetli titreşim
+    let notifAudioCtx = null;
+    function playNotificationAlert() {
+      try {
+        if (!notifAudioCtx) {
+          notifAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (notifAudioCtx.state === 'suspended') {
+          notifAudioCtx.resume().catch(() => {});
+        }
+        const ctx = notifAudioCtx;
+        const now = ctx.currentTime;
+        // Dikkat çekici, yüksek sesli iki notalı "ding-dong" tonu
+        [1046.5, 1318.5].forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = freq;
+          const start = now + i * 0.16;
+          gain.gain.setValueAtTime(0, start);
+          gain.gain.linearRampToValueAtTime(1, start + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, start + 0.35);
+          osc.connect(gain).connect(ctx.destination);
+          osc.start(start);
+          osc.stop(start + 0.36);
+        });
+      } catch (e) {
+        console.log('Bildirim sesi çalınamadı:', e);
+      }
+
+      // Şiddetli / belirgin titreşim deseni
+      if (navigator.vibrate) {
+        navigator.vibrate([350, 120, 350, 120, 350]);
+      }
+    }
+
+    // PWA olarak yüklendiğinde uygulama ikonu üzerinde okunmamış sayısını rozet olarak göster (1, 2, 3...)
+    function updateAppBadge(count) {
+      try {
+        if ('setAppBadge' in navigator) {
+          if (count > 0) {
+            navigator.setAppBadge(count).catch(() => {});
+          } else if ('clearAppBadge' in navigator) {
+            navigator.clearAppBadge().catch(() => {});
+          }
+        }
+      } catch (e) {
+        console.log('Uygulama rozeti güncellenemedi:', e);
+      }
+    }
+
+    // Ses/titreşim uyarısını yalnızca gerçekten YENİ okunmamış bildirimler geldiğinde tetiklemek için
+    // bir önceki okunmamış id kümesini takip ediyoruz (ilk yüklemede sessiz kalınır)
+    let notifUIFirstRun = true;
+    let previousUnreadNotifIds = new Set();
+
     function updateNotificationUI() {
       const allItems = getAllNotificationItems();
-      const unreadCount = allItems.filter(item =>
-        item.new && !isNotifRead(item.id)
-      ).length;
+      const unreadItems = allItems.filter(item => item.new && !isNotifRead(item.id));
+      const unreadCount = unreadItems.length;
+      const currentUnreadIds = new Set(unreadItems.map(item => String(item.id)));
+
+      if (!notifUIFirstRun) {
+        let hasNewArrival = false;
+        currentUnreadIds.forEach(id => {
+          if (!previousUnreadNotifIds.has(id)) hasNewArrival = true;
+        });
+        if (hasNewArrival) {
+          playNotificationAlert();
+        }
+      }
+      notifUIFirstRun = false;
+      previousUnreadNotifIds = currentUnreadIds;
 
       const badge = document.getElementById('notificationBadge');
       const bell = document.getElementById('notificationBell');
@@ -6530,6 +6615,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         bell.classList.remove('has-unread'); // Kırmızı yanıp sönme efektini kaldır
       }
 
+      updateAppBadge(unreadCount);
       renderNotifications();
     }
 
@@ -6907,7 +6993,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (event.data.type === 'GET_READ_NOTIFICATIONS') {
           // Service Worker'a okunan bildirimleri gönder
           if (event.ports && event.ports[0]) {
-            event.ports[0].postMessage(readNotifications);
+            event.ports[0].postMessage(readNotifications.map(r => (typeof r === 'object' && r !== null) ? r.id : r));
           }
         }
       });
