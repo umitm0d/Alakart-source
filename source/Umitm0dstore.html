@@ -5951,8 +5951,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // sürekli açık (WebSocket) olduğu için burada 15 saniyede bir polling yapmak yerine
     // .on('value', ...) ile canlı dinliyoruz: sunucu değeri değiştirdiği anda (genelde
     // <1 sn içinde), ekstra bir istek atmamıza bile gerek kalmadan bildirim geliyor.
+    let appUpdateFallbackPollingStarted = false;
+    function startAppUpdateFallbackPolling() {
+      // GÜVENLİK AĞI: Firebase dinleyicisi kurulsa bile (izin kurallarına takılıp
+      // sessizce hiç tetiklenmemesi, düğümün hiç yazılmamış olması, WebSocket'in
+      // sessizce kopup yeniden bağlanmaması vb. yüzden) hiçbir zaman ateşlenmeyebilir
+      // — .on() bu durumlarda hata da FIRLATMAZ, bu yüzden sadece error callback'ine
+      // güvenmek yetersizdi. Bu yüzden periyodik kontrolü artık HER ZAMAN, dinleyici
+      // başarıyla kurulmuş olsa da olmasa da, arka planda paralel çalıştırıyoruz.
+      if (appUpdateFallbackPollingStarted) return;
+      appUpdateFallbackPollingStarted = true;
+      setInterval(checkForAppUpdate, 15 * 1000);
+    }
+
     let appUpdateListenerAttached = false;
     function listenForAppUpdateRealtime() {
+      startAppUpdateFallbackPolling();
       if (appUpdateListenerAttached) return;
       // initFirebase() DOMContentLoaded akışının en başında çağrılıyor, ama garanti olsun
       // diye firebaseDB henüz hazır değilse kısa aralıklarla tekrar dene.
@@ -5977,10 +5991,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           announceAppUpdate(remoteVersion);
         }
       }, (err) => {
-        // Bağlantı/izin hatası: sessizce eski (polling) yönteme düş.
+        // Bağlantı/izin hatası: sessizce eski (polling) yönteme düş (zaten yukarıda başlatıldı).
         console.log('[Update] Firebase sürüm dinleyicisi kurulamadı, yedek polling devrede:', err.message);
         appUpdateListenerAttached = false;
-        setInterval(checkForAppUpdate, 15 * 1000);
       });
     }
 
@@ -6829,6 +6842,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // ms içinde) algılanır ve ekstra ağ isteği/pil maliyeti olmaz.
       checkForAppUpdate();
       listenForAppUpdateRealtime();
+      forumWatchAdminUid();
       document.addEventListener('visibilitychange', () => {
         // Firebase dinleyicisi zaten canlı olduğu için normalde burada bir şey
         // yapmaya gerek yok. Sadece Firebase hiç bağlanamadıysa (offline SDK,
@@ -7808,6 +7822,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           updates.approved = true; // admin her zaman onaylı kalsın
         }
         await ref.update(updates);
+        // Admin ise, uid'ini herkese açık okunabilen system/adminUid düğümüne de yaz.
+        // Forumdaki rütbe rozetleri (forumIsAdminUidCached) admin'i tespit etmek için
+        // bu düğümü okuyor — normal kullanıcılar users/{adminUid}/email'i RTDB kuralları
+        // gereği okuyamadığından, e-posta yerine buradan sadece uid karşılaştırması yapılıyor.
+        if (isAdmin) {
+          try {
+            const adminUidSnap = await firebaseDB.ref('system/adminUid').once('value');
+            if (adminUidSnap.val() !== user.uid) {
+              await firebaseDB.ref('system/adminUid').set(user.uid);
+            }
+          } catch (e) {
+            console.log('[Admin] system/adminUid yazılamadı (izin ayarlarını kontrol edin):', e.message);
+          }
+        }
       } catch (e) {
         console.error('Kullanıcı profili kaydedilemedi:', e);
       }
@@ -10793,22 +10821,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const p = Number(points) || 0;
       return FORUM_RANKS.find(r => p >= r.min && p <= r.max) || FORUM_RANKS[0];
     }
-    // uid -> true/false admin durumu önbelleği (users/{uid}/email tek seferlik okunur)
-    let forumAdminUidCache = {};
-    const forumAdminUidFetching = new Set();
-    function forumIsAdminUidCached(uid) {
-      return !!forumAdminUidCache[uid];
+    // uid -> true/false admin durumu önbelleği. Artık users/{uid}/email okumaya
+    // ÇALIŞMIYORUZ (RTDB kuralları bunu sadece admin'in kendisine açıyor; normal
+    // kullanıcılar başkasının email alanını okuyamadığı için rozet hep varsayılan
+    // puan rütbesinde kalıyordu). Bunun yerine herkese açık okunabilen
+    // system/adminUid düğümünü TEK SEFER canlı dinleyip, admin'in uid'ini yerel
+    // olarak saklıyoruz; karşılaştırma email değil uid üzerinden yapılıyor.
+    let forumAdminUid = null;
+    let forumAdminUidListenerAttached = false;
+    function forumWatchAdminUid() {
+      if (forumAdminUidListenerAttached) return;
+      if (typeof firebaseReady === 'undefined' || !firebaseReady || !firebaseDB) {
+        setTimeout(forumWatchAdminUid, 800);
+        return;
+      }
+      forumAdminUidListenerAttached = true;
+      firebaseDB.ref('system/adminUid').on('value', (snap) => {
+        forumAdminUid = snap.exists() ? String(snap.val() || '') : null;
+        // Admin uid'i (ilk kez veya değişmiş şekilde) geldiğinde ekranda açık olan
+        // forum listelerini/başlığı yeniden çizip rozeti güncelle.
+        if (typeof renderForumTopicsList === 'function') { try { renderForumTopicsList(); } catch (e) {} }
+        if (typeof currentForumTopicId !== 'undefined' && currentForumTopicId) {
+          try {
+            const t = forumTopicsCache.find(x => x.id === currentForumTopicId);
+            if (t) renderForumTopicHeader(t);
+          } catch (e) {}
+        }
+      }, (err) => {
+        console.log('[Admin] system/adminUid dinlenemedi:', err.message);
+      });
     }
+    function forumIsAdminUidCached(uid) {
+      return !!(uid && forumAdminUid && uid === forumAdminUid);
+    }
+    // Geriye dönük uyumluluk: eski çağrı yerleri forumEnsureAdminUidLoaded(uid, cb)
+    // bekliyor olabilir — artık tek bir global dinleyici yeterli olduğu için bu
+    // fonksiyon sadece dinleyicinin kurulu olduğundan emin oluyor.
     function forumEnsureAdminUidLoaded(uid, onLoaded) {
-      if (!uid || !firebaseReady) return;
-      if (forumAdminUidCache[uid] !== undefined) return;
-      if (forumAdminUidFetching.has(uid)) return;
-      forumAdminUidFetching.add(uid);
-      firebaseDB.ref('users/' + uid + '/email').once('value').then(snap => {
-        forumAdminUidCache[uid] = (snap.val() === ADMIN_EMAIL);
-        forumAdminUidFetching.delete(uid);
-        if (onLoaded) onLoaded();
-      }).catch(() => { forumAdminUidFetching.delete(uid); });
+      forumWatchAdminUid();
     }
     function forumRankBadgeHtml(points, uid) {
       if (uid && forumIsAdminUidCached(uid)) {
@@ -11010,7 +11060,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pts = forumGetCachedPoints(currentUser.uid);
       forumEnsurePointsLoaded(currentUser.uid, renderForumMyRankBar);
       bar.style.display = 'flex';
-      // Admin kontrolünü forumAdminUidCache'in dolmasını beklemeden doğrudan e-postadan yapıyoruz;
+      // Admin kontrolünü forumAdminUid'in dolmasını beklemeden doğrudan e-postadan yapıyoruz;
       // aksi halde admin ilk açılışta (cache boşken) puanına göre Üye/Müdavim rozeti görüyordu.
       const myRankBadge = (currentUser.email === ADMIN_EMAIL)
         ? '<span class="rank-badge rank-admin">★ ADMİN ★</span>'
