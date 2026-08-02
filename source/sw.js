@@ -41,7 +41,7 @@ try {
         icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
         badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
         vibrate: [300, 100, 300, 100, 300],
-        tag: 'forum-' + (data.topicId || Date.now()),
+        tag: 'push-' + (data.clickId || data.topicId || Date.now()),
         requireInteraction: false,
         timestamp: Date.now(),
         data: {
