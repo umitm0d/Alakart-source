@@ -1,6 +1,6 @@
 // Konfigürasyon
 const CONFIG = {
-  API_URL: 'https://tinyurl.com/Umitm0djson',
+  API_URL: 'https://umitm0d.github.io/Alakart/umitm0d.json',
   CHECK_INTERVAL: 20000,
   CACHE_NAME: 'umitmod-notifications-v1'
 };
