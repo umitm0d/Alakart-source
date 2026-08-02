@@ -7047,42 +7047,49 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
-    // Mobil/dokunmatik cihazlarda signInWithPopup neredeyse her zaman tarayıcı tarafından
-    // engelleniyor. Popup engellenince hemen ardından denenen signInWithRedirect çağrısı,
-    // popup denemesinin bıraktığı tutarsız iç durumdan dolayı sayfa hiç yönlenmeden
-    // "auth/internal-error" ile patlıyordu. Çözüm: mobilde popup'ı hiç denemeden
-    // doğrudan redirect akışını kullanmak.
-    function isMobileOrTouchDevice() {
-      return /android|iphone|ipad|ipod|mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && window.innerWidth <= 900);
-    }
-
+    // NOT: Daha önce burada "mobilde popup hiç denenmeden direkt redirect" mantığı vardı.
+    // Bu, Brave gibi popup'ı engellemeyen tarayıcılarda önceden ÇALIŞAN popup akışını
+    // devre dışı bırakıp yerine redirect'i zorunlu kıldı — ve redirect, eski başarısız
+    // denemelerden kalan state ile çakışıp Google hesap seçme ekranına döngüye girdi.
+    // Şimdi tekrar popup öncelikli: popup çalışan tarayıcıda (Brave dahil) hiçbir şey
+    // değişmiyor. Popup gerçekten engellenirse, OTOMATİK olarak aynı anda redirect
+    // denemiyoruz (orijinal "auth/internal-error" hatasının sebebi buydu) — bunun yerine
+    // kullanıcıya ayrı, kendi dokunuşuyla tetiklenen bir "Yönlendirme ile Dene" seçeneği
+    // gösteriyoruz. Redirect'in kendi taze bir kullanıcı jestiyle (fresh user gesture)
+    // başlatılması, popup denemesinin bıraktığı bozuk iç durumdan etkilenmiyor.
     async function signInWithGoogle() {
       if (!firebaseAuth) { console.warn('Auth hazır değil'); return; }
       const provider = new firebase.auth.GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
+      try {
+        await firebaseAuth.signInWithPopup(provider);
+      } catch (e) {
+        if (e.code === 'auth/popup-closed-by-user' || e.code === 'auth/cancelled-popup-request') {
+          return; // kullanıcı kendi kapattı, hata gösterme
+        }
+        if (e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment') {
+          showRedirectFallbackOption();
+        } else {
+          console.error('Google girişi başarısız:', e);
+          alert('Giriş yapılamadı: ' + e.message);
+        }
+      }
+    }
 
-      if (isMobileOrTouchDevice()) {
+    // Popup engellendiğinde kullanıcıya gösterilen, tek dokunuşla redirect başlatan yedek buton.
+    function showRedirectFallbackOption() {
+      const gateError = document.getElementById('authGateError');
+      if (!gateError) return;
+      gateError.style.display = 'block';
+      gateError.innerHTML = 'Açılır pencere engellendi. <button id="authGateRedirectRetryBtn" style="margin-top:8px; display:block; width:100%; background:rgba(0,255,136,0.12); border:1px solid rgba(0,255,136,0.35); color:#00ff88; border-radius:10px; padding:10px; font-size:13px; font-weight:600; cursor:pointer;">Yönlendirme ile Dene</button>';
+      document.getElementById('authGateRedirectRetryBtn')?.addEventListener('click', async () => {
         try {
+          const provider = new firebase.auth.GoogleAuthProvider();
           await firebaseAuth.signInWithRedirect(provider);
         } catch (e) {
           console.error('Google girişi (redirect) başarısız:', e);
           alert('Giriş yapılamadı: ' + (e && e.message ? e.message : e));
         }
-        return;
-      }
-
-      try {
-        await firebaseAuth.signInWithPopup(provider);
-      } catch (e) {
-        // Popup engellenirse masaüstünde de yönlendirme moduna düş
-        if (e.code === 'auth/popup-blocked' || e.code === 'auth/cancelled-popup-request' || e.code === 'auth/operation-not-supported-in-this-environment') {
-          try { await firebaseAuth.signInWithRedirect(provider); }
-          catch (e2) { console.error('Google girişi başarısız:', e2); alert('Giriş yapılamadı: ' + e2.message); }
-        } else if (e.code !== 'auth/popup-closed-by-user') {
-          console.error('Google girişi başarısız:', e);
-          alert('Giriş yapılamadı: ' + e.message);
-        }
-      }
+      });
     }
 
     // Redirect ile giriş dönüşünü açıkça yakala — hem hataları görünür kılmak
