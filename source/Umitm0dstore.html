@@ -5813,11 +5813,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let pendingAppUpdateVersion = null; // Kullanıcı yazarken bekletilen güncelleme
     // APP_BUILD_VERSION build sırasında enjekte edilmediyse (ör. dosya elle
     // düzenlenip yükleniyorsa), version.json tabanlı kontrol hiçbir zaman
-    // çalışmaz. Bu durumda sayfanın kendi HTTP ETag/Last-Modified başlığını
-    // izleyerek sunucuda değişiklik olup olmadığını anlıyoruz — build adımı
-    // GEREKTİRMEZ, elle deploy edilen kurulumlarda da otomatik güncellemeyi
-    // sağlar.
-    let appHtmlTag = null;
+    // çalışmaz. Bu durumda sayfanın kendi HTML içeriğini periyodik olarak
+    // (cache atlanarak) yeniden çekip parmak izini (hash) önceki ölçümle
+    // kıyaslıyoruz. Bu yöntem sunucunun ETag/Last-Modified başlığı verip
+    // vermemesine bağlı DEĞİLDİR — dosyanın baytları değiştiği anda algılar,
+    // build adımı da gerektirmez.
+    let appHtmlHash = null;
+    async function hashText(text) {
+      try {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+        return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+      } catch (e) {
+        // crypto.subtle desteklenmiyorsa (çok eski WebView) basit bir checksum'a düş
+        let h = 0;
+        for (let i = 0; i < text.length; i++) { h = (h * 31 + text.charCodeAt(i)) | 0; }
+        return h + ':' + text.length;
+      }
+    }
 
     // Kullanıcı şu an bir konu/yorum/cevap yazıyor mu? (içerik dolu editörler + açık modal formları)
     function isUserComposingContent() {
@@ -5883,23 +5895,63 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       // Build enjeksiyonu yapılmadıysa (APP_BUILD_VERSION hâlâ placeholder ise):
-      // sayfanın kendi dosyasına HEAD isteği atıp ETag/Last-Modified başlığını
-      // önceki ölçümle kıyaslıyoruz. Sunucuda dosya değiştiyse başlık da değişir.
+      // sayfanın güncel HTML içeriğini yeniden çekip hash'ini önceki ölçümle
+      // kıyaslıyoruz. Sunucu başlıklarına bağımlı değil — dosya değiştiyse
+      // hash de kesin olarak değişir.
       try {
-        const res = await fetch(window.location.pathname, { method: 'HEAD', cache: 'no-store' });
+        const res = await fetch(window.location.pathname + '?_chk=' + Date.now(), { cache: 'no-store' });
         if (!res.ok) return;
-        const tag = res.headers.get('etag') || res.headers.get('last-modified');
-        if (!tag) return; // sunucu bu başlıkları hiç vermiyorsa sessizce çık
-        if (appHtmlTag === null) { appHtmlTag = tag; return; } // ilk ölçüm - referans olarak sakla
-        if (tag !== appHtmlTag) {
-          appHtmlTag = tag;
-          announceAppUpdate(tag);
+        const text = await res.text();
+        const hash = await hashText(text);
+        if (appHtmlHash === null) { appHtmlHash = hash; return; } // ilk ölçüm - referans olarak sakla
+        if (hash !== appHtmlHash) {
+          appHtmlHash = hash;
+          announceAppUpdate(hash.slice(0, 12));
         }
       } catch (err) {
-        console.log('[Update] ETag kontrolü başarısız (bu normal olabilir):', err.message);
+        console.log('[Update] İçerik kontrolü başarısız (bu normal olabilir):', err.message);
       }
     }
-    
+
+    // ==================== FIREBASE ÜZERİNDEN ANLIK (PUSH) GÜNCELLEME ====================
+    // GitHub Actions deploy workflow'u her başarılı deploy'da GitHub commit SHA'sını
+    // Firebase RTDB'deki system/appVersion düğümüne yazıyor. Firebase bağlantısı zaten
+    // sürekli açık (WebSocket) olduğu için burada 15 saniyede bir polling yapmak yerine
+    // .on('value', ...) ile canlı dinliyoruz: sunucu değeri değiştirdiği anda (genelde
+    // <1 sn içinde), ekstra bir istek atmamıza bile gerek kalmadan bildirim geliyor.
+    let appUpdateListenerAttached = false;
+    function listenForAppUpdateRealtime() {
+      if (appUpdateListenerAttached) return;
+      // initFirebase() DOMContentLoaded akışının en başında çağrılıyor, ama garanti olsun
+      // diye firebaseDB henüz hazır değilse kısa aralıklarla tekrar dene.
+      if (typeof firebaseReady === 'undefined' || !firebaseReady || !firebaseDB) {
+        setTimeout(listenForAppUpdateRealtime, 800);
+        return;
+      }
+      appUpdateListenerAttached = true;
+      firebaseDB.ref('system/appVersion').on('value', (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.val() || {};
+        const remoteVersion = String(data.version || '').trim();
+        const localVersion = String(APP_BUILD_VERSION).trim();
+        const versionLooksUnset = !localVersion || localVersion.indexOf('__') === 0 || localVersion.indexOf('APP_BUILD') !== -1;
+        // Build sırasında sürüm enjekte edilmediyse (elle yüklenen dosya) RTDB'deki
+        // sürümle kıyaslamanın anlamı yok — hash tabanlı yöntem (checkForAppUpdate) devrede kalır.
+        if (versionLooksUnset) return;
+        // Sayfa zaten güncel sürümle mi açıldı diye bakıyoruz; eşleşmiyorsa (ör. sekme
+        // uzun süredir açık kalmış, deploy o sırada olmuş) yine de güncelliyoruz.
+        if (remoteVersion && remoteVersion !== localVersion) {
+          console.log('[Update] Firebase canlı dinleyici: yeni sürüm algılandı ->', remoteVersion);
+          announceAppUpdate(remoteVersion);
+        }
+      }, (err) => {
+        // Bağlantı/izin hatası: sessizce eski (polling) yönteme düş.
+        console.log('[Update] Firebase sürüm dinleyicisi kurulamadı, yedek polling devrede:', err.message);
+        appUpdateListenerAttached = false;
+        setInterval(checkForAppUpdate, 15 * 1000);
+      });
+    }
+
     // IndexedDB bağlantısını aç
     function openDB() {
       return new Promise((resolve, reject) => {
@@ -6736,11 +6788,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       // Service Worker'dan bağımsız, WebView cache'ini de bypass eden
-      // ayrı sürüm kontrolü (bkz. checkForAppUpdate tanımı yukarıda).
+      // sürüm kontrolü (bkz. checkForAppUpdate tanımı yukarıda). Sayfa
+      // açılışında BİR KEZ çalışır (build enjeksiyonu yoksa hash referansını
+      // da burada alır). Ondan sonrasında artık 15 saniyede bir polling
+      // YAPMIYORUZ — Firebase zaten sürekli açık bir bağlantı, bunun yerine
+      // system/appVersion düğümünü canlı (push) dinliyoruz (bkz.
+      // listenForAppUpdateRealtime). Böylece güncelleme anında (birkaç yüz
+      // ms içinde) algılanır ve ekstra ağ isteği/pil maliyeti olmaz.
       checkForAppUpdate();
-      setInterval(checkForAppUpdate, 60 * 1000);
+      listenForAppUpdateRealtime();
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) checkForAppUpdate();
+        // Firebase dinleyicisi zaten canlı olduğu için normalde burada bir şey
+        // yapmaya gerek yok. Sadece Firebase hiç bağlanamadıysa (offline SDK,
+        // ağ engeli vb.) yedek olarak tek seferlik kontrol yapıyoruz.
+        if (!document.hidden && !appUpdateListenerAttached) checkForAppUpdate();
       });
 
       // Bildirim izni + SW kaydı burada tamamlandı — kullanıcı zaten girişliyse
