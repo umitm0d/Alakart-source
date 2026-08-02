@@ -5819,6 +5819,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // vermemesine bağlı DEĞİLDİR — dosyanın baytları değiştiği anda algılar,
     // build adımı da gerektirmez.
     let appHtmlHash = null;
+    let appHtmlHashPendingCandidate = null; // Bir önceki kontrolde görülen, henüz teyit edilmemiş farklı hash
     async function hashText(text) {
       try {
         const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -5868,8 +5869,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function announceAppUpdate(remoteVersion) {
       // Aynı sürüme geçmeyi art arda deneyip döngüye girmeyelim: aynı remoteVersion'a
       // son 20 saniye içinde zaten bir reload denediysek ve hâlâ aynı fark bildiriliyorsa
-      // (muhtemelen reload bir CDN/WebView cache'i yüzünden işe yaramıyordur), otomatik
-      // denemeyi durduruyoruz — aksi halde sürekli kendini yeniler, uygulama kullanılamaz hale gelir.
+      // (muhtemelen reload bir CDN/WebView cache'i yüzünden işe yaramıyordur, ya da hash
+      // yöntemi kullanılıyorsa sunucu her isteğe hafifçe farklı bir yanıt veriyordur),
+      // otomatik denemeyi durduruyoruz — aksi halde sürekli kendini yeniler, uygulama
+      // kullanılamaz hale gelir.
       let lastAttempt = null;
       try { lastAttempt = JSON.parse(sessionStorage.getItem('umitmod_update_attempt') || 'null'); } catch (e) {}
       const nowTs = Date.now();
@@ -5911,16 +5914,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // sayfanın güncel HTML içeriğini yeniden çekip hash'ini önceki ölçümle
       // kıyaslıyoruz. Sunucu başlıklarına bağımlı değil — dosya değiştiyse
       // hash de kesin olarak değişir.
+      //
+      // ÖNEMLİ: Bu yöntem güvenilmezdir eğer sunucu/CDN aynı dosyayı her istekte
+      // byte-byte özdeş döndürmüyorsa (ör. bir edge/CDN katmanı isteğe özgü bir
+      // şey enjekte ediyorsa). Yanlışlıkla "değişti" denip sürekli reload
+      // döngüsüne girmemek için, farklı hash'i ART ARDA İKİ KEZ görene kadar
+      // güncelleme duyurmuyoruz — tek seferlik bir fark muhtemelen gürültüdür,
+      // gerçek bir deploy ise bir sonraki kontrolde (15 sn sonra) de fark
+      // sebat edecektir.
       try {
         const res = await fetch(window.location.pathname + '?_chk=' + Date.now(), { cache: 'no-store' });
         if (!res.ok) return;
         const text = await res.text();
         const hash = await hashText(text);
-        if (appHtmlHash === null) { appHtmlHash = hash; return; } // ilk ölçüm - referans olarak sakla
-        if (hash !== appHtmlHash) {
-          appHtmlHash = hash;
-          announceAppUpdate(hash.slice(0, 12));
+        if (appHtmlHash === null) { appHtmlHash = hash; appHtmlHashPendingCandidate = null; return; } // ilk ölçüm - referans olarak sakla
+        if (hash === appHtmlHash) { appHtmlHashPendingCandidate = null; return; } // referansla aynı, sorun yok
+        if (appHtmlHashPendingCandidate !== hash) {
+          // İlk kez bu farklı hash'i görüyoruz — hemen güncelleme duyurma,
+          // bir sonraki kontrolde tekrar görürsek gerçek kabul edeceğiz.
+          appHtmlHashPendingCandidate = hash;
+          console.log('[Update] Olası yeni içerik tespit edildi, teyit için bir kontrol daha bekleniyor...');
+          return;
         }
+        // Aynı yeni hash iki kez üst üste görüldü: gerçek bir değişiklik.
+        appHtmlHash = hash;
+        appHtmlHashPendingCandidate = null;
+        announceAppUpdate(hash.slice(0, 12));
       } catch (err) {
         console.log('[Update] İçerik kontrolü başarısız (bu normal olabilir):', err.message);
       }
@@ -5933,24 +5952,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // .on('value', ...) ile canlı dinliyoruz: sunucu değeri değiştirdiği anda (genelde
     // <1 sn içinde), ekstra bir istek atmamıza bile gerek kalmadan bildirim geliyor.
     let appUpdateListenerAttached = false;
-
-    // snap.val() -> {version, ts} nesnesini alıp gerekiyorsa güncellemeyi tetikler.
-    // Hem canlı .on() dinleyicisi hem de tek seferlik .once() kontrolü bunu kullanıyor.
-    function handleRemoteAppVersion(data) {
-      data = data || {};
-      const remoteVersion = String(data.version || '').trim();
-      const localVersion = String(APP_BUILD_VERSION).trim();
-      const versionLooksUnset = !localVersion || localVersion.indexOf('__') === 0 || localVersion.indexOf('APP_BUILD') !== -1;
-      // Build sırasında sürüm enjekte edilmediyse (elle yüklenen dosya) RTDB'deki
-      // sürümle kıyaslamanın anlamı yok — hash tabanlı yöntem (checkForAppUpdate) devrede kalır.
-      if (versionLooksUnset) return;
-      if (remoteVersion && remoteVersion !== localVersion) {
-        announceAppUpdate(remoteVersion);
-        return true;
-      }
-      return false;
-    }
-
     function listenForAppUpdateRealtime() {
       if (appUpdateListenerAttached) return;
       // initFirebase() DOMContentLoaded akışının en başında çağrılıyor, ama garanti olsun
@@ -5962,33 +5963,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       appUpdateListenerAttached = true;
       firebaseDB.ref('system/appVersion').on('value', (snap) => {
         if (!snap.exists()) return;
-        console.log('[Update] Firebase canlı dinleyici tetiklendi, sürüm kontrol ediliyor...');
-        handleRemoteAppVersion(snap.val());
+        const data = snap.val() || {};
+        const remoteVersion = String(data.version || '').trim();
+        const localVersion = String(APP_BUILD_VERSION).trim();
+        const versionLooksUnset = !localVersion || localVersion.indexOf('__') === 0 || localVersion.indexOf('APP_BUILD') !== -1;
+        // Build sırasında sürüm enjekte edilmediyse (elle yüklenen dosya) RTDB'deki
+        // sürümle kıyaslamanın anlamı yok — hash tabanlı yöntem (checkForAppUpdate) devrede kalır.
+        if (versionLooksUnset) return;
+        // Sayfa zaten güncel sürümle mi açıldı diye bakıyoruz; eşleşmiyorsa (ör. sekme
+        // uzun süredir açık kalmış, deploy o sırada olmuş) yine de güncelliyoruz.
+        if (remoteVersion && remoteVersion !== localVersion) {
+          console.log('[Update] Firebase canlı dinleyici: yeni sürüm algılandı ->', remoteVersion);
+          announceAppUpdate(remoteVersion);
+        }
       }, (err) => {
         // Bağlantı/izin hatası: sessizce eski (polling) yönteme düş.
         console.log('[Update] Firebase sürüm dinleyicisi kurulamadı, yedek polling devrede:', err.message);
         appUpdateListenerAttached = false;
         setInterval(checkForAppUpdate, 15 * 1000);
       });
-    }
-
-    // Mobil işletim sistemleri/WebView'ler uygulama arka plana atıldığında (ekran
-    // kapanınca, uygulama değiştirilince) genellikle WebSocket bağlantısını agresif
-    // şekilde keser. Canlı dinleyici yeniden bağlanınca normalde son değeri tekrar
-    // gönderir, ama bunu garanti altına almak için kullanıcı sekmeye/uygulamaya HER
-    // GERİ DÖNDÜĞÜNDE tek seferlik bir .once('value') kontrolü de yapıyoruz. Bu
-    // polling DEĞİL — sadece görünür hale gelindiğinde atılan tek bir ekstra istek.
-    async function checkFirebaseAppVersionOnce() {
-      if (typeof firebaseReady === 'undefined' || !firebaseReady || !firebaseDB) return;
-      try {
-        const snap = await firebaseDB.ref('system/appVersion').once('value');
-        if (snap.exists()) {
-          console.log('[Update] Sekme öne geldi, Firebase tek seferlik kontrol yapılıyor...');
-          handleRemoteAppVersion(snap.val());
-        }
-      } catch (err) {
-        console.log('[Update] Firebase tek seferlik kontrol başarısız (bu normal olabilir):', err.message);
-      }
     }
 
     // IndexedDB bağlantısını aç
@@ -6837,17 +6830,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       checkForAppUpdate();
       listenForAppUpdateRealtime();
       document.addEventListener('visibilitychange', () => {
-        if (document.hidden) return;
-        // Sekme/uygulama tekrar öne geldiğinde: arka planda WebSocket kopmuş olabilir,
-        // canlı dinleyici bunu kaçırmış olsa bile burada tek seferlik bir kontrolle yakalıyoruz.
-        checkFirebaseAppVersionOnce();
-        // Firebase hiç bağlanamadıysa (dinleyici hiç kurulamadıysa) eski yönteme düş.
-        if (!appUpdateListenerAttached) checkForAppUpdate();
-      });
-      // Bazı WebView sarmalayıcılar (App24 vb.) visibilitychange'i güvenilir
-      // tetiklemiyor — focus event'i ek güvenlik ağı olarak aynı kontrolü yapar.
-      window.addEventListener('focus', () => {
-        if (!document.hidden) checkFirebaseAppVersionOnce();
+        // Firebase dinleyicisi zaten canlı olduğu için normalde burada bir şey
+        // yapmaya gerek yok. Sadece Firebase hiç bağlanamadıysa (offline SDK,
+        // ağ engeli vb.) yedek olarak tek seferlik kontrol yapıyoruz.
+        if (!document.hidden && !appUpdateListenerAttached) checkForAppUpdate();
       });
 
       // Bildirim izni + SW kaydı burada tamamlandı — kullanıcı zaten girişliyse
