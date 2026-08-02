@@ -5,6 +5,58 @@ const CONFIG = {
   CACHE_NAME: 'umitmod-notifications-v1'
 };
 
+// === Firebase Cloud Messaging (forum push bildirimleri için) ===
+// data-only mesaj gönderiliyor (bkz. forum-push-worker.js), böylece bildirim
+// gösterimini ve app badge'ini tamamen burada kontrol ediyoruz.
+try {
+  importScripts('https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js');
+  importScripts('https://www.gstatic.com/firebasejs/10.13.0/firebase-messaging-compat.js');
+
+  firebase.initializeApp({
+    apiKey: "AIzaSyDoG6Y9hYmPs97jJEuhGpUU58q4eycTvZ0",
+    authDomain: "umitstore-4ed52.firebaseapp.com",
+    databaseURL: "https://umitstore-4ed52-default-rtdb.europe-west1.firebasedatabase.app",
+    projectId: "umitstore-4ed52",
+    storageBucket: "umitstore-4ed52.firebasestorage.app",
+    messagingSenderId: "917111956712",
+    appId: "1:917111956712:web:7324f683cf735be3e9d55d"
+  });
+
+  const messaging = firebase.messaging();
+
+  messaging.onBackgroundMessage(payload => {
+    try {
+      const data = payload.data || {};
+      const title = data.title || '📬 Yeni bildirim';
+
+      // Rozet: kaç tane okunmamış olduğunu burada bilmiyoruz (worker tek tek push atıyor),
+      // bu yüzden basit "var" göstergesi (parametresiz setAppBadge) yeterli — sayfa açılınca
+      // gerçek sayıyla (updateAppBadge) zaten güncelleniyor.
+      if ('setAppBadge' in self.navigator) {
+        self.navigator.setAppBadge().catch(() => {});
+      }
+
+      return self.registration.showNotification(title, {
+        body: data.body || '',
+        icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+        badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+        vibrate: [300, 100, 300, 100, 300],
+        tag: 'forum-' + (data.topicId || Date.now()),
+        requireInteraction: false,
+        timestamp: Date.now(),
+        data: {
+          url: data.link || self.registration.scope,
+          clickId: data.clickId || null
+        }
+      });
+    } catch (e) {
+      console.error('[SW] Forum push gösterilemedi:', e);
+    }
+  });
+} catch (e) {
+  console.log('[SW] Firebase Messaging kurulamadı (bu normal olabilir):', e && e.message);
+}
+
 let lastNotificationIds = new Set();
 let checkIntervalId = null;
 let isFirstCheck = true;
