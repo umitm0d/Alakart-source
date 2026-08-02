@@ -5819,6 +5819,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // vermemesine bağlı DEĞİLDİR — dosyanın baytları değiştiği anda algılar,
     // build adımı da gerektirmez.
     let appHtmlHash = null;
+    let appHtmlHashPendingCandidate = null; // Bir önceki kontrolde görülen, henüz teyit edilmemiş farklı hash
     async function hashText(text) {
       try {
         const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -5866,6 +5867,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }, true);
 
     function announceAppUpdate(remoteVersion) {
+      // Aynı sürüme geçmeyi art arda deneyip döngüye girmeyelim: aynı remoteVersion'a
+      // son 20 saniye içinde zaten bir reload denediysek ve hâlâ aynı fark bildiriliyorsa
+      // (muhtemelen reload bir CDN/WebView cache'i yüzünden işe yaramıyordur, ya da hash
+      // yöntemi kullanılıyorsa sunucu her isteğe hafifçe farklı bir yanıt veriyordur),
+      // otomatik denemeyi durduruyoruz — aksi halde sürekli kendini yeniler, uygulama
+      // kullanılamaz hale gelir.
+      let lastAttempt = null;
+      try { lastAttempt = JSON.parse(sessionStorage.getItem('umitmod_update_attempt') || 'null'); } catch (e) {}
+      const nowTs = Date.now();
+      if (lastAttempt && lastAttempt.version === remoteVersion && (nowTs - lastAttempt.ts) < 20000) {
+        console.log('[Update] "' + remoteVersion + '" sürümüne son 20 sn içinde zaten geçiş denendi ama fark hâlâ bildiriliyor (muhtemelen cache engelliyor). Döngüye girmemek için otomatik yenileme durduruldu — sayfayı elle yenile.');
+        return;
+      }
+      try { sessionStorage.setItem('umitmod_update_attempt', JSON.stringify({ version: remoteVersion, ts: nowTs })); } catch (e) {}
+
       console.log('[Update] Yeni sürüm bulundu:', remoteVersion, '(mevcut:', APP_BUILD_VERSION + ')');
       pendingAppUpdateVersion = remoteVersion;
       if (isUserComposingContent()) {
@@ -5898,16 +5914,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // sayfanın güncel HTML içeriğini yeniden çekip hash'ini önceki ölçümle
       // kıyaslıyoruz. Sunucu başlıklarına bağımlı değil — dosya değiştiyse
       // hash de kesin olarak değişir.
+      //
+      // ÖNEMLİ: Bu yöntem güvenilmezdir eğer sunucu/CDN aynı dosyayı her istekte
+      // byte-byte özdeş döndürmüyorsa (ör. bir edge/CDN katmanı isteğe özgü bir
+      // şey enjekte ediyorsa). Yanlışlıkla "değişti" denip sürekli reload
+      // döngüsüne girmemek için, farklı hash'i ART ARDA İKİ KEZ görene kadar
+      // güncelleme duyurmuyoruz — tek seferlik bir fark muhtemelen gürültüdür,
+      // gerçek bir deploy ise bir sonraki kontrolde (15 sn sonra) de fark
+      // sebat edecektir.
       try {
         const res = await fetch(window.location.pathname + '?_chk=' + Date.now(), { cache: 'no-store' });
         if (!res.ok) return;
         const text = await res.text();
         const hash = await hashText(text);
-        if (appHtmlHash === null) { appHtmlHash = hash; return; } // ilk ölçüm - referans olarak sakla
-        if (hash !== appHtmlHash) {
-          appHtmlHash = hash;
-          announceAppUpdate(hash.slice(0, 12));
+        if (appHtmlHash === null) { appHtmlHash = hash; appHtmlHashPendingCandidate = null; return; } // ilk ölçüm - referans olarak sakla
+        if (hash === appHtmlHash) { appHtmlHashPendingCandidate = null; return; } // referansla aynı, sorun yok
+        if (appHtmlHashPendingCandidate !== hash) {
+          // İlk kez bu farklı hash'i görüyoruz — hemen güncelleme duyurma,
+          // bir sonraki kontrolde tekrar görürsek gerçek kabul edeceğiz.
+          appHtmlHashPendingCandidate = hash;
+          console.log('[Update] Olası yeni içerik tespit edildi, teyit için bir kontrol daha bekleniyor...');
+          return;
         }
+        // Aynı yeni hash iki kez üst üste görüldü: gerçek bir değişiklik.
+        appHtmlHash = hash;
+        appHtmlHashPendingCandidate = null;
+        announceAppUpdate(hash.slice(0, 12));
       } catch (err) {
         console.log('[Update] İçerik kontrolü başarısız (bu normal olabilir):', err.message);
       }
@@ -6797,7 +6829,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // ms içinde) algılanır ve ekstra ağ isteği/pil maliyeti olmaz.
       checkForAppUpdate();
       listenForAppUpdateRealtime();
-      forumWatchAdminUid();
       document.addEventListener('visibilitychange', () => {
         // Firebase dinleyicisi zaten canlı olduğu için normalde burada bir şey
         // yapmaya gerek yok. Sadece Firebase hiç bağlanamadıysa (offline SDK,
@@ -7777,21 +7808,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           updates.approved = true; // admin her zaman onaylı kalsın
         }
         await ref.update(updates);
-        // Admin ise, uid'ini herkese açık okunabilen system/adminUid düğümüne de yaz.
-        // Forumdaki rütbe rozetleri (forumIsAdminUidCached) admin'i tespit etmek için
-        // bu düğümü okuyor — normal kullanıcılar users/{adminUid}/email'i RTDB kuralları
-        // gereği okuyamadığından (sadece admin kendi/başkasının e-postasını görebilir),
-        // e-posta yerine buradan sadece uid karşılaştırması yapılıyor.
-        if (isAdmin) {
-          try {
-            const adminUidSnap = await firebaseDB.ref('system/adminUid').once('value');
-            if (adminUidSnap.val() !== user.uid) {
-              await firebaseDB.ref('system/adminUid').set(user.uid);
-            }
-          } catch (e) {
-            console.log('[Admin] system/adminUid yazılamadı (izin ayarlarını kontrol edin):', e.message);
-          }
-        }
       } catch (e) {
         console.error('Kullanıcı profili kaydedilemedi:', e);
       }
@@ -10777,44 +10793,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const p = Number(points) || 0;
       return FORUM_RANKS.find(r => p >= r.min && p <= r.max) || FORUM_RANKS[0];
     }
-    // uid -> true/false admin durumu önbelleği. Artık users/{uid}/email okumaya
-    // ÇALIŞMIYORUZ (RTDB kuralları bunu sadece admin'in kendisine açıyor; normal
-    // kullanıcılar başkasının email alanını okuyamadığı için rozet hep varsayılan
-    // puan rütbesinde kalıyordu). Bunun yerine herkese açık okunabilen
-    // system/adminUid düğümünü TEK SEFER canlı dinleyip, admin'in uid'ini yerel
-    // olarak saklıyoruz; karşılaştırma email değil uid üzerinden yapılıyor.
-    let forumAdminUid = null;
-    let forumAdminUidListenerAttached = false;
-    function forumWatchAdminUid() {
-      if (forumAdminUidListenerAttached) return;
-      if (typeof firebaseReady === 'undefined' || !firebaseReady || !firebaseDB) {
-        setTimeout(forumWatchAdminUid, 800);
-        return;
-      }
-      forumAdminUidListenerAttached = true;
-      firebaseDB.ref('system/adminUid').on('value', (snap) => {
-        forumAdminUid = snap.exists() ? String(snap.val() || '') : null;
-        // Admin uid'i (ilk kez veya değişmiş şekilde) geldiğinde ekranda açık olan
-        // forum listelerini/başlığı yeniden çizip rozeti güncelle.
-        if (typeof renderForumTopicsList === 'function') { try { renderForumTopicsList(); } catch (e) {} }
-        if (typeof currentForumTopicId !== 'undefined' && currentForumTopicId) {
-          try {
-            const t = forumTopicsCache.find(x => x.id === currentForumTopicId);
-            if (t) renderForumTopicHeader(t);
-          } catch (e) {}
-        }
-      }, (err) => {
-        console.log('[Admin] system/adminUid dinlenemedi:', err.message);
-      });
-    }
+    // uid -> true/false admin durumu önbelleği (users/{uid}/email tek seferlik okunur)
+    let forumAdminUidCache = {};
+    const forumAdminUidFetching = new Set();
     function forumIsAdminUidCached(uid) {
-      return !!(uid && forumAdminUid && uid === forumAdminUid);
+      return !!forumAdminUidCache[uid];
     }
-    // Geriye dönük uyumluluk: eski çağrı yerleri forumEnsureAdminUidLoaded(uid, cb)
-    // bekliyor olabilir — artık tek bir global dinleyici yeterli olduğu için bu
-    // fonksiyon sadece dinleyicinin kurulu olduğundan emin oluyor.
     function forumEnsureAdminUidLoaded(uid, onLoaded) {
-      forumWatchAdminUid();
+      if (!uid || !firebaseReady) return;
+      if (forumAdminUidCache[uid] !== undefined) return;
+      if (forumAdminUidFetching.has(uid)) return;
+      forumAdminUidFetching.add(uid);
+      firebaseDB.ref('users/' + uid + '/email').once('value').then(snap => {
+        forumAdminUidCache[uid] = (snap.val() === ADMIN_EMAIL);
+        forumAdminUidFetching.delete(uid);
+        if (onLoaded) onLoaded();
+      }).catch(() => { forumAdminUidFetching.delete(uid); });
     }
     function forumRankBadgeHtml(points, uid) {
       if (uid && forumIsAdminUidCached(uid)) {
