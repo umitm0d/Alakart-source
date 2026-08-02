@@ -5800,6 +5800,61 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const DB_VERSION = 1;
     const STORE_NAME = 'settings';
 
+    // ==================== GEÇİCİ EKRAN İÇİ DEBUG PANELİ ====================
+    // Telefonda uzak konsol (chrome://inspect) erişimi olmadan [Update]/[Admin]/[SW]
+    // loglarını görebilmek için eklendi. Sağ altta küçük bir "🐞" butonu açılır,
+    // tıklanınca son 50 ilgili log satırını gösteren kaydırılabilir bir panel çıkar.
+    // Sorun teşhis edildikten sonra bu blok (ve aşağıdaki çağrı satırı) kaldırılabilir.
+    (function setupOnScreenDebugPanel() {
+      const debugLogs = [];
+      const MAX_LOGS = 50;
+      const origLog = console.log.bind(console);
+      console.log = function (...args) {
+        origLog(...args);
+        try {
+          const first = args[0];
+          if (typeof first === 'string' && (first.indexOf('[Update]') === 0 || first.indexOf('[Admin]') === 0 || first.indexOf('[SW]') === 0)) {
+            const line = args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ');
+            const ts = new Date().toLocaleTimeString('tr-TR', { hour12: false });
+            debugLogs.push('[' + ts + '] ' + line);
+            if (debugLogs.length > MAX_LOGS) debugLogs.shift();
+            const panelBody = document.getElementById('__debugPanelBody');
+            if (panelBody) {
+              panelBody.textContent = debugLogs.join('\n');
+              panelBody.scrollTop = panelBody.scrollHeight;
+            }
+          }
+        } catch (e) {}
+      };
+
+      function injectPanel() {
+        if (document.getElementById('__debugToggleBtn')) return;
+        const btn = document.createElement('button');
+        btn.id = '__debugToggleBtn';
+        btn.textContent = '🐞';
+        btn.style.cssText = 'position:fixed; bottom:80px; right:14px; z-index:99999; width:42px; height:42px; border-radius:50%; background:#111; color:#0f8; border:1px solid #0f8; font-size:18px; opacity:0.55;';
+        const panel = document.createElement('div');
+        panel.id = '__debugPanel';
+        panel.style.cssText = 'position:fixed; bottom:130px; right:14px; left:14px; max-height:45vh; z-index:99999; background:#0a0a0a; border:1px solid #0f8; border-radius:10px; display:none; flex-direction:column;';
+        panel.innerHTML = '<div style="padding:8px 10px; border-bottom:1px solid #0f8; color:#0f8; font:12px monospace; display:flex; justify-content:space-between;"><span>Update Debug Log</span><span id="__debugClearBtn" style="cursor:pointer;">temizle</span></div>' +
+          '<pre id="__debugPanelBody" style="margin:0; padding:8px 10px; overflow-y:auto; color:#9f9; font:10.5px/1.4 monospace; white-space:pre-wrap;"></pre>';
+        btn.addEventListener('click', () => {
+          panel.style.display = panel.style.display === 'none' ? 'flex' : 'none';
+        });
+        document.body.appendChild(btn);
+        document.body.appendChild(panel);
+        panel.querySelector('#__debugClearBtn').addEventListener('click', () => {
+          debugLogs.length = 0;
+          document.getElementById('__debugPanelBody').textContent = '';
+        });
+      }
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', injectPanel);
+      } else {
+        injectPanel();
+      }
+    })();
+
     // ==================== APP GÜNCELLEME KONTROLÜ ====================
     // __APP_BUILD_VERSION__ build sırasında GitHub Actions tarafından commit
     // SHA'sı ile değiştiriliyor (bkz. deploy-pages.yml). AppCreator24 gibi
@@ -5894,6 +5949,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     async function checkForAppUpdate() {
       const versionLooksUnset = !APP_BUILD_VERSION || APP_BUILD_VERSION.indexOf('__') === 0 || APP_BUILD_VERSION.indexOf('APP_BUILD') !== -1;
+      console.log('[Update] checkForAppUpdate çalıştı, localVersion=' + APP_BUILD_VERSION + ', versionLooksUnset=' + versionLooksUnset);
       if (!versionLooksUnset) {
         // Build sırasında sürüm enjekte edilmiş: version.json ile karşılaştır (mevcut yöntem)
         try {
@@ -5902,7 +5958,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const data = await res.json();
             const remoteVersion = (data && data.version) ? String(data.version).trim() : '';
             const localVersion = String(APP_BUILD_VERSION).trim();
+            console.log('[Update] version.json kontrolü: remote=' + remoteVersion + ', local=' + localVersion + ', farklı=' + (remoteVersion !== localVersion));
             if (remoteVersion && remoteVersion !== localVersion) announceAppUpdate(remoteVersion);
+          } else {
+            console.log('[Update] version.json isteği başarısız, HTTP ' + res.status);
           }
         } catch (err) {
           console.log('[Update] Sürüm kontrolü başarısız (bu normal olabilir):', err.message);
@@ -5953,14 +6012,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // <1 sn içinde), ekstra bir istek atmamıza bile gerek kalmadan bildirim geliyor.
     let appUpdateFallbackPollingStarted = false;
     function startAppUpdateFallbackPolling() {
-      // GÜVENLİK AĞI: Firebase dinleyicisi kurulsa bile (izin kurallarına takılıp
-      // sessizce hiç tetiklenmemesi, düğümün hiç yazılmamış olması, WebSocket'in
-      // sessizce kopup yeniden bağlanmaması vb. yüzden) hiçbir zaman ateşlenmeyebilir
-      // — .on() bu durumlarda hata da FIRLATMAZ, bu yüzden sadece error callback'ine
-      // güvenmek yetersizdi. Bu yüzden periyodik kontrolü artık HER ZAMAN, dinleyici
-      // başarıyla kurulmuş olsa da olmasa da, arka planda paralel çalıştırıyoruz.
       if (appUpdateFallbackPollingStarted) return;
       appUpdateFallbackPollingStarted = true;
+      console.log('[Update] 15sn yedek polling başlatıldı');
       setInterval(checkForAppUpdate, 15 * 1000);
     }
 
@@ -6845,6 +6899,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       forumWatchAdminUid();
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) return;
+        console.log('[Update] visibilitychange tetiklendi (öne geldi), firebaseReady=' + (typeof firebaseReady !== 'undefined' ? firebaseReady : 'undefined') + ', listenerAttached=' + appUpdateListenerAttached);
         // Uygulama arka plana atılıp öne geri getirildiğinde: mobil işletim
         // sistemleri Firebase'in WebSocket bağlantısını arka planda agresif
         // şekilde kesebilir. appUpdateListenerAttached bunu YANSITMAZ (dinleyici
