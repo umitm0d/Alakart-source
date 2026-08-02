@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   
   <!-- APK İndirme için Önemli Meta Etiketler -->
   <meta name="mobile-web-app-capable" content="yes" />
@@ -5718,6 +5721,34 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const DB_NAME = 'UmitModStore';
     const DB_VERSION = 1;
     const STORE_NAME = 'settings';
+
+    // ==================== APP GÜNCELLEME KONTROLÜ ====================
+    // __APP_BUILD_VERSION__ build sırasında GitHub Actions tarafından commit
+    // SHA'sı ile değiştiriliyor (bkz. deploy-pages.yml). AppCreator24 gibi
+    // WebView sarmalayıcılar sayfayı agresif şekilde cache'lediği ve Service
+    // Worker mekanizması bu tür WebView'lerde güvenilir çalışmadığı için,
+    // sürüm kontrolünü de ayrıca burada, network cache'ini bypass ederek
+    // (cache: 'no-store') periyodik olarak yapıyoruz. Sunucudaki version.json
+    // içindeki değer bizdekinden farklıysa sayfayı zorla (cache-bypass query
+    // string ile) yeniliyoruz.
+    const APP_BUILD_VERSION = '__APP_BUILD_VERSION__';
+
+    async function checkForAppUpdate() {
+      if (APP_BUILD_VERSION === '__APP_BUILD_VERSION__') return; // build enjeksiyonu yapılmadıysa devre dışı
+      try {
+        const res = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.version && data.version !== APP_BUILD_VERSION) {
+          console.log('[Update] Yeni sürüm bulundu:', data.version, '(mevcut:', APP_BUILD_VERSION + ')');
+          const url = new URL(window.location.href);
+          url.searchParams.set('_v', Date.now());
+          window.location.replace(url.toString());
+        }
+      } catch (err) {
+        console.log('[Update] Sürüm kontrolü başarısız (bu normal olabilir):', err.message);
+      }
+    }
     
     // IndexedDB bağlantısını aç
     function openDB() {
@@ -6490,14 +6521,36 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // hiç tetiklenmiyordu. sw.js dosyasını index.html ile AYNI klasöre
         // koymanız gerekiyor (ör. GitHub Pages'te Umitstore.html'in yanına).
         const swUrl = 'sw.js';
-        const registration = await navigator.serviceWorker.register(swUrl);
+        // updateViaCache: 'none' -> tarayıcı sw.js'i her kontrol ettiğinde
+        // HTTP cache'i tamamen bypass eder, doğrudan ağdan byte-karşılaştırma
+        // yapar. Bu olmadan, GitHub Pages/CDN sw.js'i cache'lerse tarayıcı
+        // yeni sürümün var olduğunu hiç fark edemiyor ve uygulama eski
+        // sürümde takılı kalıyordu.
+        const registration = await navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' });
         console.log('✅ Service Worker kayıtlandı');
-        
+
         // Aktif Service Worker'a mesaj gönder
         if (registration.active) {
           registration.active.postMessage({ type: 'FORCE_CHECK' });
         }
-        
+
+        // Yeni bir SW kontrolcü devraldığı anda (skipWaiting + clients.claim
+        // sonrası) sayfayı bir kere tazele ki yeni HTML/JS de yüklensin.
+        // reloadingForSW bayrağı ile sonsuz döngüye girmesini engelliyoruz.
+        let reloadingForSW = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (reloadingForSW) return;
+          reloadingForSW = true;
+          console.log('[SW] Yeni sürüm devraldı, sayfa yenileniyor');
+          window.location.reload();
+        });
+
+        // Kayıttan hemen sonra ve düzenli aralıklarla sunucudan güncel
+        // sw.js var mı diye sor (WebView'ler navigation-based otomatik
+        // kontrolü genelde tetiklemiyor).
+        registration.update().catch(() => {});
+        setInterval(() => registration.update().catch(() => {}), 5 * 60 * 1000);
+
         // Periyodik sync (destekleyen tarayıcılarda)
         if ('periodicSync' in registration) {
           try {
@@ -6509,11 +6562,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             console.log('⚠️ Periyodik sync desteklenmiyor');
           }
         }
-        
+
       } catch (error) {
         console.log('Service Worker kaydedilemedi (bu normal olabilir):', error.message);
         // Service Worker olmadan devam et - sorun değil
       }
+
+      // Service Worker'dan bağımsız, WebView cache'ini de bypass eden
+      // ayrı sürüm kontrolü (bkz. checkForAppUpdate tanımı yukarıda).
+      checkForAppUpdate();
+      setInterval(checkForAppUpdate, 3 * 60 * 1000);
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) checkForAppUpdate();
+      });
     }
     
     // Manuel bildirim kontrolü (Service Worker çalışmazsa)
