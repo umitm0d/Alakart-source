@@ -2,6 +2,16 @@
 <html lang="tr">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data: blob: https:; media-src 'self' https: blob:; connect-src 'self' https://*.firebaseio.com https://*.firebasedatabase.app wss://*.firebaseio.com wss://*.firebasedatabase.app https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://accounts.google.com https://tinyurl.com https://*.tinyurl.com https://raw.githubusercontent.com https://gist.githubusercontent.com https://api.github.com; frame-src 'self' https://umitstore-4ed52.firebaseapp.com https://accounts.google.com; object-src 'none'; base-uri 'self'; form-action 'self';" />
+  <!-- HTML'in kendisi bir GitHub Pages statik dosyası olduğu için tarayıcı
+       (service worker'dan bağımsız olarak) HTTP cache'inde bir süre eski
+       kopyayı tutabilir. Bu iki meta etiketi, tarayıcıya sayfayı önbelleğe
+       almamasını/her seferinde ağdan taze çekmesini söyler. Sunucu tarafı
+       Cache-Control header'ı bunu geçersiz kılabilir ama bu ek bir güvenlik
+       katmanı sağlar. -->
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
   
@@ -5605,7 +5615,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
            x5-playsinline 
            disablePictureInPicture 
            preload="auto"
-           muted
            style="will-change: transform; transform: translateZ(0);"
            aria-label="ÜmitTV Teaser Videosu">
       Tarayıcınız video etiketini desteklemiyor.
@@ -5998,6 +6007,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       // Uygulamayı cihaza yükleme teklif modalını göster (daha önce reddedilmediyse)
       initInstallPromptModal();
+
+      // Tarayıcılar sayfa yüklenirken otomatik istenen bildirim iznini genelde
+      // engeller; bu yüzden kullanıcının sayfadaki İLK tıklama/dokunuşunda
+      // (gerçek kullanıcı etkileşimi sayıldığı için) izni güvenilir şekilde istiyoruz.
+      function requestNotificationPermissionOnFirstInteraction() {
+        if ('Notification' in window && Notification.permission === 'default') {
+          Notification.requestPermission().then(permission => {
+            debugLog('ilk etkileşimde izin istendi, sonuç: ' + permission);
+          });
+        }
+        // Tarayıcılar AudioContext'i gerçek bir kullanıcı etkileşimi olmadan
+        // başlatmaya izin vermiyor. Bildirim sesi ileride (kullanıcı tıklamadan)
+        // otomatik kontrol sırasında çalınabilsin diye burada, ilk tıklama/dokunuşta
+        // AudioContext'i oluşturup kilidini açıyoruz (sessiz bir "unlock" sesi ile).
+        try {
+          if (!notifAudioCtx) notifAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+          if (notifAudioCtx.state === 'suspended') notifAudioCtx.resume();
+        } catch (e) {
+          debugLog('AudioContext kilidi açılamadı: ' + e.message);
+        }
+        document.removeEventListener('click', requestNotificationPermissionOnFirstInteraction);
+        document.removeEventListener('touchend', requestNotificationPermissionOnFirstInteraction);
+      }
+      document.addEventListener('click', requestNotificationPermissionOnFirstInteraction, { once: true });
+      document.addEventListener('touchend', requestNotificationPermissionOnFirstInteraction, { once: true });
       
       // Bildirimleri başlat
       fetchNotifications();
@@ -6007,6 +6041,47 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       fetchApps();
     }
     
+    // ---- Bildirim sesi (harici dosya gerektirmez, Web Audio API ile üretilir) ----
+    let notifAudioCtx = null;
+    function playNotificationSound() {
+      try {
+        if (!notifAudioCtx) notifAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (notifAudioCtx.state === 'suspended') notifAudioCtx.resume();
+        const now = notifAudioCtx.currentTime;
+        [880, 1320].forEach((freq, i) => {
+          const osc = notifAudioCtx.createOscillator();
+          const gain = notifAudioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = freq;
+          const start = now + i * 0.12;
+          gain.gain.setValueAtTime(0, start);
+          gain.gain.linearRampToValueAtTime(0.25, start + 0.02);
+          gain.gain.exponentialRampToValueAtTime(0.001, start + 0.3);
+          osc.connect(gain);
+          gain.connect(notifAudioCtx.destination);
+          osc.start(start);
+          osc.stop(start + 0.35);
+        });
+      } catch (e) {
+        debugLog('Bildirim sesi çalınamadı: ' + e.message);
+      }
+    }
+
+    // ---- Uygulama simgesi rozeti (yüklü PWA ikonu üzerinde 1, 2, 3 gibi sayı gösterir) ----
+    function updateAppIconBadge(count) {
+      try {
+        if ('setAppBadge' in navigator) {
+          if (count > 0) {
+            navigator.setAppBadge(count).catch(() => {});
+          } else if ('clearAppBadge' in navigator) {
+            navigator.clearAppBadge().catch(() => {});
+          }
+        }
+      } catch (e) {
+        debugLog('Uygulama rozeti güncellenemedi: ' + e.message);
+      }
+    }
+
     const NOTIFICATION_API = 'https://tinyurl.com/Umitm0djson';
     let notificationData = [];
     let readNotifications = [];
@@ -6242,12 +6317,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         if (!firstSnapshot) {
           const freshOnes = updated.filter(f => !previousIds.has(f.id));
+          debugLog('forumFeed değişti - yeni kayıt sayısı: ' + freshOnes.length + ' izin: ' + (typeof Notification !== 'undefined' ? Notification.permission : 'yok'));
           freshOnes.forEach(f => {
-            if (currentUser && f.uid === currentUser.uid) return;
-            if (!notifForumEnabled) return; // genel forum bildirimi kapalıysa hiç gösterme
-            if (followedTopics[f.topicId] === false) return; // kullanıcı bu konuyu takipten çıkarmışsa bildirim gösterme
+            if (currentUser && f.uid === currentUser.uid) { debugLog('atlandı: kendi eylemim'); return; }
+            if (!notifForumEnabled) { debugLog('atlandı: notifForumEnabled kapalı'); return; }
+            if (followedTopics[f.topicId] === false) { debugLog('atlandı: takipten çıkılmış konu'); return; }
             const title = f.type === 'topic' ? `🆕 ${f.userName} konu açtı` : `💬 ${f.userName} cevap yazdı`;
             const body = `${f.topicTitle} — görüntülemek için tıkla`;
+            debugLog('showBrowserNotification çağrılıyor: ' + title);
             showBrowserNotification(title, body, null, 'f_' + f.id, () => {
               closeNotificationPanel();
               openForumTopicById(f.topicId);
@@ -6317,16 +6394,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     async function initPushNotifications() {
       // Service Worker'ı optional yap - hata olursa sessizce devam et
       try {
-        // Bildirim izni otomatik iste - ZORUNLU
+        // NOT: Tarayıcılar (özellikle Chrome), sayfa yüklenir yüklenmez
+        // otomatik çağrılan Notification.requestPermission()'ı çoğu zaman
+        // sessizce reddeder/engeller (kullanıcı etkileşimi şartı). Bu yüzden
+        // izin isteğini burada değil, ilk gerçek kullanıcı tıklamasında/
+        // dokunuşunda tetikliyoruz (bkz. requestNotificationPermissionOnFirstInteraction).
         if ('Notification' in window) {
-          if (Notification.permission === 'default') {
-            try {
-              const permission = await Notification.requestPermission();
-              console.log('Bildirim izni:', permission);
-            } catch (err) {
-              console.log('Bildirim izni istenemedi:', err);
-            }
-          }
+          debugLog('sayfa yüklendi, mevcut izin durumu: ' + Notification.permission);
         }
       } catch (err) {
         console.log('Bildirim sistemi başlatılamadı:', err);
@@ -6351,9 +6425,108 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // hiç tetiklenmiyordu. sw.js dosyasını index.html ile AYNI klasöre
         // koymanız gerekiyor (ör. GitHub Pages'te Umitstore.html'in yanına).
         const swUrl = 'sw.js';
-        const registration = await navigator.serviceWorker.register(swUrl);
+        // updateViaCache: 'none' -> tarayıcı sw.js dosyasının kendisini HTTP
+        // cache'inden DEĞİL, her seferinde ağdan taze çeksin. Bu olmadan,
+        // GitHub Pages'in cache header'ları yüzünden tarayıcı güncellenmiş
+        // sw.js dosyasını uzun süre fark etmeyebilir ve yukarıdaki tüm
+        // güncelleme mekanizması hiç tetiklenmez.
+        const registration = await navigator.serviceWorker.register(swUrl, { updateViaCache: 'none' });
         console.log('✅ Service Worker kayıtlandı');
-        
+
+        // ---- Yeni versiyon algılama + otomatik yenileme ----
+        // Sorun: sw.js içinde self.skipWaiting() çağrılıyor ve yeni SW
+        // "activate" oluyor, ANCAK bu tek başına açık sekmeyi yenilemez.
+        // Tarayıcı yeni bir SW indirdiğinde (deploy sonrası dosya değiştiği
+        // için) onu "waiting" durumunda tutar; kullanıcı sayfayı manuel
+        // kapatıp açana kadar eski SW ve eski cache'lenmiş kaynaklar
+        // kullanılmaya devam eder. Aşağıdaki kod, yeni SW kontrol altına
+        // geçer geçmez (controllerchange) sayfayı bir kez otomatik yeniler.
+        let umitSwRefreshing = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (umitSwRefreshing) return;
+          umitSwRefreshing = true;
+          console.log('🔄 Yeni Service Worker etkinleşti, sayfa yenileniyor...');
+          window.location.reload();
+        });
+
+        // Yeni bir SW bulunduğunda (indirilip "installing" durumuna
+        // geçtiğinde) onu bekletmeden hemen devreye almasını iste.
+        // sw.js zaten kendi içinde skipWaiting() çağırıyor olsa da,
+        // bazı tarayıcılarda (ör. arka planda açık kalmış sekmeler)
+        // bu tetiklemeyi burada da tekrar etmek güvenlik ağı sağlıyor.
+        if (registration.waiting) {
+          registration.waiting.postMessage({ type: 'SKIP_WAITING' });
+        }
+        registration.addEventListener('updatefound', () => {
+          const newWorker = registration.installing;
+          if (!newWorker) return;
+          newWorker.addEventListener('statechange', () => {
+            if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+              console.log('📦 Yeni sürüm indirildi, etkinleştiriliyor...');
+              newWorker.postMessage({ type: 'SKIP_WAITING' });
+            }
+          });
+        });
+
+        // Sayfa her ön plana geldiğinde (kullanıcı uygulamaya geri döndüğünde)
+        // güncelleme olup olmadığını sunucudan kontrol et. Bu, PWA'nın uzun
+        // süre kapatılmadan arka planda kalması durumunda yeni deploy'un
+        // hemen fark edilmesini sağlar.
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') {
+            registration.update().catch(() => {});
+            checkForHtmlUpdate();
+          }
+        });
+
+        // ---- HTML dosyası güncelleme algılama ----
+        // registration.update() SADECE sw.js dosyasını kontrol eder; kendi
+        // HTML dosyamız (Umitm0dstore.html/index.html) service worker
+        // tarafından hiç önbelleklenmiyor olsa da, GitHub Pages'in HTTP
+        // Cache-Control header'ları veya tarayıcının kendi disk cache'i
+        // yüzünden "sayfayı güncelledim ama açık sekmeler görmüyor" durumu
+        // oluşabiliyor. Bunu tespit etmek için sayfanın kendi HTML boyutunu
+        // (kaba bir "sürüm parmak izi" olarak) ilk yüklemede saklıyor,
+        // sonra periyodik/visibility olaylarında taze bir kopyayla
+        // karşılaştırıyoruz. Fark varsa kullanıcıya sormadan otomatik
+        // yenilemek yerine kibarca bir toast ile "Yeni sürüm mevcut,
+        // yenile" seçeneği sunuyoruz (kullanıcı form doldururken vs.
+        // aniden yenilenmesin diye).
+        let umitInitialHtmlLength = document.documentElement.outerHTML.length;
+        let umitHtmlUpdateNoticeShown = false;
+        async function checkForHtmlUpdate() {
+          if (umitHtmlUpdateNoticeShown) return;
+          try {
+            const res = await fetch(window.location.href, { cache: 'no-store' });
+            if (!res.ok) return;
+            const text = await res.text();
+            // Kaba karşılaştırma: uzunluk farklıysa (herhangi bir içerik
+            // değişikliği neredeyse her zaman uzunluğu değiştirir) güncelleme
+            // var say. Tam hash almak gereksiz maliyetli olurdu.
+            if (Math.abs(text.length - umitInitialHtmlLength) > 5) {
+              umitHtmlUpdateNoticeShown = true;
+              showHtmlUpdateToast();
+            }
+          } catch (e) {
+            // Ağ hatası vs. - sessizce yoksay, bir sonraki kontrolde tekrar dener
+          }
+        }
+        function showHtmlUpdateToast() {
+          const bar = document.createElement('div');
+          bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:999998;background:#1a7f4e;color:#fff;padding:10px 14px;font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;box-shadow:0 2px 8px rgba(0,0,0,0.3);';
+          const updateSvg = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;vertical-align:-4px;margin-right:6px;"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>';
+          bar.innerHTML = '<span>' + updateSvg + 'Ümit gelişmeye devam ediyor, yeni versiyon için yenile.</span>';
+          const btn = document.createElement('button');
+          btn.textContent = 'Yenile';
+          btn.style.cssText = 'background:#fff;color:#1a7f4e;border:none;padding:6px 14px;border-radius:6px;font-weight:bold;';
+          btn.onclick = () => window.location.reload();
+          bar.appendChild(btn);
+          document.body.prepend(bar);
+        }
+        // İlk yüklemeden birkaç dakika sonra da bir kez kontrol et
+        // (kullanıcı sekmeyi hiç arka plana atıp geri gelmese bile).
+        setTimeout(checkForHtmlUpdate, 5 * 60 * 1000);
+
         // Aktif Service Worker'a mesaj gönder
         if (registration.active) {
           registration.active.postMessage({ type: 'FORCE_CHECK' });
@@ -6397,7 +6570,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           }
           
           const newOnes = data.filter(item => item.new && !lastIds.has(item.id));
-          
+
+          if (newOnes.length > 0) {
+            playNotificationSound();
+          }
+
           newOnes.forEach(notif => {
             if (Notification.permission === 'granted') {
               const n = new Notification('📬 ' + notif.name, {
@@ -6417,41 +6594,72 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Tarayıcı bildirimi göster
-    function showBrowserNotification(title, body, url, id, onClickAction) {
+    async function showBrowserNotification(title, body, url, id, onClickAction) {
+      debugLog('showBrowserNotification çağrıldı, izin: ' + Notification.permission);
       if (Notification.permission === 'granted') {
-        const notification = new Notification(title, {
+        const options = {
           body: body,
           icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
           badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
           vibrate: [200, 100, 200, 100, 200],
           tag: 'umitmod-' + id,
           requireInteraction: false,
-          silent: false
-        });
-        
-        notification.onclick = function() {
-          window.focus();
-          if (onClickAction) {
-            onClickAction();
-          } else if (url) {
-            window.open(url, '_blank');
-          }
-          notification.close();
+          silent: false,
+          data: { clickId: 'notif_' + id }
         };
-        
-        // 10 saniye sonra otomatik kapat
-        setTimeout(() => {
-          notification.close();
-        }, 10000);
+
+        // Service Worker kayıtlıysa (bu sitede PWA kurulumu için kayıtlı),
+        // tarayıcılar (Chrome dahil) "new Notification()" constructor'ını
+        // reddedip ServiceWorkerRegistration.showNotification() zorunlu kılıyor.
+        // Önce SW varsa onu dene, yoksa/hata verirse eski yönteme düş.
+        try {
+          if ('serviceWorker' in navigator) {
+            const registration = await navigator.serviceWorker.getRegistration();
+            if (registration) {
+              await registration.showNotification(title, options);
+              debugLog('registration.showNotification() ile gösterildi');
+              // Tıklama olayı service worker tarafında (notificationclick) yakalanmalı;
+              // burada onClickAction'ı window mesajıyla tetikleyebilmek için sakla.
+              pendingNotificationClickActions['notif_' + id] = { onClickAction, url };
+              return;
+            }
+          }
+        } catch (err) {
+          debugLog('registration.showNotification() HATA: ' + err.message + ' - eski yönteme düşülüyor');
+        }
+
+        // Fallback: eski yöntem (Service Worker yoksa)
+        try {
+          const notification = new Notification(title, options);
+          debugLog('new Notification() başarılı oluşturuldu (fallback)');
+          notification.onclick = function() {
+            window.focus();
+            if (onClickAction) {
+              onClickAction();
+            } else if (url) {
+              window.open(url, '_blank');
+            }
+            notification.close();
+          };
+          setTimeout(() => notification.close(), 10000);
+        } catch (err) {
+          debugLog('new Notification() HATA FIRLATTI: ' + err.message);
+        }
       } else if (Notification.permission === 'default') {
-        // İzin yoksa tekrar iste
+        debugLog('izin default, tekrar isteniyor');
         Notification.requestPermission().then(permission => {
           if (permission === 'granted') {
             showBrowserNotification(title, body, url, id, onClickAction);
           }
         });
+      } else {
+        debugLog('izin denied, bildirim gösterilemiyor');
       }
     }
+    // Service worker showNotification() ile gösterilen bildirimlere tıklanınca
+    // service worker 'notificationclick' event'inde postMessage ile bize haber verir;
+    // bu haritada ilgili callback'i saklıyoruz.
+    const pendingNotificationClickActions = {};
 
     // Bildirim Sistemi
     async function fetchNotifications() {
@@ -6469,6 +6677,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             item.new && !previousData.find(prev => prev.id === item.id)
           );
           
+          if (newNotifications.length > 0) {
+            playNotificationSound();
+          }
+
           newNotifications.forEach(notif => {
             showBrowserNotification(
               `🔔 ${notif.name}`,
@@ -6506,6 +6718,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         light.style.display = 'none';
         bell.classList.remove('has-unread'); // Kırmızı yanıp sönme efektini kaldır
       }
+
+      // Yüklü uygulama ikonunun üzerinde 1, 2, 3... şeklinde sayı göster
+      updateAppIconBadge(unreadCount);
 
       renderNotifications();
     }
@@ -6682,7 +6897,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const notificationPanel = document.getElementById('notificationPanel');
     const closeNotifications = document.getElementById('closeNotifications');
     
+    // Bildirim akışı için sade konsol log yardımcısı (geliştirici konsolunda görünür,
+    // kullanıcı ekranında herhangi bir panel/arayüz göstermez).
+    function debugLog(msg) {
+      console.log('[notif]', msg);
+    }
+
     function toggleNotifications() {
+      // Bildirim izni yoksa, kullanıcı zile tıkladığı an (gerçek kullanıcı etkileşimi
+      // içinde olduğu için) izin iste. Sayfa yüklenirken otomatik istenen izin
+      // tarayıcı tarafından sessizce engellenebiliyor; bu tıklama garantili çalışır.
+      if ('Notification' in window && Notification.permission === 'default') {
+        Notification.requestPermission().then(permission => {
+          debugLog('zil tıklamasıyla izin istendi, sonuç: ' + permission);
+        });
+      }
       notificationPanel.classList.toggle('show');
       if (notificationPanel.classList.contains('show')) {
         currentNotificationIndex = -1;
@@ -6887,6 +7116,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             event.ports[0].postMessage(readNotifications);
           }
         }
+        // registration.showNotification() ile gösterilen bir bildirime tıklandığında
+        // sw.js bize bu mesajı gönderiyor (bkz. showBrowserNotification).
+        if (event.data.type === 'NOTIFICATION_CLICK' && event.data.clickId) {
+          const pending = pendingNotificationClickActions[event.data.clickId];
+          if (pending) {
+            window.focus();
+            if (pending.onClickAction) {
+              pending.onClickAction();
+            } else if (pending.url) {
+              window.open(pending.url, '_blank');
+            }
+            delete pendingNotificationClickActions[event.data.clickId];
+          }
+        }
       });
     }
     
@@ -7086,7 +7329,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     async function signUpWithEmailPassword(email, password) {
       if (!firebaseAuth) { throw new Error('Auth hazır değil'); }
-      await firebaseAuth.createUserWithEmailAndPassword(email, password);
+      const cred = await firebaseAuth.createUserWithEmailAndPassword(email, password);
+      try {
+        await cred.user.sendEmailVerification();
+      } catch (e) {
+        console.error('Doğrulama e-postası gönderilemedi:', e);
+      }
     }
 
     async function signOutUser() {
@@ -7116,9 +7364,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } else if (isAdmin && existing.approved !== true) {
           updates.approved = true; // admin her zaman onaylı kalsın
         }
+        console.log('[saveUserProfile] uid:', user.uid, 'existing:', existing, 'updates:', updates);
         await ref.update(updates);
+        console.log('[saveUserProfile] ✅ başarıyla yazıldı');
+        // Admin girişinde rozet cache'ini anında doldur; forum rozetinin
+        // asenkron uid->email sorgusu tamamlanana kadar geçici olarak
+        // yanlış (puan bazlı) rütbe göstermesini engeller.
+        if (isAdmin) {
+          forumAdminUidCache[user.uid] = true;
+        }
       } catch (e) {
-        console.error('Kullanıcı profili kaydedilemedi:', e);
+        console.error('[saveUserProfile] ❌ Kullanıcı profili kaydedilemedi:', e.code, e.message, e);
       }
     }
 
@@ -7380,6 +7636,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         const ref = firebaseDB.ref('downloadCounts/' + appId);
         const result = await ref.transaction(current => (current || 0) + 1);
+        if (currentUser) {
+          firebaseDB.ref('rateLimits/' + currentUser.uid + '/download')
+            .set(firebase.database.ServerValue.TIMESTAMP)
+            .catch(e => console.error('Rate limit güncellenemedi:', e));
+        }
         return result.snapshot.val();
       } catch (e) {
         console.error('İndirme sayacı güncellenemedi:', e);
@@ -7428,11 +7689,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         const deviceId = await getDeviceId();
         const ref = firebaseDB.ref(`ratings/${appId}/${deviceId}`);
-        await ref.set({ stars, ts: Date.now() });
+        const now = Date.now();
+        // İlk kez puan veriliyorsa (bu cihaz için kayıt yoksa) rateLimits'i de
+        // aynı atomik update() içinde yazıyoruz — rules bu ikisinin birlikte
+        // yazıldığını (now değeri eşleşerek) doğruluyor. Var olan bir puanı
+        // güncellerken (kullanıcı fikrini değiştirip yıldızı değiştirdiğinde)
+        // rate limit uygulanmıyor, bu yüzden rateLimits'e tekrar yazmıyoruz.
+        const existingSnap = await ref.once('value');
+        const isFirstRating = !existingSnap.exists();
+        if (isFirstRating && currentUser) {
+          const updates = {};
+          updates[`ratings/${appId}/${deviceId}`] = { stars, ts: now };
+          updates[`rateLimits/${currentUser.uid}/rating`] = firebase.database.ServerValue.TIMESTAMP;
+          await firebaseDB.ref().update(updates);
+        } else {
+          await ref.set({ stars, ts: now });
+        }
         pushRatingNotification(appId, stars); // herkese "puan verildi" bildirimi gönder
         return await fetchAppRatingSummary(appId);
       } catch (e) {
         console.error('Puan gönderilemedi:', e);
+        if (e && e.message && e.message.indexOf('PERMISSION_DENIED') !== -1) {
+          showToast('Çok hızlı puan veriyorsun, biraz bekle (30 sn)', 'error');
+        }
         return null;
       }
     }
@@ -7475,19 +7754,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       try {
         const ref = firebaseDB.ref('comments/' + appId).push();
-        await ref.set({
+        const now = Date.now();
+        // ÖNEMLİ: Yorum verisi ile rateLimits/{uid}/comment timestamp'i AYNI
+        // update() çağrısında, tek bir atomik yazma olarak gönderiliyor.
+        // Firebase Rules'daki 30 saniyelik spam koruması, iki değerin de
+        // aynı anda (server timestamp 'now' ile) yazıldığını doğruluyor;
+        // ayrı iki write yapılsaydı rules bu ilişkiyi kontrol edemezdi.
+        const updates = {};
+        updates['comments/' + appId + '/' + ref.key] = {
           uid: currentUser.uid,
           name: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
           email: currentUser.email || '',
           photoURL: currentUser.photoURL || '',
           text: text.slice(0, 500),
-          ts: Date.now()
-        });
+          ts: now
+        };
+        updates['rateLimits/' + currentUser.uid + '/comment'] = firebase.database.ServerValue.TIMESTAMP;
+        await firebaseDB.ref().update(updates);
         pushCommentNotification(appId, ref.key); // herkese "yorum yazıldı" bildirimi gönder
         await markAppAsCommented(appId); // users/{uid}/commentedApps altına yaz (cihazlar arası senkron)
         return true;
       } catch (e) {
         console.error('Yorum gönderilemedi:', e);
+        if (e && e.message && e.message.indexOf('PERMISSION_DENIED') !== -1) {
+          showToast('Çok hızlı yorum gönderiyorsun, biraz bekle (30 sn)', 'error');
+        }
         return false;
       }
     }
@@ -9313,15 +9604,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (onLoaded) onLoaded();
       }).catch(() => { forumAdminUidFetching.delete(uid); });
     }
-    function forumRankBadgeHtml(points, uid) {
-      if (uid && forumIsAdminUidCached(uid)) {
+    function forumRankBadgeHtml(points, uid, explicitIsAdmin) {
+      // explicitIsAdmin: konu/cevap verisine yazım anında kaydedilen isAdmin alanı.
+      // Varsa, asenkron uid->email sorgusuna gerek kalmadan anında ve kesin sonuç verir.
+      if (explicitIsAdmin === true || (uid && forumIsAdminUidCached(uid))) {
         return `<span class="rank-badge rank-admin">★ ADMİN ★</span>`;
       }
       const r = forumGetRank(points);
       return `<span class="rank-badge ${r.cls}">${r.name}</span>`;
     }
-    function forumRankFrameClass(points, uid) {
-      if (uid && forumIsAdminUidCached(uid)) return 'rank-frame-5';
+    function forumRankFrameClass(points, uid, explicitIsAdmin) {
+      if (explicitIsAdmin === true || (uid && forumIsAdminUidCached(uid))) return 'rank-frame-5';
       const r = forumGetRank(points);
       return r.frame ? ('rank-frame-' + r.frame) : '';
     }
@@ -9491,7 +9784,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pts = forumGetCachedPoints(currentUser.uid);
       forumEnsurePointsLoaded(currentUser.uid, renderForumMyRankBar);
       bar.style.display = 'flex';
-      bar.innerHTML = `<i class="fas fa-star" style="color:#ffd23f;"></i> Puanın: <b style="color:var(--text);">${pts}</b> ${forumRankBadgeHtml(pts, currentUser.uid)}
+      bar.innerHTML = `<i class="fas fa-star" style="color:#ffd23f;"></i> Puanın: <b style="color:var(--text);">${pts}</b> ${forumRankBadgeHtml(pts, currentUser.uid, currentUser.email === ADMIN_EMAIL)}
         <button type="button" class="forum-rank-info-btn" id="forumRankInfoBtn" title="Rütbe sistemi hakkında bilgi">
           <i class="fas fa-question"></i>
         </button>`;
@@ -9636,7 +9929,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         forumEnsureAdminUidLoaded(t.uid, renderForumTopicsList);
         const replyCount = forumGetCachedReplyCount(t.id, Number(t.replyCount || 0));
         forumEnsureReplyCountLoaded(t.id, renderForumTopicsList);
-        const frameCls = forumRankFrameClass(pts, t.uid);
+        const frameCls = forumRankFrameClass(pts, t.uid, t.isAdmin);
         const avatar = photo
           ? `<img class="forum-topic-avatar ${frameCls}" src="${escapeHtml(photo)}" alt="">`
           : `<div class="forum-topic-avatar ${frameCls}" style="display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:14px;"></i></div>`;
@@ -9659,7 +9952,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               </div>
               <div class="forum-topic-title">${escapeHtml(t.title || '')}</div>
               <div class="forum-topic-meta">
-                <span><i class="fas fa-user"></i> ${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</span>
+                <span><i class="fas fa-user"></i> ${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid, t.isAdmin)}</span>
                 <span><i class="far fa-clock"></i> ${date}</span>
                 <span><i class="fas fa-reply"></i> ${replyCount} cevap</span>
                 <span><i class="fas fa-heart" style="color:#ff4757;"></i> ${Number(t.likeCount || 0)}</span>
@@ -9731,7 +10024,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pts = forumGetCachedPoints(t.uid);
       forumEnsurePointsLoaded(t.uid, () => { if (currentForumTopicId === t.id) renderForumTopicHeader(t); });
       forumEnsureAdminUidLoaded(t.uid, () => { if (currentForumTopicId === t.id) renderForumTopicHeader(t); });
-      const frameCls = forumRankFrameClass(pts, t.uid);
+      const frameCls = forumRankFrameClass(pts, t.uid, t.isAdmin);
       const avatar = photo
         ? `<img class="${frameCls}" src="${escapeHtml(photo)}" alt="" style="width:34px; height:34px; border-radius:50%; object-fit:cover;">`
         : `<div class="${frameCls}" style="width:34px; height:34px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:13px;"></i></div>`;
@@ -9751,7 +10044,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div style="display:flex; align-items:center; gap:10px;">
             ${avatar}
             <div>
-              <div style="font-size:13px; font-weight:700; color:var(--primary); display:flex; align-items:center; gap:6px;">${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</div>
+              <div style="font-size:13px; font-weight:700; color:var(--primary); display:flex; align-items:center; gap:6px;">${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid, t.isAdmin)}</div>
               <div style="font-size:11px; color:var(--text-secondary);">${date}</div>
             </div>
           </div>
@@ -9863,7 +10156,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const pts = forumGetCachedPoints(p.uid);
         forumEnsurePointsLoaded(p.uid, () => renderForumPosts(allPosts));
         forumEnsureAdminUidLoaded(p.uid, () => renderForumPosts(allPosts));
-        const frameCls = forumRankFrameClass(pts, p.uid);
+        const frameCls = forumRankFrameClass(pts, p.uid, p.isAdmin);
         const avatar = photo ? `<img class="${frameCls}" style="border-radius:50%;" src="${escapeHtml(photo)}" alt="">` : `<i class="fas fa-user-circle ${frameCls}" style="font-size:18px; border-radius:50%;"></i>`;
         const date = new Date(p.ts || 0).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
         const attach = p.attachment ? renderForumAttachmentChip(p.attachment) : '';
@@ -9876,7 +10169,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return `
           <div class="forum-post-card" data-post-id="${escapeHtml(p.id)}">
             <div class="forum-post-head">
-              <div class="forum-post-user">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
+              <div class="forum-post-user">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid, p.isAdmin)}</div>
               <div class="forum-post-index-col">
                 <span class="forum-post-index">#${postNumber}</span>
                 <span class="forum-post-time">${date}</span>
@@ -10231,7 +10524,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.getElementById('forumNewTopicModalTitle').innerHTML = '<i class="fas fa-pen"></i> Konuyu Düzenle';
       document.getElementById('forumNewTopicSubmit').innerHTML = '<i class="fas fa-check"></i> Değişiklikleri Kaydet';
       document.getElementById('forumNewTopicTitle').value = t.title || '';
-      document.getElementById('forumNewTopicBody').innerHTML = t.body || '';
+      document.getElementById('forumNewTopicBody').innerHTML = forumSanitizeHtml(t.body || '');
       document.getElementById('forumNewTopicCategory').value = t.category || 'Genel';
       document.getElementById('forumNewTopicAttachName').textContent = t.attachment ? `${t.attachment.name} (mevcut dosya — değiştirmek için yeni dosya seç)` : '';
       document.getElementById('forumNewTopicAttachInput').value = '';
@@ -10292,14 +10585,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             category,
             createdAt: now,
             lastActivityAt: now,
-            replyCount: 0
+            replyCount: 0,
+            isAdmin: currentUser.email === ADMIN_EMAIL
           };
           if (body) payload.body = body;
           const photo = safePhotoUrl(currentUser.photoURL);
           if (photo) payload.photoURL = photo;
           if (forumSelectedNewAttach) payload.attachment = forumSelectedNewAttach;
 
-          await newTopicRef.set(payload);
+          // ÖNEMLİ: Konu verisi ile rateLimits/{uid}/forumTopic timestamp'i
+          // AYNI update() çağrısında yazılıyor (bkz. submitComment'teki not).
+          const topicUpdates = {};
+          topicUpdates['forumTopics/' + newTopicRef.key] = payload;
+          topicUpdates['rateLimits/' + currentUser.uid + '/forumTopic'] = firebase.database.ServerValue.TIMESTAMP;
+          await firebaseDB.ref().update(topicUpdates);
           await pushForumNotification('topic', newTopicRef.key, title);
           forumAwardPoints(currentUser.uid, 'topicsOpened');
 
@@ -10309,7 +10608,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       } catch (e) {
         console.error('Konu kaydedilemedi:', e);
-        errorEl.textContent = editingId ? 'Konu güncellenemedi, tekrar dene.' : 'Konu oluşturulamadı, tekrar dene.';
+        if (e && e.message && e.message.indexOf('PERMISSION_DENIED') !== -1 && !editingId) {
+          errorEl.textContent = 'Çok hızlı konu açıyorsun, biraz bekle (30 sn).';
+        } else {
+          errorEl.textContent = editingId ? 'Konu güncellenemedi, tekrar dene.' : 'Konu oluşturulamadı, tekrar dene.';
+        }
       } finally {
         this.disabled = false;
         this.innerHTML = editingId ? '<i class="fas fa-check"></i> Değişiklikleri Kaydet' : '<i class="fas fa-paper-plane"></i> Konuyu Yayınla';
@@ -10380,7 +10683,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       `;
       textView.insertAdjacentElement('afterend', box);
       const editable = box.querySelector('.forum-post-edit-textarea');
-      editable.innerHTML = post.text || '';
+      // ÖNEMLİ: post.text normalde zaten forumSanitizeHtml'den geçmiş olarak
+      // kaydediliyor, ANCAK burada tekrar sanitize ediyoruz (savunma derinliği).
+      // Sebep: Firebase Rules bir noktada bypass edilirse (ör. REST API ile
+      // doğrudan yazma, ileride eklenecek başka bir yazma yolu, ya da rules'da
+      // gözden kaçan bir açık) DB'de temizlenmemiş HTML bulunabilir; bu durumda
+      // bile burada innerHTML'e ham veri basılmasın diye tekrar temizliyoruz.
+      editable.innerHTML = forumSanitizeHtml(post.text || '');
       editable.focus();
       box.querySelector('.forum-post-edit-cancel').addEventListener('click', () => {
         box.remove();
@@ -10480,15 +10789,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           uid: currentUser.uid,
           userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
           text,
-          ts: now
+          ts: now,
+          isAdmin: currentUser.email === ADMIN_EMAIL
         };
         const photo = safePhotoUrl(currentUser.photoURL);
         if (photo) payload.photoURL = photo;
         if (forumSelectedReplyAttach) payload.attachment = forumSelectedReplyAttach;
         if (forumPendingQuote) payload.quote = forumPendingQuote;
 
+        // ÖNEMLİ: Cevap verisi ile rateLimits/{uid}/forumPost timestamp'i AYNI
+        // update() çağrısında yazılıyor (bkz. submitComment'teki not).
+        const postUpdates = {};
+        postUpdates['forumPosts/' + currentForumTopicId + '/' + postRef.key] = payload;
+        postUpdates['rateLimits/' + currentUser.uid + '/forumPost'] = firebase.database.ServerValue.TIMESTAMP;
+
         // Asıl mesaj gönderimi — bu başarısız olursa gerçekten hata göster
-        await postRef.set(payload);
+        await firebaseDB.ref().update(postUpdates);
         forumInvalidateReplyCount(currentForumTopicId);
 
         // Mesaj gönderildi: girdiyi hemen temizle, en son cevaba geç
@@ -10517,7 +10833,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       } catch (e) {
         console.error('Cevap gönderilemedi:', e);
-        showToast('Cevap gönderilemedi, tekrar dene.', 'error');
+        if (e && e.message && e.message.indexOf('PERMISSION_DENIED') !== -1) {
+          showToast('Çok hızlı cevap yazıyorsun, biraz bekle (30 sn)', 'error');
+        } else {
+          showToast('Cevap gönderilemedi, tekrar dene.', 'error');
+        }
       } finally {
         this.disabled = false;
       }
