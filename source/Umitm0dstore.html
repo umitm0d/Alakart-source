@@ -2,7 +2,7 @@
 <html lang="tr">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data: blob: https:; media-src 'self' https: blob:; connect-src 'self' https://*.firebaseio.com https://*.firebasedatabase.app wss://*.firebaseio.com wss://*.firebasedatabase.app https://*.googleapis.com https://tinyurl.com https://*.tinyurl.com https://raw.githubusercontent.com https://gist.githubusercontent.com https://api.github.com; frame-src 'self' https://umitstore-4ed52.firebaseapp.com; object-src 'none'; base-uri 'self'; form-action 'self';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com; font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com; img-src 'self' data: blob: https:; media-src 'self' https: blob:; connect-src 'self' https://*.firebaseio.com https://*.firebasedatabase.app wss://*.firebaseio.com wss://*.firebasedatabase.app https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://accounts.google.com https://tinyurl.com https://*.tinyurl.com https://raw.githubusercontent.com https://gist.githubusercontent.com https://api.github.com; frame-src 'self' https://umitstore-4ed52.firebaseapp.com https://accounts.google.com; object-src 'none'; base-uri 'self'; form-action 'self';" />
   <!-- HTML'in kendisi bir GitHub Pages statik dosyası olduğu için tarayıcı
        (service worker'dan bağımsız olarak) HTTP cache'inde bir süre eski
        kopyayı tutabilir. Bu iki meta etiketi, tarayıcıya sayfayı önbelleğe
@@ -7364,9 +7364,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } else if (isAdmin && existing.approved !== true) {
           updates.approved = true; // admin her zaman onaylı kalsın
         }
+        console.log('[saveUserProfile] uid:', user.uid, 'existing:', existing, 'updates:', updates);
         await ref.update(updates);
+        console.log('[saveUserProfile] ✅ başarıyla yazıldı');
+        // Admin girişinde rozet cache'ini anında doldur; forum rozetinin
+        // asenkron uid->email sorgusu tamamlanana kadar geçici olarak
+        // yanlış (puan bazlı) rütbe göstermesini engeller.
+        if (isAdmin) {
+          forumAdminUidCache[user.uid] = true;
+        }
       } catch (e) {
-        console.error('Kullanıcı profili kaydedilemedi:', e);
+        console.error('[saveUserProfile] ❌ Kullanıcı profili kaydedilemedi:', e.code, e.message, e);
       }
     }
 
@@ -9596,15 +9604,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (onLoaded) onLoaded();
       }).catch(() => { forumAdminUidFetching.delete(uid); });
     }
-    function forumRankBadgeHtml(points, uid) {
-      if (uid && forumIsAdminUidCached(uid)) {
+    function forumRankBadgeHtml(points, uid, explicitIsAdmin) {
+      // explicitIsAdmin: konu/cevap verisine yazım anında kaydedilen isAdmin alanı.
+      // Varsa, asenkron uid->email sorgusuna gerek kalmadan anında ve kesin sonuç verir.
+      if (explicitIsAdmin === true || (uid && forumIsAdminUidCached(uid))) {
         return `<span class="rank-badge rank-admin">★ ADMİN ★</span>`;
       }
       const r = forumGetRank(points);
       return `<span class="rank-badge ${r.cls}">${r.name}</span>`;
     }
-    function forumRankFrameClass(points, uid) {
-      if (uid && forumIsAdminUidCached(uid)) return 'rank-frame-5';
+    function forumRankFrameClass(points, uid, explicitIsAdmin) {
+      if (explicitIsAdmin === true || (uid && forumIsAdminUidCached(uid))) return 'rank-frame-5';
       const r = forumGetRank(points);
       return r.frame ? ('rank-frame-' + r.frame) : '';
     }
@@ -9774,7 +9784,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pts = forumGetCachedPoints(currentUser.uid);
       forumEnsurePointsLoaded(currentUser.uid, renderForumMyRankBar);
       bar.style.display = 'flex';
-      bar.innerHTML = `<i class="fas fa-star" style="color:#ffd23f;"></i> Puanın: <b style="color:var(--text);">${pts}</b> ${forumRankBadgeHtml(pts, currentUser.uid)}
+      bar.innerHTML = `<i class="fas fa-star" style="color:#ffd23f;"></i> Puanın: <b style="color:var(--text);">${pts}</b> ${forumRankBadgeHtml(pts, currentUser.uid, currentUser.email === ADMIN_EMAIL)}
         <button type="button" class="forum-rank-info-btn" id="forumRankInfoBtn" title="Rütbe sistemi hakkında bilgi">
           <i class="fas fa-question"></i>
         </button>`;
@@ -9919,7 +9929,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         forumEnsureAdminUidLoaded(t.uid, renderForumTopicsList);
         const replyCount = forumGetCachedReplyCount(t.id, Number(t.replyCount || 0));
         forumEnsureReplyCountLoaded(t.id, renderForumTopicsList);
-        const frameCls = forumRankFrameClass(pts, t.uid);
+        const frameCls = forumRankFrameClass(pts, t.uid, t.isAdmin);
         const avatar = photo
           ? `<img class="forum-topic-avatar ${frameCls}" src="${escapeHtml(photo)}" alt="">`
           : `<div class="forum-topic-avatar ${frameCls}" style="display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:14px;"></i></div>`;
@@ -9942,7 +9952,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               </div>
               <div class="forum-topic-title">${escapeHtml(t.title || '')}</div>
               <div class="forum-topic-meta">
-                <span><i class="fas fa-user"></i> ${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</span>
+                <span><i class="fas fa-user"></i> ${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid, t.isAdmin)}</span>
                 <span><i class="far fa-clock"></i> ${date}</span>
                 <span><i class="fas fa-reply"></i> ${replyCount} cevap</span>
                 <span><i class="fas fa-heart" style="color:#ff4757;"></i> ${Number(t.likeCount || 0)}</span>
@@ -10014,7 +10024,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pts = forumGetCachedPoints(t.uid);
       forumEnsurePointsLoaded(t.uid, () => { if (currentForumTopicId === t.id) renderForumTopicHeader(t); });
       forumEnsureAdminUidLoaded(t.uid, () => { if (currentForumTopicId === t.id) renderForumTopicHeader(t); });
-      const frameCls = forumRankFrameClass(pts, t.uid);
+      const frameCls = forumRankFrameClass(pts, t.uid, t.isAdmin);
       const avatar = photo
         ? `<img class="${frameCls}" src="${escapeHtml(photo)}" alt="" style="width:34px; height:34px; border-radius:50%; object-fit:cover;">`
         : `<div class="${frameCls}" style="width:34px; height:34px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:13px;"></i></div>`;
@@ -10034,7 +10044,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div style="display:flex; align-items:center; gap:10px;">
             ${avatar}
             <div>
-              <div style="font-size:13px; font-weight:700; color:var(--primary); display:flex; align-items:center; gap:6px;">${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</div>
+              <div style="font-size:13px; font-weight:700; color:var(--primary); display:flex; align-items:center; gap:6px;">${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid, t.isAdmin)}</div>
               <div style="font-size:11px; color:var(--text-secondary);">${date}</div>
             </div>
           </div>
@@ -10146,7 +10156,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const pts = forumGetCachedPoints(p.uid);
         forumEnsurePointsLoaded(p.uid, () => renderForumPosts(allPosts));
         forumEnsureAdminUidLoaded(p.uid, () => renderForumPosts(allPosts));
-        const frameCls = forumRankFrameClass(pts, p.uid);
+        const frameCls = forumRankFrameClass(pts, p.uid, p.isAdmin);
         const avatar = photo ? `<img class="${frameCls}" style="border-radius:50%;" src="${escapeHtml(photo)}" alt="">` : `<i class="fas fa-user-circle ${frameCls}" style="font-size:18px; border-radius:50%;"></i>`;
         const date = new Date(p.ts || 0).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
         const attach = p.attachment ? renderForumAttachmentChip(p.attachment) : '';
@@ -10159,7 +10169,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return `
           <div class="forum-post-card" data-post-id="${escapeHtml(p.id)}">
             <div class="forum-post-head">
-              <div class="forum-post-user">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
+              <div class="forum-post-user">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid, p.isAdmin)}</div>
               <div class="forum-post-index-col">
                 <span class="forum-post-index">#${postNumber}</span>
                 <span class="forum-post-time">${date}</span>
@@ -10575,7 +10585,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             category,
             createdAt: now,
             lastActivityAt: now,
-            replyCount: 0
+            replyCount: 0,
+            isAdmin: currentUser.email === ADMIN_EMAIL
           };
           if (body) payload.body = body;
           const photo = safePhotoUrl(currentUser.photoURL);
@@ -10778,7 +10789,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           uid: currentUser.uid,
           userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
           text,
-          ts: now
+          ts: now,
+          isAdmin: currentUser.email === ADMIN_EMAIL
         };
         const photo = safePhotoUrl(currentUser.photoURL);
         if (photo) payload.photoURL = photo;
