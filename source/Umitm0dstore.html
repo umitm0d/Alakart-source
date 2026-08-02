@@ -6399,7 +6399,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!firebaseReady || !currentUser) return;
       try {
         const app = allApps.find(a => a.id === appId);
-        await firebaseDB.ref('commentFeed').push({
+        const ref = await firebaseDB.ref('commentFeed').push({
           appId: String(appId),
           appName: (app && app.name) ? app.name : 'Uygulama',
           commentId: String(commentId),
@@ -6407,6 +6407,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
           ts: Date.now()
         });
+        triggerPush('commentFeed', ref.key); // uygulama kapalıyken de gerçek push gönderilsin diye Worker'ı tetikle
       } catch (e) {
         console.error('Yorum bildirimi gönderilemedi:', e);
       }
@@ -6417,7 +6418,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!firebaseReady || !currentUser) return;
       try {
         const app = allApps.find(a => a.id === appId);
-        await firebaseDB.ref('ratingFeed').push({
+        const ref = await firebaseDB.ref('ratingFeed').push({
           appId: String(appId),
           appName: (app && app.name) ? app.name : 'Uygulama',
           stars: Number(stars),
@@ -6425,6 +6426,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
           ts: Date.now()
         });
+        triggerPush('ratingFeed', ref.key); // uygulama kapalıyken de gerçek push gönderilsin diye Worker'ı tetikle
       } catch (e) {
         console.error('Puan bildirimi gönderilemedi:', e);
       }
@@ -6509,7 +6511,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
           ts: Date.now()
         });
-        triggerForumPush(ref.key); // gerçek push gönderimi için Worker'ı tetikle (arka planda, hata olursa sessiz)
+        triggerPush('forumFeed', ref.key); // gerçek push gönderimi için Worker'ı tetikle (arka planda, hata olursa sessiz)
       } catch (e) {
         console.error('Forum bildirimi gönderilemedi:', e);
       }
@@ -7301,6 +7303,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           closeNotificationPanel();
           openForumTopicById(topicId);
         }
+        if (event.data.type === 'NOTIFICATION_CLICK' && typeof event.data.clickId === 'string' && event.data.clickId.indexOf('appcomment:') === 0) {
+          // Arka planda gelen yorum push bildirimine tıklandı — ilgili uygulama/yorumu aç
+          const rest = event.data.clickId.slice('appcomment:'.length);
+          const [appId, commentId] = rest.split(':');
+          closeNotificationPanel();
+          goToAppComment(appId, commentId || null);
+        }
+        if (event.data.type === 'NOTIFICATION_CLICK' && typeof event.data.clickId === 'string' && event.data.clickId.indexOf('apprating:') === 0) {
+          // Arka planda gelen puan push bildirimine tıklandı — ilgili uygulamayı aç
+          const appId = event.data.clickId.slice('apprating:'.length);
+          closeNotificationPanel();
+          goToAppComment(appId, null);
+        }
       });
     }
     
@@ -7406,17 +7421,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    // Yeni forum konusu/cevabı DB'ye yazıldıktan sonra Worker'ı tetikler; Worker kaydı kendi
-    // okuyup doğrular, biz burada sadece feedId gönderiyoruz (spoofable veri göndermiyoruz).
-    function triggerForumPush(feedId) {
+    // Yeni forum konusu/cevabı, yorum veya puan DB'ye yazıldıktan sonra Worker'ı tetikler;
+    // Worker kaydı kendi okuyup doğrular, biz burada sadece feedType + feedId gönderiyoruz
+    // (spoofable veri göndermiyoruz). feedType: 'forumFeed' | 'commentFeed' | 'ratingFeed'
+    // ÖNEMLİ: FORUM_PUSH_WORKER_URL hâlâ "__FORUM_PUSH_WORKER_URL__" placeholder'ı ise (aşağıda
+    // tanımlı), bu fonksiyon hiçbir zaman gerçek bir istek atmaz — yani uygulama kapalıyken/
+    // arka plandayken (Service Worker + FCM ile) hiçbir bildirim gitmez. Canlı (foreground)
+    // bildirimler bundan etkilenmez, onlar zaten commentFeed/ratingFeed/forumFeed dinleyicileri
+    // üzerinden çalışır. Arka plan push'unun çalışması için gerçek Worker adresinin
+    // FORUM_PUSH_WORKER_URL sabitine yazılması ve Worker'ın commentFeed/ratingFeed düğümlerini
+    // de forumFeed gibi okuyup FCM push'u tetiklemesi gerekir.
+    function triggerPush(feedType, feedId) {
       try {
         if (!feedId || !FORUM_PUSH_WORKER_URL || !/^https?:\/\//.test(FORUM_PUSH_WORKER_URL)) return;
         fetch(FORUM_PUSH_WORKER_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ feedId: String(feedId) })
+          body: JSON.stringify({ feedType: String(feedType), feedId: String(feedId) })
         }).catch(() => {});
-      } catch (e) { /* sessiz geç — push tetiklenemese de forum yazısı zaten kaydedildi */ }
+      } catch (e) { /* sessiz geç — push tetiklenemese de kayıt zaten yazıldı */ }
     }
 
     function initFirebase() {
@@ -10853,7 +10876,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pts = forumGetCachedPoints(currentUser.uid);
       forumEnsurePointsLoaded(currentUser.uid, renderForumMyRankBar);
       bar.style.display = 'flex';
-      bar.innerHTML = `<i class="fas fa-star" style="color:#ffd23f;"></i> Puanın: <b style="color:var(--text);">${pts}</b> ${forumRankBadgeHtml(pts, currentUser.uid)}
+      // Admin kontrolünü forumAdminUidCache'in dolmasını beklemeden doğrudan e-postadan yapıyoruz;
+      // aksi halde admin ilk açılışta (cache boşken) puanına göre Üye/Müdavim rozeti görüyordu.
+      const myRankBadge = (currentUser.email === ADMIN_EMAIL)
+        ? '<span class="rank-badge rank-admin">★ ADMİN ★</span>'
+        : forumRankBadgeHtml(pts, currentUser.uid);
+      bar.innerHTML = `<i class="fas fa-star" style="color:#ffd23f;"></i> Puanın: <b style="color:var(--text);">${pts}</b> ${myRankBadge}
         <button type="button" class="forum-rank-info-btn" id="forumRankInfoBtn" title="Rütbe sistemi hakkında bilgi">
           <i class="fas fa-question"></i>
         </button>`;
