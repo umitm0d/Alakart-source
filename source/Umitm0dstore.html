@@ -194,6 +194,29 @@
       opacity: 0;
       animation: notificationBlink 1s ease-in-out infinite;
     }
+
+    /* Admin onay panelini açan kalkan butonunun üzerinde bekleyen kullanıcı sayısını gösteren rozet */
+    .admin-pending-badge {
+      position: absolute;
+      top: -6px;
+      right: -6px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      background: #ff4d4d;
+      color: #fff;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 800;
+      line-height: 16px;
+      text-align: center;
+      box-shadow: 0 0 0 2px #0a0a0f;
+      animation: adminPendingBadgePulse 1.6s ease-in-out infinite;
+    }
+    @keyframes adminPendingBadgePulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.15); }
+    }
     
     @keyframes notificationBlink {
       0%, 100% { opacity: 0; transform: scale(1); }
@@ -5052,6 +5075,7 @@ body.low-perf .alarm-text {
     </div>
     <div id="authGateError" style="display:none; color:#ff6b6b; font-size:12.5px; max-width:320px;"></div>
     <div id="authGatePending" style="display:none; color:#e0e0e8; font-size:13px; max-width:320px; line-height:1.6;"></div>
+    <div id="authGateVerifyEmail" style="display:none; color:#e0e0e8; font-size:13px; max-width:320px; line-height:1.6;"></div>
     <div id="authGateLoading" style="display:none; color:#9a9aa8; font-size:12.5px;">
       <i class="fas fa-spinner fa-spin"></i> Kontrol ediliyor...
     </div>
@@ -7002,10 +7026,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         firebaseAuth.onAuthStateChanged(async user => {
           currentUser = user;
           if (user) {
-            await saveUserProfile(user);
-            if (user.email === ADMIN_EMAIL) loadAdminPanel();
-            watchUserStatus(user);
-            watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
+            if (needsEmailVerification(user)) {
+              // Henüz e-postasını doğrulamadı: DB'ye profil yazma (admin paneline
+              // düşmesin), sadece doğrulama bekleyen ekranını göster.
+              renderAuthUI(user, false, false);
+            } else {
+              await activateVerifiedUser(user);
+            }
           } else {
             renderAuthUI(user, false, false);
             stopWatchingCommentedApps();
@@ -7018,6 +7045,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } catch (e) {
         console.error('Firebase Auth başlatılamadı:', e);
       }
+    }
+
+    // E-postası doğrulanmış (veya doğrulama gerektirmeyen, örn. Google) bir kullanıcı için
+    // DB profilini oluşturur/tazeler ve normal onay/ban izleme akışını başlatır.
+    async function activateVerifiedUser(user) {
+      await saveUserProfile(user);
+      if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); }
+      watchUserStatus(user);
+      watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
     }
 
     // Kullanıcının approved ve banned alanlarını canlı dinler, herhangi biri değişince ekranı günceller
@@ -7134,7 +7170,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     async function signUpWithEmailPassword(email, password) {
       if (!firebaseAuth) { throw new Error('Auth hazır değil'); }
-      await firebaseAuth.createUserWithEmailAndPassword(email, password);
+      const cred = await firebaseAuth.createUserWithEmailAndPassword(email, password);
+      try {
+        await cred.user.sendEmailVerification();
+      } catch (e) {
+        console.error('Doğrulama e-postası gönderilemedi:', e);
+      }
     }
 
     async function signOutUser() {
@@ -7194,6 +7235,57 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Şifre ile (mail/parola) kayıt olan kullanıcının e-postasını gerçekten doğrulaması
+    // gerekip gerekmediğini söyler. Google ile girenler zaten Google tarafından
+    // doğrulanmış sayılır, bu kontrol onları etkilemez.
+    function needsEmailVerification(user) {
+      if (!user) return false;
+      const isPasswordUser = (user.providerData || []).some(p => p.providerId === 'password');
+      return isPasswordUser && !user.emailVerified;
+    }
+
+    let emailVerifyPollTimer = null;
+    function stopEmailVerifyPolling() {
+      if (emailVerifyPollTimer) { clearInterval(emailVerifyPollTimer); emailVerifyPollTimer = null; }
+    }
+    async function checkEmailVerifiedNow(silent) {
+      if (!firebaseAuth || !firebaseAuth.currentUser) return;
+      try {
+        await firebaseAuth.currentUser.reload();
+        if (firebaseAuth.currentUser.emailVerified) {
+          stopEmailVerifyPolling();
+          currentUser = firebaseAuth.currentUser;
+          await activateVerifiedUser(currentUser); // profili şimdi oluştur, onay izlemeyi başlat
+        } else if (!silent) {
+          const box = document.getElementById('verifyCheckStatus');
+          if (box) box.textContent = 'Henüz doğrulanmamış. E-postanı kontrol et.';
+        }
+      } catch (e) {
+        console.error('Doğrulama durumu kontrol edilemedi:', e);
+      }
+    }
+    function startEmailVerifyPolling() {
+      stopEmailVerifyPolling();
+      emailVerifyPollTimer = setInterval(() => checkEmailVerifiedNow(true), 4000);
+    }
+    let lastVerifyResendAt = 0;
+    async function resendVerificationEmail() {
+      const status = document.getElementById('verifyCheckStatus');
+      const now = Date.now();
+      if (now - lastVerifyResendAt < 30000) {
+        if (status) status.textContent = 'Az önce gönderildi, biraz bekleyip tekrar dene.';
+        return;
+      }
+      try {
+        await firebaseAuth.currentUser.sendEmailVerification();
+        lastVerifyResendAt = now;
+        if (status) status.textContent = 'Doğrulama e-postası tekrar gönderildi.';
+      } catch (e) {
+        console.error('Doğrulama e-postası tekrar gönderilemedi:', e);
+        if (status) status.textContent = 'Gönderilemedi, birazdan tekrar dene.';
+      }
+    }
+
     // Header'daki giriş/çıkış alanını ve gate durumunu günceller
     function renderAuthUI(user, approved, banned) {
       const gate = document.getElementById('authGate');
@@ -7202,12 +7294,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const gateError = document.getElementById('authGateError');
       const gateSignInBtn = document.getElementById('authGateSignInBtn');
       const gatePending = document.getElementById('authGatePending');
+      const gateVerifyEmail = document.getElementById('authGateVerifyEmail');
 
       if (gateLoading) gateLoading.style.display = 'none';
       if (gateError) gateError.style.display = 'none';
 
       if (user && banned) {
         // Kullanıcı banlanmış: hiçbir şeye erişemesin
+        stopEmailVerifyPolling();
+        if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         if (gate) gate.style.display = 'flex';
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'none';
@@ -7222,12 +7317,42 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           `;
           document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
         }
+      } else if (user && needsEmailVerification(user)) {
+        // Mail/parola ile kayıt oldu ama e-postasını henüz doğrulamadı — onay sürecine
+        // hiç girmesin, önce gerçekten o mailin sahibi olduğunu kanıtlasın.
+        if (gatePending) gatePending.style.display = 'none';
+        if (gate) gate.style.display = 'flex';
+        if (content) content.style.display = 'none';
+        if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+        if (gateVerifyEmail) {
+          gateVerifyEmail.style.display = 'block';
+          gateVerifyEmail.innerHTML = `
+            <i class="fas fa-envelope-circle-check" style="color:#8a2be2; font-size:22px; margin-bottom:8px; display:block;"></i>
+            E-postanı doğrulaman gerekiyor.<br>
+            <span style="color:#6a6a78; font-size:11.5px;">${escapeHtml(user.email || '')}</span> adresine bir doğrulama bağlantısı gönderdik.<br>
+            Bağlantıya tıkladıktan sonra aşağıdan kontrol et.
+            <div id="verifyCheckStatus" style="color:#9a9aa8; font-size:11.5px; margin-top:8px; min-height:14px;"></div>
+            <div style="display:flex; gap:8px; margin-top:10px;">
+              <button id="verifyCheckBtn" style="flex:1; background:rgba(0,255,136,0.12); border:1px solid rgba(0,255,136,0.35); color:#00ff88; border-radius:10px; padding:9px; font-size:12.5px; font-weight:600; cursor:pointer;">Doğruladım, Kontrol Et</button>
+              <button id="verifyResendBtn" style="flex:1; background:rgba(138,43,226,0.12); border:1px solid rgba(138,43,226,0.35); color:#c084fc; border-radius:10px; padding:9px; font-size:12.5px; font-weight:600; cursor:pointer;">Tekrar Gönder</button>
+            </div>
+            <button id="authGateSignOutBtn2" style="margin-top:10px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
+          `;
+          document.getElementById('verifyCheckBtn')?.addEventListener('click', () => checkEmailVerifiedNow(false));
+          document.getElementById('verifyResendBtn')?.addEventListener('click', resendVerificationEmail);
+          document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
+        }
+        startEmailVerifyPolling();
       } else if (user && approved) {
         // Giriş yapılmış VE onaylanmış: gate'i kaldır, içeriği göster
+        stopEmailVerifyPolling();
+        if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         if (gate) gate.style.display = 'none';
         if (content) content.style.display = '';
       } else if (user && !approved) {
-        // Giriş yapılmış ama onay bekliyor
+        // Giriş yapılmış (ve e-postası doğrulanmış), ama admin onayı bekliyor
+        stopEmailVerifyPolling();
+        if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         if (gate) gate.style.display = 'flex';
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'none';
@@ -7244,6 +7369,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       } else {
         // Hiç giriş yapılmamış: sadece giriş butonu görünür
+        stopEmailVerifyPolling();
+        if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         if (gate) gate.style.display = 'flex';
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'flex';
@@ -7257,7 +7384,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div class="auth-user" style="display:flex; align-items:center; gap:8px;">
             <img src="${escapeHtml(safePhotoUrl(user.photoURL))}" alt="" style="width:28px; height:28px; border-radius:50%; object-fit:cover; ${safePhotoUrl(user.photoURL) ? '' : 'display:none;'}">
             <span style="font-size:12.5px; color:#e0e0e8; max-width:110px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(user.displayName || user.email || 'Kullanıcı')}</span>
-            ${user.email === ADMIN_EMAIL ? '<button id="authAdminBtn" title="Onay Paneli" style="background:none; border:1px solid rgba(0,255,136,0.3); color:#00ff88; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;"><i class="fas fa-user-shield"></i></button>' : ''}
+            ${user.email === ADMIN_EMAIL ? '<button id="authAdminBtn" title="Onay Paneli" style="position:relative; background:none; border:1px solid rgba(0,255,136,0.3); color:#00ff88; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;"><i class="fas fa-user-shield"></i><span id="adminPendingBadge" class="admin-pending-badge" style="display:none;">0</span></button>' : ''}
             <button id="authInstallBtn" title="Uygulamayı Yükle" style="display:none; background:none; border:1px solid rgba(0,255,136,0.35); color:#00ff88; border-radius:8px; padding:5px 8px; font-size:11.5px; cursor:pointer;">
               <i class="fas fa-download"></i>
             </button>
@@ -7269,12 +7396,46 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         document.getElementById('authAdminBtn')?.addEventListener('click', toggleAdminPanel);
         document.getElementById('authInstallBtn')?.addEventListener('click', triggerInstallPrompt);
         updateInstallButtonVisibility();
+        updateAdminPendingBadge();
       } else {
         box.innerHTML = '';
       }
     }
 
     // ==================== ADMIN ONAY PANELİ ====================
+    // Onay bekleyen (approved !== true, banned !== true) kullanıcı sayısını canlı izler,
+    // onay paneli butonunun üzerinde kırmızı sayı rozeti olarak gösterir.
+    let pendingApprovalUsersCount = 0;
+    let pendingApprovalRef = null;
+
+    function updateAdminPendingBadge() {
+      const badge = document.getElementById('adminPendingBadge');
+      if (!badge) return;
+      if (pendingApprovalUsersCount > 0) {
+        badge.textContent = pendingApprovalUsersCount > 99 ? '99+' : String(pendingApprovalUsersCount);
+        badge.style.display = 'flex';
+        badge.style.alignItems = 'center';
+        badge.style.justifyContent = 'center';
+      } else {
+        badge.style.display = 'none';
+      }
+    }
+
+    function watchPendingApprovalCount() {
+      if (!firebaseReady) return;
+      if (pendingApprovalRef) pendingApprovalRef.off();
+      pendingApprovalRef = firebaseDB.ref('users');
+      pendingApprovalRef.on('value', snap => {
+        const users = snap.val() || {};
+        pendingApprovalUsersCount = Object.entries(users).filter(([uid, u]) =>
+          u && u.approved !== true && u.banned !== true && u.email !== ADMIN_EMAIL
+        ).length;
+        updateAdminPendingBadge();
+      }, err => {
+        console.log('Onay bekleyen kullanıcı sayısı okunamadı:', err);
+      });
+    }
+
     function toggleAdminPanel() {
       const panel = document.getElementById('adminPanel');
       if (!panel) return;
@@ -7391,6 +7552,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (gateError) gateError.style.display = 'none';
     });
 
+    // Sahte/geçici (disposable) mail adresleriyle kayıt olmayı engellemek için
+    // sadece yaygın bilinen sağlayıcılara izin veriyoruz. Not: bu liste sadece
+    // KAYIT (signup) sırasında kontrol ediliyor; zaten var olan hesapların
+    // girişini (signin) engellemiyor.
+    const ALLOWED_EMAIL_DOMAINS = [
+      'gmail.com', 'googlemail.com',
+      'hotmail.com', 'hotmail.com.tr',
+      'outlook.com', 'outlook.com.tr',
+      'live.com', 'live.com.tr', 'msn.com',
+      'yahoo.com', 'yahoo.com.tr',
+      'icloud.com', 'me.com', 'mac.com',
+      'yandex.com', 'yandex.com.tr',
+      'gmx.com', 'gmx.net',
+      'protonmail.com', 'proton.me',
+      'mail.com'
+    ];
+    function isAllowedEmailDomain(email) {
+      const parts = String(email).toLowerCase().trim().split('@');
+      if (parts.length !== 2) return false;
+      return ALLOWED_EMAIL_DOMAINS.includes(parts[1]);
+    }
+
     async function handleForumEmailAuth(mode) {
       const gateLoading = document.getElementById('authGateLoading');
       const gateError = document.getElementById('authGateError');
@@ -7402,6 +7585,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (gateError) gateError.style.display = 'none';
       if (!email || !password) {
         if (gateError) { gateError.textContent = 'E-posta ve şifre gerekli.'; gateError.style.display = 'block'; }
+        return;
+      }
+      if (mode === 'signup' && !isAllowedEmailDomain(email)) {
+        if (gateError) {
+          gateError.textContent = 'Kayıt için sadece Gmail, Hotmail, Outlook, Yahoo, iCloud gibi bilinen mail sağlayıcıları kabul ediliyor.';
+          gateError.style.display = 'block';
+        }
         return;
       }
 
