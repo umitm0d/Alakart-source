@@ -2991,6 +2991,29 @@
     }
     
     @media (max-width: 767px) {
+      .categories-list {
+        gap: 7px;
+      }
+
+      .category-btn {
+        display: inline-flex;
+        align-items: center;
+        padding: 7px 13px;
+        font-size: 12px;
+        border-width: 1.5px;
+        border-radius: 16px;
+        box-shadow: none;
+        gap: 5px;
+      }
+
+      .category-btn i {
+        font-size: 11px;
+      }
+
+      .category-btn:hover {
+        transform: none;
+      }
+
       .view-toggle {
         gap: 5px;
         padding: 3px;
@@ -5106,6 +5129,7 @@ body.low-perf .alarm-text {
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-database-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-messaging-compat.js"></script>
     <!-- Firebase Storage kaldırıldı (Blaze planı gerektiriyordu) — profil resmi artık Cloudinary üzerinden yükleniyor -->
 </head>
 <body>
@@ -6256,6 +6280,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('notifForumEnabled')?.addEventListener('change', async function() {
       notifForumEnabled = this.checked;
       await dbSet('notifForumEnabled', notifForumEnabled);
+      if (firebaseReady && currentUser) {
+        firebaseDB.ref('users/' + currentUser.uid + '/notifForumEnabled').set(notifForumEnabled).catch(() => {});
+      }
       updateNotificationUI();
     });
     // Yorum bildirimleri (Firebase 'commentFeed' düğümünden canlı gelir)
@@ -6474,7 +6501,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     async function pushForumNotification(type, topicId, topicTitle) {
       if (!firebaseReady || !currentUser) return;
       try {
-        await firebaseDB.ref('forumFeed').push({
+        const ref = await firebaseDB.ref('forumFeed').push({
           type: type, // 'topic' | 'reply'
           topicId: String(topicId),
           topicTitle: String(topicTitle).slice(0, 120),
@@ -6482,6 +6509,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
           ts: Date.now()
         });
+        triggerForumPush(ref.key); // gerçek push gönderimi için Worker'ı tetikle (arka planda, hata olursa sessiz)
       } catch (e) {
         console.error('Forum bildirimi gönderilemedi:', e);
       }
@@ -7262,6 +7290,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             event.ports[0].postMessage(readNotifications.map(r => (typeof r === 'object' && r !== null) ? r.id : r));
           }
         }
+        if (event.data.type === 'NOTIFICATION_CLICK' && typeof event.data.clickId === 'string' && event.data.clickId.indexOf('forumtopic:') === 0) {
+          // Arka planda gelen forum push bildirimine tıklandı — ilgili konuyu aç
+          const topicId = event.data.clickId.slice('forumtopic:'.length);
+          closeNotificationPanel();
+          openForumTopicById(topicId);
+        }
       });
     }
     
@@ -7328,6 +7362,55 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let firebaseDB = null;
     let firebaseReady = false;
 
+    // === Forum push bildirimleri (FCM) ===
+    // VAPID key: Firebase Console > Project settings > Cloud Messaging > Web Push certificates
+    const FCM_VAPID_KEY = "BOANJyv485TBbQTO7S1n2i_mbV0f9_VjYYh5aFDwL3JrITw_CyXyXd2jtFSTFhKAQ4svKnFOCKd4skOdHD9B-Rw";
+    // Cloudflare Worker adresi — deploy ettikten sonra buraya yapıştır (ör: https://umitstore-push.<subdomain>.workers.dev)
+    const FORUM_PUSH_WORKER_URL = "__FORUM_PUSH_WORKER_URL__";
+    let fcmMessaging = null;
+
+    function initMessaging() {
+      try {
+        if (typeof firebase === 'undefined' || !firebase.messaging || !firebase.messaging.isSupported || !firebase.messaging.isSupported()) return;
+        fcmMessaging = firebase.messaging();
+      } catch (e) {
+        console.log('FCM başlatılamadı (normal olabilir, bazı tarayıcılar desteklemiyor):', e.message);
+      }
+    }
+
+    // Kullanıcı giriş yaptığında FCM token'ını alır ve fcmTokens/{uid}/{tokenKey} altına yazar.
+    // Push izni yoksa veya SW kayıtlı değilse sessizce çıkar (arka planda sürekli denemeye gerek yok).
+    async function registerFcmToken(user) {
+      try {
+        if (!fcmMessaging || !user || !firebaseReady) return;
+        if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+        if (!('serviceWorker' in navigator)) return;
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (!reg) return; // sw.js henüz kayıtlı değilse bir sonraki açılışta tekrar denenecek
+        const token = await fcmMessaging.getToken({ vapidKey: FCM_VAPID_KEY, serviceWorkerRegistration: reg });
+        if (!token) return;
+        const safeKey = token.replace(/[.#$/\[\]]/g, '_');
+        await firebaseDB.ref('fcmTokens/' + user.uid + '/' + safeKey).set({ token: token, ts: Date.now() });
+        // Push tarafının bu tercihi görebilmesi için (yerel IndexedDB'ye ek olarak) Firebase'e de yaz
+        await firebaseDB.ref('users/' + user.uid + '/notifForumEnabled').set(notifForumEnabled !== false);
+      } catch (e) {
+        console.log('FCM token kaydedilemedi:', e.message);
+      }
+    }
+
+    // Yeni forum konusu/cevabı DB'ye yazıldıktan sonra Worker'ı tetikler; Worker kaydı kendi
+    // okuyup doğrular, biz burada sadece feedId gönderiyoruz (spoofable veri göndermiyoruz).
+    function triggerForumPush(feedId) {
+      try {
+        if (!feedId || !FORUM_PUSH_WORKER_URL || FORUM_PUSH_WORKER_URL.indexOf('__FORUM_PUSH_WORKER_URL__') !== -1) return;
+        fetch(FORUM_PUSH_WORKER_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ feedId: String(feedId) })
+        }).catch(() => {});
+      } catch (e) { /* sessiz geç — push tetiklenemese de forum yazısı zaten kaydedildi */ }
+    }
+
     function initFirebase() {
       try {
         if (typeof firebase === 'undefined') {
@@ -7343,6 +7426,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         firebaseReady = true;
         initAuth();
         initTotalMemberCount();
+        initMessaging();
       } catch (e) {
         console.error('Firebase başlatılamadı:', e);
       }
@@ -7406,6 +7490,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); }
       watchUserStatus(user);
       watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
+      registerFcmToken(user); // arka planda push token'ını kaydet (hata olursa sessiz geçer)
     }
 
     // Kullanıcının approved ve banned alanlarını canlı dinler, herhangi biri değişince ekranı günceller
