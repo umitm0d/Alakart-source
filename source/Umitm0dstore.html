@@ -5270,6 +5270,19 @@ body.low-perf .alarm-text {
     .forum-rte-editable a { color: #00ff88; text-decoration: underline; cursor: pointer; }
     #forumReplyBox .forum-rte-toolbar { border-radius: 10px 10px 0 0; }
     #forumReplyBox .forum-rte-editable { min-height: 44px; border-radius: 0 0 10px 10px; }
+    /* ---- @bahsetme otomatik tamamlama dropdown'ı ---- */
+    .forum-mention-dropdown {
+      position: fixed; z-index: 100050; min-width: 180px; max-width: 260px; max-height: 220px;
+      overflow-y: auto; background: #1a1a22; border: 1px solid rgba(0,255,136,0.3); border-radius: 10px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.5); display: none; padding: 4px;
+    }
+    .forum-mention-dropdown-item {
+      display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 7px;
+      cursor: pointer; color: var(--text); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .forum-mention-dropdown-item.active, .forum-mention-dropdown-item:hover { background: rgba(0,255,136,0.14); }
+    .forum-mention-dropdown-item i { color: #00ff88; font-size: 11px; flex-shrink: 0; }
+    .forum-mention-dropdown-empty { padding: 8px 9px; color: var(--text-secondary); font-size: 12px; }
     /* ---- Link güvenlik uyarı modali ---- */
     .forum-link-warn-overlay {
       position: fixed; inset: 0; z-index: 100010;
@@ -5420,6 +5433,9 @@ body.low-perf .alarm-text {
   </div>
 
   <!-- İçerik Bildirme (Rapor) Modalı — herkes forumdaki bir konuyu/cevabı bildirebilir -->
+  <!-- @bahsetme otomatik tamamlama dropdown'ı — tüm forum editörleri (yeni konu/cevap/düzenleme) bu tek elementi paylaşır -->
+  <div id="forumMentionDropdown" class="forum-mention-dropdown"></div>
+
   <div id="reportContentModal" style="display:none; position:fixed; inset:0; z-index:100001; background:rgba(0,0,0,0.85); align-items:center; justify-content:center; padding:20px;">
     <div style="width:100%; max-width:400px; background:#121218; border-radius:18px; border:1px solid rgba(255,80,80,0.3); padding:20px;">
       <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
@@ -13037,6 +13053,178 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
     document.querySelectorAll('.forum-rte-toolbar').forEach(forumInitRteToolbar);
+
+    // ---------- @bahsetme otomatik tamamlama ----------
+    // Herhangi bir .forum-rte-editable alanında (yeni konu/cevap/düzenleme — statik veya
+    // sonradan DOM'a eklenen) "@isim" yazılırken canlı öneri listesi gösterir. loadForumUserNameMap()
+    // zaten oturum boyunca cache'lenen, herkese açık forumUserIndex verisini kullanır (bkz. yukarısı).
+    let forumMentionActiveEditable = null;
+    let forumMentionActiveRange = null; // "@kelime" aralığının başlangıç/bitiş bilgisini tutar
+    let forumMentionItems = [];
+    let forumMentionActiveIndex = -1;
+
+    function forumMentionDropdownEl() {
+      return document.getElementById('forumMentionDropdown');
+    }
+
+    function forumHideMentionDropdown() {
+      const dd = forumMentionDropdownEl();
+      if (dd) dd.style.display = 'none';
+      forumMentionActiveEditable = null;
+      forumMentionActiveRange = null;
+      forumMentionItems = [];
+      forumMentionActiveIndex = -1;
+    }
+
+    // İmlecin hemen önündeki "@kelime" parçasını bulur (varsa) — { text, range } döner, yoksa null.
+    // Sadece imlecin bulunduğu metin düğümünde, en yakın boşluk/satır başına kadar geriye bakar.
+    function forumGetMentionQueryAtCursor(editable) {
+      const sel = window.getSelection();
+      if (!sel || !sel.rangeCount) return null;
+      const range = sel.getRangeAt(0);
+      if (!range.collapsed) return null;
+      const node = range.startContainer;
+      if (node.nodeType !== Node.TEXT_NODE) return null;
+      if (!editable.contains(node)) return null;
+      const textBefore = node.textContent.slice(0, range.startOffset);
+      const m = textBefore.match(/(?:^|\s)@([a-zA-ZğüşıöçĞÜŞİÖÇ0-9_]{0,30})$/);
+      if (!m) return null;
+      const atIndex = textBefore.length - m[0].length + (m[0].startsWith('@') ? 0 : 1);
+      return {
+        query: m[1].toLowerCase(),
+        node,
+        startOffset: atIndex,
+        endOffset: range.startOffset
+      };
+    }
+
+    function forumRenderMentionDropdown(matches) {
+      const dd = forumMentionDropdownEl();
+      if (!dd) return;
+      forumMentionItems = matches;
+      forumMentionActiveIndex = matches.length ? 0 : -1;
+      if (!matches.length) {
+        dd.innerHTML = '<div class="forum-mention-dropdown-empty">Kullanıcı bulunamadı</div>';
+      } else {
+        dd.innerHTML = matches.map((m, i) => `
+          <div class="forum-mention-dropdown-item${i === 0 ? ' active' : ''}" data-idx="${i}">
+            <i class="fas fa-at"></i>${escapeHtml(m.name)}
+          </div>`).join('');
+        dd.querySelectorAll('.forum-mention-dropdown-item').forEach(item => {
+          item.addEventListener('mousedown', (e) => {
+            e.preventDefault(); // editörün blur/selection kaybetmesini engelle
+            forumApplyMentionSelection(parseInt(item.dataset.idx, 10));
+          });
+        });
+      }
+      // Editörün hemen altına konumlandır
+      const rect = forumMentionActiveEditable.getBoundingClientRect();
+      dd.style.left = Math.round(rect.left) + 'px';
+      dd.style.top = Math.round(rect.bottom + 4) + 'px';
+      dd.style.width = Math.round(Math.min(260, rect.width)) + 'px';
+      dd.style.display = 'block';
+    }
+
+    function forumUpdateMentionDropdownHighlight() {
+      const dd = forumMentionDropdownEl();
+      if (!dd) return;
+      dd.querySelectorAll('.forum-mention-dropdown-item').forEach((item, i) => {
+        item.classList.toggle('active', i === forumMentionActiveIndex);
+      });
+      const activeEl = dd.querySelector('.forum-mention-dropdown-item.active');
+      if (activeEl) activeEl.scrollIntoView({ block: 'nearest' });
+    }
+
+    // Seçilen ismi "@kelime" yerine yerleştirir: aralığı silip "@TamAd " ekler, imleci sonuna taşır.
+    function forumApplyMentionSelection(idx) {
+      const pick = forumMentionItems[idx];
+      const editable = forumMentionActiveEditable;
+      const info = forumMentionActiveRange;
+      if (!pick || !editable || !info) { forumHideMentionDropdown(); return; }
+      try {
+        const node = info.node;
+        const fullText = node.textContent;
+        const before = fullText.slice(0, info.startOffset);
+        const after = fullText.slice(info.endOffset);
+        const insertText = '@' + pick.name + ' ';
+        node.textContent = before + insertText + after;
+        const sel = window.getSelection();
+        const newRange = document.createRange();
+        const caretPos = before.length + insertText.length;
+        newRange.setStart(node, caretPos);
+        newRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(newRange);
+        editable.focus();
+      } catch (e) {
+        console.error('Bahsetme eklenemedi:', e);
+      }
+      forumHideMentionDropdown();
+    }
+
+    // Yazarken tetiklenir: "@" tespit edilirse isim haritasını (cache'liyse anında, değilse
+    // ilk seferinde bir kez ağdan) yükleyip filtrelenmiş sonuçları gösterir.
+    async function forumHandleMentionInput(editable) {
+      const info = forumGetMentionQueryAtCursor(editable);
+      if (!info) { forumHideMentionDropdown(); return; }
+      forumMentionActiveEditable = editable;
+      forumMentionActiveRange = info;
+      const map = await loadForumUserNameMap();
+      // Yükleme sırasında kullanıcı başka bir yere tıklamış/yazmış olabilir — hâlâ aynı bağlam mı kontrol et
+      if (forumMentionActiveEditable !== editable) return;
+      const stillValid = forumGetMentionQueryAtCursor(editable);
+      if (!stillValid) { forumHideMentionDropdown(); return; }
+      forumMentionActiveRange = stillValid;
+      const q = stillValid.query;
+      const all = Object.values(map);
+      const matches = (q
+        ? all.filter(u => u.name.toLowerCase().startsWith(q))
+        : all
+      ).slice(0, 8);
+      forumRenderMentionDropdown(matches);
+    }
+
+    document.addEventListener('input', (e) => {
+      const editable = e.target.closest('.forum-rte-editable');
+      if (!editable) { return; }
+      forumHandleMentionInput(editable);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      const dd = forumMentionDropdownEl();
+      if (!dd || dd.style.display !== 'block') return;
+      const editable = e.target.closest('.forum-rte-editable');
+      if (!editable || editable !== forumMentionActiveEditable) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (forumMentionItems.length) {
+          forumMentionActiveIndex = (forumMentionActiveIndex + 1) % forumMentionItems.length;
+          forumUpdateMentionDropdownHighlight();
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (forumMentionItems.length) {
+          forumMentionActiveIndex = (forumMentionActiveIndex - 1 + forumMentionItems.length) % forumMentionItems.length;
+          forumUpdateMentionDropdownHighlight();
+        }
+      } else if (e.key === 'Enter' || e.key === 'Tab') {
+        if (forumMentionActiveIndex >= 0 && forumMentionItems.length) {
+          e.preventDefault();
+          forumApplyMentionSelection(forumMentionActiveIndex);
+        }
+      } else if (e.key === 'Escape') {
+        forumHideMentionDropdown();
+      }
+    });
+
+    // Editör odağını kaybederse (dropdown öğesine tıklama hariç — orada mousedown zaten
+    // preventDefault ile blur'u engelliyor) listeyi kapat.
+    document.addEventListener('focusout', (e) => {
+      const editable = e.target.closest('.forum-rte-editable');
+      if (editable && editable === forumMentionActiveEditable) {
+        setTimeout(() => { forumHideMentionDropdown(); }, 120);
+      }
+    });
 
     // ---------- Link güvenlik uyarısı ----------
     // Forum içeriğindeki (konu/cevap) linklere tıklandığında araya giren onay adımı.
