@@ -10378,6 +10378,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (snap.val() === true) return false; // hak zaten kullanılmış
         await currentUser.updateProfile({ displayName: trimmed });
         await firebaseDB.ref('users/' + currentUser.uid).update({ name: trimmed, nameChanged: true });
+        // forumUserIndex/{uid}/name herkese açık okunan ayrı bir kopya olduğu için (bkz. yukarıdaki not),
+        // forum mini profil kartında da güncel isim görünsün diye burada da güncelliyoruz.
+        try {
+          await firebaseDB.ref('forumUserIndex/' + currentUser.uid + '/name').set(trimmed);
+        } catch (e) {
+          console.log('forumUserIndex ismi güncellenemedi:', e.message);
+        }
+        // Bellek içi canlı isim cache'ini de tazeleyelim ki forum listeleri sayfa
+        // yenilenmeden hemen güncel ismi göstersin.
+        if (typeof forumUserNameCache === 'object') forumUserNameCache[currentUser.uid] = trimmed;
         renderAuthUI(currentUser, true, false);
         return true;
       } catch (e) {
@@ -13351,23 +13361,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }).catch(() => { forumPointsFetching.delete(uid); });
     }
 
-    // ---- Güncel profil fotoğrafı ----
-    // Konu/yorum kayıtlarındaki photoURL, o gönderi yapıldığı andaki fotoğrafı donduruyor
-    // (geçmiş veri). Kullanıcı profil resmini sonradan değiştirirse forumda hep güncel görünsün
-    // diye, gösterirken users/{uid}/photoURL'den canlı değeri çekip kayıttaki değerin üzerine yazıyoruz.
+    // ---- Güncel profil fotoğrafı ve kullanıcı adı ----
+    // Konu/yorum kayıtlarındaki photoURL ve userName, o gönderi yapıldığı andaki değerleri donduruyor
+    // (geçmiş veri). Kullanıcı profil resmini veya adını sonradan değiştirirse forumda hep güncel görünsün
+    // diye, gösterirken users/{uid} altından canlı değerleri çekip kayıttaki değerlerin üzerine yazıyoruz.
     let forumUserPhotoCache = {};
+    let forumUserNameCache = {};
     const forumUserPhotoFetching = new Set();
     function forumGetLivePhoto(uid, fallbackPhoto) {
       if (uid && forumUserPhotoCache[uid] !== undefined) return forumUserPhotoCache[uid] || fallbackPhoto;
       return fallbackPhoto;
     }
+    function forumGetLiveName(uid, fallbackName) {
+      if (uid && forumUserNameCache[uid] !== undefined) return forumUserNameCache[uid] || fallbackName;
+      return fallbackName;
+    }
     function forumEnsurePhotoLoaded(uid, onLoaded) {
       if (!uid || !firebaseReady) return;
-      if (forumUserPhotoCache[uid] !== undefined) return;
+      if (forumUserPhotoCache[uid] !== undefined && forumUserNameCache[uid] !== undefined) return;
       if (forumUserPhotoFetching.has(uid)) return;
       forumUserPhotoFetching.add(uid);
-      firebaseDB.ref('users/' + uid + '/photoURL').once('value').then(snap => {
-        forumUserPhotoCache[uid] = snap.val() || '';
+      firebaseDB.ref('users/' + uid).once('value').then(snap => {
+        const val = snap.val() || {};
+        forumUserPhotoCache[uid] = val.photoURL || '';
+        forumUserNameCache[uid] = val.name || '';
         forumUserPhotoFetching.delete(uid);
         if (onLoaded) onLoaded();
       }).catch(() => { forumUserPhotoFetching.delete(uid); });
@@ -13820,7 +13837,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             </div>
             <div class="forum-topic-title">${escapeHtml(t.title || '')}</div>
             <div class="forum-topic-meta">
-              <span><i class="fas fa-user"></i> ${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</span>
+              <span><i class="fas fa-user"></i> ${escapeHtml(forumGetLiveName(t.uid, t.userName) || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</span>
               <span><i class="far fa-clock"></i> ${date}</span>
               <span><i class="fas fa-reply"></i> ${replyCount} cevap</span>
               <span><i class="fas fa-heart" style="color:#ff4757;"></i> ${Number(t.likeCount || 0)}</span>
@@ -13964,10 +13981,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         </div>` : '';
       el.innerHTML = `
         <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
-          <div style="display:flex; align-items:center; gap:10px; cursor:pointer;" class="forum-user-trigger" data-uid="${escapeHtml(t.uid)}" data-user-name="${escapeHtml(t.userName || '')}">
+          <div style="display:flex; align-items:center; gap:10px; cursor:pointer;" class="forum-user-trigger" data-uid="${escapeHtml(t.uid)}" data-user-name="${escapeHtml(forumGetLiveName(t.uid, t.userName) || '')}">
             ${avatar}
             <div>
-              <div style="font-size:13px; font-weight:700; color:var(--primary); display:flex; align-items:center; gap:6px;">${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</div>
+              <div style="font-size:13px; font-weight:700; color:var(--primary); display:flex; align-items:center; gap:6px;">${escapeHtml(forumGetLiveName(t.uid, t.userName) || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</div>
               <div style="font-size:11px; color:var(--text-secondary);">${date}</div>
             </div>
           </div>
@@ -14084,7 +14101,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <div class="forum-post-card best-answer" data-post-id="${escapeHtml(p.id)}">
           <span class="forum-best-answer-badge"><i class="fas fa-check-circle"></i> En İyi Cevap</span>
           <div class="forum-post-head">
-            <div class="forum-post-user forum-user-trigger" data-uid="${escapeHtml(p.uid)}" data-user-name="${escapeHtml(p.userName || '')}" style="cursor:pointer;">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
+            <div class="forum-post-user forum-user-trigger" data-uid="${escapeHtml(p.uid)}" data-user-name="${escapeHtml(forumGetLiveName(p.uid, p.userName) || '')}" style="cursor:pointer;">${avatar} ${escapeHtml(forumGetLiveName(p.uid, p.userName) || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
             <div class="forum-post-index-col"><span class="forum-post-time">${date}</span></div>
           </div>
           <div class="forum-post-text">${forumSanitizeHtml(p.text || '')}</div>
@@ -14202,7 +14219,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div class="forum-post-card ${isBest ? 'best-answer' : ''}" data-post-id="${escapeHtml(p.id)}">
             ${isBest ? `<span class="forum-best-answer-badge"><i class="fas fa-check-circle"></i> En İyi Cevap</span>` : ''}
             <div class="forum-post-head">
-              <div class="forum-post-user forum-user-trigger" data-uid="${escapeHtml(p.uid)}" data-user-name="${escapeHtml(p.userName || '')}" style="cursor:pointer;">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
+              <div class="forum-post-user forum-user-trigger" data-uid="${escapeHtml(p.uid)}" data-user-name="${escapeHtml(forumGetLiveName(p.uid, p.userName) || '')}" style="cursor:pointer;">${avatar} ${escapeHtml(forumGetLiveName(p.uid, p.userName) || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
               <div class="forum-post-index-col">
                 <span class="forum-post-index">#${postNumber}</span>
                 <span class="forum-post-time">${date}</span>
