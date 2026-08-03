@@ -5516,6 +5516,27 @@ body.low-perf .alarm-text {
     </div>
   </div>
 
+  <!-- Keşif Kaynağı Sorusu — yeni kullanıcı ilk girişte onay sürecine düşmeden önce sorulur -->
+  <div id="discoverySourceOverlay" style="display:none; position:fixed; inset:0; z-index:100000; background:rgba(5,5,10,0.92); backdrop-filter:blur(6px); align-items:center; justify-content:center; padding:24px;">
+    <div style="background:#141419; border:1px solid rgba(255,255,255,0.1); border-radius:18px; padding:22px; max-width:340px; width:100%; text-align:center;">
+      <i class="fas fa-compass" style="color:#00ff88; font-size:26px; margin-bottom:10px; display:block;"></i>
+      <div style="color:#e0e0e8; font-size:15px; font-weight:700; margin-bottom:4px;">Uygulamayı nereden keşfettin?</div>
+      <div style="color:#9a9aa8; font-size:12px; margin-bottom:16px;">Devam etmeden önce bunu seçmelisin.</div>
+      <div id="discoverySourceOptions" style="display:flex; flex-direction:column; gap:8px;">
+        <button type="button" class="discoverySourceBtn" data-source="telegram" style="background:rgba(0,255,136,0.1); border:1px solid rgba(0,255,136,0.3); color:#00ff88; border-radius:10px; padding:12px; font-size:13.5px; font-weight:600; cursor:pointer;">ÜmitMod Telegram</button>
+        <button type="button" class="discoverySourceBtn" data-source="friend" style="background:rgba(79,168,255,0.1); border:1px solid rgba(79,168,255,0.3); color:#4fa8ff; border-radius:10px; padding:12px; font-size:13.5px; font-weight:600; cursor:pointer;">Uygulamayı kullanan arkadaştan</button>
+        <button type="button" class="discoverySourceBtn" data-source="other" style="background:rgba(138,43,226,0.1); border:1px solid rgba(138,43,226,0.3); color:#c084fc; border-radius:10px; padding:12px; font-size:13.5px; font-weight:600; cursor:pointer;">Diğer</button>
+      </div>
+      <div id="discoverySourceDetailWrap" style="display:none; margin-top:12px; text-align:left;">
+        <label id="discoverySourceDetailLabel" style="color:#9a9aa8; font-size:11.5px; display:block; margin-bottom:6px;"></label>
+        <input id="discoverySourceDetailInput" type="text" placeholder="" autocomplete="off" style="width:100%; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.15); color:#e0e0e8; border-radius:10px; padding:11px 14px; font-size:14px; box-sizing:border-box;">
+        <div id="discoverySourceDetailError" style="display:none; color:#ff6b6b; font-size:11.5px; margin-top:6px;"></div>
+        <button id="discoverySourceDetailSubmitBtn" type="button" style="margin-top:10px; width:100%; background:rgba(0,255,136,0.12); border:1px solid rgba(0,255,136,0.35); color:#00ff88; border-radius:10px; padding:11px; font-size:13.5px; font-weight:600; cursor:pointer;">Devam Et</button>
+        <button id="discoverySourceBackBtn" type="button" style="margin-top:8px; width:100%; background:none; border:1px solid rgba(255,255,255,0.15); color:#9a9aa8; border-radius:10px; padding:9px; font-size:12.5px; cursor:pointer;">Geri</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Bakım Modu Ekranı — system/maintenance aktifken tüm ekranı kaplar (admin hariç) -->
   <div id="maintenanceOverlay">
     <div class="maint-icon-wrap"><i class="fas fa-screwdriver-wrench"></i></div>
@@ -8409,12 +8430,111 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // E-postası doğrulanmış (veya doğrulama gerektirmeyen, örn. Google) bir kullanıcı için
     // DB profilini oluşturur/tazeler ve normal onay/ban izleme akışını başlatır.
+    // Kullanıcı DB'de hiç yoksa (gerçekten yeni), profili yazmadan ÖNCE "nereden keşfettin"
+    // sorusunu sorar ve cevabı bekler; admin/mevcut kullanıcılar için bu adım hiç görünmez.
     async function activateVerifiedUser(user) {
-      await saveUserProfile(user);
+      const isNew = await isBrandNewUser(user);
+      let discoveryInfo = null;
+      if (isNew && user.email !== ADMIN_EMAIL) {
+        discoveryInfo = await askDiscoverySource(user);
+      }
+      await saveUserProfile(user, discoveryInfo);
       if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); }
       watchUserStatus(user);
       watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
       registerFcmToken(user); // arka planda push token'ını kaydet (hata olursa sessiz geçer)
+    }
+
+    // Kullanıcının users/{uid} altında hiç kaydı var mı diye bakar — "gerçekten yeni mi" sorusu.
+    async function isBrandNewUser(user) {
+      if (!firebaseReady || !user) return false;
+      try {
+        const snap = await firebaseDB.ref('users/' + user.uid).once('value');
+        return !snap.val();
+      } catch (e) {
+        console.error('Yeni kullanıcı kontrolü yapılamadı:', e);
+        return false;
+      }
+    }
+
+    // Yeni kullanıcıya "uygulamayı nereden keşfettin?" sorusunu sorar ve modal kapanana kadar
+    // (kullanıcı bir seçenek + gerekli açıklamayı girene kadar) bekler. Auth gate zaten görünür
+    // durumda olduğundan (kullanıcı henüz onaysız), bu overlay onun üzerine biner.
+    function askDiscoverySource(user) {
+      return new Promise(resolve => {
+        const overlay = document.getElementById('discoverySourceOverlay');
+        const optionsWrap = document.getElementById('discoverySourceOptions');
+        const detailWrap = document.getElementById('discoverySourceDetailWrap');
+        const detailLabel = document.getElementById('discoverySourceDetailLabel');
+        const detailInput = document.getElementById('discoverySourceDetailInput');
+        const detailError = document.getElementById('discoverySourceDetailError');
+        const submitBtn = document.getElementById('discoverySourceDetailSubmitBtn');
+        const backBtn = document.getElementById('discoverySourceBackBtn');
+        if (!overlay || !optionsWrap || !detailWrap) { resolve(null); return; }
+
+        let chosenSource = null;
+
+        function showOptions() {
+          chosenSource = null;
+          optionsWrap.style.display = 'flex';
+          detailWrap.style.display = 'none';
+          detailInput.value = '';
+          detailError.style.display = 'none';
+        }
+
+        function showDetail(source) {
+          chosenSource = source;
+          optionsWrap.style.display = 'none';
+          detailWrap.style.display = 'block';
+          detailError.style.display = 'none';
+          detailInput.value = '';
+          if (source === 'friend') {
+            detailLabel.textContent = 'Seni davet eden arkadaşının üye adını (kullanıcı adı) yaz:';
+            detailInput.placeholder = 'Arkadaşının üye adı';
+          } else {
+            detailLabel.textContent = 'Lütfen açıkla:';
+            detailInput.placeholder = 'Uygulamayı nereden duydun?';
+          }
+          detailInput.focus();
+        }
+
+        function finish() {
+          overlay.style.display = 'none';
+          optionsWrap.querySelectorAll('.discoverySourceBtn').forEach(b => b.replaceWith(b.cloneNode(true))); // dinleyicileri temizle
+          submitBtn.replaceWith(submitBtn.cloneNode(true));
+          backBtn.replaceWith(backBtn.cloneNode(true));
+        }
+
+        overlay.querySelectorAll('.discoverySourceBtn').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const source = btn.getAttribute('data-source');
+            if (source === 'telegram') {
+              finish();
+              resolve({ source: 'telegram', detail: '' });
+              return;
+            }
+            showDetail(source);
+          });
+        });
+
+        document.getElementById('discoverySourceDetailSubmitBtn')?.addEventListener('click', () => {
+          const val = detailInput.value.trim();
+          if (!val) {
+            detailError.textContent = chosenSource === 'friend'
+              ? 'Devam etmek için arkadaşının üye adını yazmalısın.'
+              : 'Devam etmek için bir açıklama yazmalısın.';
+            detailError.style.display = 'block';
+            return;
+          }
+          finish();
+          resolve({ source: chosenSource, detail: val });
+        });
+
+        document.getElementById('discoverySourceBackBtn')?.addEventListener('click', showOptions);
+
+        showOptions();
+        overlay.style.display = 'flex';
+      });
     }
 
     // Kullanıcının approved ve banned alanlarını canlı dinler, herhangi biri değişince ekranı günceller
@@ -8439,7 +8559,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           initBroadcastNotifications();
           watchFollowedTopics(user);
           watchMyFollowing(user);
-          startPresence(user);
+          enterAppRespectingCapacity(user);
         } else {
           stopCommentNotifications();
           stopWatchingFollowedTopics();
@@ -8475,7 +8595,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             initMentionNotifications();
             initBroadcastNotifications();
             watchFollowedTopics(user);
-            startPresence(user);
+            enterAppRespectingCapacity(user);
           }
         }).catch(() => {});
       }, ms + 500);
@@ -8588,9 +8708,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       catch (e) { console.error('Çıkış yapılamadı:', e); }
     }
 
+    // Yeni üyeye kısa, benzersizliğe yakın bir güvenlik ID'si üretir (ör. "UMIT-4F82K1").
+    // Rastgele üretildiği için garantili tekillik yok, ancak admin onay panelinde
+    // kullanıcıyı tarif ederken/eşleştirirken kullanılacak kısa bir referans kod olarak yeterli.
+    function generateMemberId() {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789'; // karışabilecek I/O gibi karakterler elendi
+      let code = '';
+      for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
+      return 'UMIT-' + code;
+    }
+
     // Kullanıcı profilini RTDB'ye yaz (favoriler/indirme geçmişi bu uid'e bağlanabilir)
     // İlk girişte approved: false ile oluşturulur, admin dışındaki hesaplar onay bekler
-    async function saveUserProfile(user) {
+    // discoveryInfo: sadece YENİ kullanıcı ilk kez kaydolurken doldurulur — kullanıcının
+    // uygulamayı nereden keşfettiği bilgisi ({ source, detail }). Admin onay panelinde gösterilir.
+    async function saveUserProfile(user, discoveryInfo) {
       if (!firebaseReady || !user) return;
       try {
         const ref = firebaseDB.ref('users/' + user.uid);
@@ -8606,6 +8738,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!existing) {
           updates.approved = isAdmin; // admin otomatik onaylı, diğerleri bekler
           updates.requestedAt = Date.now();
+          updates.memberId = generateMemberId(); // güvenlik/takip için kısa üye ID'si
+          if (discoveryInfo && discoveryInfo.source) {
+            updates.discoverySource = discoveryInfo.source; // 'telegram' | 'friend' | 'other'
+            updates.discoveryDetail = discoveryInfo.detail || ''; // arkadaşın üye adı / diğer açıklaması
+          }
         } else if (isAdmin && existing.approved !== true) {
           updates.approved = true; // admin her zaman onaylı kalsın
         }
@@ -9361,11 +9498,101 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // ==================== KAPASİTE KORUMASI (Firebase Spark eşzamanlı bağlantı sınırı) ====================
+    // Firebase Spark (ücretsiz) planında RTDB eşzamanlı bağlantı sınırı ~100'dür. Bu eşiği
+    // aşınca YENİ giriş yapan/giriş yapmaya çalışan kullanıcılara otomatik bir "yoğunluk" bakım
+    // ekranı gösterilir; o an zaten presence'ta olan (sayfayı yenileyen) kullanıcılar etkilenmez.
+    const AUTO_MAINTENANCE_ONLINE_THRESHOLD = 95; // 100 sınırına küçük bir güvenlik payı bırakıldı
+    const AUTO_MAINTENANCE_RETRY_MS = 15000; // ekran açıkken bu aralıkla otomatik tekrar dener
+    let capacityMaintenanceScreenActive = false;
+    let capacityRetryTimer = null;
+    let capacityPendingUser = null;
+
+    // Kullanıcı onaylanıp içeri girmeye hak kazandığında ÖNCE bu fonksiyon çağrılır.
+    // Zaten presence'ta değilse (gerçekten yeni bir bağlanmaysa) ve online sayısı eşiği
+    // aşıyorsa presence hiç başlatılmaz, yerine yoğunluk ekranı gösterilir ve periyodik
+    // olarak tekrar denenir. Yer açılınca otomatik olarak normal akışa devam eder.
+    async function enterAppRespectingCapacity(user) {
+      const isAdmin = !!(user && user.email === ADMIN_EMAIL);
+      if (isAdmin) { startPresence(user); return; } // admin kapasite kısıtlamasından her zaman muaf
+      const alreadyOnline = presenceRef !== null;
+      if (alreadyOnline) { startPresence(user); return; } // zaten içerideydi, dokunma
+
+      let overCapacity = false;
+      try {
+        const snap = await firebaseDB.ref('presence').once('value');
+        const val = snap.val() || {};
+        if (!val[user.uid]) { // başka sekmede zaten online değilse gerçek "yeni giriş" sayılır
+          overCapacity = Object.keys(val).length >= AUTO_MAINTENANCE_ONLINE_THRESHOLD;
+        }
+      } catch (e) {
+        console.error('Kapasite kontrolü yapılamadı, güvenli tarafta kalıp girişe izin veriliyor:', e);
+      }
+
+      if (overCapacity) {
+        capacityPendingUser = user;
+        showCapacityMaintenanceScreen();
+        if (capacityRetryTimer) clearTimeout(capacityRetryTimer);
+        capacityRetryTimer = setTimeout(() => retryCapacityEntry(), AUTO_MAINTENANCE_RETRY_MS);
+        return;
+      }
+      startPresence(user);
+    }
+
+    // Yoğunluk ekranı açıkken periyodik olarak tekrar kapasiteyi kontrol eder; yer açılmışsa
+    // ekranı kapatıp kullanıcıyı normal şekilde içeri alır (presence başlatır).
+    async function retryCapacityEntry() {
+      if (!capacityPendingUser || !currentUser || currentUser.uid !== capacityPendingUser.uid) {
+        capacityPendingUser = null;
+        return;
+      }
+      const user = capacityPendingUser;
+      let overCapacity = false;
+      try {
+        const snap = await firebaseDB.ref('presence').once('value');
+        const val = snap.val() || {};
+        overCapacity = !val[user.uid] && Object.keys(val).length >= AUTO_MAINTENANCE_ONLINE_THRESHOLD;
+      } catch (e) {
+        console.error('Kapasite yeniden kontrol edilemedi:', e);
+      }
+      if (overCapacity) {
+        capacityRetryTimer = setTimeout(() => retryCapacityEntry(), AUTO_MAINTENANCE_RETRY_MS);
+        return;
+      }
+      capacityPendingUser = null;
+      hideCapacityMaintenanceScreen();
+      startPresence(user);
+    }
+
+    function showCapacityMaintenanceScreen() {
+      capacityMaintenanceScreenActive = true;
+      const overlay = document.getElementById('maintenanceOverlay');
+      if (!overlay) return;
+      const countdownRow = document.getElementById('maintenanceCountdownRow');
+      if (countdownRow) countdownRow.style.display = 'none'; // bitiş zamanı bilinmediğinden geri sayım gösterilmez
+      const msgEl = document.getElementById('maintenanceMessage');
+      if (msgEl) msgEl.textContent = 'Uygulama şu anda çok yoğun. Aynı anda çok fazla kişi aktif olduğu için yeni girişler kısa süreliğine bekletiliyor. Yer açılınca otomatik olarak içeri alınacaksın.';
+      const etaEl = document.getElementById('maintenanceEta');
+      if (etaEl) etaEl.textContent = 'Lütfen bekle, kontrol etmeye devam ediyoruz...';
+      overlay.style.display = 'flex';
+    }
+
+    function hideCapacityMaintenanceScreen() {
+      capacityMaintenanceScreenActive = false;
+      if (capacityRetryTimer) { clearTimeout(capacityRetryTimer); capacityRetryTimer = null; }
+      const overlay = document.getElementById('maintenanceOverlay');
+      // Tarihli/manuel bakım o an aktif değilse overlay'i kapat; aktifse applyMaintenanceState zaten yönetiyor.
+      if (overlay && !manualMaintenanceIsActive) overlay.style.display = 'none';
+    }
+
     // system/maintenance düğümünü canlı dinler; aktifse (ve kullanıcı admin değilse)
     // tam ekran bakım overlay'ini gösterir ve geri sayımı başlatır. Süre dolunca
     // overlay otomatik kapanır (admin manuel kapatmayı unutsa bile kullanıcı beklemez).
     let maintenanceRef = null;
     let maintenanceCountdownInterval = null;
+    // Admin'in tarihli/manuel bakımı şu an aktif mi? hideCapacityMaintenanceScreen bu bayrağa
+    // bakarak kapasite ekranını kapatırken manuel bakımın üzerine yazmamaya dikkat eder.
+    let manualMaintenanceIsActive = false;
     function initMaintenanceWatcher() {
       if (!firebaseReady || maintenanceRef) return;
       maintenanceRef = firebaseDB.ref('system/maintenance');
@@ -9382,16 +9609,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!overlay) return;
       const isAdmin = !!(currentUser && currentUser.email === ADMIN_EMAIL);
       const active = !!(val && val.active && val.endsAt && val.endsAt > Date.now());
+      manualMaintenanceIsActive = active && !isAdmin;
 
       if (maintenanceCountdownInterval) {
         clearInterval(maintenanceCountdownInterval);
         maintenanceCountdownInterval = null;
       }
 
+      // Kapasite yüzünden gösterilen otomatik bakım overlay'i açıksa (bkz. showCapacityMaintenanceScreen),
+      // tarihli/manuel bakım verisi yoksa onun ekranını kapatıp üzerine yazmayalım.
       if (!active || isAdmin) {
-        overlay.style.display = 'none';
+        if (!capacityMaintenanceScreenActive) overlay.style.display = 'none';
         return;
       }
+
+      const countdownRow = document.getElementById('maintenanceCountdownRow');
+      if (countdownRow) countdownRow.style.display = ''; // manuel bakımda geri sayım her zaman görünür olsun
 
       const msgEl = document.getElementById('maintenanceMessage');
       if (msgEl) msgEl.textContent = val.message && val.message.trim() ? val.message.trim() : 'Sana daha iyi bir deneyim sunmak için kısa bir bakım çalışması yapıyoruz. Birazdan geri döneceğiz.';
@@ -9528,6 +9761,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       `;
 
       let indexData = {}, points = 0, pointsData = {}, topics = [], posts = [];
+      let adminExtraData = null; // sadece admin görsün diye ayrı tutulur — users/{uid} tüm kullanıcılara açık değil
       try {
         const [indexSnap, pointsSnap] = await Promise.all([
           firebaseDB.ref('forumUserIndex/' + uid).once('value'),
@@ -9542,6 +9776,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         ]);
         topics = allTopics.slice(0, 5);
         posts = allActivity.filter(a => a.type === 'forum').slice(0, 5);
+        // Üye ID'si ve "nereden keşfettin" bilgisi sadece admin'e gösterilir — bu yüzden
+        // users/{uid} okuması sadece admin ise yapılır (kurallar zaten diğerlerine izin vermez).
+        if (currentUser && currentUser.email === ADMIN_EMAIL) {
+          try {
+            const userSnap = await firebaseDB.ref('users/' + uid).once('value');
+            adminExtraData = userSnap.val() || {};
+          } catch (adminErr) {
+            console.error('Admin ek bilgisi okunamadı:', adminErr);
+          }
+        }
       } catch (e) {
         console.error('Kullanıcı mini profili yüklenemedi:', e);
       }
@@ -9563,6 +9807,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const followBtnHtml = canFollow
         ? `<button id="forumUserFollowBtn" data-target-uid="${escapeHtml(uid)}" type="button" style="margin-top:8px; border:1px solid rgba(138,43,226,0.4); background:rgba(138,43,226,0.15); color:#c084fc; border-radius:10px; padding:6px 14px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:6px;"><i class="fas fa-user-plus"></i> Takip Et</button>`
         : '';
+
+      // Sadece admin'e özel: üye ID'si ve "nereden keşfettin" bilgisi. Normal kullanıcılar
+      // için adminExtraData hiç çekilmediğinden bu blok boş kalır.
+      const discoveryLabelMap = { telegram: 'ÜmitMod Telegram', friend: 'Arkadaştan', other: 'Diğer' };
+      const adminOnlyBlockHtml = adminExtraData ? `
+        <div style="background:rgba(255,176,32,0.06); border:1px solid rgba(255,176,32,0.2); border-radius:10px; padding:10px 12px; font-size:11.5px; color:#e0e0e8; line-height:1.7;">
+          <div style="color:#ffb020; font-size:10.5px; font-weight:700; margin-bottom:4px;"><i class="fas fa-user-shield"></i> SADECE ADMİN</div>
+          ${adminExtraData.memberId ? `<div>Üye ID: <span style="font-weight:600;">${escapeHtml(adminExtraData.memberId)}</span></div>` : ''}
+          ${adminExtraData.discoverySource ? `<div>Keşif: ${escapeHtml(discoveryLabelMap[adminExtraData.discoverySource] || adminExtraData.discoverySource)}${adminExtraData.discoverySource === 'friend' ? ` — Arkadaş üye adı: <span style="font-weight:600;">${escapeHtml(adminExtraData.discoveryDetail || '-')}</span>` : ''}${adminExtraData.discoverySource === 'other' ? ` — Açıklama: ${escapeHtml(adminExtraData.discoveryDetail || '-')}` : ''}</div>` : '<div style="color:#8a8a98;">Keşif bilgisi yok (eski kayıt)</div>'}
+        </div>` : '';
 
       const topicsHtml = topics.length ? topics.map(t => `
         <div class="forumMiniProfileTopicItem" data-topic-id="${escapeHtml(t.id)}" style="background:rgba(255,255,255,0.04); border-radius:10px; padding:8px 10px; cursor:pointer;">
@@ -9598,6 +9852,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <div style="color:#8a8a98; font-size:10.5px;">Son Cevap</div>
           </div>
         </div>
+        ${adminOnlyBlockHtml}
         <div>
           <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-medal"></i> Rozetler</div>
           ${forumBadgesHtml(pointsData, false)}
@@ -10088,6 +10343,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const kickedUntil = Number(u.kickedUntil || 0);
           const isKicked = kickedUntil > Date.now();
           const membershipBadge = isSelf ? '' : `<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:6px; ${banned ? 'background:rgba(255,80,80,0.15); color:#ff5b5b;' : approved ? 'background:rgba(0,255,136,0.15); color:#00ff88;' : 'background:rgba(255,176,32,0.15); color:#ffb020;'}">${banned ? 'Engelli' : approved ? 'Onaylı' : 'Bekliyor'}</span>${isModerator ? '<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:4px; background:rgba(79,168,255,0.15); color:#4fa8ff;">Moderatör</span>' : ''}${isKicked ? `<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:4px; background:rgba(255,176,32,0.15); color:#ffb020;" title="${escapeHtml(u.kickReason || '')}">Atıldı (${formatDurationTr(kickedUntil - Date.now())})</span>` : ''}`;
+          // Onay bekleyen (henüz approved olmayan, banlı olmayan) kullanıcılar için:
+          // güvenlik ID'si ve "nereden keşfettin" bilgisini admin'e göster.
+          const discoveryLabelMap = { telegram: 'ÜmitMod Telegram', friend: 'Arkadaştan', other: 'Diğer' };
+          const discoveryLine = (!approved && !banned && !isSelf) ? `
+              <div style="margin-top:8px; padding:8px 10px; background:rgba(255,255,255,0.03); border-radius:8px; font-size:11px; color:#b0b0c0; line-height:1.6;">
+                ${u.memberId ? `<div>Üye ID: <span style="color:#e0e0e8; font-weight:600;">${escapeHtml(u.memberId)}</span></div>` : ''}
+                ${u.discoverySource ? `<div>Keşif: <span style="color:#e0e0e8;">${escapeHtml(discoveryLabelMap[u.discoverySource] || u.discoverySource)}</span>${u.discoverySource === 'friend' ? ` — Arkadaş üye adı: <span style="color:#e0e0e8; font-weight:600;">${escapeHtml(u.discoveryDetail || '-')}</span>` : ''}${u.discoverySource === 'other' ? ` — Açıklama: <span style="color:#e0e0e8;">${escapeHtml(u.discoveryDetail || '-')}</span>` : ''}</div>` : '<div style="color:#6a6a78;">Keşif bilgisi yok (eski kayıt)</div>'}
+              </div>` : '';
           const actionBtns = isSelf ? '' : `
               <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
                 <button data-uid="${u.uid}" data-action="${approved ? 'revoke' : 'approve'}" class="presenceActionBtn" style="background:${approved ? 'rgba(255,80,80,0.12)' : 'rgba(0,255,136,0.15)'}; border:none; color:${approved ? '#ff6b6b' : '#00ff88'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
@@ -10112,6 +10375,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                   <div style="color:${statusColor}; font-size:11px; display:flex; align-items:center; margin-top:2px;"><span style="width:8px; height:8px; border-radius:50%; background:${dotColor}; display:inline-block; margin-right:5px; ${dotGlow}"></span>${statusText}</div>
                 </div>
               </div>
+              ${discoveryLine}
               ${actionBtns}
             </div>`;
         }).join('');
