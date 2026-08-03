@@ -6692,6 +6692,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let broadcastNotifications = [];
     let broadcastFeedRef = null;
     let forumFeedRef = null;
+    // @bahsetme bildirimleri (Firebase 'mentionFeed/{uid}' düğümünden canlı gelir) — sadece hedeflenen kullanıcıya özel
+    let mentionNotifications = [];
+    let mentionFeedRef = null;
+    // Konu/post yazarken "@isim" ile eşleştirme yapabilmek için kullanıcı adı -> uid haritası (tek seferlik yüklenir, cache'lenir)
+    let forumUserNameMap = null;
+    let forumUserNameMapPromise = null;
     // Takip edilen konu id'leri: uid -> {topicId: true}. Varsayılan davranış: forum bildirimleri herkese gelir;
     // kullanıcı bir konuyu "takipten çıkar" derse o konudan artık bildirim gelmez.
     let followedTopics = {}; // { topicId: true/false } - açıkça false ise takipten çıkılmış demektir
@@ -6778,7 +6784,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           new: true,
           topicId: f.topicId
         }));
-      return [...appItems, ...commentItems, ...ratingItems, ...forumItems, ...broadcastItems].filter(item => !isNotifDismissed(item.id));
+      // mentionFeed zaten sadece giriş yapan kullanıcının kendi düğümünden gelir, ek uid filtresi gerekmez
+      const mentionItems = mentionNotifications.map(m => ({
+        id: 'm_' + m.id,
+        type: 'mention',
+        name: `${m.userName} senden bahsetti`,
+        description: `${m.topicTitle} — görüntülemek için tıkla`,
+        timestamp: m.ts,
+        new: true,
+        topicId: m.topicId
+      }));
+      return [...appItems, ...commentItems, ...ratingItems, ...forumItems, ...mentionItems, ...broadcastItems].filter(item => !isNotifDismissed(item.id));
     }
 
     // Şu an listede görünen tüm bildirimleri okundu olarak işaretler
@@ -6925,6 +6941,125 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // 'users' düğümünü tek seferlik çekip { küçükHarfliİsim: {uid, name} } haritası oluşturur.
+    // @bahsetme eşleştirmesi için kullanılır; forum ekranı her açıldığında değil, ilk ihtiyaç
+    // duyulduğunda yüklenir ve oturum boyunca cache'lenir (aynı anda birden fazla istek atmasın diye promise paylaşılır).
+    function loadForumUserNameMap() {
+      if (forumUserNameMap) return Promise.resolve(forumUserNameMap);
+      if (forumUserNameMapPromise) return forumUserNameMapPromise;
+      forumUserNameMapPromise = firebaseDB.ref('users').once('value').then(snap => {
+        const val = snap.val() || {};
+        const map = {};
+        Object.entries(val).forEach(([uid, u]) => {
+          const name = (u && u.name) ? String(u.name).trim() : '';
+          if (name) map[name.toLowerCase()] = { uid, name };
+        });
+        forumUserNameMap = map;
+        return map;
+      }).catch(e => {
+        console.error('Kullanıcı adı haritası yüklenemedi:', e);
+        forumUserNameMap = {};
+        return forumUserNameMap;
+      }).finally(() => { forumUserNameMapPromise = null; });
+      return forumUserNameMapPromise;
+    }
+
+    // HTML gövdeli bir mesaj metninden "@isim" adaylarını çıkarır (Türkçe karakterler dahil)
+    function extractMentionCandidates(html) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = html || '';
+      const plain = tmp.textContent || '';
+      const matches = plain.match(/@([a-zA-ZğüşıöçĞÜŞİÖÇ0-9_]{2,30})/g) || [];
+      return [...new Set(matches.map(m => m.slice(1).toLowerCase()))];
+    }
+
+    // Metindeki @isim adaylarını gerçek kullanıcılarla eşleştirir (kendisi hariç, tekilleştirilmiş)
+    async function resolveMentionTargets(html) {
+      const candidates = extractMentionCandidates(html);
+      if (!candidates.length || !currentUser) return [];
+      const map = await loadForumUserNameMap();
+      const seen = new Set();
+      const targets = [];
+      candidates.forEach(name => {
+        const hit = map[name];
+        if (hit && hit.uid !== currentUser.uid && !seen.has(hit.uid)) {
+          seen.add(hit.uid);
+          targets.push(hit);
+        }
+      });
+      return targets;
+    }
+
+    // Hedeflenen kullanıcının kendi mentionFeed/{uid} düğümüne bildirim yazar
+    async function pushMentionNotification(targetUid, topicId, topicTitle) {
+      if (!firebaseReady || !currentUser) return;
+      try {
+        const ref = await firebaseDB.ref('mentionFeed/' + targetUid).push({
+          topicId: String(topicId),
+          topicTitle: String(topicTitle).slice(0, 120),
+          uid: currentUser.uid,
+          userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
+          ts: Date.now()
+        });
+        // NOT: forumFeed/commentFeed'in aksine burası kullanıcıya özel bir düğüm (mentionFeed/{uid}).
+        // Uygulama kapalıyken gerçek push gönderilebilmesi için Worker'ın da bu yolu okuyacak şekilde güncellenmesi gerekir.
+        triggerPush('mentionFeed', targetUid + '/' + ref.key);
+      } catch (e) {
+        console.error('Bahsetme bildirimi gönderilemedi:', e);
+      }
+    }
+
+    // Bir konu/cevap gövdesindeki tüm @bahsetmeleri bulup ilgili kullanıcılara bildirim yazar.
+    // En iyi çaba mantığıyla çalışır: post zaten gönderilmiştir, bahsetme başarısız olsa da kullanıcıya hata gösterilmez.
+    async function notifyMentionsInText(html, topicId, topicTitle) {
+      try {
+        const targets = await resolveMentionTargets(html);
+        for (const t of targets) {
+          await pushMentionNotification(t.uid, topicId, topicTitle);
+        }
+      } catch (e) {
+        console.error('Bahsetmeler işlenemedi:', e);
+      }
+    }
+
+    // mentionFeed/{uid} düğümünü canlı dinlemeye başlar — sadece giriş yapan kullanıcının kendi bahsetmeleri
+    function initMentionNotifications() {
+      if (!firebaseReady || !currentUser || mentionFeedRef) return;
+      let firstSnapshot = true;
+      mentionFeedRef = firebaseDB.ref('mentionFeed/' + currentUser.uid).limitToLast(50);
+      mentionFeedRef.on('value', snap => {
+        const val = snap.val() || {};
+        const previousIds = new Set(mentionNotifications.map(m => m.id));
+        const updated = Object.entries(val)
+          .map(([id, m]) => ({ id, ...m }))
+          .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+        if (!firstSnapshot) {
+          const freshOnes = updated.filter(m => !previousIds.has(m.id));
+          freshOnes.forEach(m => {
+            if (!notifForumEnabled) return;
+            const title = `🔔 ${m.userName} senden bahsetti`;
+            const body = `${m.topicTitle} — görüntülemek için tıkla`;
+            showBrowserNotification(title, body, null, 'm_' + m.id, () => {
+              closeNotificationPanel();
+              openForumTopicById(m.topicId);
+            });
+          });
+        }
+        firstSnapshot = false;
+        mentionNotifications = updated;
+        updateNotificationUI();
+      });
+    }
+
+    function stopMentionNotifications() {
+      if (mentionFeedRef) {
+        mentionFeedRef.off();
+        mentionFeedRef = null;
+      }
+      mentionNotifications = [];
+    }
+
     // forumFeed düğümünü canlı dinlemeye başlar — herkese açık: yeni konu / yeni cevap bildirimleri
     function initForumNotifications() {
       if (!firebaseReady || forumFeedRef) return;
@@ -7032,6 +7167,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       ratingNotifications = [];
       stopForumNotifications();
+      stopMentionNotifications();
     }
     
     // IndexedDB'den okunan bildirimleri yükle
@@ -7431,19 +7567,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const safeDesc = escapeHtml(item.description || '');
         const isRating = item.type === 'rating';
         const isForum = item.type === 'forum';
+        const isMention = item.type === 'mention';
         const isBroadcast = item.type === 'broadcast';
-        const itemType = isComment ? 'comment' : (isRating ? 'rating' : (isForum ? 'forum' : (isBroadcast ? 'broadcast' : 'app')));
+        const itemType = isComment ? 'comment' : (isRating ? 'rating' : (isForum ? 'forum' : (isMention ? 'mention' : (isBroadcast ? 'broadcast' : 'app'))));
         
         return `
-          <div class="notification-item ${isUnread ? 'unread' : ''}" data-id="${escapeHtml(item.id)}" data-type="${itemType}" ${(isComment || isRating) ? `data-app-id="${escapeHtml(item.appId)}" data-comment-id="${escapeHtml(item.commentId || '')}"` : (isForum ? `data-topic-id="${escapeHtml(item.topicId)}"` : (isBroadcast ? '' : `data-url="${escapeHtml(item.url || '')}"`))} tabindex="-1">
+          <div class="notification-item ${isUnread ? 'unread' : ''}" data-id="${escapeHtml(item.id)}" data-type="${itemType}" ${(isComment || isRating) ? `data-app-id="${escapeHtml(item.appId)}" data-comment-id="${escapeHtml(item.commentId || '')}"` : ((isForum || isMention) ? `data-topic-id="${escapeHtml(item.topicId)}"` : (isBroadcast ? '' : `data-url="${escapeHtml(item.url || '')}"`))} tabindex="-1">
             <div class="notification-item-header">
               <div class="notification-item-title">
-                ${isComment ? '<i class="fas fa-comment-dots" style="margin-right:6px; opacity:0.8;"></i>' : ''}${isRating ? '<i class="fas fa-star" style="margin-right:6px; opacity:0.8; color:#ffc107;"></i>' : ''}${isForum ? '<i class="fas fa-comments" style="margin-right:6px; opacity:0.8; color:#8a2be2;"></i>' : ''}${isBroadcast ? '<i class="fas fa-bullhorn" style="margin-right:6px; opacity:0.8; color:#00e676;"></i>' : ''}${safeName}
+                ${isComment ? '<i class="fas fa-comment-dots" style="margin-right:6px; opacity:0.8;"></i>' : ''}${isRating ? '<i class="fas fa-star" style="margin-right:6px; opacity:0.8; color:#ffc107;"></i>' : ''}${isForum ? '<i class="fas fa-comments" style="margin-right:6px; opacity:0.8; color:#8a2be2;"></i>' : ''}${isMention ? '<i class="fas fa-at" style="margin-right:6px; opacity:0.8; color:#ff6b6b;"></i>' : ''}${isBroadcast ? '<i class="fas fa-bullhorn" style="margin-right:6px; opacity:0.8; color:#00e676;"></i>' : ''}${safeName}
                 ${item.new ? '<span class="notification-new-badge">Yeni</span>' : ''}
               </div>
             </div>
             <div class="notification-item-desc">${safeDesc}</div>
-            ${(!isComment && !isRating && !isForum && !isBroadcast) ? `
+            ${(!isComment && !isRating && !isForum && !isMention && !isBroadcast) ? `
             <div class="notification-item-meta">
               <div class="notification-item-category">
                 <i class="fas fa-tag"></i>
@@ -7487,7 +7624,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const appId = this.dataset.appId;
             closeNotificationPanel();
             goToAppComment(appId, null);
-          } else if (type === 'forum') {
+          } else if (type === 'forum' || type === 'mention') {
             const topicId = this.dataset.topicId;
             closeNotificationPanel();
             openForumTopicById(topicId);
@@ -8003,6 +8140,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           initCommentNotifications();
           initRatingNotifications();
           initForumNotifications();
+          initMentionNotifications();
           initBroadcastNotifications();
           watchFollowedTopics(user);
           startPresence(user);
@@ -12826,6 +12964,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           await newTopicRef.set(payload);
           await pushForumNotification('topic', newTopicRef.key, title);
           forumAwardPoints(currentUser.uid, 'topicsOpened');
+          if (body) notifyMentionsInText(body, newTopicRef.key, title);
 
           closeForumNewTopicModal();
           showToast('Konu yayınlandı!', 'success');
@@ -13101,6 +13240,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               replyCount: Number(topic.replyCount || 0) + 1
             });
             await pushForumNotification('reply', currentForumTopicId, topic.title || '');
+            notifyMentionsInText(text, currentForumTopicId, topic.title || '');
           }
         } catch (secondaryErr) {
           console.error('Cevap gönderildi fakat ikincil güncelleme başarısız:', secondaryErr);
