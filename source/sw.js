@@ -38,12 +38,8 @@ try {
 
       return self.registration.showNotification(title, {
         body: data.body || '',
-        // Chrome (Samsung Internet'in aksine) 'badge' alanının tek renkli/şeffaf bir simge
-        // olmasını bekler; renkli bir logo verilirse Chrome ikonu tamamen reddedip varsayılan
-        // sistem simgesini kullanıyor — bazı Chrome sürümlerinde bu, büyük 'icon'u da etkileyip
-        // hiç görsel göstermemesine yol açabiliyor. Bu yüzden badge'i kaldırıyoruz; Chrome kendi
-        // simgesini (uygulama ikonu) kullanacaktır, icon ise büyük görsel olarak kalmaya devam eder.
         icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+        badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
         vibrate: [300, 100, 300, 100, 300],
         tag: 'push-' + (data.clickId || data.topicId || Date.now()),
         requireInteraction: false,
@@ -153,9 +149,8 @@ async function showSystemNotification(notif) {
   try {
     const options = {
       body: notif.description || 'Yeni içerik mevcut!',
-      // bkz. yukarıdaki onBackgroundMessage yorumu: Chrome'da renkli 'badge' ikonun hiç
-      // gösterilmemesine yol açabiliyor, bu yüzden badge kaldırıldı.
       icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+      badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
       vibrate: [300, 100, 300, 100, 300],
       tag: 'umitmod-' + notif.id,
       requireInteraction: true,
