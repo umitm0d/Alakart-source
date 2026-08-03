@@ -6487,6 +6487,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let ratingFeedRef = null;
     // Forum bildirimleri (Firebase 'forumFeed' düğümünden canlı gelir) — herkese açık, yeni konu + cevap
     let forumNotifications = [];
+    let broadcastNotifications = [];
+    let broadcastFeedRef = null;
     let forumFeedRef = null;
     // Takip edilen konu id'leri: uid -> {topicId: true}. Varsayılan davranış: forum bildirimleri herkese gelir;
     // kullanıcı bir konuyu "takipten çıkar" derse o konudan artık bildirim gelmez.
@@ -6552,6 +6554,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           new: true,
           appId: r.appId
         }));
+      const broadcastItems = broadcastNotifications
+        .filter(b => !currentUser || b.uid !== currentUser.uid)
+        .map(b => ({
+          id: 'bc_' + b.id,
+          type: 'broadcast',
+          name: '📢 ' + (b.title || 'Duyuru'),
+          description: b.message || '',
+          timestamp: b.ts,
+          new: true
+        }));
       const forumItems = !notifForumEnabled ? [] : forumNotifications
         .filter(f => !currentUser || f.uid !== currentUser.uid)
         .filter(f => followedTopics[f.topicId] !== false) // açıkça takipten çıkılmamışsa göster
@@ -6564,7 +6576,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           new: true,
           topicId: f.topicId
         }));
-      return [...appItems, ...commentItems, ...ratingItems, ...forumItems].filter(item => !isNotifDismissed(item.id));
+      return [...appItems, ...commentItems, ...ratingItems, ...forumItems, ...broadcastItems].filter(item => !isNotifDismissed(item.id));
     }
 
     // Şu an listede görünen tüm bildirimleri okundu olarak işaretler
@@ -6739,6 +6751,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         firstSnapshot = false;
         forumNotifications = updated;
+        updateNotificationUI();
+      });
+    }
+
+    // broadcasts düğümünü canlı dinlemeye başlar — admin duyurularını bildirim paneline düşürür
+    function initBroadcastNotifications() {
+      if (!firebaseReady || broadcastFeedRef) return;
+      let firstSnapshot = true;
+      broadcastFeedRef = firebaseDB.ref('broadcasts').limitToLast(50);
+      broadcastFeedRef.on('value', snap => {
+        const val = snap.val() || {};
+        const previousIds = new Set(broadcastNotifications.map(b => b.id));
+        const updated = Object.entries(val)
+          .map(([id, b]) => ({ id, ...b }))
+          .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+        if (!firstSnapshot) {
+          const freshOnes = updated.filter(b => !previousIds.has(b.id));
+          freshOnes.forEach(b => {
+            if (currentUser && b.uid === currentUser.uid) return;
+            const title = '📢 ' + (b.title || 'Duyuru');
+            const body = b.message || '';
+            showBrowserNotification(title, body, null, 'bc_' + b.id, () => {
+              closeNotificationPanel();
+            });
+          });
+        }
+        firstSnapshot = false;
+        broadcastNotifications = updated;
         updateNotificationUI();
       });
     }
@@ -7188,18 +7229,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const safeDesc = escapeHtml(item.description || '');
         const isRating = item.type === 'rating';
         const isForum = item.type === 'forum';
-        const itemType = isComment ? 'comment' : (isRating ? 'rating' : (isForum ? 'forum' : 'app'));
+        const isBroadcast = item.type === 'broadcast';
+        const itemType = isComment ? 'comment' : (isRating ? 'rating' : (isForum ? 'forum' : (isBroadcast ? 'broadcast' : 'app')));
         
         return `
-          <div class="notification-item ${isUnread ? 'unread' : ''}" data-id="${escapeHtml(item.id)}" data-type="${itemType}" ${(isComment || isRating) ? `data-app-id="${escapeHtml(item.appId)}" data-comment-id="${escapeHtml(item.commentId || '')}"` : (isForum ? `data-topic-id="${escapeHtml(item.topicId)}"` : `data-url="${escapeHtml(item.url || '')}"`)} tabindex="-1">
+          <div class="notification-item ${isUnread ? 'unread' : ''}" data-id="${escapeHtml(item.id)}" data-type="${itemType}" ${(isComment || isRating) ? `data-app-id="${escapeHtml(item.appId)}" data-comment-id="${escapeHtml(item.commentId || '')}"` : (isForum ? `data-topic-id="${escapeHtml(item.topicId)}"` : (isBroadcast ? '' : `data-url="${escapeHtml(item.url || '')}"`))} tabindex="-1">
             <div class="notification-item-header">
               <div class="notification-item-title">
-                ${isComment ? '<i class="fas fa-comment-dots" style="margin-right:6px; opacity:0.8;"></i>' : ''}${isRating ? '<i class="fas fa-star" style="margin-right:6px; opacity:0.8; color:#ffc107;"></i>' : ''}${isForum ? '<i class="fas fa-comments" style="margin-right:6px; opacity:0.8; color:#8a2be2;"></i>' : ''}${safeName}
+                ${isComment ? '<i class="fas fa-comment-dots" style="margin-right:6px; opacity:0.8;"></i>' : ''}${isRating ? '<i class="fas fa-star" style="margin-right:6px; opacity:0.8; color:#ffc107;"></i>' : ''}${isForum ? '<i class="fas fa-comments" style="margin-right:6px; opacity:0.8; color:#8a2be2;"></i>' : ''}${isBroadcast ? '<i class="fas fa-bullhorn" style="margin-right:6px; opacity:0.8; color:#00e676;"></i>' : ''}${safeName}
                 ${item.new ? '<span class="notification-new-badge">Yeni</span>' : ''}
               </div>
             </div>
             <div class="notification-item-desc">${safeDesc}</div>
-            ${(!isComment && !isRating && !isForum) ? `
+            ${(!isComment && !isRating && !isForum && !isBroadcast) ? `
             <div class="notification-item-meta">
               <div class="notification-item-category">
                 <i class="fas fa-tag"></i>
@@ -7247,6 +7289,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const topicId = this.dataset.topicId;
             closeNotificationPanel();
             openForumTopicById(topicId);
+          } else if (type === 'broadcast') {
+            closeNotificationPanel();
           } else {
             const url = this.dataset.url;
             if (url) window.open(url, '_blank');
@@ -7749,6 +7793,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           initCommentNotifications();
           initRatingNotifications();
           initForumNotifications();
+          initBroadcastNotifications();
           watchFollowedTopics(user);
           startPresence(user);
         } else {
