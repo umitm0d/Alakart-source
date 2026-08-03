@@ -8559,6 +8559,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let pendingDiscoveryInfo = null;
     let discoveryStepDone = false;
     let discoveryStepInProgress = false;
+
+    // Adım 2'deki (giriş/kayıt) gate butonlarını aktif hale getirir. Hem runDiscoveryStep
+    // sorgusu YENİ tamamlandığında hem de sayfa (Google redirect dönüşü/geri tuşu gibi)
+    // sıfırdan yeniden yüklenip keşif cevabının zaten sessionStorage'dan geldiği durumda
+    // çağrılır — ikinci durumda runDiscoveryStep() hiç çalışmadığı için, butonları açan
+    // tek yer burası olmasa buton HTML'deki varsayılan disabled/soluk halinde kalır kalırdı.
+    function enableAuthGateButtons() {
+      const gateButtonIds = ['authGateSignInBtn', 'authGateEmailToggleBtn', 'authGateEmailSignInBtn', 'authGateEmailSignUpBtn'];
+      gateButtonIds.forEach(id => {
+        const btn = document.getElementById(id);
+        if (!btn) return;
+        btn.disabled = false;
+        btn.style.opacity = '';
+        btn.style.pointerEvents = '';
+        btn.style.cursor = '';
+      });
+    }
+
     // Sayfa (redirect dönüşüyle) sıfırdan yeniden yüklendiyse, daha önce verilmiş keşif
     // cevabını sessionStorage'dan geri al — böylece kullanıcı aynı sekmede kalmaya devam
     // ederken cevap kaybolmaz. bkz. finish() içindeki sessionStorage.setItem yorumu.
@@ -8567,6 +8585,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (savedDiscovery) {
         pendingDiscoveryInfo = JSON.parse(savedDiscovery);
         discoveryStepDone = true;
+        // Keşif cevabı zaten varsa (ör. Google girişini geri tuşuyla iptal edip bu sayfaya
+        // döndüyse) runDiscoveryStep() bir daha çalışmayacak — o yüzden butonları burada,
+        // hemen açıyoruz ki soluk/disabled takılı kalmasın.
+        enableAuthGateButtons();
       }
     } catch (e) { /* sessionStorage okunamıyorsa sessizce geç, normal akış (soru tekrar sorulur) devam eder */ }
 
@@ -8590,17 +8612,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!overlay || !optionsWrap || !detailWrap) { discoveryStepDone = true; resolve(null); return; }
 
         // Adım 2'ye (giriş/kayıt) geçilemesin diye butonlar zaten HTML'de disabled geliyor;
-        // burada referanslarını alıp sorgu bitince aktif hale getireceğiz.
-        const gateButtonIds = ['authGateSignInBtn', 'authGateEmailToggleBtn', 'authGateEmailSignInBtn', 'authGateEmailSignUpBtn'];
-        const gateButtons = gateButtonIds.map(id => document.getElementById(id)).filter(Boolean);
-        function enableGateButtons() {
-          gateButtons.forEach(btn => {
-            btn.disabled = false;
-            btn.style.opacity = '';
-            btn.style.pointerEvents = '';
-            btn.style.cursor = '';
-          });
-        }
+        // sorgu bitince global enableAuthGateButtons() ile aktif hale getireceğiz.
+        const enableGateButtons = enableAuthGateButtons;
 
         let chosenSource = null;
 
@@ -9171,6 +9184,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'flex';
         if (gatePending) gatePending.style.display = 'none';
+        // Keşif sorusu daha önce cevaplandıysa (ör. Google girişi geri tuşuyla iptal edilip
+        // bu ekrana dönüldüyse) butonların soluk/disabled takılı kalmadığından emin ol.
+        if (discoveryStepDone) enableAuthGateButtons();
       }
 
       const box = document.getElementById('authBox');
@@ -9297,6 +9313,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('adminTabBroadcast')?.addEventListener('click', () => setAdminTab('broadcast'));
     document.getElementById('adminTabMaintenance')?.addEventListener('click', () => setAdminTab('maintenance'));
 
+    // "Toplam üye" sayacı (system/userCount) sadece YENİ kayıtlarda +1 yapılarak tutuluyor —
+    // bu kod eklenmeden ÖNCE kayıt olmuş kullanıcılar hiç sayılmadı, bu yüzden gerçek üye
+    // sayısından geride kalabiliyor (ör. 5 gerçek üye varken sayaç 1 gösterebiliyor).
+    // Admin'in zaten tam 'users' düğümüne erişimi olduğu için, panel her açıldığında
+    // sayacı gerçek kayıt sayısıyla eşitleyip aradaki farkı otomatik onarıyoruz.
+    function syncTotalMemberCountFromUsers(users) {
+      try {
+        const realCount = Object.keys(users || {}).length;
+        firebaseDB.ref('system/userCount').set(realCount);
+      } catch (e) {
+        console.log('Toplam üye sayacı onarılamadı:', e);
+      }
+    }
+
     async function loadAdminPanel() {
       if (!firebaseReady) return;
       const list = document.getElementById('adminPanelList');
@@ -9304,6 +9334,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         const snap = await firebaseDB.ref('users').once('value');
         const users = snap.val() || {};
+        syncTotalMemberCountFromUsers(users);
         const entries = Object.entries(users)
           .filter(([uid, u]) => u.email !== ADMIN_EMAIL && u.approved !== true)
           .sort((a, b) => (b[1].requestedAt || 0) - (a[1].requestedAt || 0));
@@ -10721,6 +10752,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try {
           const usersSnap = await firebaseDB.ref('users').once('value');
           users = usersSnap.val() || {};
+          syncTotalMemberCountFromUsers(users);
         } catch (usersErr) {
           console.error('users düğümü okunamadı:', usersErr);
           list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi. (users okunamadı — Firebase kurallarını kontrol et)</div>';
