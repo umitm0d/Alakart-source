@@ -5453,6 +5453,20 @@ body.low-perf .alarm-text {
     </div>
   </div>
 
+  <!-- Forumda bir kullanıcının adına tıklanınca açılan mini profil kartı (rütbe, puan, katılım tarihi, son konu/cevapları) -->
+  <div id="forumUserMiniProfileModal" style="display:none; position:fixed; inset:0; z-index:100000; background:rgba(0,0,0,0.85); align-items:flex-start; justify-content:center; padding:20px; overflow-y:auto;">
+    <div style="width:100%; max-width:440px; background:#121218; border-radius:18px; border:1px solid rgba(138,43,226,0.3); padding:20px; margin-top:40px; margin-bottom:40px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
+        <h3 style="color:#fff; font-size:15px;"><i class="fas fa-id-card" style="color:#c084fc;"></i> Kullanıcı Profili</h3>
+        <button id="forumUserMiniProfileClose" style="background:none; border:none; color:#9a9aa8; font-size:18px; cursor:pointer;"><i class="fas fa-times"></i></button>
+      </div>
+      <div id="forumUserMiniProfileBody" style="display:flex; flex-direction:column; gap:14px;">
+        <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;"><i class="fas fa-spinner fa-spin"></i> Yükleniyor...</div>
+      </div>
+    </div>
+  </div>
+
+
   <!-- Admin: Kullanıcılar / Çevrimiçi Listesi (sadece ADMIN_EMAIL'e görünür) -->
   <div id="adminUsersPanel" style="display:none; position:fixed; inset:0; z-index:100000; background:rgba(0,0,0,0.85); align-items:flex-start; justify-content:center; padding:20px; overflow-y:auto;">
     <div style="width:100%; max-width:480px; background:#121218; border-radius:18px; border:1px solid rgba(79,168,255,0.3); padding:20px; margin-top:40px; margin-bottom:40px;">
@@ -6941,13 +6955,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    // 'users' düğümünü tek seferlik çekip { küçükHarfliİsim: {uid, name} } haritası oluşturur.
+    // 'forumUserIndex' düğümünü tek seferlik çekip { küçükHarfliİsim: {uid, name} } haritası oluşturur.
     // @bahsetme eşleştirmesi için kullanılır; forum ekranı her açıldığında değil, ilk ihtiyaç
     // duyulduğunda yüklenir ve oturum boyunca cache'lenir (aynı anda birden fazla istek atmasın diye promise paylaşılır).
+    // NOT: 'users' düğümünün tamamı admin'e özel olduğu için (bkz. saveUserProfile), buradaki isim
+    // haritası admin-olmayan kullanıcıların da okuyabildiği herkese açık 'forumUserIndex' düğümünden gelir.
     function loadForumUserNameMap() {
       if (forumUserNameMap) return Promise.resolve(forumUserNameMap);
       if (forumUserNameMapPromise) return forumUserNameMapPromise;
-      forumUserNameMapPromise = firebaseDB.ref('users').once('value').then(snap => {
+      forumUserNameMapPromise = firebaseDB.ref('forumUserIndex').once('value').then(snap => {
         const val = snap.val() || {};
         const map = {};
         Object.entries(val).forEach(([uid, u]) => {
@@ -8306,6 +8322,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             console.log('[Admin] system/adminUid yazılamadı (izin ayarlarını kontrol edin):', e.message);
           }
         }
+        // "users" düğümünün tamamı admin'e özel olduğu için (yukarıdaki not), @bahsetme eşleştirmesi
+        // ve forumdaki kullanıcı mini profil kartı (katılım tarihi) gibi herkese açık olması gereken
+        // ihtiyaçlar için ayrı, güvenli bir alt küme tutuyoruz: forumUserIndex/{uid} — sadece isim ve
+        // katılım tarihi, e-posta gibi özel hiçbir alan içermez. Herkes okuyabilir, sadece sahibi yazabilir.
+        try {
+          const indexUpdates = { name: updates.name };
+          if (!existing) indexUpdates.joinedAt = updates.requestedAt || Date.now();
+          await firebaseDB.ref('forumUserIndex/' + user.uid).update(indexUpdates);
+        } catch (e) {
+          console.log('forumUserIndex yazılamadı:', e.message);
+        }
       } catch (e) {
         console.error('Kullanıcı profili kaydedilemedi:', e);
       }
@@ -9123,6 +9150,125 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       return results.sort((a, b) => (b.ts || 0) - (a.ts || 0));
     }
+
+    // ---------- Forum: kullanıcı adına tıklanınca açılan mini profil kartı ----------
+    // fallbackName: liste zaten ekranda olduğu için ("userName" alanı) yüklenirken hemen gösterilir,
+    // gerçek veriler (rütbe, puan, katılım tarihi, son konu/cevaplar) Firebase'den gelince güncellenir.
+    async function openForumUserProfileModal(uid, fallbackName) {
+      if (!uid) return;
+      const modal = document.getElementById('forumUserMiniProfileModal');
+      const body = document.getElementById('forumUserMiniProfileBody');
+      if (!modal || !body) return;
+      modal.style.display = 'flex';
+      document.body.style.overflow = 'hidden';
+      body.innerHTML = `
+        <div style="display:flex; align-items:center; gap:12px;">
+          <div style="width:52px; height:52px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:20px;"></i></div>
+          <div style="font-size:14px; font-weight:700; color:#fff;">${escapeHtml(fallbackName || 'Kullanıcı')}</div>
+        </div>
+        <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:16px 0;"><i class="fas fa-spinner fa-spin"></i> Yükleniyor...</div>
+      `;
+
+      let indexData = {}, points = 0, topics = [], posts = [];
+      try {
+        const [indexSnap, pointsSnap] = await Promise.all([
+          firebaseDB.ref('forumUserIndex/' + uid).once('value'),
+          firebaseDB.ref('userPoints/' + uid + '/points').once('value')
+        ]);
+        indexData = indexSnap.val() || {};
+        points = pointsSnap.val() || 0;
+        const [allTopics, allActivity] = await Promise.all([
+          fetchUserForumTopics(uid),
+          fetchUserActivityComments(uid)
+        ]);
+        topics = allTopics.slice(0, 5);
+        posts = allActivity.filter(a => a.type === 'forum').slice(0, 5);
+      } catch (e) {
+        console.error('Kullanıcı mini profili yüklenemedi:', e);
+      }
+
+      // Modal açıkken kullanıcı kapatmış/başka bir profile tıklamış olabilir — hâlâ aynı modal açık mı kontrol et
+      if (modal.style.display !== 'flex') return;
+
+      const displayName = indexData.name || fallbackName || 'Kullanıcı';
+      const rankBadge = forumRankBadgeHtml(points, uid);
+      const photo = safePhotoUrl(forumGetLivePhoto(uid, ''));
+      forumEnsurePhotoLoaded(uid, () => {}); // cache'te yoksa arka planda ısıt, bir sonraki açılışta hazır olsun
+      const avatar = photo
+        ? `<img src="${escapeHtml(photo)}" alt="" style="width:52px; height:52px; border-radius:50%; object-fit:cover;">`
+        : `<div style="width:52px; height:52px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:20px;"></i></div>`;
+      const joinedText = indexData.joinedAt
+        ? new Date(indexData.joinedAt).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', year: 'numeric' })
+        : null;
+
+      const topicsHtml = topics.length ? topics.map(t => `
+        <div class="forumMiniProfileTopicItem" data-topic-id="${escapeHtml(t.id)}" style="background:rgba(255,255,255,0.04); border-radius:10px; padding:8px 10px; cursor:pointer;">
+          <div style="color:#e0e0e8; font-size:12px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><i class="fas fa-comments" style="color:#8a2be2; margin-right:5px;"></i>${escapeHtml(t.title || '')}</div>
+        </div>`).join('') : '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz konu açmamış.</div>';
+
+      const postsHtml = posts.length ? posts.map(p => `
+        <div class="forumMiniProfilePostItem" data-topic-id="${escapeHtml(p.topicId)}" style="background:rgba(255,255,255,0.04); border-radius:10px; padding:8px 10px; cursor:pointer;">
+          <div style="color:#8a8a98; font-size:10.5px; margin-bottom:3px;"><i class="fas fa-reply" style="color:#4fa8ff;"></i> ${escapeHtml(p.topicTitle || '')}</div>
+          <div style="color:#c8c8d4; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml((p.text || '').slice(0, 80))}</div>
+        </div>`).join('') : '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz cevap yazmamış.</div>';
+
+      body.innerHTML = `
+        <div style="display:flex; align-items:center; gap:12px;">
+          ${avatar}
+          <div>
+            <div style="font-size:14.5px; font-weight:700; color:#fff; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">${escapeHtml(displayName)} ${rankBadge}</div>
+            ${joinedText ? `<div style="font-size:11px; color:#8a8a98; margin-top:2px;"><i class="far fa-calendar"></i> ${joinedText} tarihinde katıldı</div>` : ''}
+          </div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
+            <div style="color:#00ff88; font-size:16px; font-weight:800;">${points}</div>
+            <div style="color:#8a8a98; font-size:10.5px;">Puan</div>
+          </div>
+          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
+            <div style="color:#4fa8ff; font-size:16px; font-weight:800;">${topics.length}</div>
+            <div style="color:#8a8a98; font-size:10.5px;">Son Konu</div>
+          </div>
+          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
+            <div style="color:#c084fc; font-size:16px; font-weight:800;">${posts.length}</div>
+            <div style="color:#8a8a98; font-size:10.5px;">Son Cevap</div>
+          </div>
+        </div>
+        <div>
+          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-comments"></i> Son konuları</div>
+          <div style="display:flex; flex-direction:column; gap:6px;">${topicsHtml}</div>
+        </div>
+        <div>
+          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-reply"></i> Son cevapları</div>
+          <div style="display:flex; flex-direction:column; gap:6px;">${postsHtml}</div>
+        </div>
+      `;
+
+      body.querySelectorAll('.forumMiniProfileTopicItem, .forumMiniProfilePostItem').forEach(el => {
+        el.addEventListener('click', () => {
+          closeForumUserMiniProfileModal();
+          openForumTopicById(el.dataset.topicId);
+        });
+      });
+    }
+
+    function closeForumUserMiniProfileModal() {
+      const modal = document.getElementById('forumUserMiniProfileModal');
+      if (modal) modal.style.display = 'none';
+      document.body.style.overflow = '';
+    }
+    document.getElementById('forumUserMiniProfileClose')?.addEventListener('click', closeForumUserMiniProfileModal);
+    document.getElementById('forumUserMiniProfileModal')?.addEventListener('click', function(e) {
+      if (e.target === this) closeForumUserMiniProfileModal();
+    });
+
+    // Forumdaki herhangi bir kullanıcı adına tıklanınca (konu başlığı, cevap, en iyi cevap kartı)
+    // mini profil kartını açar — event delegation kullanılır çünkü bu öğeler sürekli yeniden render edilir.
+    document.addEventListener('click', function(e) {
+      const trigger = e.target.closest('.forum-user-trigger');
+      if (!trigger || !trigger.dataset.uid) return;
+      openForumUserProfileModal(trigger.dataset.uid, trigger.dataset.userName || '');
+    });
 
     // İsmi tek seferlik değiştirir: hem Firebase Auth profilini hem de users/{uid} kaydını günceller
     async function renameCurrentUser(newName) {
@@ -12267,6 +12413,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const lockedNotice = topic.locked;
       const replyBox = document.getElementById('forumReplyBox');
       if (replyBox) replyBox.style.display = lockedNotice ? 'none' : 'block';
+      if (!lockedNotice) forumRestoreReplyDraft(topic.id);
     }
 
     function renderForumTopicHeader(t) {
@@ -12296,7 +12443,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         </div>` : '';
       el.innerHTML = `
         <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
-          <div style="display:flex; align-items:center; gap:10px;">
+          <div style="display:flex; align-items:center; gap:10px; cursor:pointer;" class="forum-user-trigger" data-uid="${escapeHtml(t.uid)}" data-user-name="${escapeHtml(t.userName || '')}">
             ${avatar}
             <div>
               <div style="font-size:13px; font-weight:700; color:var(--primary); display:flex; align-items:center; gap:6px;">${escapeHtml(t.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, t.uid)}</div>
@@ -12396,7 +12543,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <div class="forum-post-card best-answer" data-post-id="${escapeHtml(p.id)}">
           <span class="forum-best-answer-badge"><i class="fas fa-check-circle"></i> En İyi Cevap</span>
           <div class="forum-post-head">
-            <div class="forum-post-user">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
+            <div class="forum-post-user forum-user-trigger" data-uid="${escapeHtml(p.uid)}" data-user-name="${escapeHtml(p.userName || '')}" style="cursor:pointer;">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
             <div class="forum-post-index-col"><span class="forum-post-time">${date}</span></div>
           </div>
           <div class="forum-post-text">${forumSanitizeHtml(p.text || '')}</div>
@@ -12514,7 +12661,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div class="forum-post-card ${isBest ? 'best-answer' : ''}" data-post-id="${escapeHtml(p.id)}">
             ${isBest ? `<span class="forum-best-answer-badge"><i class="fas fa-check-circle"></i> En İyi Cevap</span>` : ''}
             <div class="forum-post-head">
-              <div class="forum-post-user">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
+              <div class="forum-post-user forum-user-trigger" data-uid="${escapeHtml(p.uid)}" data-user-name="${escapeHtml(p.userName || '')}" style="cursor:pointer;">${avatar} ${escapeHtml(p.userName || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
               <div class="forum-post-index-col">
                 <span class="forum-post-index">#${postNumber}</span>
                 <span class="forum-post-time">${date}</span>
@@ -12870,6 +13017,76 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       forumShowLinkWarning(link.href);
     });
 
+    // ---------- Taslak otomatik kaydetme ----------
+    // Uzun bir konu/cevap yazarken sekme yanlışlıkla kapanırsa kaybolmasın diye, yazarken
+    // debounce'lu şekilde IndexedDB'ye (dbSet/dbGet, mevcut ayarlar için kullanılan aynı mekanizma)
+    // taslak kaydedilir. Gönderim başarılı olunca ilgili taslak silinir.
+    function forumDebounce(fn, wait) {
+      let timer = null;
+      return function(...args) {
+        clearTimeout(timer);
+        timer = setTimeout(() => fn.apply(this, args), wait);
+      };
+    }
+
+    const FORUM_DRAFT_NEW_TOPIC_KEY = 'forumDraftNewTopic';
+    function forumReplyDraftKey(topicId) { return 'forumDraftReply_' + topicId; }
+
+    const forumSaveNewTopicDraft = forumDebounce(async function() {
+      if (forumEditingTopicId) return; // düzenleme modunda taslak tutulmaz (mevcut konu zaten dolu geliyor)
+      const titleEl = document.getElementById('forumNewTopicTitle');
+      const bodyEl = document.getElementById('forumNewTopicBody');
+      const catEl = document.getElementById('forumNewTopicCategory');
+      const title = titleEl ? titleEl.value : '';
+      const body = bodyEl ? bodyEl.innerHTML : '';
+      const category = catEl ? catEl.value : '';
+      if (!title.trim() && !forumHtmlToPlainLength(body)) {
+        await dbDelete(FORUM_DRAFT_NEW_TOPIC_KEY);
+        return;
+      }
+      await dbSet(FORUM_DRAFT_NEW_TOPIC_KEY, { title, body, category, ts: Date.now() });
+    }, 800);
+
+    // Yeni konu modalı açıldığında (sadece yeni konu modunda, düzenlemede değil) varsa taslağı geri yükler
+    async function forumRestoreNewTopicDraft() {
+      const draft = await dbGet(FORUM_DRAFT_NEW_TOPIC_KEY, null);
+      if (!draft) return;
+      const hasContent = (draft.title && draft.title.trim()) || forumHtmlToPlainLength(draft.body || '');
+      if (!hasContent) return;
+      document.getElementById('forumNewTopicTitle').value = draft.title || '';
+      document.getElementById('forumNewTopicBody').innerHTML = draft.body || '';
+      if (draft.category) document.getElementById('forumNewTopicCategory').value = draft.category;
+      showToast('Kaydedilmemiş taslağın geri yüklendi', 'success');
+    }
+
+    document.getElementById('forumNewTopicTitle')?.addEventListener('input', forumSaveNewTopicDraft);
+    document.getElementById('forumNewTopicBody')?.addEventListener('input', forumSaveNewTopicDraft);
+    document.getElementById('forumNewTopicCategory')?.addEventListener('change', forumSaveNewTopicDraft);
+
+    const forumSaveReplyDraft = forumDebounce(async function() {
+      if (!currentForumTopicId) return;
+      const textEl = document.getElementById('forumReplyText');
+      const text = textEl ? textEl.innerHTML : '';
+      const key = forumReplyDraftKey(currentForumTopicId);
+      if (!forumHtmlToPlainLength(text)) {
+        await dbDelete(key);
+        return;
+      }
+      await dbSet(key, { text, ts: Date.now() });
+    }, 800);
+
+    // Bir konu ekranı açıldığında o konuya ait bekleyen cevap taslağı varsa geri yükler
+    async function forumRestoreReplyDraft(topicId) {
+      const textEl = document.getElementById('forumReplyText');
+      if (!textEl) return;
+      const draft = await dbGet(forumReplyDraftKey(topicId), null);
+      if (draft && forumHtmlToPlainLength(draft.text || '')) {
+        textEl.innerHTML = draft.text;
+      }
+    }
+
+    document.getElementById('forumReplyText')?.addEventListener('input', forumSaveReplyDraft);
+
     // ---------- Yeni konu modalı ----------
     function openForumNewTopicModal() {
       if (!currentUser) { showToast('Konu açmak için giriş yapmalısın', 'error'); return; }
@@ -12885,6 +13102,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (forumCurrentCat !== 'all') document.getElementById('forumNewTopicCategory').value = forumCurrentCat;
       document.getElementById('forumNewTopicModal').classList.add('show');
       document.body.style.overflow = 'hidden';
+      forumRestoreNewTopicDraft();
     }
     function openForumEditTopicModal(t) {
       if (!forumCanEditTopic(t)) { showToast('Bu konuyu düzenleme yetkin yok', 'error'); return; }
@@ -12965,6 +13183,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           await pushForumNotification('topic', newTopicRef.key, title);
           forumAwardPoints(currentUser.uid, 'topicsOpened');
           if (body) notifyMentionsInText(body, newTopicRef.key, title);
+          dbDelete(FORUM_DRAFT_NEW_TOPIC_KEY);
 
           closeForumNewTopicModal();
           showToast('Konu yayınlandı!', 'success');
@@ -13219,6 +13438,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // Asıl mesaj gönderimi — bu başarısız olursa gerçekten hata göster
         await postRef.set(payload);
         forumInvalidateReplyCount(currentForumTopicId);
+        dbDelete(forumReplyDraftKey(currentForumTopicId));
 
         // Mesaj gönderildi: girdiyi hemen temizle, en son cevaba geç
         textEl.innerHTML = '';
