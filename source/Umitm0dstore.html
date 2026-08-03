@@ -5496,6 +5496,7 @@ body.low-perf .alarm-text {
         <button class="adminUsersFilterBtn" data-filter="online" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#9a9aa8; border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer;">Online</button>
         <button class="adminUsersFilterBtn" data-filter="offline" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#9a9aa8; border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer;">Offline</button>
         <button class="adminUsersFilterBtn" data-filter="banned" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#9a9aa8; border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer;">Banlı</button>
+        <button class="adminUsersFilterBtn" data-filter="kicked" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#9a9aa8; border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer;">Atılmış</button>
       </div>
       <div id="adminUsersPanelList" style="display:flex; flex-direction:column; gap:8px;">
         <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>
@@ -6990,9 +6991,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         forumUserNameMap = map;
         return map;
       }).catch(e => {
+        // NOT: Burada forumUserNameMap'i kalıcı olarak {} yapıp CACHE'LEMİYORUZ.
+        // Boş obje bile JS'te truthy olduğundan, bir önceki sürümde geçici bir hata
+        // (izin/ağ gecikmesi vb.) oturumun geri kalanında @bahsetme listesini kalıcı
+        // olarak boş bırakıyordu ("Kullanıcı bulunamadı" hiç düzelmiyordu). Şimdi
+        // hata durumunda hiçbir şey cache'lenmiyor, bir sonraki "@" denemesinde
+        // tekrar ağdan çekilmeye çalışılıyor.
         console.error('Kullanıcı adı haritası yüklenemedi:', e);
-        forumUserNameMap = {};
-        return forumUserNameMap;
+        return {};
       }).finally(() => { forumUserNameMapPromise = null; });
       return forumUserNameMapPromise;
     }
@@ -8169,8 +8175,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const val = snap.val() || {};
         const approved = val.approved === true;
         const banned = val.banned === true;
-        renderAuthUI(user, approved, banned);
-        if (approved && !banned) {
+        const kickedUntil = Number(val.kickedUntil || 0);
+        const kicked = kickedUntil > Date.now();
+        renderAuthUI(user, approved, banned, kicked, kickedUntil, val.kickReason || '');
+        if (kicked) scheduleKickExpiryRecheck(user, kickedUntil);
+        if (approved && !banned && !kicked) {
           initCommentNotifications();
           initRatingNotifications();
           initForumNotifications();
@@ -8185,6 +8194,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           updateNotificationUI();
         }
       });
+    }
+
+    // Kick süresi dolduğunda (Firebase'deki veri değişmese bile) ekranı otomatik yeniden
+    // değerlendirmek için tek seferlik zamanlayıcı. 'value' dinleyicisi sadece veri
+    // değiştiğinde tetiklenir; kickedUntil zamanı geçtiğinde veri aynı kaldığından süre
+    // dolduğunda kendiliğinden tekrar render tetiklememiz gerekir.
+    let kickExpiryTimer = null;
+    function scheduleKickExpiryRecheck(user, kickedUntil) {
+      if (kickExpiryTimer) { clearTimeout(kickExpiryTimer); kickExpiryTimer = null; }
+      const ms = kickedUntil - Date.now();
+      if (ms <= 0 || ms > 24 * 60 * 60 * 1000) return; // aşırı uzun sürelerde zamanlayıcı kurma
+      kickExpiryTimer = setTimeout(() => {
+        if (!userStatusRef || !currentUser || currentUser.uid !== user.uid) return;
+        userStatusRef.once('value').then(snap => {
+          const val = snap.val() || {};
+          const approved = val.approved === true;
+          const banned = val.banned === true;
+          const stillUntil = Number(val.kickedUntil || 0);
+          const stillKicked = stillUntil > Date.now();
+          renderAuthUI(user, approved, banned, stillKicked, stillUntil, val.kickReason || '');
+          if (approved && !banned && !stillKicked) {
+            initCommentNotifications();
+            initRatingNotifications();
+            initForumNotifications();
+            initMentionNotifications();
+            initBroadcastNotifications();
+            watchFollowedTopics(user);
+            startPresence(user);
+          }
+        }).catch(() => {});
+      }, ms + 500);
     }
 
     // NOT: Daha önce burada "mobilde popup hiç denenmeden direkt redirect" mantığı vardı.
@@ -8432,7 +8472,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Header'daki giriş/çıkış alanını ve gate durumunu günceller
-    function renderAuthUI(user, approved, banned) {
+    function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason) {
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
       const gateLoading = document.getElementById('authGateLoading');
@@ -8458,6 +8498,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             Hesabın engellendi.<br>
             <span style="color:#6a6a78; font-size:11.5px;">${escapeHtml(user.email || '')}</span><br>
             Bu hesapla ÜmitMod Store'a erişemezsin.
+            <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
+          `;
+          document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
+        }
+      } else if (user && kicked) {
+        // Kullanıcı admin tarafından geçici olarak atılmış: süre dolana kadar erişemesin.
+        // Ban'dan farkı: kalıcı değil, kickedUntil zamanı geçince (sayfa açıkken bile)
+        // scheduleKickExpiryRecheck otomatik olarak normale döndürüyor.
+        stopEmailVerifyPolling();
+        if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
+        if (gate) gate.style.display = 'flex';
+        if (content) content.style.display = 'none';
+        if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+        if (gatePending) {
+          gatePending.style.display = 'block';
+          const remainingMs = Math.max(0, (kickedUntil || 0) - Date.now());
+          const remainingText = formatDurationTr(remainingMs);
+          const safeReason = kickReason ? escapeHtml(kickReason) : 'Belirtilmedi';
+          gatePending.innerHTML = `
+            <i class="fas fa-user-clock" style="color:#ffb020; font-size:22px; margin-bottom:8px; display:block;"></i>
+            Geçici olarak uygulamadan uzaklaştırıldın.<br>
+            <span style="color:#6a6a78; font-size:11.5px;">${escapeHtml(user.email || '')}</span><br>
+            <span style="color:#e0e0e8; font-size:12.5px; display:block; margin-top:8px;">Gerekçe: ${safeReason}</span>
+            <span style="color:#ffb020; font-size:12.5px; display:block; margin-top:4px;">Kalan süre: ${remainingText}</span>
             <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
           `;
           document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
@@ -8489,7 +8553,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         startEmailVerifyPolling();
       } else if (user && approved) {
-        // Giriş yapılmış VE onaylanmış: gate'i kaldır, içeriği göster
+        // Giriş yapılmış VE onaylanmış (ve kicked bloğu yukarıda zaten ele alındığı için
+        // buraya kicked=false durumunda düşülür): gate'i kaldır, içeriği göster
         stopEmailVerifyPolling();
         if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         if (gate) gate.style.display = 'none';
@@ -8524,7 +8589,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       const box = document.getElementById('authBox');
       if (!box) return;
-      if (user && approved && !banned) {
+      if (user && approved && !banned && !kicked) {
         box.innerHTML = `
           <div class="auth-user" style="display:flex; align-items:center; gap:8px;">
             <button id="authProfileTrigger" title="Profilim" style="display:flex; align-items:center; gap:6px; background:none; border:none; cursor:pointer; padding:0;">
@@ -9636,6 +9701,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return diffYear + ' yıl önce';
     }
 
+    // Kick kalan süresini "1 gün 2 saat", "45 dakika" gibi okunur biçimde döndürür
+    function formatDurationTr(ms) {
+      if (!ms || ms <= 0) return 'birazdan bitiyor';
+      const totalMin = Math.ceil(ms / 60000);
+      const days = Math.floor(totalMin / 1440);
+      const hours = Math.floor((totalMin % 1440) / 60);
+      const mins = totalMin % 60;
+      const parts = [];
+      if (days) parts.push(days + ' gün');
+      if (hours) parts.push(hours + ' saat');
+      if (!days && mins) parts.push(mins + ' dakika');
+      return parts.length ? parts.join(' ') : 'birazdan bitiyor';
+    }
+
     let adminUsersRefreshTimer = null;
     let adminUsersFilter = 'all'; // 'all' | 'online' | 'offline' | 'banned'
     function openAdminUsersPanel() {
@@ -9703,6 +9782,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (adminUsersFilter === 'online') return u.online;
           if (adminUsersFilter === 'offline') return !u.online;
           if (adminUsersFilter === 'banned') return u.banned === true;
+          if (adminUsersFilter === 'kicked') return Number(u.kickedUntil || 0) > Date.now();
           return true; // 'all'
         });
 
@@ -9710,6 +9790,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const emptyMsg = adminUsersFilter === 'online' ? 'Şu an çevrimiçi kullanıcı yok.'
             : adminUsersFilter === 'offline' ? 'Çevrimdışı kullanıcı yok.'
             : adminUsersFilter === 'banned' ? 'Banlı kullanıcı yok.'
+            : adminUsersFilter === 'kicked' ? 'Şu an atılmış kullanıcı yok.'
             : 'Henüz kullanıcı yok.';
           list.innerHTML = `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">${emptyMsg}</div>`;
           return;
@@ -9726,7 +9807,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const dotColor = u.online ? '#00ff88' : '#4a4a55';
           const dotGlow = u.online ? 'box-shadow:0 0 6px #00ff88;' : '';
           const isModerator = forumIsModeratorUidCached(u.uid);
-          const membershipBadge = isSelf ? '' : `<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:6px; ${banned ? 'background:rgba(255,80,80,0.15); color:#ff5b5b;' : approved ? 'background:rgba(0,255,136,0.15); color:#00ff88;' : 'background:rgba(255,176,32,0.15); color:#ffb020;'}">${banned ? 'Engelli' : approved ? 'Onaylı' : 'Bekliyor'}</span>${isModerator ? '<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:4px; background:rgba(79,168,255,0.15); color:#4fa8ff;">Moderatör</span>' : ''}`;
+          const kickedUntil = Number(u.kickedUntil || 0);
+          const isKicked = kickedUntil > Date.now();
+          const membershipBadge = isSelf ? '' : `<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:6px; ${banned ? 'background:rgba(255,80,80,0.15); color:#ff5b5b;' : approved ? 'background:rgba(0,255,136,0.15); color:#00ff88;' : 'background:rgba(255,176,32,0.15); color:#ffb020;'}">${banned ? 'Engelli' : approved ? 'Onaylı' : 'Bekliyor'}</span>${isModerator ? '<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:4px; background:rgba(79,168,255,0.15); color:#4fa8ff;">Moderatör</span>' : ''}${isKicked ? `<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:4px; background:rgba(255,176,32,0.15); color:#ffb020;" title="${escapeHtml(u.kickReason || '')}">Atıldı (${formatDurationTr(kickedUntil - Date.now())})</span>` : ''}`;
           const actionBtns = isSelf ? '' : `
               <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
                 <button data-uid="${u.uid}" data-action="${approved ? 'revoke' : 'approve'}" class="presenceActionBtn" style="background:${approved ? 'rgba(255,80,80,0.12)' : 'rgba(0,255,136,0.15)'}; border:none; color:${approved ? '#ff6b6b' : '#00ff88'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
@@ -9734,6 +9817,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 </button>
                 <button data-uid="${u.uid}" data-ban-action="${banned ? 'unban' : 'ban'}" class="presenceBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
                   ${banned ? 'Affet' : 'Yasakla'}
+                </button>
+                <button data-uid="${u.uid}" data-kick-action="${isKicked ? 'unkick' : 'kick'}" class="presenceKickBtn" style="background:${isKicked ? 'rgba(0,255,136,0.15)' : 'rgba(255,176,32,0.12)'}; border:none; color:${isKicked ? '#00ff88' : '#ffb020'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
+                  <i class="fas fa-user-clock"></i> ${isKicked ? 'Kicki Kaldır' : 'At'}
                 </button>
                 <button data-uid="${u.uid}" data-mod-action="${isModerator ? 'demod' : 'mod'}" class="presenceModBtn" style="background:${isModerator ? 'rgba(255,80,80,0.12)' : 'rgba(79,168,255,0.15)'}; border:none; color:${isModerator ? '#ff6b6b' : '#4fa8ff'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
                   ${isModerator ? 'Moderatörlükten Al' : 'Moderatör Yap'}
@@ -9777,6 +9863,43 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               loadAdminUsersPresence();
             } catch (e) {
               console.error('Ban durumu güncellenemedi:', e);
+            }
+          });
+        });
+
+        // Kick: ban'dan farklı olarak kalıcı değil — admin süreyi ve gerekçeyi kendisi
+        // manuel giriyor (istenen özellik). Süre dolunca scheduleKickExpiryRecheck kullanıcıyı
+        // otomatik geri getiriyor, admin isterse "Kicki Kaldır" ile erken de bitirebilir.
+        list.querySelectorAll('.presenceKickBtn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-uid');
+            const kickAction = btn.getAttribute('data-kick-action');
+            try {
+              if (kickAction === 'unkick') {
+                await firebaseDB.ref('users/' + uid).update({ kickedUntil: null, kickReason: null });
+                showToast('Kick kaldırıldı', 'success');
+                loadAdminUsersPresence();
+                return;
+              }
+              const durText = prompt('Kaç dakika süreyle atılsın?\n(örn: 10, 60 = 1 saat, 1440 = 1 gün)', '60');
+              if (durText === null) return; // iptal
+              const minutes = parseInt(String(durText).trim(), 10);
+              if (!minutes || minutes <= 0) { showToast('Geçersiz süre', 'error'); return; }
+              const reason = prompt('Gerekçe (kullanıcıya gösterilecek):', '');
+              if (reason === null) return; // iptal
+              const kickedUntil = Date.now() + minutes * 60000;
+              await firebaseDB.ref('users/' + uid).update({
+                kickedUntil,
+                kickReason: reason.trim().slice(0, 200),
+                kickedBy: currentUser ? currentUser.uid : null,
+                kickedAt: Date.now()
+              });
+              await firebaseDB.ref('presence/' + uid).remove().catch(() => {});
+              showToast('Kullanıcı ' + formatDurationTr(minutes * 60000) + ' süreyle atıldı', 'success');
+              loadAdminUsersPresence();
+            } catch (e) {
+              console.error('Kick durumu güncellenemedi:', e);
+              showToast('Kick uygulanamadı (Firebase kurallarını kontrol et)', 'error');
             }
           });
         });
