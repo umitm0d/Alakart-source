@@ -13447,6 +13447,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (sendBtn) sendBtn.disabled = true;
       try {
         const convRef = firebaseDB.ref('forumDMs/' + forumDmConvId);
+
+        // Güvenlik: meta henüz oluşmamışsa (örn. konuşma başlatma adımı bir şekilde
+        // tamamlanmadıysa) mesaj göndermeden önce burada oluştur, aksi halde
+        // messages/$msgId .write kuralı "participants" bulamayıp reddeder.
+        const preSnap = await convRef.child('meta').once('value');
+        if (!preSnap.exists()) {
+          await convRef.child('meta').set({
+            participants: { [currentUser.uid]: true, [forumDmOtherUid]: true },
+            names: { [currentUser.uid]: currentUser.displayName || 'Kullanıcı', [forumDmOtherUid]: '' },
+            photos: { [currentUser.uid]: currentUser.photoURL || '', [forumDmOtherUid]: '' },
+            lastText: '', lastAt: Date.now(), lastSenderUid: '',
+            unread: { [currentUser.uid]: 0, [forumDmOtherUid]: 0 }
+          });
+        }
+
         const now = Date.now();
         await convRef.child('messages').push({ fromUid: currentUser.uid, text, ts: now });
 
@@ -13504,21 +13519,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!currentUser) { showToast('Mesaj göndermek için giriş yapmalısın', 'error'); return; }
       if (!otherUid || otherUid === currentUser.uid) return;
       const convId = forumDmConversationId(currentUser.uid, otherUid);
-      // Konuşma meta'sı henüz yoksa oluştur. Okuma kuralı, meta oluşana kadar
-      // .read izni vermiyor (data.exists() gerektiriyor) — bu yüzden önce okumaya
-      // çalışmak yerine doğrudan transaction ile "yoksa oluştur" mantığını kullanıyoruz.
-      firebaseDB.ref('forumDMs/' + convId + '/meta').transaction(existing => {
-        if (existing) return existing; // zaten var, dokunma
-        return {
+      const metaRef = firebaseDB.ref('forumDMs/' + convId + '/meta');
+      metaRef.once('value').then(snap => {
+        if (snap.exists()) {
+          // Konuşma zaten var, doğrudan aç
+          openForumDmChat(convId, otherUid, false);
+          return;
+        }
+        // Konuşma yok, oluştur
+        metaRef.set({
           participants: { [currentUser.uid]: true, [otherUid]: true },
           names: { [currentUser.uid]: currentUser.displayName || 'Kullanıcı', [otherUid]: otherName || 'Kullanıcı' },
           photos: { [currentUser.uid]: currentUser.photoURL || '', [otherUid]: otherPhoto || '' },
           lastText: '', lastAt: Date.now(), lastSenderUid: '',
           unread: { [currentUser.uid]: 0, [otherUid]: 0 }
-        };
-      }, (error) => {
-        if (error) console.log('[DM] Konuşma başlatılamadı:', error.message);
-        openForumDmChat(convId, otherUid, false);
+        }).then(() => {
+          openForumDmChat(convId, otherUid, false);
+        }).catch(err => {
+          console.error('[DM] Konuşma oluşturulamadı:', err);
+          showToast('Konuşma oluşturulamadı: ' + err.message, 'error');
+        });
+      }).catch(err => {
+        console.error('[DM] Konuşma kontrol edilemedi:', err);
+        showToast('Konuşma açılamadı: ' + err.message, 'error');
       });
     }
 
