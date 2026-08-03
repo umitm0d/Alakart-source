@@ -8,6 +8,30 @@ const CONFIG = {
 // === Firebase Cloud Messaging (forum push bildirimleri için) ===
 // data-only mesaj gönderiliyor (bkz. forum-push-worker.js), böylece bildirim
 // gösterimini ve app badge'ini tamamen burada kontrol ediyoruz.
+// NOT: Bu blok başarısız olursa (importScripts/initializeApp hatası), aşağıdaki
+// ham 'push' event handler'ı (bkz. dosya sonu) devreye girip yine de bildirimi
+// göstermeye çalışır — tek noktadan bağımlı kalmamak için iki katmanlı korumadayız.
+let fcmBackgroundHandlerReady = false;
+function showPushNotificationFromData(data) {
+  const title = data.title || '📬 Yeni bildirim';
+  if ('setAppBadge' in self.navigator) {
+    self.navigator.setAppBadge().catch(() => {});
+  }
+  return self.registration.showNotification(title, {
+    body: data.body || '',
+    icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+    badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+    vibrate: [300, 100, 300, 100, 300],
+    tag: 'push-' + (data.clickId || data.topicId || Date.now()),
+    requireInteraction: false,
+    timestamp: Date.now(),
+    data: {
+      url: data.link || self.registration.scope,
+      clickId: data.clickId || null
+    }
+  });
+}
+
 try {
   importScripts('https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js');
   importScripts('https://www.gstatic.com/firebasejs/10.13.0/firebase-messaging-compat.js');
@@ -26,36 +50,38 @@ try {
 
   messaging.onBackgroundMessage(payload => {
     try {
-      const data = payload.data || {};
-      const title = data.title || '📬 Yeni bildirim';
-
-      // Rozet: kaç tane okunmamış olduğunu burada bilmiyoruz (worker tek tek push atıyor),
-      // bu yüzden basit "var" göstergesi (parametresiz setAppBadge) yeterli — sayfa açılınca
-      // gerçek sayıyla (updateAppBadge) zaten güncelleniyor.
-      if ('setAppBadge' in self.navigator) {
-        self.navigator.setAppBadge().catch(() => {});
-      }
-
-      return self.registration.showNotification(title, {
-        body: data.body || '',
-        icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-        badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-        vibrate: [300, 100, 300, 100, 300],
-        tag: 'push-' + (data.clickId || data.topicId || Date.now()),
-        requireInteraction: false,
-        timestamp: Date.now(),
-        data: {
-          url: data.link || self.registration.scope,
-          clickId: data.clickId || null
-        }
-      });
+      return showPushNotificationFromData(payload.data || {});
     } catch (e) {
-      console.error('[SW] Forum push gösterilemedi:', e);
+      console.error('[SW] Forum push gösterilemedi (onBackgroundMessage):', e);
     }
   });
+
+  fcmBackgroundHandlerReady = true;
+  console.log('[SW] ✅ Firebase Messaging background handler kuruldu');
 } catch (e) {
-  console.log('[SW] Firebase Messaging kurulamadı (bu normal olabilir):', e && e.message);
+  // ÖNEMLİ: Bu artık "normal olabilir" değil — arka plan/kapalı uygulama push'unun
+  // hiç gelmemesinin en olası sebebi burasıdır. Hatayı açıkça logluyoruz ki
+  // chrome://inspect > Service Workers konsolunda görülüp teşhis edilebilsin.
+  console.error('[SW] ❌ Firebase Messaging KURULAMADI — arka plan push bildirimleri çalışmayacak. Hata:', e && (e.message || e));
 }
+
+// Firebase Messaging SDK'sı her nedense onBackgroundMessage'ı kuramadıysa
+// (yukarıdaki catch'e düştüyse), ham 'push' event'ini burada yakalayıp
+// yine de bildirimi göstermeye çalışıyoruz. FCM web push'ları data-only
+// gönderildiğinde payload, event.data üzerinden JSON olarak okunabilir.
+self.addEventListener('push', event => {
+  if (fcmBackgroundHandlerReady) return; // SDK zaten hallediyor, çift bildirim olmasın
+  if (!event.data) return;
+  try {
+    const payload = event.data.json();
+    const data = (payload && (payload.data || payload)) || {};
+    event.waitUntil(showPushNotificationFromData(data).catch(e => {
+      console.error('[SW] Forum push gösterilemedi (fallback push handler):', e);
+    }));
+  } catch (e) {
+    console.error('[SW] push event verisi okunamadı:', e);
+  }
+});
 
 let lastNotificationIds = new Set();
 let checkIntervalId = null;
