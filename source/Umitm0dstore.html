@@ -8513,8 +8513,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // pendingDiscoveryInfo değişkeninde bekliyor; burada tekrar sormuyoruz.
     async function activateVerifiedUser(user) {
       const isNew = await isBrandNewUser(user);
-      const discoveryInfo = (isNew && user.email !== ADMIN_EMAIL) ? pendingDiscoveryInfo : null;
+      // Normal akışta keşif sorusu sayfa açılır açılmaz (oturum yokken) sorulup pendingDiscoveryInfo'da
+      // bekliyor olur. Ama kullanıcının tarayıcısında zaten AKTİF bir Firebase Auth oturumu varsa
+      // (ör. admin users/{uid} kaydını sildi ama kullanıcı çıkış yapmadı), onAuthStateChanged
+      // doğrudan dolu user ile tetiklenir ve "oturum yok" bloğu hiç çalışmaz — bu yüzden soru hiç
+      // sorulmamış olabilir. Böyle bir durumda burada geriye dönük olarak soruyoruz ki
+      // discoverySource hiçbir zaman sessizce boş kalmasın.
+      let discoveryInfo = null;
+      if (isNew && user.email !== ADMIN_EMAIL) {
+        if (!pendingDiscoveryInfo && !discoveryStepDone) {
+          discoveryInfo = await runDiscoveryStep();
+        } else {
+          discoveryInfo = pendingDiscoveryInfo;
+        }
+      }
       await saveUserProfile(user, discoveryInfo);
+      // Kullanıldıktan sonra temizle: aynı sekmede farklı bir hesapla tekrar kayıt olunursa
+      // (çıkış yapıp başka Google hesabıyla girişte) eski cevap yanlışlıkla tekrar kullanılmasın.
+      try { sessionStorage.removeItem('umitmodPendingDiscoveryInfo'); } catch (e) {}
       if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); }
       watchUserStatus(user);
       watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
@@ -8543,6 +8559,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let pendingDiscoveryInfo = null;
     let discoveryStepDone = false;
     let discoveryStepInProgress = false;
+    // Sayfa (redirect dönüşüyle) sıfırdan yeniden yüklendiyse, daha önce verilmiş keşif
+    // cevabını sessionStorage'dan geri al — böylece kullanıcı aynı sekmede kalmaya devam
+    // ederken cevap kaybolmaz. bkz. finish() içindeki sessionStorage.setItem yorumu.
+    try {
+      const savedDiscovery = sessionStorage.getItem('umitmodPendingDiscoveryInfo');
+      if (savedDiscovery) {
+        pendingDiscoveryInfo = JSON.parse(savedDiscovery);
+        discoveryStepDone = true;
+      }
+    } catch (e) { /* sessionStorage okunamıyorsa sessizce geç, normal akış (soru tekrar sorulur) devam eder */ }
 
     function runDiscoveryStep() {
       if (discoveryStepInProgress || discoveryStepDone) return Promise.resolve(pendingDiscoveryInfo);
@@ -8622,6 +8648,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (telegramBackBtn) telegramBackBtn.replaceWith(telegramBackBtn.cloneNode(true));
           pendingDiscoveryInfo = result;
           discoveryStepDone = true;
+          // Google girişi signInWithRedirect ile yapılırsa tarayıcı sayfadan tamamen ayrılıp
+          // Google'a gidip geri dönerken sayfayı SIFIRDAN yeniden yükler — bu da bellekteki
+          // pendingDiscoveryInfo'yu siler ve kullanıcının verdiği cevap kaybolur (kişi hiç
+          // silinmemiş yepyeni bir kayıt olsa bile "keşif bilgisi yok" görünmesinin asıl sebebi
+          // buydu). sessionStorage sayfa yeniden yüklenince de hayatta kalır, bu yüzden cevabı
+          // oraya da yazıyoruz; sayfa açılışında (bkz. aşağıdaki okuma) buradan geri alınacak.
+          try {
+            if (result) sessionStorage.setItem('umitmodPendingDiscoveryInfo', JSON.stringify(result));
+          } catch (e) { /* sessionStorage kullanılamıyorsa (gizli sekme vb.) sessizce geç */ }
           enableGateButtons(); // Adım 2 (giriş/kayıt) artık açık
         }
 
