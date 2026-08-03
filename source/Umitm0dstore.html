@@ -13299,14 +13299,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       if (forumDmMetaListRef) forumDmMetaListRef.off();
       container.innerHTML = `<div class="forum-dm-empty"><i class="fas fa-spinner fa-spin"></i><br>Konuşmalar yükleniyor...</div>`;
-      forumDmMetaListRef = firebaseDB.ref('forumDMs');
+      // forumDMs kökü kullanıcıya açık değil; kullanıcı sadece kendi forumDmIndex/{uid} altını okuyabilir,
+      // oradan convId listesini alıp her birinin meta'sını (buna erişimi var, çünkü participant'ı) tek tek çekiyoruz.
+      forumDmMetaListRef = firebaseDB.ref('forumDmIndex/' + currentUser.uid);
       forumDmMetaListRef.on('value', snap => {
-        const all = snap.val() || {};
-        const mine = Object.entries(all)
-          .filter(([id, conv]) => conv.meta && conv.meta.participants && conv.meta.participants[currentUser.uid])
-          .map(([id, conv]) => ({ id, ...conv.meta }))
-          .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
-        renderForumDmConversations(mine, container, false);
+        const idx = snap.val() || {};
+        const convIds = Object.keys(idx);
+        if (convIds.length === 0) {
+          renderForumDmConversations([], container, false);
+          return;
+        }
+        Promise.all(convIds.map(id =>
+          firebaseDB.ref('forumDMs/' + id + '/meta').once('value')
+            .then(mSnap => mSnap.exists() ? { id, ...mSnap.val() } : null)
+            .catch(() => null)
+        )).then(results => {
+          const mine = results
+            .filter(c => c && c.participants && c.participants[currentUser.uid])
+            .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+          renderForumDmConversations(mine, container, false);
+        });
+      }, err => {
+        console.error('[DM Liste] okunamadı:', err);
+        if (typeof logDebug === 'function') logDebug('forumDmIndex READ HATASI: ' + err.code + ' | ' + err.message);
+        container.innerHTML = `<div class="forum-dm-empty"><i class="fas fa-exclamation-triangle"></i><br>Konuşmalar yüklenemedi (${err.code || 'yetki hatası'}).</div>`;
       });
     }
 
@@ -13386,6 +13402,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       forumDmConvId = convId;
       forumDmOtherUid = otherUid;
       forumDmIsAdminReadOnly = !!asAdminReadOnly;
+
+      // Bu konuşmayı açan taraf kendi index kaydını garantiler (liste ekranının okuyabilmesi için)
+      if (!asAdminReadOnly) {
+        firebaseDB.ref('forumDmIndex/' + currentUser.uid + '/' + convId).set(true).catch(() => {});
+      }
 
       const banner = document.getElementById('forumDmAdminBanner');
       const inputBar = document.getElementById('forumDmInputBar');
@@ -13552,11 +13573,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }).catch(e => logDebug('users okunamadı: ' + e.code + ' | ' + e.message));
       metaRef.once('value').then(snap => {
         if (snap.exists()) {
+          firebaseDB.ref('forumDmIndex/' + currentUser.uid + '/' + convId).set(true).catch(() => {});
           openForumDmChat(convId, otherUid, false);
           return;
         }
         logDebug('payload=' + JSON.stringify(payload).slice(0, 300));
         metaRef.set(payload).then(() => {
+          firebaseDB.ref('forumDmIndex/' + currentUser.uid + '/' + convId).set(true).catch(() => {});
           openForumDmChat(convId, otherUid, false);
         }).catch(err => {
           console.error('[DM] Konuşma oluşturulamadı:', err);
