@@ -7257,6 +7257,82 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // ---------- Forum: Kullanıcı takibi ----------
+    // userFollows/{ben}/{hedef} ve userFollowers/{hedef}/{ben} eşzamanlı (fan-out) yazılır;
+    // böylece "kimi takip ediyorum" ve "beni kimler takip ediyor" ikisi de O(1) okunabilir.
+    let myFollowingCache = {};
+    let myFollowingRef = null;
+    function watchMyFollowing(user) {
+      if (!firebaseReady || !user) return;
+      if (myFollowingRef) myFollowingRef.off();
+      myFollowingRef = firebaseDB.ref('userFollows/' + user.uid);
+      myFollowingRef.on('value', snap => {
+        myFollowingCache = snap.val() || {};
+        if (typeof forumCurrentProfileUid !== 'undefined' && forumCurrentProfileUid) {
+          updateForumUserFollowBtnUI(forumCurrentProfileUid);
+        }
+      });
+    }
+    function stopWatchingMyFollowing() {
+      if (myFollowingRef) { myFollowingRef.off(); myFollowingRef = null; }
+      myFollowingCache = {};
+    }
+    function isFollowingUser(targetUid) {
+      return !!myFollowingCache[targetUid];
+    }
+    async function toggleFollowUser(targetUid, targetName) {
+      if (!firebaseReady || !currentUser || !targetUid || targetUid === currentUser.uid) return;
+      const nowFollowing = !isFollowingUser(targetUid);
+      try {
+        const updates = {};
+        updates['userFollows/' + currentUser.uid + '/' + targetUid] = nowFollowing;
+        updates['userFollowers/' + targetUid + '/' + currentUser.uid] = nowFollowing;
+        await firebaseDB.ref().update(updates);
+        showToast(nowFollowing ? `${targetName || 'Kullanıcı'} takip ediliyor` : 'Takipten çıkıldı', 'success');
+        updateForumUserFollowBtnUI(targetUid);
+      } catch (e) {
+        console.error('Kullanıcı takip durumu güncellenemedi:', e);
+        showToast('Takip işlemi başarısız oldu', 'error');
+      }
+    }
+    function updateForumUserFollowBtnUI(targetUid) {
+      const btn = document.getElementById('forumUserFollowBtn');
+      if (!btn || btn.dataset.targetUid !== targetUid) return;
+      const following = isFollowingUser(targetUid);
+      btn.innerHTML = following
+        ? '<i class="fas fa-user-check"></i> Takip Ediliyor'
+        : '<i class="fas fa-user-plus"></i> Takip Et';
+      btn.style.background = following ? 'rgba(0,255,136,0.12)' : 'rgba(138,43,226,0.15)';
+      btn.style.color = following ? '#00ff88' : '#c084fc';
+      btn.style.borderColor = following ? 'rgba(0,255,136,0.35)' : 'rgba(138,43,226,0.4)';
+    }
+    // Bir kullanıcı yeni konu açtığında, onu takip eden herkesin bildirim akışına (mentionFeed
+    // deseniyle aynı: kişiye özel $uid altında) bir kayıt düşer.
+    async function notifyFollowersOfNewTopic(authorUid, topicId, topicTitle, authorName) {
+      if (!authorUid || !firebaseReady) return;
+      try {
+        const followersSnap = await firebaseDB.ref('userFollowers/' + authorUid).once('value');
+        const followers = followersSnap.val() || {};
+        const updates = {};
+        Object.keys(followers).forEach(followerUid => {
+          if (followers[followerUid] !== true || followerUid === authorUid) return;
+          const notifId = firebaseDB.ref().push().key;
+          // NOT: mentionFeed kuralı newData.uid === auth.uid şartını taşır — yani 'uid' alanı
+          // bildirimi TETİKLEYEN (konuyu açan) kişinin uid'i olmalı, alıcı zaten path'teki $uid.
+          updates['mentionFeed/' + followerUid + '/' + notifId] = {
+            topicId,
+            topicTitle: (topicTitle || '').slice(0, 120),
+            uid: authorUid,
+            userName: (authorName || 'Kullanıcı').slice(0, 40),
+            ts: Date.now()
+          };
+        });
+        if (Object.keys(updates).length) await firebaseDB.ref().update(updates);
+      } catch (e) {
+        console.error('Takipçilere bildirim gönderilemedi:', e);
+      }
+    }
+
     function stopCommentNotifications() {
       if (commentFeedRef) {
         commentFeedRef.off();
@@ -8208,6 +8284,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             renderAuthUI(user, false, false);
             stopWatchingCommentedApps();
             stopWatchingFollowedTopics();
+            stopWatchingMyFollowing();
             stopPresence();
             // Giriş yoksa cihazdaki (varsa eski) yerel listeye geri dön
             commentedAppIds = await dbGet('commentedAppIds', []);
@@ -8249,10 +8326,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           initMentionNotifications();
           initBroadcastNotifications();
           watchFollowedTopics(user);
+          watchMyFollowing(user);
           startPresence(user);
         } else {
           stopCommentNotifications();
           stopWatchingFollowedTopics();
+          stopWatchingMyFollowing();
           stopPresence();
           updateNotificationUI();
         }
@@ -9317,10 +9396,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // ---------- Forum: kullanıcı adına tıklanınca açılan mini profil kartı ----------
+    let forumCurrentProfileUid = null;
     // fallbackName: liste zaten ekranda olduğu için ("userName" alanı) yüklenirken hemen gösterilir,
     // gerçek veriler (rütbe, puan, katılım tarihi, son konu/cevaplar) Firebase'den gelince güncellenir.
     async function openForumUserProfileModal(uid, fallbackName) {
       if (!uid) return;
+      forumCurrentProfileUid = uid;
       const modal = document.getElementById('forumUserMiniProfileModal');
       const body = document.getElementById('forumUserMiniProfileBody');
       if (!modal || !body) return;
@@ -9334,14 +9415,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:16px 0;"><i class="fas fa-spinner fa-spin"></i> Yükleniyor...</div>
       `;
 
-      let indexData = {}, points = 0, topics = [], posts = [];
+      let indexData = {}, points = 0, pointsData = {}, topics = [], posts = [];
       try {
         const [indexSnap, pointsSnap] = await Promise.all([
           firebaseDB.ref('forumUserIndex/' + uid).once('value'),
-          firebaseDB.ref('userPoints/' + uid + '/points').once('value')
+          firebaseDB.ref('userPoints/' + uid).once('value')
         ]);
         indexData = indexSnap.val() || {};
-        points = pointsSnap.val() || 0;
+        pointsData = pointsSnap.val() || {};
+        points = Number(pointsData.points) || 0;
         const [allTopics, allActivity] = await Promise.all([
           fetchUserForumTopics(uid),
           fetchUserActivityComments(uid)
@@ -9365,6 +9447,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const joinedText = indexData.joinedAt
         ? new Date(indexData.joinedAt).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', year: 'numeric' })
         : null;
+      const canFollow = !!(currentUser && currentUser.uid !== uid);
+      const followBtnHtml = canFollow
+        ? `<button id="forumUserFollowBtn" data-target-uid="${escapeHtml(uid)}" type="button" style="margin-top:8px; border:1px solid rgba(138,43,226,0.4); background:rgba(138,43,226,0.15); color:#c084fc; border-radius:10px; padding:6px 14px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:6px;"><i class="fas fa-user-plus"></i> Takip Et</button>`
+        : '';
 
       const topicsHtml = topics.length ? topics.map(t => `
         <div class="forumMiniProfileTopicItem" data-topic-id="${escapeHtml(t.id)}" style="background:rgba(255,255,255,0.04); border-radius:10px; padding:8px 10px; cursor:pointer;">
@@ -9383,6 +9469,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div>
             <div style="font-size:14.5px; font-weight:700; color:#fff; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">${escapeHtml(displayName)} ${rankBadge}</div>
             ${joinedText ? `<div style="font-size:11px; color:#8a8a98; margin-top:2px;"><i class="far fa-calendar"></i> ${joinedText} tarihinde katıldı</div>` : ''}
+            ${followBtnHtml}
           </div>
         </div>
         <div style="display:flex; gap:8px;">
@@ -9400,6 +9487,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           </div>
         </div>
         <div>
+          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-medal"></i> Rozetler</div>
+          ${forumBadgesHtml(pointsData, false)}
+        </div>
+        <div>
           <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-comments"></i> Son konuları</div>
           <div style="display:flex; flex-direction:column; gap:6px;">${topicsHtml}</div>
         </div>
@@ -9415,12 +9506,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           openForumTopicById(el.dataset.topicId);
         });
       });
+      const followBtn = document.getElementById('forumUserFollowBtn');
+      if (followBtn) {
+        updateForumUserFollowBtnUI(uid);
+        followBtn.addEventListener('click', () => toggleFollowUser(uid, displayName));
+      }
     }
 
     function closeForumUserMiniProfileModal() {
       const modal = document.getElementById('forumUserMiniProfileModal');
       if (modal) modal.style.display = 'none';
       document.body.style.overflow = '';
+      forumCurrentProfileUid = null;
     }
     document.getElementById('forumUserMiniProfileClose')?.addEventListener('click', closeForumUserMiniProfileModal);
     document.getElementById('forumUserMiniProfileModal')?.addEventListener('click', function(e) {
@@ -12076,6 +12173,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       { min: 501,  max: 999,      name: 'Elit',        cls: 'rank-elit',    frame: 4 },
       { min: 1000, max: Infinity, name: 'Efsane',       cls: 'rank-efsane',  frame: 5 }
     ];
+    // ---------- Forum: Rozetler (achievement) ----------
+    // Ekstra bir Firebase yazma/onay akışı gerektirmez: mevcut userPoints/{uid}
+    // sayaçlarından (postsWritten, topicsOpened, likesGiven, bonus30Count, bonus100Count)
+    // anlık olarak hesaplanır, tıpkı rütbelerin points'ten hesaplanması gibi.
+    const FORUM_BADGES = [
+      { id: 'first_topic',   icon: 'fa-flag',          label: 'İlk Konu',        desc: 'İlk konunu açtın',              check: c => c.topicsOpened >= 1 },
+      { id: 'first_post',    icon: 'fa-comment-dots',  label: 'İlk Cevap',       desc: 'İlk cevabını yazdın',           check: c => c.postsWritten >= 1 },
+      { id: 'active_10',     icon: 'fa-fire',          label: 'Aktif Üye',       desc: '10 cevap yazdın',               check: c => c.postsWritten >= 10 },
+      { id: 'active_50',     icon: 'fa-bolt',          label: 'Yorulmaz',        desc: '50 cevap yazdın',               check: c => c.postsWritten >= 50 },
+      { id: 'topics_10',     icon: 'fa-layer-group',   label: 'Konu Ustası',     desc: '10 konu açtın',                 check: c => c.topicsOpened >= 10 },
+      { id: 'liker_25',      icon: 'fa-heart',         label: 'Beğen Dağıtan',   desc: '25 beğeni verdin',              check: c => c.likesGiven >= 25 },
+      { id: 'liked_30',      icon: 'fa-star',          label: 'Popüler Konu',    desc: 'Bir konun 30 beğeni aldı',      check: c => c.bonus30Count >= 1 },
+      { id: 'liked_100',     icon: 'fa-crown',         label: 'Viral Konu',      desc: 'Bir konun 100 beğeni aldı',     check: c => c.bonus100Count >= 1 },
+      { id: 'points_500',    icon: 'fa-gem',           label: 'Aile Bireyi Oldu', desc: '500 puana ulaştın',             check: c => c.points >= 500 },
+      { id: 'points_1000',   icon: 'fa-trophy',        label: 'Efsane Oldu',     desc: '1000 puana ulaştın',            check: c => c.points >= 1000 }
+    ];
+    // userPoints kaydından kazanılmış rozet listesini hesaplar (yalnızca elde edilenleri döndürür)
+    function forumComputeEarnedBadges(pointsData) {
+      const c = {
+        postsWritten: Number(pointsData?.postsWritten) || 0,
+        topicsOpened: Number(pointsData?.topicsOpened) || 0,
+        likesGiven: Number(pointsData?.likesGiven) || 0,
+        bonus30Count: Number(pointsData?.bonus30Count) || 0,
+        bonus100Count: Number(pointsData?.bonus100Count) || 0,
+        points: Number(pointsData?.points) || 0
+      };
+      return FORUM_BADGES.filter(b => b.check(c));
+    }
+    function forumBadgesHtml(pointsData, compact) {
+      const earned = forumComputeEarnedBadges(pointsData);
+      if (!earned.length) {
+        return compact ? '' : '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz rozet kazanılmadı.</div>';
+      }
+      const size = compact ? 22 : 30;
+      return `<div style="display:flex; flex-wrap:wrap; gap:${compact ? 6 : 8}px;">${earned.map(b => `
+        <div class="forum-badge-chip" title="${escapeHtml(b.label)} — ${escapeHtml(b.desc)}" style="width:${size}px; height:${size}px; border-radius:8px; background:rgba(255,176,32,0.12); border:1px solid rgba(255,176,32,0.35); display:flex; align-items:center; justify-content:center;">
+          <i class="fas ${b.icon}" style="color:#ffb020; font-size:${compact ? 11 : 14}px;"></i>
+        </div>`).join('')}</div>`;
+    }
     function forumGetRank(points) {
       const p = Number(points) || 0;
       return FORUM_RANKS.find(r => p >= r.min && p <= r.max) || FORUM_RANKS[0];
@@ -12258,19 +12394,92 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (topicId) delete forumReplyCountCache[topicId];
     }
 
+    // ---------- Forum: Cevaplara emoji tepkisi (❤️ like'tan bağımsız, puan sistemine dahil değil) ----------
+    const FORUM_REACTION_EMOJIS = ['👍', '😂', '🔥', '😮', '👎'];
+    // p.reactions = { '👍': {uid1:true, uid2:true}, '🔥': {uid3:true}, ... }
+    function forumReactionCounts(reactions) {
+      const out = {};
+      FORUM_REACTION_EMOJIS.forEach(em => {
+        const bucket = (reactions && reactions[em]) || {};
+        const count = Object.values(bucket).filter(Boolean).length;
+        if (count > 0) out[em] = count;
+      });
+      return out;
+    }
+    async function toggleForumPostReaction(topicId, postId, emoji) {
+      if (!currentUser) { showToast('Tepki vermek için giriş yapmalısın', 'error'); return; }
+      if (!firebaseReady || !FORUM_REACTION_EMOJIS.includes(emoji)) return;
+      const uid = currentUser.uid;
+      const reactRef = firebaseDB.ref('forumPosts/' + topicId + '/' + postId + '/reactions/' + emoji + '/' + uid);
+      try {
+        const snap = await reactRef.once('value');
+        await reactRef.set(!snap.val() ? true : null);
+      } catch (e) {
+        console.error('Tepki işlenemedi:', e);
+        showToast('Tepki işlenemedi, tekrar dene.', 'error');
+      }
+    }
+    function forumReactionBarHtml(topicId, postId, reactions) {
+      const counts = forumReactionCounts(reactions);
+      const myUid = currentUser ? currentUser.uid : null;
+      const chips = FORUM_REACTION_EMOJIS.map(em => {
+        const count = counts[em] || 0;
+        const mine = !!(myUid && reactions && reactions[em] && reactions[em][myUid]);
+        if (count === 0 && !mine) return ''; // hiç kullanılmamış emoji chip'i gösterme, sadece + menüsünde kalsın
+        return `<button class="forum-reaction-chip ${mine ? 'mine' : ''}" data-topic-id="${escapeHtml(topicId)}" data-post-id="${escapeHtml(postId)}" data-emoji="${em}" style="display:inline-flex; align-items:center; gap:4px; border-radius:12px; padding:2px 8px; font-size:12px; cursor:pointer; border:1px solid ${mine ? 'rgba(0,255,136,0.4)' : 'rgba(255,255,255,0.12)'}; background:${mine ? 'rgba(0,255,136,0.12)' : 'rgba(255,255,255,0.04)'}; color:${mine ? '#00ff88' : '#c8c8d4'};">${em} <span>${count}</span></button>`;
+      }).join('');
+      const addBtn = `<button class="forum-reaction-add-btn" data-topic-id="${escapeHtml(topicId)}" data-post-id="${escapeHtml(postId)}" title="Tepki ekle" style="display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; border-radius:50%; border:1px solid rgba(255,255,255,0.12); background:rgba(255,255,255,0.04); color:#8a8a98; cursor:pointer; font-size:12px;"><i class="fas fa-plus"></i></button>`;
+      return `<div class="forum-reaction-bar" style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-top:6px;">${chips}${addBtn}</div>`;
+    }
+    // "+" butonuna basınca küçük bir emoji seçici açar
+    function openForumReactionPicker(triggerEl, topicId, postId) {
+      document.querySelectorAll('.forum-reaction-picker').forEach(el => el.remove());
+      const picker = document.createElement('div');
+      picker.className = 'forum-reaction-picker';
+      picker.style.cssText = 'position:absolute; z-index:5000; display:flex; gap:4px; background:#1a1a22; border:1px solid rgba(255,255,255,0.15); border-radius:12px; padding:6px 8px; box-shadow:0 6px 20px rgba(0,0,0,0.4);';
+      picker.innerHTML = FORUM_REACTION_EMOJIS.map(em => `<button data-emoji="${em}" style="background:none; border:none; font-size:16px; cursor:pointer; padding:2px 4px;">${em}</button>`).join('');
+      document.body.appendChild(picker);
+      const rect = triggerEl.getBoundingClientRect();
+      picker.style.top = (window.scrollY + rect.bottom + 4) + 'px';
+      picker.style.left = (window.scrollX + rect.left) + 'px';
+      picker.querySelectorAll('button[data-emoji]').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleForumPostReaction(topicId, postId, btn.dataset.emoji);
+          picker.remove();
+        });
+      });
+      setTimeout(() => {
+        document.addEventListener('click', function closePicker(e) {
+          if (!picker.contains(e.target)) { picker.remove(); document.removeEventListener('click', closePicker); }
+        });
+      }, 0);
+    }
+
     // Belirtilen alanı (likesGiven/postsWritten/topicsOpened/bonus30Count/bonus100Count) 1 artırıp puanı yeniden hesaplar
     async function forumAwardPoints(uid, field) {
       if (!uid || !firebaseReady) return;
       const ref = firebaseDB.ref('userPoints/' + uid);
       try {
-        await ref.transaction(current => {
+        const beforeSnap = await ref.once('value');
+        const before = beforeSnap.val() || {};
+        const earnedBefore = new Set(forumComputeEarnedBadges(before).map(b => b.id));
+        const result = await ref.transaction(current => {
           const c = current || { likesGiven: 0, postsWritten: 0, topicsOpened: 0, bonus30Count: 0, bonus100Count: 0, points: 0 };
           c[field] = (Number(c[field]) || 0) + 1;
           c.points = (Number(c.likesGiven) || 0) * 5 + (Number(c.postsWritten) || 0) * 10 + (Number(c.topicsOpened) || 0) * 20 + (Number(c.bonus30Count) || 0) * 50 + (Number(c.bonus100Count) || 0) * 100;
           return c;
         });
         delete forumUserPointsCache[uid];
-        if (currentUser && uid === currentUser.uid) renderForumMyRankBar();
+        if (currentUser && uid === currentUser.uid) {
+          renderForumMyRankBar();
+          // Bu işlemle yeni kazanılan rozet varsa (önce yoktu, şimdi var) kullanıcıya bildir
+          if (result && result.committed && result.snapshot) {
+            const after = result.snapshot.val() || {};
+            const newlyEarned = forumComputeEarnedBadges(after).filter(b => !earnedBefore.has(b.id));
+            newlyEarned.forEach(b => showToast(`🏅 Yeni rozet kazandın: ${b.label}`, 'success'));
+          }
+        }
       } catch (e) {
         console.error('Puan verilemedi:', e);
       }
@@ -13006,6 +13215,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               ${canMarkBest ? `<button class="forum-mark-best-btn ${isBest ? 'active' : ''}" data-post-id="${escapeHtml(p.id)}" title="${isBest ? 'İşareti kaldır' : 'En iyi cevap olarak işaretle'}"><i class="fas fa-check-circle"></i> ${isBest ? 'İşareti Kaldır' : 'En İyi Cevap'}</button>` : ''}
               <button class="forum-post-report-btn" data-post-id="${escapeHtml(p.id)}" title="Bildir"><i class="fas fa-flag"></i></button>
             </div>
+            ${forumReactionBarHtml(currentForumTopicId, p.id, p.reactions)}
           </div>
         `;
       }).join('');
@@ -13021,6 +13231,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Cevap beğenme
       listEl.querySelectorAll('.forum-post-like-btn').forEach(btn => {
         btn.addEventListener('click', () => toggleForumPostLike(btn.dataset.postId));
+      });
+
+      // Emoji tepkileri: mevcut chip'e tekrar tıklama (kaldır) ve "+" ile yeni tepki seçme
+      listEl.querySelectorAll('.forum-reaction-chip').forEach(btn => {
+        btn.addEventListener('click', () => toggleForumPostReaction(btn.dataset.topicId, btn.dataset.postId, btn.dataset.emoji));
+      });
+      listEl.querySelectorAll('.forum-reaction-add-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openForumReactionPicker(btn, btn.dataset.topicId, btn.dataset.postId);
+        });
       });
 
       // Cevabı alıntılayarak yanıtla
@@ -13846,6 +14067,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           await pushForumNotification('topic', newTopicRef.key, title);
           forumAwardPoints(currentUser.uid, 'topicsOpened');
           if (body) notifyMentionsInText(body, newTopicRef.key, title);
+          notifyFollowersOfNewTopic(currentUser.uid, newTopicRef.key, title, currentUser.displayName);
           dbDelete(FORUM_DRAFT_NEW_TOPIC_KEY);
 
           closeForumNewTopicModal();
