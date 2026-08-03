@@ -17074,5 +17074,140 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
   </div>
 
   </div>
+
+  <script>
+    // ========================================================================
+    // PWA GERİ TUŞU YÖNETİMİ
+    // ------------------------------------------------------------------------
+    // Sorun: PWA olarak (ana ekrana eklenmiş) çalışırken Android'in donanım/gesture
+    // geri tuşuna basınca, açık bir modal/panel varsa bile tarayıcı geçmişinde geri
+    // gidilecek bir sayfa olmadığından uygulama doğrudan kapanıyordu.
+    // Çözüm: Bir modal her açıldığında sahte bir history girişi ekliyoruz
+    // (history.pushState). Geri tuşuna basılınca tarayıcı bu girişi geri alır ve
+    // 'popstate' olayı tetiklenir; biz de bu olayı yakalayıp o an açık olan
+    // (en üstteki) modalı kapatıyoruz — sayfadan/uygulamadan çıkmadan.
+    // Zorunlu/kaçılamaz ekranlar (bakım modu, ilk kurulum onboarding, takma ad
+    // zorunluluğu, PWA yükleme uyarısı) bu listeye bilerek DAHİL EDİLMEDİ.
+    // ========================================================================
+    (function initPwaBackButtonHandler() {
+      // Kapatılabilir modal/overlay id'leri — her biri için "bu modalı kapat" butonunu
+      // ya da fonksiyonunu bulup çağırıyoruz. Liste, en dışta/üstte olması muhtemel
+      // olanlardan içeriye doğru öncelik sırasına göre DEĞİL, hepsi eşit kontrol edilir;
+      // görünür olan (display !== none / .show veya .visible class'lı) ilk eşleşen kapatılır.
+      const BACK_CLOSABLE_IDS = [
+        'cmConfirmOverlay', 'cmPromptOverlay', 'cmKickOverlay',
+        'forumTopicPreviewOverlay',
+        'reportContentModal',
+        'forumUserMiniProfileModal',
+        'findUserModal', 'followingModal', 'followersModal',
+        'adminUsersPanel', 'adminPanel',
+        'profileModal',
+        'descriptionModal',
+        'detailModal',
+        'forumNewTopicModal',
+        'forumRankInfoModal',
+        'forumLinkWarnOverlay',
+        'umitVideoOverlay',
+        'perfModal',
+        'notificationPanel',
+        'installGuideModal'
+      ];
+
+      function isElementVisible(el) {
+        if (!el) return false;
+        if (el.classList.contains('show') || el.classList.contains('visible') || el.classList.contains('open') || el.classList.contains('umitShowOverlay')) return true;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        // display:flex/block inline style ile açılan modallar için offsetParent kontrolü
+        return el.offsetParent !== null || cs.position === 'fixed';
+      }
+
+      function findVisibleBackClosable() {
+        for (const id of BACK_CLOSABLE_IDS) {
+          const el = document.getElementById(id);
+          if (el && isElementVisible(el)) return el;
+        }
+        return null;
+      }
+
+      // Her modal tipi kendi özel kapatma fonksiyonuna sahip (bazıları Firebase
+      // listener'larını da kapatıyor); mümkün olduğunca o fonksiyonları çağırıyoruz.
+      // Bulunamazsa modal içindeki bir "kapat" butonuna tıklayarak fallback yapıyoruz.
+      function closeBackClosableModal(el) {
+        const id = el.id;
+        try {
+          if (id === 'adminPanel') { el.style.display = 'none'; return; }
+          if (id === 'adminUsersPanel' && typeof closeAdminUsersPanel === 'function') { closeAdminUsersPanel(); return; }
+          if (id === 'profileModal' && typeof closeProfileModal === 'function') { closeProfileModal(); return; }
+          if (id === 'forumUserMiniProfileModal' && typeof closeForumUserMiniProfileModal === 'function') { closeForumUserMiniProfileModal(); return; }
+          if (id === 'findUserModal' && typeof closeFindUserModal === 'function') { closeFindUserModal(); return; }
+          if (id === 'followingModal' && typeof closeFollowingModal === 'function') { closeFollowingModal(); return; }
+          if (id === 'followersModal' && typeof closeFollowersModal === 'function') { closeFollowersModal(); return; }
+          if (id === 'descriptionModal' && typeof closeDescriptionModal === 'function') { closeDescriptionModal(); return; }
+          if (id === 'detailModal' && typeof closeAppDetail === 'function') { closeAppDetail(); return; }
+          if (id === 'forumNewTopicModal' && typeof closeForumNewTopicModal === 'function') { closeForumNewTopicModal(); return; }
+          if (id === 'forumRankInfoModal' && typeof closeForumRankInfoModal === 'function') { closeForumRankInfoModal(); return; }
+          if (id === 'forumTopicPreviewOverlay' && typeof forumCloseTopicPreview === 'function') { forumCloseTopicPreview(); return; }
+          if (id === 'umitVideoOverlay' && typeof closeUmitVideo === 'function') { closeUmitVideo(); return; }
+          if (id === 'notificationPanel' && typeof closeNotificationPanel === 'function') { closeNotificationPanel(); return; }
+        } catch (e) {
+          console.log('Modal kapatma fonksiyonu çağrılamadı, fallback deneniyor:', e);
+        }
+        // Fallback: modal içindeki bir kapatma butonuna tıkla
+        const closeBtn = el.querySelector(
+          '[id$="Close"], [id$="close"], [id$="CloseBtn"], .forum-modal-close, .description-modal-close, .detail-close, .cm-btn-cancel'
+        );
+        if (closeBtn) { closeBtn.click(); return; }
+        // Son çare: elementi doğrudan gizle
+        el.style.display = 'none';
+        el.classList.remove('show', 'visible', 'open');
+      }
+
+      let pwaBackStackDepth = 0;
+
+      // Bir modal açıldığında history'ye sahte bir giriş ekle (geri tuşunun
+      // "yakalayacağı" bir şey olsun diye). Zaten bizim eklediğimiz bir state'in
+      // üstüne tekrar eklemiyoruz (art arda modal açılışlarında da çalışır).
+      function pushBackGuardState() {
+        pwaBackStackDepth++;
+        try {
+          history.pushState({ umitModalGuard: true, depth: pwaBackStackDepth }, '');
+        } catch (e) {
+          console.log('history.pushState başarısız:', e);
+        }
+      }
+
+      // Tüm kapatılabilir modalları izleyip görünür hale geldiklerinde
+      // history guard'ı ekliyoruz.
+      BACK_CLOSABLE_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        let wasVisible = isElementVisible(el);
+        const mo = new MutationObserver(() => {
+          const nowVisible = isElementVisible(el);
+          if (nowVisible && !wasVisible) {
+            pushBackGuardState();
+          }
+          wasVisible = nowVisible;
+        });
+        mo.observe(el, { attributes: true, attributeFilter: ['class', 'style'] });
+      });
+
+      // Geri tuşu / gesture -> popstate. Açık bir modal varsa onu kapat ve
+      // sayfadan/uygulamadan ÇIKMA. Modal yoksa varsayılan davranışa (geri
+      // gitme / uygulamadan çıkma) izin ver.
+      window.addEventListener('popstate', (e) => {
+        const openModal = findVisibleBackClosable();
+        if (openModal) {
+          closeBackClosableModal(openModal);
+          // Modalı kapattık; kullanıcı tekrar geri tuşuna basarsa uygulamadan
+          // çıkabilsin diye burada tekrar pushState YAPMIYORUZ.
+        }
+        // openModal yoksa: tarayıcı zaten geri gitti (ya da PWA'da uygulamadan
+        // çıkma davranışı devam eder) — ekstra bir şey yapmaya gerek yok.
+      });
+    })();
+  </script>
+
 </body>
 </html>
