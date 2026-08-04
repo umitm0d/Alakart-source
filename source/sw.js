@@ -19,8 +19,8 @@ function showPushNotificationFromData(data) {
   }
   return self.registration.showNotification(title, {
     body: data.body || '',
-    icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-    badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+    icon: 'https://cdn.jsdelivr.net/gh/umitm0d/Alakart@main/Umitstore%26forum.png',
+    badge: 'https://cdn.jsdelivr.net/gh/umitm0d/Alakart@main/Umitstore%26forum.png',
     vibrate: [300, 100, 300, 100, 300],
     tag: 'push-' + (data.clickId || data.topicId || Date.now()),
     requireInteraction: false,
@@ -175,8 +175,8 @@ async function showSystemNotification(notif) {
   try {
     const options = {
       body: notif.description || 'Yeni içerik mevcut!',
-      icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-      badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+      icon: 'https://cdn.jsdelivr.net/gh/umitm0d/Alakart@main/Umitstore%26forum.png',
+      badge: 'https://cdn.jsdelivr.net/gh/umitm0d/Alakart@main/Umitstore%26forum.png',
       vibrate: [300, 100, 300, 100, 300],
       tag: 'umitmod-' + notif.id,
       requireInteraction: true,
