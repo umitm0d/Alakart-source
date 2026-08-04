@@ -7233,7 +7233,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (forumTopicParam) openForumTopicById(forumTopicParam);
     }
     
-    const NOTIFICATION_API = 'https://tinyurl.com/Umitm0djson';
+    const NOTIFICATION_API = '__APPS_JSON_URL__';
     let notificationData = [];
     let readNotifications = [];
     // Kullanıcının "Tümünü Sil" ile panelden kalıcı olarak kaldırdığı bildirim id'leri
@@ -8697,7 +8697,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           ts: Date.now()
         };
         if (firebaseReady && firebaseDB) {
-          firebaseDB.ref(DEBUG_LOG_PATH).push(entry).catch(() => {});
+          writeDebugLogEntry(entry);
         } else {
           debugLogBuffer.push(entry);
           if (debugLogBuffer.length > 50) debugLogBuffer.shift();
@@ -8705,10 +8705,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } catch (e) { /* loglama sistemi kendi hatasında sessiz kalmalı, döngüye girmemeli */ }
     }
 
+    // Sunucu tarafı (rules) rate-limit'i uid bazlı lastDebugLogAt alanına bakıyor;
+    // bu yüzden her push'tan önce (best-effort, hataları yutarak) o alanı da güncelliyoruz.
+    function writeDebugLogEntry(entry) {
+      try {
+        const uid = firebaseAuth && firebaseAuth.currentUser && firebaseAuth.currentUser.uid;
+        firebaseDB.ref(DEBUG_LOG_PATH).push(entry).catch(() => {});
+        if (uid) {
+          firebaseDB.ref('users/' + uid + '/lastDebugLogAt').set(Date.now()).catch(() => {});
+        }
+      } catch (e) { /* sessiz geç */ }
+    }
+
     function flushDebugLogBuffer() {
       if (!firebaseReady || !firebaseDB || debugLogBuffer.length === 0) return;
       const toFlush = debugLogBuffer.splice(0, debugLogBuffer.length);
-      toFlush.forEach(entry => { firebaseDB.ref(DEBUG_LOG_PATH).push(entry).catch(() => {}); });
+      toFlush.forEach(entry => { writeDebugLogEntry(entry); });
     }
 
     // Yakalanmamış JS hataları (script hataları, tanımsız fonksiyon çağrıları, null erişimleri vb.)
@@ -8813,6 +8825,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         firebase.initializeApp(firebaseConfig);
         firebaseDB = firebase.database();
         firebaseReady = true;
+        // debugLogs yazımının auth != null şartını karşılayabilmesi için:
+        // kullanıcı henüz Google ile giriş yapmamışsa (misafir/anonim gezinme)
+        // sessizce anonim oturum aç. Bu, hem hata loglarının kaybolmamasını
+        // hem de rules'daki uid-bazlı rate-limit'in (lastDebugLogAt) çalışmasını sağlar.
+        firebase.auth().onAuthStateChanged(u => {
+          if (!u) {
+            firebase.auth().signInAnonymously().catch(() => {});
+          }
+        });
         flushDebugLogBuffer();
         initAuth();
         initTotalMemberCount();
