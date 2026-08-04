@@ -5665,6 +5665,22 @@ body.low-perf .alarm-text {
     .forum-emoji-picker button { background:none; border:none; font-size:18px; cursor:pointer; padding:4px; border-radius:6px; }
     .forum-emoji-picker button:hover { background: rgba(255,255,255,0.08); }
 
+    #sohbetInputBox { position: relative; }
+    .sohbet-emoji-picker {
+      position: fixed; z-index: 60;
+      background: #1a1a24; border: 1px solid rgba(255,255,255,0.14); border-radius: 14px;
+      padding: 10px; display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.6); width: 236px;
+    }
+    .sohbet-emoji-picker button {
+      background: none; border: none; font-size: 22px; line-height: 1; cursor: pointer;
+      padding: 8px 4px; border-radius: 8px; display: flex; align-items: center; justify-content: center;
+    }
+    .sohbet-emoji-picker button:hover { background: rgba(255,255,255,0.08); }
+    .sohbet-emoji-picker-backdrop {
+      position: fixed; inset: 0; z-index: 55; background: transparent;
+    }
+
     /* ---- RTE: yazma / önizleme sekmeleri ---- */
     .forum-rte-tabs { display:flex; gap:2px; margin-bottom: 6px; }
     .forum-rte-tab-btn {
@@ -6562,12 +6578,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <button class="sohbet-cat-btn" data-scat="m3uliste"><i class="fas fa-satellite-dish"></i> M3U Liste</button>
     </div>
 
+    <div style="display:flex; justify-content:flex-end; padding:4px 12px;">
+      <button id="sohbetFollowBtn" type="button" onclick="toggleFollowSohbetCat(sohbetCurrentCat)" style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); border-radius:14px; padding:5px 12px; font-size:12px; cursor:pointer; display:flex; align-items:center; gap:6px;"><i class="fas fa-bell"></i> Takipte</button>
+    </div>
     <div id="sohbetMessagesList" class="sohbet-messages-list">
       <div class="forum-empty"><i class="fas fa-spinner fa-spin"></i> Mesajlar yükleniyor...</div>
     </div>
 
     <div class="forum-reply-box" id="sohbetInputBox">
-      <div class="sohbet-input-row">
+      <div class="sohbet-input-row" style="position:relative;">
+        <button id="sohbetEmojiBtn" type="button" title="Emoji ekle" style="background:none; border:none; font-size:20px; cursor:pointer; padding:0 6px; flex:0 0 auto;"><i class="fas fa-face-smile" style="color:var(--text-secondary);"></i></button>
         <input type="text" id="sohbetMessageInput" placeholder="Bir mesaj yazın..." maxlength="500" autocomplete="off">
         <button id="sohbetSendBtn" class="sohbet-send-btn" title="Gönder"><i class="fas fa-paper-plane"></i></button>
       </div>
@@ -9126,6 +9146,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             stopWatchingCommentedApps();
             stopWatchingFollowedTopics();
             stopWatchingMyFollowing();
+            stopWatchingSohbetCategoryFollows();
             stopPresence();
             // Giriş yoksa cihazdaki (varsa eski) yerel listeye geri dön
             commentedAppIds = await dbGet('commentedAppIds', []);
@@ -9400,11 +9421,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           initBroadcastNotifications();
           watchFollowedTopics(user);
           watchMyFollowing(user);
+          watchSohbetCategoryFollows(user);
           enterAppRespectingCapacity(user);
         } else {
           stopCommentNotifications();
           stopWatchingFollowedTopics();
           stopWatchingMyFollowing();
+          stopWatchingSohbetCategoryFollows();
           stopPresence();
           updateNotificationUI();
         }
@@ -15410,6 +15433,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const teaserBtn = document.getElementById('umitTeaserBtn');
       if (teaserBtn) teaserBtn.style.display = 'none';
       initSohbetListener(sohbetCurrentCat);
+      if (currentUser) watchSohbetCategoryFollows(currentUser);
+      updateSohbetFollowBtnUI();
     }
     function closeSohbet() {
       document.getElementById('sohbetView').style.display = 'none';
@@ -15434,6 +15459,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         this.classList.add('active');
         sohbetCurrentCat = this.dataset.scat;
         initSohbetListener(sohbetCurrentCat);
+        updateSohbetFollowBtnUI();
       });
     });
 
@@ -15555,6 +15581,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         await msgRef.set(payload);
         sohbetLastSentAt = now;
         input.value = '';
+        notifySohbetCategoryFollowers(sohbetCurrentCat, currentUser.uid, currentUser.displayName, text);
       } catch (e) {
         console.error('Sohbet mesajı gönderilemedi:', e);
         showToast('Mesaj gönderilemedi, tekrar dene.', 'error');
@@ -15568,6 +15595,128 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('sohbetMessageInput')?.addEventListener('keydown', function(e) {
       if (e.key === 'Enter') { e.preventDefault(); sendSohbetMessage(); }
     });
+
+    // ---------- Sohbet: emoji ekleme butonu ----------
+    (function initSohbetEmojiPicker() {
+      const btn = document.getElementById('sohbetEmojiBtn');
+      const input = document.getElementById('sohbetMessageInput');
+      if (!btn || !input) return;
+      // WhatsApp tarzı kısa, sık kullanılan emoji seti
+      const emojis = ['😀','😂','😍','😎','🙏','🔥','❤️','👍','👎','🎉','😢','😡'];
+      let picker = null;
+      function closePicker() { if (picker) { picker.remove(); picker = null; } }
+      btn.addEventListener('click', function(e) {
+        e.stopPropagation();
+        e.preventDefault();
+        if (picker) { closePicker(); return; }
+        picker = document.createElement('div');
+        picker.className = 'sohbet-emoji-picker';
+        picker.innerHTML = emojis.map(em => `<button type="button">${em}</button>`).join('');
+        picker.querySelectorAll('button').forEach(eb => {
+          eb.addEventListener('click', function(ev) {
+            ev.stopPropagation();
+            ev.preventDefault();
+            const start = input.selectionStart ?? input.value.length;
+            const end = input.selectionEnd ?? input.value.length;
+            const emoji = this.textContent;
+            input.value = input.value.slice(0, start) + emoji + input.value.slice(end);
+            const newPos = start + emoji.length;
+            input.focus();
+            input.setSelectionRange(newPos, newPos);
+          });
+        });
+        // Fixed konumlandırma: butonun ekran koordinatına göre, satırın hemen üstünde
+        // sabitleniyor. Böylece sayfanın scroll/akış konumundan etkilenmez, mesaj
+        // listesinin içine "taşmaz".
+        document.body.appendChild(picker);
+        const btnRect = btn.getBoundingClientRect();
+        const pickerWidth = 236;
+        let left = btnRect.left;
+        if (left + pickerWidth > window.innerWidth - 8) left = window.innerWidth - pickerWidth - 8;
+        if (left < 8) left = 8;
+        picker.style.left = left + 'px';
+        picker.style.bottom = (window.innerHeight - btnRect.top + 8) + 'px';
+      });
+      document.addEventListener('click', function(e) {
+        if (picker && !picker.contains(e.target) && e.target !== btn && !btn.contains(e.target)) closePicker();
+      });
+      window.addEventListener('scroll', closePicker, true);
+      window.addEventListener('resize', closePicker);
+    })();
+
+    // ---------- Sohbet kategorisi takibi + yeni mesaj bildirimi ----------
+    // sohbetCategoryFollows/{uid}/{cat} = true/false. Varsayılan: kullanıcı, mesaj yazdığı
+    // her kategoriyi otomatik takip eder (aksi şekilde açıkça takipten çıkmadıysa).
+    let sohbetCategoryFollows = {};
+    let sohbetFollowsRef = null;
+    let sohbetFeedRefs = {};
+
+    function watchSohbetCategoryFollows(user) {
+      if (!firebaseReady || !user) return;
+      if (sohbetFollowsRef) sohbetFollowsRef.off();
+      sohbetFollowsRef = firebaseDB.ref('sohbetCategoryFollows/' + user.uid);
+      sohbetFollowsRef.on('value', snap => {
+        sohbetCategoryFollows = snap.val() || {};
+        updateSohbetFollowBtnUI();
+      });
+    }
+    function stopWatchingSohbetCategoryFollows() {
+      if (sohbetFollowsRef) { sohbetFollowsRef.off(); sohbetFollowsRef = null; }
+      sohbetCategoryFollows = {};
+    }
+    function isFollowingSohbetCat(cat) {
+      return sohbetCategoryFollows[cat] !== false; // varsayılan: takipte
+    }
+    async function toggleFollowSohbetCat(cat) {
+      if (!currentUser) { showToast('Takip için giriş yapmalısın', 'error'); return; }
+      if (!firebaseReady || !firebaseDB) { showToast('Bağlantı hazır değil, birazdan tekrar dene.', 'error'); return; }
+      const nowFollowing = !isFollowingSohbetCat(cat);
+      try {
+        await firebaseDB.ref('sohbetCategoryFollows/' + currentUser.uid + '/' + cat).set(nowFollowing);
+        showToast(nowFollowing ? 'Bu sohbet takip ediliyor, yeni mesajlarda bildirim alacaksın' : 'Sohbet takibi kapatıldı', 'success');
+      } catch (e) {
+        console.error('Sohbet takip durumu güncellenemedi:', e);
+        showToast('Takip durumu güncellenemedi, tekrar dene.', 'error');
+      }
+    }
+    function updateSohbetFollowBtnUI() {
+      const btn = document.getElementById('sohbetFollowBtn');
+      if (!btn) return;
+      const following = isFollowingSohbetCat(sohbetCurrentCat);
+      btn.innerHTML = following
+        ? '<i class="fas fa-bell"></i> Takipte'
+        : '<i class="fas fa-bell-slash"></i> Takip Et';
+      btn.style.color = following ? '#00ff88' : 'var(--text-secondary)';
+    }
+
+    // Belirli bir sohbet kategorisini, o kategoriyi takip eden (ve mesajı yazan kişi
+    // olmayan) tüm kullanıcıların kişisel mentionFeed düğümüne yeni-mesaj bildirimi düşürür.
+    // En iyi çaba mantığıyla çalışır — mesaj zaten gönderilmiştir.
+    async function notifySohbetCategoryFollowers(cat, senderUid, senderName, text) {
+      if (!firebaseReady || !cat) return;
+      try {
+        const followersSnap = await firebaseDB.ref('sohbetCategoryFollows').once('value');
+        const all = followersSnap.val() || {};
+        const updates = {};
+        Object.entries(all).forEach(([uid, cats]) => {
+          if (uid === senderUid) return;
+          if (cats && cats[cat] === false) return; // açıkça takipten çıkmış
+          const notifId = firebaseDB.ref().push().key;
+          updates['mentionFeed/' + uid + '/' + notifId] = {
+            topicId: 'sohbet_' + cat,
+            topicTitle: '💬 ' + (SOHBET_CAT_LABELS[cat] || cat) + ' sohbeti: ' + String(text || '').slice(0, 80),
+            uid: senderUid,
+            userName: (senderName || 'Kullanıcı').slice(0, 40),
+            ts: Date.now(),
+            sohbetCat: cat
+          };
+        });
+        if (Object.keys(updates).length) await firebaseDB.ref().update(updates);
+      } catch (e) {
+        console.error('Sohbet takipçilerine bildirim gönderilemedi:', e);
+      }
+    }
+    const SOHBET_CAT_LABELS = { spor: 'Spor', gundem: 'Gündem', teknoloji: 'Teknoloji', tvbox: 'TVBox', uygulama: 'Uygulama', m3uliste: 'M3U Liste' };
 
     function showForumList() {
       document.getElementById('forumListScreen').style.display = 'block';
