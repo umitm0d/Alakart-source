@@ -8809,23 +8809,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Kullanıcı giriş yaptığında FCM token'ını alır ve fcmTokens/{uid}/{tokenKey} altına yazar.
     // Push izni yoksa veya SW kayıtlı değilse sessizce çıkar (arka planda sürekli denemeye gerek yok).
     async function registerFcmToken(user) {
+      // GEÇİCİ DEBUG MODU: window.UMITMOD_DEBUG_PUSH = true iken her adımı
+      // alert ile ekrana yazar (Chrome/Brave/Opera'da DevTools konsoluna
+      // erişilemediği durumlarda teşhis için). Test bitince bu bloğu kaldır.
+      const DBG = (window.UMITMOD_DEBUG_PUSH === true);
+      const dbgLog = (msg) => { if (DBG) alert('[PushDebug] ' + msg); };
       try {
-        if (!fcmMessaging || !user || !firebaseReady) return;
-        if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
-        if (!('serviceWorker' in navigator)) return;
+        dbgLog('registerFcmToken çağrıldı. fcmMessaging=' + !!fcmMessaging + ' user=' + !!user + ' firebaseReady=' + firebaseReady);
+        if (!fcmMessaging || !user || !firebaseReady) { dbgLog('ERKEN ÇIKIŞ: fcmMessaging/user/firebaseReady eksik'); return; }
+        if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
+          dbgLog('ERKEN ÇIKIŞ: Notification.permission = ' + (typeof Notification !== 'undefined' ? Notification.permission : 'undefined'));
+          return;
+        }
+        if (!('serviceWorker' in navigator)) { dbgLog('ERKEN ÇIKIŞ: serviceWorker desteklenmiyor'); return; }
         // getRegistration() sayfa ilk açıldığında henüz kayıt tamamlanmamışsa boş dönebilir
         // (race condition). serviceWorker.ready, SW aktif olana kadar bekleyen bir promise —
         // bu yüzden çağrılma sırası ne olursa olsun güvenilir şekilde token alınabiliyor.
-        const reg = await navigator.serviceWorker.ready.catch(() => null);
-        if (!reg) return;
+        dbgLog('serviceWorker.ready bekleniyor...');
+        const reg = await navigator.serviceWorker.ready.catch((e) => { dbgLog('serviceWorker.ready HATA: ' + e.message); return null; });
+        if (!reg) { dbgLog('ERKEN ÇIKIŞ: reg boş döndü'); return; }
+        dbgLog('reg hazır, scope=' + reg.scope + ' — getToken çağrılıyor...');
         const token = await fcmMessaging.getToken({ vapidKey: FCM_VAPID_KEY, serviceWorkerRegistration: reg });
-        if (!token) return;
+        if (!token) { dbgLog('ERKEN ÇIKIŞ: getToken boş/undefined token döndü'); return; }
+        dbgLog('Token alındı (ilk 20 karakter): ' + token.slice(0, 20) + '...');
         const safeKey = token.replace(/[.#$/\[\]]/g, '_');
         await firebaseDB.ref('fcmTokens/' + user.uid + '/' + safeKey).set({ token: token, ts: Date.now() });
+        dbgLog('Token Firebase\'e YAZILDI: fcmTokens/' + user.uid + '/' + safeKey.slice(0, 15) + '...');
         // Push tarafının bu tercihi görebilmesi için (yerel IndexedDB'ye ek olarak) Firebase'e de yaz
         await firebaseDB.ref('users/' + user.uid + '/notifForumEnabled').set(notifForumEnabled !== false);
+        dbgLog('✅ TAMAMLANDI — token kaydı başarılı');
       } catch (e) {
         console.log('FCM token kaydedilemedi:', e.message);
+        dbgLog('❌ HATA (catch): ' + e.name + ': ' + e.message);
       }
     }
 
@@ -8840,14 +8855,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // FORUM_PUSH_WORKER_URL sabitine yazılması ve Worker'ın commentFeed/ratingFeed düğümlerini
     // de forumFeed gibi okuyup FCM push'u tetiklemesi gerekir.
     function triggerPush(feedType, feedId) {
+      const DBG = (window.UMITMOD_DEBUG_PUSH === true);
       try {
-        if (!feedId || !FORUM_PUSH_WORKER_URL || !/^https?:\/\//.test(FORUM_PUSH_WORKER_URL)) return;
+        if (!feedId || !FORUM_PUSH_WORKER_URL || !/^https?:\/\//.test(FORUM_PUSH_WORKER_URL)) {
+          if (DBG) alert('[PushDebug] triggerPush ATLANDI — feedId:' + feedId + ' workerUrl:' + FORUM_PUSH_WORKER_URL);
+          return;
+        }
+        if (DBG) alert('[PushDebug] triggerPush çağrılıyor: ' + feedType + ' / ' + feedId);
         fetch(FORUM_PUSH_WORKER_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ feedType: String(feedType), feedId: String(feedId) })
-        }).catch(() => {});
-      } catch (e) { /* sessiz geç — push tetiklenemese de kayıt zaten yazıldı */ }
+        }).then(async res => {
+          if (DBG) { const t = await res.text().catch(()=> ''); alert('[PushDebug] Worker yanıtı: ' + res.status + ' ' + t); }
+        }).catch((e) => { if (DBG) alert('[PushDebug] triggerPush fetch HATASI: ' + e.message); });
+      } catch (e) { if (DBG) alert('[PushDebug] triggerPush catch HATASI: ' + e.message); }
     }
 
     function initFirebase() {
