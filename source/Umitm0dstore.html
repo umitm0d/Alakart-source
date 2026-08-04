@@ -259,6 +259,13 @@
     .admin-report-reason { color:#ff8080; font-size:12.5px; font-weight:700; margin-bottom:4px; }
     .admin-report-meta { color:#8a8a98; font-size:11px; margin-bottom:8px; }
     .admin-report-content { background:rgba(255,255,255,0.04); border-radius:8px; padding:8px 10px; font-size:12px; color:#c8c8d4; margin-bottom:10px; max-height:120px; overflow-y:auto; white-space:pre-wrap; word-break:break-word; }
+    .admin-debug-card { background:rgba(255,255,255,0.04); border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:10px 12px; }
+    .admin-debug-card.type-error, .admin-debug-card.type-exception, .admin-debug-card.type-promise { background:rgba(255,80,80,0.06); border-color:rgba(255,80,80,0.2); }
+    .admin-debug-card.type-warn { background:rgba(255,176,32,0.06); border-color:rgba(255,176,32,0.25); }
+    .admin-debug-msg { font-size:12.5px; color:#e8e8ee; word-break:break-word; white-space:pre-wrap; margin-bottom:4px; }
+    .admin-debug-meta { color:#8a8a98; font-size:10.5px; margin-bottom:6px; }
+    .admin-debug-stack { display:none; background:rgba(0,0,0,0.3); border-radius:8px; padding:8px 10px; font-size:10.5px; color:#9a9aa8; font-family:'JetBrains Mono', monospace; white-space:pre-wrap; word-break:break-word; max-height:150px; overflow-y:auto; margin-top:6px; }
+    .admin-debug-stack.show { display:block; }
     .admin-broadcast-input, .admin-broadcast-textarea {
       width:100%; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.15);
       color:#e0e0e8; border-radius:10px; padding:10px 12px; font-size:13px; box-sizing:border-box;
@@ -5851,6 +5858,7 @@ body.low-perf .alarm-text {
         <button class="admin-tab-btn" id="adminTabMaintenance" data-admin-tab="maintenance"><i class="fas fa-screwdriver-wrench"></i> Bakım</button>
         <button class="admin-tab-btn" id="adminTabMarquee" data-admin-tab="marquee"><i class="fas fa-scroll"></i> Kayan Yazı</button>
         <button class="admin-tab-btn" id="adminTabTeaser" data-admin-tab="teaser"><i class="fas fa-video"></i> Video Tanıtım</button>
+        <button class="admin-tab-btn" id="adminTabDebug" data-admin-tab="debug"><i class="fas fa-bug"></i> Debug<span id="adminDebugTabBadge" class="admin-tab-badge" style="display:none;">0</span></button>
       </div>
       <div id="adminPanelList" style="display:flex; flex-direction:column; gap:10px;">
         <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>
@@ -8649,6 +8657,89 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let firebaseDB = null;
     let firebaseReady = false;
 
+    // ==================== DEBUG LOG SİSTEMİ (ADMIN) ====================
+    // Amaç: canlıda oluşan JS hatalarını, yakalanmamış promise red'lerini ve
+    // console.error/console.warn ile loglanan (kod içindeki yüzlerce catch bloğu
+    // zaten bunları kullanıyor) tüm hataları admin panelindeki "Debug" sekmesinde
+    // görünür kılmak — kullanıcıdan ekran görüntüsü istemeden "çalışmıyor"
+    // şikayetlerinin kök nedenini hızlıca görebilmek için.
+    // Firebase'e yazmadan önce basit bir dedupe/rate-limit uygulanır ki bir döngü
+    // içinde tekrar eden bir hata debugLogs düğümünü saniyeler içinde şişirmesin.
+    const DEBUG_LOG_PATH = 'debugLogs';
+    let debugLogBuffer = []; // firebase henüz hazır değilken (auth/init öncesi) biriken loglar
+    const debugLogSeenCounts = new Map(); // aynı mesajın tekrar tekrar yazılmasını engeller
+    let debugLogWriteTimestamps = []; // son 10 saniyede en fazla 15 yazım — spam/loop koruması
+
+    function debugLogShouldThrottle(key) {
+      const now = Date.now();
+      debugLogWriteTimestamps = debugLogWriteTimestamps.filter(t => now - t < 10000);
+      if (debugLogWriteTimestamps.length >= 15) return true;
+      const seen = debugLogSeenCounts.get(key) || 0;
+      if (seen >= 20) return true;
+      debugLogSeenCounts.set(key, seen + 1);
+      debugLogWriteTimestamps.push(now);
+      return false;
+    }
+
+    function pushDebugLog(type, message, stack) {
+      try {
+        message = String(message == null ? '' : message).slice(0, 800);
+        stack = stack ? String(stack).slice(0, 2000) : '';
+        const key = type + '|' + message.slice(0, 200);
+        if (debugLogShouldThrottle(key)) return;
+        const entry = {
+          type: type,
+          message: message,
+          stack: stack,
+          url: location.href,
+          userAgent: navigator.userAgent,
+          userEmail: (typeof currentUser !== 'undefined' && currentUser && currentUser.email) || null,
+          ts: Date.now()
+        };
+        if (firebaseReady && firebaseDB) {
+          firebaseDB.ref(DEBUG_LOG_PATH).push(entry).catch(() => {});
+        } else {
+          debugLogBuffer.push(entry);
+          if (debugLogBuffer.length > 50) debugLogBuffer.shift();
+        }
+      } catch (e) { /* loglama sistemi kendi hatasında sessiz kalmalı, döngüye girmemeli */ }
+    }
+
+    function flushDebugLogBuffer() {
+      if (!firebaseReady || !firebaseDB || debugLogBuffer.length === 0) return;
+      const toFlush = debugLogBuffer.splice(0, debugLogBuffer.length);
+      toFlush.forEach(entry => { firebaseDB.ref(DEBUG_LOG_PATH).push(entry).catch(() => {}); });
+    }
+
+    // Yakalanmamış JS hataları (script hataları, tanımsız fonksiyon çağrıları, null erişimleri vb.)
+    window.addEventListener('error', (e) => {
+      if (!e) return;
+      pushDebugLog('exception', (e.message || 'Bilinmeyen hata') + (e.filename ? ' @ ' + e.filename.split('/').pop() + ':' + e.lineno : ''), e.error && e.error.stack);
+    });
+    // Yakalanmamış Promise red'leri (unutulmuş .catch(), await'siz async çağrılar vb.)
+    window.addEventListener('unhandledrejection', (e) => {
+      if (!e) return;
+      const reason = e.reason;
+      const msg = reason && reason.message ? reason.message : String(reason);
+      pushDebugLog('promise', msg, reason && reason.stack);
+    });
+    // console.error / console.warn: orijinal davranışı bozmadan aynı zamanda debugLogs'a da yazar.
+    const _origConsoleError = console.error.bind(console);
+    const _origConsoleWarn = console.warn.bind(console);
+    console.error = function (...args) {
+      _origConsoleError(...args);
+      try {
+        const errObj = args.find(a => a instanceof Error);
+        pushDebugLog('error', args.map(a => a instanceof Error ? (a.message || String(a)) : (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '), errObj && errObj.stack);
+      } catch (e) {}
+    };
+    console.warn = function (...args) {
+      _origConsoleWarn(...args);
+      try {
+        pushDebugLog('warn', args.map(a => a instanceof Error ? (a.message || String(a)) : (typeof a === 'object' ? JSON.stringify(a) : String(a))).join(' '));
+      } catch (e) {}
+    };
+
     // === Forum push bildirimleri (FCM) ===
     // VAPID key: Firebase Console > Project settings > Cloud Messaging > Web Push certificates
     const FCM_VAPID_KEY = "BOANJyv485TBbQTO7S1n2i_mbV0f9_VjYYh5aFDwL3JrITw_CyXyXd2jtFSTFhKAQ4svKnFOCKd4skOdHD9B-Rw";
@@ -8722,6 +8813,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         firebase.initializeApp(firebaseConfig);
         firebaseDB = firebase.database();
         firebaseReady = true;
+        flushDebugLogBuffer();
         initAuth();
         initTotalMemberCount();
         initMessaging();
@@ -8820,7 +8912,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Kullanıldıktan sonra temizle: aynı sekmede farklı bir hesapla tekrar kayıt olunursa
       // (çıkış yapıp başka Google hesabıyla girişte) eski cevap yanlışlıkla tekrar kullanılmasın.
       try { sessionStorage.removeItem('umitmodPendingDiscoveryInfo'); } catch (e) {}
-      if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); }
+      if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); watchAdminDebugLogsCount(); }
       watchUserStatus(user);
       watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
       registerFcmToken(user); // arka planda push token'ını kaydet (hata olursa sessiz geçer)
@@ -9580,7 +9672,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           ? '<i class="fas fa-user-shield" style="color:#00ff88;"></i> Admin Paneli'
           : '<i class="fas fa-flag" style="color:#4fa8ff;"></i> Rapor Paneli';
       }
-      ['adminTabApprovals', 'adminTabBroadcast', 'adminTabMaintenance', 'adminTabMarquee', 'adminTabTeaser'].forEach(id => {
+      ['adminTabApprovals', 'adminTabBroadcast', 'adminTabMaintenance', 'adminTabMarquee', 'adminTabTeaser', 'adminTabDebug'].forEach(id => {
         const btn = document.getElementById(id);
         if (btn) btn.style.display = staffIsAdmin ? '' : 'none';
       });
@@ -9602,12 +9694,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         btn.classList.toggle('active', btn.dataset.adminTab === tab);
       });
       if (adminReportsRef) { adminReportsRef.off(); adminReportsRef = null; }
+      if (adminDebugLogsRef) { adminDebugLogsRef.off(); adminDebugLogsRef = null; }
       if (tab === 'approvals') loadAdminPanel();
       else if (tab === 'reports') loadAdminReportsTab();
       else if (tab === 'broadcast') renderAdminBroadcastTab();
       else if (tab === 'maintenance') renderAdminMaintenanceTab();
       else if (tab === 'marquee') renderAdminMarqueeTab();
       else if (tab === 'teaser') renderAdminTeaserTab();
+      else if (tab === 'debug') loadAdminDebugTab();
     }
     document.getElementById('adminTabApprovals')?.addEventListener('click', () => setAdminTab('approvals'));
     document.getElementById('adminTabReports')?.addEventListener('click', () => setAdminTab('reports'));
@@ -9615,6 +9709,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('adminTabMaintenance')?.addEventListener('click', () => setAdminTab('maintenance'));
     document.getElementById('adminTabMarquee')?.addEventListener('click', () => setAdminTab('marquee'));
     document.getElementById('adminTabTeaser')?.addEventListener('click', () => setAdminTab('teaser'));
+    document.getElementById('adminTabDebug')?.addEventListener('click', () => setAdminTab('debug'));
 
     // "Toplam üye" sayacı (system/userCount) sadece YENİ kayıtlarda +1 yapılarak tutuluyor —
     // bu kod eklenmeden ÖNCE kayıt olmuş kullanıcılar hiç sayılmadı, bu yüzden gerçek üye
@@ -9862,6 +9957,141 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!badge) return;
       if (adminReportsCount > 0) {
         badge.textContent = adminReportsCount > 99 ? '99+' : String(adminReportsCount);
+        badge.style.display = 'inline-block';
+      } else {
+        badge.style.display = 'none';
+      }
+    }
+
+    // ==================== DEBUG LOG SEKMESİ (ADMIN) ====================
+    // pushDebugLog() ile debugLogs/ düğümüne yazılan kayıtları listeler.
+    // Sadece admin görür (moderatör değil) çünkü stack trace/URL gibi teknik
+    // detaylar içerebilir. Rapor/Onay sekmeleriyle aynı ref-yönetim mantığı:
+    // sekme değişince önceki canlı dinleyici kapatılır.
+    let adminDebugLogsRef = null;
+    let adminDebugLogsCache = [];
+    let adminDebugFilterType = 'all'; // 'all' | 'error' | 'warn'
+
+    async function loadAdminDebugTab() {
+      const list = document.getElementById('adminPanelList');
+      if (!list || !firebaseReady) return;
+      list.innerHTML = '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>';
+      if (adminDebugLogsRef) adminDebugLogsRef.off();
+      adminDebugLogsRef = firebaseDB.ref(DEBUG_LOG_PATH).limitToLast(150);
+      adminDebugLogsRef.on('value', snap => {
+        const val = snap.val() || {};
+        adminDebugLogsCache = Object.entries(val)
+          .map(([id, l]) => ({ id, ...l }))
+          .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+        renderAdminDebugTab();
+      }, err => {
+        console.log('Debug logları okunamadı:', err.message);
+        if (adminActiveTab === 'debug') list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Loglar yüklenemedi.</div>';
+      });
+    }
+
+    function renderAdminDebugTab() {
+      if (adminActiveTab !== 'debug') return;
+      const list = document.getElementById('adminPanelList');
+      if (!list) return;
+      const typeLabels = { error: 'Hata', exception: 'Kırılma', promise: 'Promise', warn: 'Uyarı' };
+      const typeColors = { error: '#ff6b6b', exception: '#ff6b6b', promise: '#ffa640', warn: '#ffb020' };
+      const filtered = adminDebugFilterType === 'all'
+        ? adminDebugLogsCache
+        : adminDebugFilterType === 'error'
+          ? adminDebugLogsCache.filter(l => l.type !== 'warn')
+          : adminDebugLogsCache.filter(l => l.type === 'warn');
+
+      const filterBar = `
+        <div style="display:flex; gap:6px; margin-bottom:4px;">
+          <button class="adminDebugFilterBtn" data-filter="all" style="flex:1; background:${adminDebugFilterType === 'all' ? 'rgba(0,255,136,0.15)' : 'rgba(255,255,255,0.05)'}; border:none; color:${adminDebugFilterType === 'all' ? '#00ff88' : '#9a9aa8'}; border-radius:8px; padding:7px; font-size:11.5px; cursor:pointer;">Tümü (${adminDebugLogsCache.length})</button>
+          <button class="adminDebugFilterBtn" data-filter="error" style="flex:1; background:${adminDebugFilterType === 'error' ? 'rgba(255,80,80,0.15)' : 'rgba(255,255,255,0.05)'}; border:none; color:${adminDebugFilterType === 'error' ? '#ff6b6b' : '#9a9aa8'}; border-radius:8px; padding:7px; font-size:11.5px; cursor:pointer;">Hatalar</button>
+          <button class="adminDebugFilterBtn" data-filter="warn" style="flex:1; background:${adminDebugFilterType === 'warn' ? 'rgba(255,176,32,0.15)' : 'rgba(255,255,255,0.05)'}; border:none; color:${adminDebugFilterType === 'warn' ? '#ffb020' : '#9a9aa8'}; border-radius:8px; padding:7px; font-size:11.5px; cursor:pointer;">Uyarılar</button>
+          <button id="adminDebugClearBtn" title="Tüm logları sil" style="background:rgba(255,80,80,0.1); border:none; color:#ff6b6b; border-radius:8px; padding:7px 10px; font-size:11.5px; cursor:pointer;"><i class="fas fa-trash"></i></button>
+        </div>`;
+
+      if (filtered.length === 0) {
+        list.innerHTML = filterBar + '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Kayıtlı log yok.</div>';
+        bindAdminDebugTabEvents();
+        return;
+      }
+
+      list.innerHTML = filterBar + '<div style="display:flex; flex-direction:column; gap:8px;">' + filtered.map(l => {
+        const date = new Date(l.ts || 0).toLocaleString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        const color = typeColors[l.type] || '#9a9aa8';
+        const label = typeLabels[l.type] || l.type || '?';
+        const safeId = escapeHtml(l.id);
+        const path = (l.url || '').replace(/^https?:\/\/[^/]+/, '') || '/';
+        return `
+          <div class="admin-debug-card type-${escapeHtml(l.type || '')}">
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:4px;">
+              <span style="font-size:10.5px; font-weight:700; color:${color}; text-transform:uppercase; letter-spacing:0.3px;">${label}</span>
+              <span style="font-size:10.5px; color:#6a6a78;">${date}</span>
+            </div>
+            <div class="admin-debug-msg">${escapeHtml(l.message || '')}</div>
+            <div class="admin-debug-meta">${l.userEmail ? escapeHtml(l.userEmail) + ' · ' : ''}${escapeHtml(path)}</div>
+            <div style="display:flex; align-items:center; gap:10px;">
+              ${l.stack ? `<button class="adminDebugStackToggle" data-id="${safeId}" style="background:none; border:none; color:#5a8aff; font-size:11px; cursor:pointer; padding:0;">Stack trace göster</button>` : ''}
+              <button class="adminDebugDeleteBtn" data-id="${safeId}" style="background:none; border:none; color:#6a6a78; font-size:11px; cursor:pointer; padding:0; margin-left:auto;"><i class="fas fa-times"></i> Sil</button>
+            </div>
+            ${l.stack ? `<div class="admin-debug-stack" id="stack-${safeId}">${escapeHtml(l.stack)}</div>` : ''}
+          </div>`;
+      }).join('') + '</div>';
+
+      bindAdminDebugTabEvents();
+    }
+
+    function bindAdminDebugTabEvents() {
+      const list = document.getElementById('adminPanelList');
+      if (!list) return;
+      list.querySelectorAll('.adminDebugFilterBtn').forEach(btn => {
+        btn.addEventListener('click', () => { adminDebugFilterType = btn.dataset.filter; renderAdminDebugTab(); });
+      });
+      const clearBtn = document.getElementById('adminDebugClearBtn');
+      if (clearBtn) clearBtn.addEventListener('click', async () => {
+        if (!(await customConfirm({ title: 'Logları temizle', message: 'Tüm debug loglarını kalıcı olarak silmek istediğine emin misin?', danger: true, confirmText: 'Sil' }))) return;
+        try {
+          await firebaseDB.ref(DEBUG_LOG_PATH).remove();
+        } catch (e) {
+          console.log('Loglar silinemedi:', e.message);
+          showToast('Loglar silinemedi', 'error');
+        }
+      });
+      list.querySelectorAll('.adminDebugStackToggle').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const el = document.getElementById('stack-' + btn.dataset.id);
+          if (!el) return;
+          const showing = el.classList.toggle('show');
+          btn.textContent = showing ? 'Stack trace gizle' : 'Stack trace göster';
+        });
+      });
+      list.querySelectorAll('.adminDebugDeleteBtn').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          try { await firebaseDB.ref(DEBUG_LOG_PATH + '/' + btn.dataset.id).remove(); } catch (e) { console.log('Log silinemedi:', e.message); }
+        });
+      });
+    }
+
+    // Sekme butonundaki kırmızı sayaç: son 24 saatteki hata sayısını gösterir (uyarılar hariç).
+    let adminDebugCountRef = null;
+    let adminDebugUnreadCount = 0;
+    function watchAdminDebugLogsCount() {
+      if (!firebaseReady || adminDebugCountRef) return;
+      adminDebugCountRef = firebaseDB.ref(DEBUG_LOG_PATH).limitToLast(200);
+      adminDebugCountRef.on('value', snap => {
+        const val = snap.val() || {};
+        const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
+        adminDebugUnreadCount = Object.values(val).filter(l => l && l.type !== 'warn' && (l.ts || 0) >= oneDayAgo).length;
+        updateAdminDebugTabBadge();
+      }, err => {
+        console.log('Debug log sayısı okunamadı:', err.message);
+      });
+    }
+    function updateAdminDebugTabBadge() {
+      const badge = document.getElementById('adminDebugTabBadge');
+      if (!badge) return;
+      if (adminDebugUnreadCount > 0) {
+        badge.textContent = adminDebugUnreadCount > 99 ? '99+' : String(adminDebugUnreadCount);
         badge.style.display = 'inline-block';
       } else {
         badge.style.display = 'none';
