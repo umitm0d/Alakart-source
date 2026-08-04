@@ -2,7 +2,7 @@
 const CONFIG = {
   API_URL: 'https://umitm0d.github.io/Alakart/umitm0d.json',
   CHECK_INTERVAL: 20000,
-  CACHE_NAME: 'umitmod-notifications-v1'
+  CACHE_NAME: 'umitmod-notifications-v2'
 };
 
 // === Firebase Cloud Messaging (forum push bildirimleri için) ===
@@ -20,7 +20,7 @@ function showPushNotificationFromData(data) {
   return self.registration.showNotification(title, {
     body: data.body || '',
     icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-    badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+    badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitm0d9.png',
     vibrate: [300, 100, 300, 100, 300],
     tag: 'push-' + (data.clickId || data.topicId || Date.now()),
     requireInteraction: false,
@@ -176,7 +176,7 @@ async function showSystemNotification(notif) {
     const options = {
       body: notif.description || 'Yeni içerik mevcut!',
       icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
-      badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
+      badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/umitmod_full_192.png',
       vibrate: [300, 100, 300, 100, 300],
       tag: 'umitmod-' + notif.id,
       requireInteraction: true,
@@ -260,7 +260,7 @@ self.addEventListener('message', event => {
 // stratejisiyle önbellekle. data: URL üzerinden kayıtlı SW'lerde fetch
 // interception bazı tarayıcılarda çalışmayabilir — bu durumda bu blok
 // sessizce devre dışı kalır, siteyi bozmaz, sadece hızlanma olmaz.
-const STATIC_CACHE = 'umitmod-static-v1';
+const STATIC_CACHE = 'umitmod-static-v2';
 const STATIC_HOSTS = ['cdnjs.cloudflare.com', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 
 self.addEventListener('fetch', event => {
