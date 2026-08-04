@@ -15591,37 +15591,47 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const wrapper = document.createElement('div');
       wrapper.innerHTML = dirtyHtml || '';
 
+      // ÖNEMLİ (güvenlik): node.childNodes üzerinde ALINMIŞ BİR SNAPSHOT'I (`[...node.childNodes]`)
+      // gezmek yerine canlı listeyi geziyoruz. Sebebi: izin verilmeyen bir etiket "unwrap" edilirken
+      // (içindeki çocuklar node'a taşınıp kendisi silinirken) o taşınan çocuklar YENİ eklenmiş
+      // sayılıyor — bir snapshot üzerinde ilerleyen döngü bunları bir daha HİÇ görmüyor ve
+      // temizlenmeden çıktıya sızıyorlardı (ör. <bilinmeyen-etiket><img src=x onerror=...></bilinmeyen-etiket>
+      // ile onerror hiç temizlenmiyordu). Canlı listede index ile ilerleyip, unwrap sonrası index'i
+      // İLERLETMEDEN devam ederek taşınan çocukların da bu fonksiyondan geçmesini garantiliyoruz.
       function clean(node) {
-        [...node.childNodes].forEach(child => {
-          if (child.nodeType === Node.TEXT_NODE) return;
-          if (child.nodeType !== Node.ELEMENT_NODE) { child.remove(); return; }
+        let i = 0;
+        while (i < node.childNodes.length) {
+          const child = node.childNodes[i];
+          if (child.nodeType === Node.TEXT_NODE) { i++; continue; }
+          if (child.nodeType !== Node.ELEMENT_NODE) { node.removeChild(child); continue; }
           if (!FORUM_RTE_ALLOWED_TAGS.has(child.tagName)) {
-            // izin verilmeyen etiketi, içeriğini koruyarak kaldır
+            // izin verilmeyen etiketi, içeriğini koruyarak kaldır — index'i İLERLETMİYORUZ ki
+            // yerine geçen (taşınan) ilk çocuk bir sonraki turda tekrar kontrol edilsin.
             while (child.firstChild) node.insertBefore(child.firstChild, child);
             node.removeChild(child);
-            return;
+            continue;
           }
           // IMG: sadece https ya da resim data URL'lerine izin ver; onerror/onload gibi olay özniteliklerini reddet,
           // konumlandırma için sadece güvenli stil özelliklerine izin ver
           if (child.tagName === 'IMG') {
             const src = child.getAttribute('src') || '';
-            if (!forumIsSafeImageSrc(src)) { child.remove(); return; }
+            if (!forumIsSafeImageSrc(src)) { node.removeChild(child); continue; }
             const styleVal = child.getAttribute('style') || '';
             [...child.attributes].forEach(attr => { if (attr.name.toLowerCase() !== 'src') child.removeAttribute(attr.name); });
             const safeStyle = forumSanitizeStyleValue(styleVal);
             if (safeStyle) child.setAttribute('style', safeStyle);
             child.setAttribute('loading', 'lazy');
-            return;
+            i++; continue;
           }
           // IFRAME: sadece izinli video sağlayıcılardan gelen embed'lere izin ver
           if (child.tagName === 'IFRAME') {
             const src = child.getAttribute('src') || '';
-            if (!forumIsSafeEmbedSrc(src)) { child.remove(); return; }
+            if (!forumIsSafeEmbedSrc(src)) { node.removeChild(child); continue; }
             [...child.attributes].forEach(attr => { if (attr.name.toLowerCase() !== 'src') child.removeAttribute(attr.name); });
             child.setAttribute('allowfullscreen', '');
             child.setAttribute('referrerpolicy', 'no-referrer');
             child.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
-            return;
+            i++; continue;
           }
           // Öznitelikleri temizle
           [...child.attributes].forEach(attr => {
@@ -15649,7 +15659,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             child.classList.add('forum-ext-link');
           }
           clean(child);
-        });
+          i++;
+        }
       }
       clean(wrapper);
       return wrapper.innerHTML;
