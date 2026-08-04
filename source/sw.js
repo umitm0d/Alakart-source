@@ -25,7 +25,7 @@ function showPushNotificationFromData(data) {
     // yalnızca görselin alfa/şeffaflık kanalına bakar. Önceki dolu/renkli kare
     // logo bu dönüşümde anlamsız bir "beyaz kare" olarak görünüyordu; şeffaf
     // arka planlı bu logo ile Android artık gerçek ÜmitMod siluetini üretebilir.
-    badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Picsart_26-08-04_00-47-59-084.png',
+    badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/umitmod_full_192.png',
     vibrate: [300, 100, 300, 100, 300],
     renotify: true, // aynı tag ile gelen yeni bildirim de titreşim/uyarıyı tekrar tetiklesin
     tag: 'push-' + (data.clickId || data.topicId || Date.now()),
@@ -182,7 +182,7 @@ async function showSystemNotification(notif) {
     const options = {
       body: notif.description || 'Yeni içerik mevcut!',
       icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Picsart_26-08-04_00-47-59-084.png',
-      badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Picsart_26-08-04_00-47-59-084.png',
+      badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/umitmod_full_192.png',
       vibrate: [300, 100, 300, 100, 300],
       renotify: true,
       tag: 'umitmod-' + notif.id,
