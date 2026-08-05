@@ -6549,6 +6549,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         </button>
       </div>
       <div id="forumTopicHeader" class="forum-topic-header"></div>
+      <div class="forum-online-summary" id="forumTopicReadersSummary" style="font-size:11px; color:var(--text-secondary); display:none; align-items:center; gap:5px; cursor:pointer; font-weight:600; padding:6px 14px 0;">
+        <span class="forum-online-dot" style="width:7px; height:7px; box-shadow:0 0 6px #00ff88;"></span>
+        <span id="forumTopicReadersCount"></span>
+      </div>
+      <div class="forum-online-list" id="forumTopicReadersList" style="margin:0 14px;"></div>
       <div id="forumBestAnswerSection" class="forum-best-answer-section" style="display:none;">
         <div class="forum-section-heading"><i class="fas fa-check-circle"></i> En İyi Cevap</div>
         <div id="forumBestAnswerCard"></div>
@@ -6577,6 +6582,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <span class="forum-rte-sep"></span>
           <button type="button" class="forum-rte-btn" data-cmd="createLink" title="Link ekle"><i class="fas fa-link"></i></button>
         </div>
+        <div id="forumTypingIndicator" class="sohbet-typing-indicator"></div>
         <div id="forumReplyText" class="forum-rte-editable" contenteditable="true" data-placeholder="Cevabını yaz..." data-maxlen="4000" style="min-height:44px;"></div>
         <div class="forum-reply-actions">
           <label class="forum-attach-label" title="Dosya ekle (max 5MB)">
@@ -14974,6 +14980,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let forumSelectedNewAttach = null;   // { name, type, size, data } - yeni konu için
     let forumSelectedReplyAttach = null; // aynı şekil - cevap için
     let forumEditingTopicId = null;      // düzenlenen konu id'si (null = yeni konu modu)
+    let forumTypingRef = null;
+    let forumTypingSelfRef = null;
+    let forumTypingLastWriteAt = 0;
+    let forumTypingClearTimer = null;
+    const FORUM_TYPING_STALE_MS = 6000; // bu süreden eski "yazıyor" kayıtları göz ardı edilir
 
     // ---------- Puan / Rütbe sistemi ----------
     // Beğeni ver: 5p, Yorum yaz: 10p, Konu aç: 20p, Konusu 30+ beğeni alan: +50p (tek seferlik), 100+ beğeni alan: +100p (tek seferlik)
@@ -16375,6 +16386,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       updateForumFollowBtnUI(topic.id);
       renderForumBestAnswer(topic);
       listenForumPosts(topic.id);
+      initForumTypingListener(topic.id);
+      setForumTopicPresence(topic.id);
+      renderForumTopicReaders();
 
       const lockedNotice = topic.locked;
       const replyBox = document.getElementById('forumReplyBox');
@@ -16768,6 +16782,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const textEl = document.getElementById('forumReplyText');
       if (textEl) textEl.innerHTML = '';
       clearForumQuoteReply();
+      stopForumTyping();
+      setForumTopicPresence(null);
+      renderForumTopicReaders();
     }
 
     // ---------- Takip et / etme ----------
@@ -17820,6 +17837,70 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     document.getElementById('forumReplyText')?.addEventListener('input', forumSaveReplyDraft);
 
+    // ---------- Forum cevap kutusu: "X yazıyor..." göstergesi ----------
+    function initForumTypingListener(topicId) {
+      if (forumTypingRef) { forumTypingRef.off(); forumTypingRef = null; }
+      const indicatorEl = document.getElementById('forumTypingIndicator');
+      if (indicatorEl) indicatorEl.textContent = '';
+      if (!firebaseReady || !firebaseDB || !topicId) return;
+      forumTypingRef = firebaseDB.ref('forumTyping/' + topicId);
+      forumTypingRef.on('value', snap => {
+        renderForumTyping(snap.val() || {});
+      });
+    }
+    function renderForumTyping(val) {
+      const indicatorEl = document.getElementById('forumTypingIndicator');
+      if (!indicatorEl) return;
+      const now = Date.now();
+      const names = Object.entries(val)
+        .filter(([uid, t]) => uid !== (currentUser && currentUser.uid) && t && (now - (t.ts || 0)) < FORUM_TYPING_STALE_MS)
+        .map(([, t]) => t.userName || 'Biri');
+      if (names.length === 0) {
+        indicatorEl.textContent = '';
+      } else if (names.length === 1) {
+        indicatorEl.textContent = `${names[0]} yazıyor...`;
+      } else if (names.length === 2) {
+        indicatorEl.textContent = `${names[0]} ve ${names[1]} yazıyor...`;
+      } else {
+        indicatorEl.textContent = `${names[0]}, ${names[1]} ve ${names.length - 2} kişi daha yazıyor...`;
+      }
+    }
+    // Kendi "yazıyor" durumumuzu DB'ye yazar; en fazla 2 saniyede bir tekrar yazar,
+    // bağlantı kopunca onDisconnect ile otomatik temizlenir.
+    function notifyForumTyping() {
+      if (!currentUser || !firebaseReady || !firebaseDB || !currentForumTopicId) return;
+      const now = Date.now();
+      if (!forumTypingSelfRef || forumTypingSelfRef.__topic !== currentForumTopicId) {
+        forumTypingSelfRef = firebaseDB.ref('forumTyping/' + currentForumTopicId + '/' + currentUser.uid);
+        forumTypingSelfRef.__topic = currentForumTopicId;
+        forumTypingSelfRef.onDisconnect().remove().catch(() => {});
+      }
+      if (now - forumTypingLastWriteAt > 2000) {
+        forumTypingLastWriteAt = now;
+        forumTypingSelfRef.set({ userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40), ts: now }).catch(() => {});
+      }
+      clearTimeout(forumTypingClearTimer);
+      forumTypingClearTimer = setTimeout(clearMyForumTyping, 3000);
+    }
+    // Yalnızca kendi "yazıyor" kaydını temizler (mesaj gönderildiğinde/kutu boşaldığında) —
+    // paylaşılan dinleyiciyi kapatmaz, diğer kullanıcıların göstergesi etkilenmez.
+    function clearMyForumTyping() {
+      clearTimeout(forumTypingClearTimer);
+      forumTypingClearTimer = null;
+      if (forumTypingSelfRef) { forumTypingSelfRef.remove().catch(() => {}); }
+    }
+    // Konudan çıkarken/değiştirirken: kendi kaydını temizler VE paylaşılan dinleyiciyi kapatır.
+    function stopForumTyping() {
+      clearMyForumTyping();
+      if (forumTypingRef) { forumTypingRef.off(); forumTypingRef = null; }
+      const indicatorEl = document.getElementById('forumTypingIndicator');
+      if (indicatorEl) indicatorEl.textContent = '';
+    }
+    document.getElementById('forumReplyText')?.addEventListener('input', function() {
+      if (forumHtmlToPlainLength(this.innerHTML)) notifyForumTyping();
+      else clearMyForumTyping();
+    });
+
     // ---------- Yeni konu modalı ----------
     function openForumNewTopicModal() {
       if (!currentUser) { showToast('Konu açmak için giriş yapmalısın', 'error'); return; }
@@ -18187,6 +18268,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         // Mesaj gönderildi: girdiyi hemen temizle, en son cevaba geç
         textEl.innerHTML = '';
+        clearMyForumTyping();
         forumSelectedReplyAttach = null;
         forumSetAttachChip('forumReplyAttachName', 'forumReplyAttachRemoveBtn', '');
         document.getElementById('forumReplyAttachInput').value = '';
@@ -18245,6 +18327,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (sohbetView && sohbetView.style.display !== 'none') {
               setSohbetPresenceCat(sohbetCurrentCat);
             }
+            const forumTopicScreen = document.getElementById('forumTopicScreen');
+            if (forumTopicScreen && forumTopicScreen.style.display !== 'none' && currentForumTopicId) {
+              setForumTopicPresence(currentForumTopicId);
+            }
           });
           // Çevrimdışı olduğu an "son görülme" zamanı otomatik güncellensin (admin paneli için)
           lastSeenRef.onDisconnect().set(firebase.database.ServerValue.TIMESTAMP);
@@ -18257,6 +18343,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           onlineUsersCache = snap.val() || {};
           renderForumOnlineBar();
           renderSohbetOnlineBar();
+          renderForumTopicReaders();
         });
       }
     }
@@ -18270,6 +18357,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       onlineUsersCache = {};
       renderForumOnlineBar();
       renderSohbetOnlineBar();
+      renderForumTopicReaders();
     }
 
     function renderForumOnlineBar() {
@@ -18315,6 +18403,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     document.getElementById('sohbetOnlineSummary')?.addEventListener('click', () => {
       document.getElementById('sohbetOnlineList')?.classList.toggle('show');
+    });
+
+    // ---------- Forum: konuyu şu an kimler okuyor ----------
+    // presence/{uid}/forumTopicId alanına kullanıcının o an hangi forum konusunu
+    // açık tuttuğunu yazar; konudan çıkınca/değişince null'a çekilir.
+    function setForumTopicPresence(topicId) {
+      if (!presenceRef) return;
+      presenceRef.child('forumTopicId').set(topicId || null).catch(() => {});
+    }
+    function renderForumTopicReaders() {
+      const summaryEl = document.getElementById('forumTopicReadersSummary');
+      const countEl = document.getElementById('forumTopicReadersCount');
+      const listEl = document.getElementById('forumTopicReadersList');
+      if (!summaryEl || !countEl) return;
+      if (!currentForumTopicId) { summaryEl.style.display = 'none'; return; }
+      const users = Object.entries(onlineUsersCache)
+        .map(([uid, u]) => ({ uid, ...u }))
+        .filter(u => u.forumTopicId === currentForumTopicId);
+      if (users.length === 0) { summaryEl.style.display = 'none'; return; }
+      summaryEl.style.display = 'flex';
+      countEl.textContent = `${users.length} kişi bu konuyu okuyor`;
+      if (listEl) {
+        listEl.innerHTML = users.map(u => {
+          const photo = safePhotoUrl(u.photoURL);
+          const avatar = photo ? `<img src="${escapeHtml(photo)}" alt="">` : `<i class="fas fa-user-circle"></i>`;
+          return `<div class="forum-online-chip">${avatar} ${escapeHtml(u.name || 'Kullanıcı')}</div>`;
+        }).join('');
+      }
+    }
+    document.getElementById('forumTopicReadersSummary')?.addEventListener('click', () => {
+      document.getElementById('forumTopicReadersList')?.classList.toggle('show');
     });
 
     /* ====================================================================
