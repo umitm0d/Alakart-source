@@ -6532,6 +6532,7 @@ body.low-perf .alarm-text {
     <div class="live-watch-topbar">
       <button class="live-watch-back" id="liveWatchBackBtn" aria-label="Kapat"><i class="fas fa-arrow-left"></i></button>
       <div class="live-watch-title" id="liveWatchTitle">Canlı Yayın</div>
+      <button class="live-watch-back" id="liveWatchManageBtn" aria-label="Yayını Yönet" title="Yayını Yönet" style="display:none;"><i class="fas fa-gear"></i></button>
       <div class="live-watch-badge"><span class="dot"></span> CANLI</div>
     </div>
 
@@ -15618,6 +15619,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Canlı yayın tam ekran açıkken tanıtım videosu balonu sağ altta yayının
       // kontrol butonlarıyla üst üste binmesin diye tamamen gizlenir.
       document.querySelector('.umit-teaser-btn')?.classList.add('hidden');
+      // Admin/yayıncıbaşı izleme ekranındayken de linki değiştirip yayını
+      // sonlandırabilsin diye "Yönet" dişlisi gösterilir — normal top butonu
+      // aktif yayında doğrudan izleme ekranını açtığı için yönet paneline
+      // başka türlü ulaşamazlardı.
+      const manageBtn = document.getElementById('liveWatchManageBtn');
+      if (manageBtn) manageBtn.style.display = liveCanManage() ? 'flex' : 'none';
       liveRenderWatchScreen();
     }
 
@@ -15630,6 +15637,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.querySelector('.umit-teaser-btn')?.classList.remove('hidden');
     }
     document.getElementById('liveWatchBackBtn')?.addEventListener('click', liveCloseWatch);
+    document.getElementById('liveWatchManageBtn')?.addEventListener('click', () => {
+      liveOpenManagePanel();
+    });
     document.getElementById('livePlayerCloseBtn')?.addEventListener('click', (e) => {
       e.stopPropagation();
       liveCloseWatch();
@@ -15686,6 +15696,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // ---- HLS.js player ----
     let liveCurrentPlayingUrl = null;
+    let livePlayerTimeoutId = null;
     function liveInitPlayerIfNeeded(url) {
       if (liveCurrentPlayingUrl === url && liveHlsInstance) return; // zaten oynatılıyor
       liveDestroyPlayer();
@@ -15697,6 +15708,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       loadingEl?.classList.add('show');
       errorEl?.classList.remove('show');
 
+      // Manifest belirli sürede gelmezse (CORS engeli, ölü link, sonsuz bekleme
+      // yaratan fatal-olmayan hatalar vb.) kullanıcıyı sonsuza dek döndürmek
+      // yerine hata ekranını gösteriyoruz.
+      if (livePlayerTimeoutId) clearTimeout(livePlayerTimeoutId);
+      livePlayerTimeoutId = setTimeout(() => {
+        if (loadingEl && loadingEl.classList.contains('show')) {
+          console.error('[Live] Yayın zaman aşımına uğradı (15sn içinde manifest gelmedi):', url);
+          loadingEl.classList.remove('show');
+          errorEl?.classList.add('show');
+        }
+      }, 15000);
+
       // m3u/m3u8 her ikisi de HLS.js'in native olarak beslenebildiği metin
       // playlist formatları — m3u dosyaları da genelde tekli HLS/direkt akış
       // linki içerdiği için aynı yöntemle deneniyor.
@@ -15706,12 +15729,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         hls.loadSource(url);
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
           loadingEl?.classList.remove('show');
           video.play().catch(() => {});
         });
         hls.on(Hls.Events.ERROR, (event, data) => {
+          console.error('[Live] HLS hata:', data && data.type, data && data.details, data);
           if (data && data.fatal) {
-            console.error('[Live] HLS fatal hata:', data);
+            if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
+            // Ağ hatalarında bir kez daha denemek genelde işe yarar (özellikle
+            // ilk manifest isteği CORS/soğuk-başlangıç yüzünden düşerse);
+            // media hatalarında recoverMediaError kurtarabilir. Diğer fatal
+            // durumlarda hata ekranını göster.
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !hls.__retried) {
+              hls.__retried = true;
+              try { hls.startLoad(); return; } catch (e) {}
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !hls.__mediaRetried) {
+              hls.__mediaRetried = true;
+              try { hls.recoverMediaError(); return; } catch (e) {}
+            }
             loadingEl?.classList.remove('show');
             errorEl?.classList.add('show');
           }
@@ -15720,6 +15757,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // Safari/iOS: native HLS desteği
         video.src = url;
         video.addEventListener('loadedmetadata', () => {
+          if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
           loadingEl?.classList.remove('show');
           video.play().catch(() => {});
         }, { once: true });
@@ -15741,6 +15779,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         liveHlsInstance = null;
       }
       liveCurrentPlayingUrl = null;
+      if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
       const video = document.getElementById('livePlayerVideo');
       if (video) {
         try { video.pause(); } catch (e) {}
@@ -15843,6 +15882,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function liveOpenManagePanel() {
       if (!liveCanManage()) { showToast('Bu panel için yetkin yok', 'error'); return; }
       document.getElementById('liveManagePanel')?.classList.add('show');
+      // Aktif/bekleyen bir yayın varsa başlık ve link alanlarını onunla doldur
+      // — böylece admin sadece linki değiştirip tekrar "Yayını Başlat"a
+      // basarak yayını güncelleyebilir, sıfırdan yazmak zorunda kalmaz.
+      const titleInput = document.getElementById('liveManageTitleInput');
+      const urlInput = document.getElementById('liveManageUrlInput');
+      if (liveCurrentStream && liveCurrentStream.url) {
+        if (titleInput) titleInput.value = liveCurrentStream.title || '';
+        if (urlInput) urlInput.value = liveCurrentStream.url || '';
+      } else {
+        if (titleInput) titleInput.value = '';
+        if (urlInput) urlInput.value = '';
+      }
       liveUpdateManagePanelState();
     }
     function liveCloseManagePanel() {
@@ -15873,6 +15924,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } else {
         activeBox.classList.remove('show');
         stopRow.style.display = 'none';
+      }
+      const startBtn = document.getElementById('liveManageStartBtn');
+      if (startBtn) {
+        startBtn.innerHTML = hasStream
+          ? '<i class="fas fa-rotate"></i> Yayını Güncelle'
+          : '<i class="fas fa-play"></i> Yayını Başlat';
       }
     }
 
