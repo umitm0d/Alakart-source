@@ -5487,6 +5487,26 @@ body.low-perf .alarm-text {
       margin-bottom: 3px;
       flex-wrap: wrap;
     }
+    .sohbet-msg-delete-btn {
+      background: none;
+      border: none;
+      color: #ff5b5b;
+      opacity: 0.55;
+      cursor: pointer;
+      font-size: 11px;
+      padding: 2px 4px;
+      margin-left: auto;
+    }
+    .sohbet-msg-delete-btn:hover { opacity: 1; }
+    .sohbet-typing-indicator {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 0 18px 4px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      font-style: italic;
+      min-height: 16px;
+    }
     .sohbet-msg-name {
       font-size: 12.5px;
       font-weight: 700;
@@ -6578,12 +6598,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <button class="sohbet-cat-btn" data-scat="m3uliste"><i class="fas fa-satellite-dish"></i> M3U Liste</button>
     </div>
 
-    <div style="display:flex; justify-content:flex-end; padding:4px 12px;">
+    <div style="display:flex; justify-content:flex-end; align-items:center; gap:8px; padding:4px 12px;">
+      <button id="sohbetDeleteAllBtn" type="button" style="display:none; background:rgba(255,80,80,0.12); border:1px solid rgba(255,80,80,0.3); color:#ff6b6b; border-radius:14px; padding:5px 12px; font-size:12px; cursor:pointer; align-items:center; gap:6px;"><i class="fas fa-trash"></i> Tümünü Sil</button>
       <button id="sohbetFollowBtn" type="button" onclick="toggleFollowSohbetCat(sohbetCurrentCat)" style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); border-radius:14px; padding:5px 12px; font-size:12px; cursor:pointer; display:flex; align-items:center; gap:6px;"><i class="fas fa-bell"></i> Takipte</button>
     </div>
     <div id="sohbetMessagesList" class="sohbet-messages-list">
       <div class="forum-empty"><i class="fas fa-spinner fa-spin"></i> Mesajlar yükleniyor...</div>
     </div>
+    <div id="sohbetTypingIndicator" class="sohbet-typing-indicator"></div>
 
     <div class="forum-reply-box" id="sohbetInputBox">
       <div class="sohbet-input-row" style="position:relative;">
@@ -15505,6 +15527,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let sohbetMessagesRef = null;
     let sohbetLastRenderedKey = null;
     let sohbetSending = false;
+    let sohbetTypingRef = null;
+    let sohbetTypingSelfRef = null;
+    let sohbetTypingLastWriteAt = 0;
+    let sohbetTypingClearTimer = null;
+    const SOHBET_TYPING_STALE_MS = 6000; // bu süreden eski "yazıyor" kayıtları göz ardı edilir
 
     function openSohbet() {
       document.querySelectorAll('main, .search-container, .stats-section, .categories-nav, .filter-section, .hero, .pagination-container').forEach(el => { el.style.display = 'none'; });
@@ -15538,6 +15565,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pag = document.getElementById('paginationContainer');
       if (pag) pag.style.display = '';
       if (sohbetMessagesRef) { sohbetMessagesRef.off(); sohbetMessagesRef = null; }
+      stopSohbetTyping();
     }
     document.getElementById('sohbetNavBadge')?.addEventListener('click', () => {
       const isOpen = document.getElementById('sohbetView').style.display !== 'none';
@@ -15580,16 +15608,86 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } catch (e) { return ''; }
     }
 
+    // ---------- "X yazıyor..." göstergesi ----------
+    function initSohbetTypingListener(cat) {
+      if (sohbetTypingRef) { sohbetTypingRef.off(); sohbetTypingRef = null; }
+      const indicatorEl = document.getElementById('sohbetTypingIndicator');
+      if (indicatorEl) indicatorEl.textContent = '';
+      if (!firebaseReady || !firebaseDB) return;
+      sohbetTypingRef = firebaseDB.ref('chatTyping/' + cat);
+      sohbetTypingRef.on('value', snap => {
+        renderSohbetTyping(snap.val() || {});
+      });
+    }
+
+    function renderSohbetTyping(val) {
+      const indicatorEl = document.getElementById('sohbetTypingIndicator');
+      if (!indicatorEl) return;
+      const now = Date.now();
+      const names = Object.entries(val)
+        .filter(([uid, t]) => uid !== (currentUser && currentUser.uid) && t && (now - (t.ts || 0)) < SOHBET_TYPING_STALE_MS)
+        .map(([, t]) => t.userName || 'Biri');
+      if (names.length === 0) {
+        indicatorEl.textContent = '';
+      } else if (names.length === 1) {
+        indicatorEl.textContent = `${names[0]} yazıyor...`;
+      } else if (names.length === 2) {
+        indicatorEl.textContent = `${names[0]} ve ${names[1]} yazıyor...`;
+      } else {
+        indicatorEl.textContent = `${names[0]}, ${names[1]} ve ${names.length - 2} kişi daha yazıyor...`;
+      }
+    }
+
+    // Kendi "yazıyor" durumumuzu DB'ye yazar; en fazla 2 saniyede bir tekrar yazar
+    // (spam'i önlemek için) ve bağlantı kopunca onDisconnect ile otomatik temizlenir.
+    function notifySohbetTyping() {
+      if (!currentUser || !firebaseReady || !firebaseDB || !sohbetCurrentCat) return;
+      const now = Date.now();
+      if (!sohbetTypingSelfRef || sohbetTypingSelfRef.__cat !== sohbetCurrentCat) {
+        sohbetTypingSelfRef = firebaseDB.ref('chatTyping/' + sohbetCurrentCat + '/' + currentUser.uid);
+        sohbetTypingSelfRef.__cat = sohbetCurrentCat;
+        sohbetTypingSelfRef.onDisconnect().remove().catch(() => {});
+      }
+      if (now - sohbetTypingLastWriteAt > 2000) {
+        sohbetTypingLastWriteAt = now;
+        sohbetTypingSelfRef.set({ userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40), ts: now }).catch(() => {});
+      }
+      clearTimeout(sohbetTypingClearTimer);
+      sohbetTypingClearTimer = setTimeout(stopSohbetTyping, 3000);
+    }
+    // Yalnızca kendi "yazıyor" kaydını temizler (mesaj gönderildiğinde) — paylaşılan
+    // dinleyiciyi (sohbetTypingRef) kapatmaz, diğer kullanıcıların göstergesi etkilenmez.
+    function clearMySohbetTyping() {
+      clearTimeout(sohbetTypingClearTimer);
+      sohbetTypingClearTimer = null;
+      if (sohbetTypingSelfRef) { sohbetTypingSelfRef.remove().catch(() => {}); }
+    }
+    // Sohbeti kapatırken/kategori değiştirirken: kendi kaydını temizler VE paylaşılan
+    // dinleyiciyi tamamen kapatır.
+    function stopSohbetTyping() {
+      clearMySohbetTyping();
+      if (sohbetTypingRef) { sohbetTypingRef.off(); sohbetTypingRef = null; }
+      const indicatorEl = document.getElementById('sohbetTypingIndicator');
+      if (indicatorEl) indicatorEl.textContent = '';
+    }
+    document.getElementById('sohbetMessageInput')?.addEventListener('input', function() {
+      if (this.value.trim()) notifySohbetTyping();
+    });
+
     function initSohbetListener(cat) {
       if (sohbetMessagesRef) { sohbetMessagesRef.off(); sohbetMessagesRef = null; }
       const listEl = document.getElementById('sohbetMessagesList');
       listEl.innerHTML = '<div class="forum-empty"><i class="fas fa-spinner fa-spin"></i> Mesajlar yükleniyor...</div>';
+      const deleteAllBtn = document.getElementById('sohbetDeleteAllBtn');
+      if (deleteAllBtn) deleteAllBtn.style.display = forumIsStaff() ? 'flex' : 'none';
+      stopSohbetTyping();
       if (!firebaseReady || !firebaseDB) return;
       sohbetMessagesRef = firebaseDB.ref('chatMessages/' + cat).limitToLast(150);
       sohbetMessagesRef.on('value', snap => {
         const val = snap.val() || {};
         renderSohbetMessages(val);
       });
+      initSohbetTypingListener(cat);
     }
 
     function renderSohbetMessages(val) {
@@ -15599,6 +15697,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         listEl.innerHTML = '<div class="forum-empty"><i class="fas fa-comment-slash"></i> Bu kategoride henüz mesaj yok. İlk mesajı sen yaz!</div>';
         return;
       }
+      const canDelete = forumIsStaff();
       const wasNearBottom = (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight) < 120;
       listEl.innerHTML = entries.map(([id, m]) => {
         const safeName = escapeHtml(m.userName || 'Kullanıcı');
@@ -15607,12 +15706,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           ? `<img class="sohbet-msg-avatar" src="${escapeHtml(photo)}" alt="">`
           : `<div class="sohbet-msg-avatar" style="display:flex; align-items:center; justify-content:center; color:var(--text-secondary);"><i class="fas fa-user"></i></div>`;
         const textHtml = linkifySohbetText(String(m.text || '').slice(0, 500));
-        return `<div class="sohbet-msg" data-uid="${escapeHtml(m.uid || '')}">
+        const deleteBtnHtml = canDelete
+          ? `<button class="sohbet-msg-delete-btn" data-msg-id="${escapeHtml(id)}" title="Mesajı sil"><i class="fas fa-trash"></i></button>`
+          : '';
+        return `<div class="sohbet-msg" data-uid="${escapeHtml(m.uid || '')}" data-msg-id="${escapeHtml(id)}">
           ${avatarHtml}
           <div class="sohbet-msg-body">
             <div class="sohbet-msg-head">
               <span class="sohbet-msg-name">${safeName}</span>
               <span class="sohbet-msg-time">${sohbetFormatTime(m.ts)}</span>
+              ${deleteBtnHtml}
             </div>
             <div class="sohbet-msg-text">${textHtml}</div>
           </div>
@@ -15623,6 +15726,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Sohbet mesajındaki bir linke tıklanınca: doğrudan gitme, önce uyarı modalı göster
     document.getElementById('sohbetMessagesList')?.addEventListener('click', function(e) {
+      const deleteBtn = e.target.closest('.sohbet-msg-delete-btn');
+      if (deleteBtn) {
+        deleteSohbetMessage(deleteBtn.dataset.msgId);
+        return;
+      }
       const link = e.target.closest('.chat-link');
       if (!link) return;
       e.preventDefault();
@@ -15632,6 +15740,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.getElementById('chatLinkWarningGoBtn').dataset.url = url;
       document.getElementById('chatLinkWarningModal').style.display = 'flex';
     });
+
+    // ---------- Sohbet mesajı sil (admin/moderatör) ----------
+    async function deleteSohbetMessage(msgId) {
+      if (!msgId || !forumIsStaff()) { showToast('Bu mesajı silme yetkin yok', 'error'); return; }
+      if (!(await customConfirm({ title: 'Mesajı sil', message: 'Bu sohbet mesajını silmek istediğine emin misin?', danger: true, confirmText: 'Sil' }))) return;
+      try {
+        await firebaseDB.ref('chatMessages/' + sohbetCurrentCat + '/' + msgId).remove();
+        showToast('Mesaj silindi', 'success');
+      } catch (e) {
+        console.error('Sohbet mesajı silinemedi:', e);
+        showToast('Mesaj silinemedi, tekrar dene.', 'error');
+      }
+    }
+
+    // ---------- Kategorideki tüm sohbet mesajlarını sil (admin/moderatör) ----------
+    async function deleteAllSohbetMessages() {
+      if (!forumIsStaff()) { showToast('Bu işlem için yetkin yok', 'error'); return; }
+      const catLabel = SOHBET_CAT_LABELS[sohbetCurrentCat] || sohbetCurrentCat;
+      if (!(await customConfirm({ title: 'Tüm mesajları sil', message: `"${catLabel}" kategorisindeki TÜM sohbet mesajları kalıcı olarak silinecek. Emin misin?`, danger: true, confirmText: 'Hepsini Sil' }))) return;
+      try {
+        await firebaseDB.ref('chatMessages/' + sohbetCurrentCat).remove();
+        showToast('Kategorideki tüm mesajlar silindi', 'success');
+      } catch (e) {
+        console.error('Sohbet kategorisi temizlenemedi:', e);
+        showToast('Mesajlar silinemedi, tekrar dene.', 'error');
+      }
+    }
+    document.getElementById('sohbetDeleteAllBtn')?.addEventListener('click', deleteAllSohbetMessages);
+
     document.getElementById('chatLinkWarningCancelBtn')?.addEventListener('click', () => {
       document.getElementById('chatLinkWarningModal').style.display = 'none';
     });
@@ -15677,6 +15814,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         await msgRef.set(payload);
         sohbetLastSentAt = now;
         input.value = '';
+        clearMySohbetTyping();
         // Mesaj yazan kişiyi, o kategori için DB'de takipçi olarak işaretle (varsayılan
         // olarak zaten "takipte" sayılıyordu ama DB'de kaydı yoksa bildirim taraması onu
         // göremiyordu). Kendi kaydı olmadan sadece yazıyorsa bunu bir kere set ediyoruz.
