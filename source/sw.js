@@ -211,11 +211,29 @@ self.addEventListener('notificationclick', event => {
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async clients => {
       if (clickId) {
-        // Açık bir sekme varsa, ona mesaj gönderip odakla - sayfa kendi içinde yönlendirir
+        // Açık bir sekme/PWA varsa: postMessage'ı yine gönderiyoruz (sayfa zaten
+        // açıksa ve dinleyici bağlıysa en hızlı/animasyonsuz yol bu), AMA buna
+        // TEK BAŞINA güvenmiyoruz — PWA arka plandan öne gelirken postMessage bazen
+        // sayfanın mesaj dinleyicisi henüz kurulmadan gönderiliyor ve sessizce
+        // kayboluyor (bu yüzden kullanıcı "ana sayfada kalıyor" diye görüyordu).
+        // Asıl garanti olarak client.navigate() ile doğrudan ?forumTopic=... URL'ine
+        // yönlendiriyoruz; bu tarayıcı seviyesinde çalışır, sayfanın JS'inin hazır
+        // olmasına bağlı değildir ve sayfa yeniden yüklenince zaten en baştaki
+        // ?forumTopic= deep-link işleyicisi devreye girip konuyu açar.
         for (const client of clients) {
           if ('focus' in client) {
-            client.postMessage({ type: 'NOTIFICATION_CLICK', clickId: clickId });
-            return client.focus();
+            try { client.postMessage({ type: 'NOTIFICATION_CLICK', clickId: clickId }); } catch (e) {}
+            await client.focus().catch(() => {});
+            if ('navigate' in client) {
+              try {
+                return await client.navigate(fallbackUrl);
+              } catch (e) {
+                // navigate başarısız olursa (ör. izin verilmeyen origin), en azından
+                // odaklanmış sekmeyle yetin - postMessage yine de denenmiş olur.
+                return client;
+              }
+            }
+            return client;
           }
         }
         // Açık sekme yoksa yeni pencere aç
