@@ -237,14 +237,14 @@
        (flex-wrap) sebep olmaz. */
     .live-ball-btn {
       position: absolute;
-      top: -11px;
-      right: -11px;
+      top: -8px;
+      right: -8px;
       cursor: pointer;
       background: rgba(18, 18, 24, 0.97);
       border: 2px solid rgba(255, 196, 0, 0.7);
       border-radius: 50%;
-      width: 27px;
-      height: 27px;
+      width: 20px;
+      height: 20px;
       display: none;
       align-items: center;
       justify-content: center;
@@ -259,8 +259,14 @@
       animation: liveBallSpin 2.2s linear infinite;
     }
     .live-ball-btn i {
-      font-size: 11px;
+      font-size: 9px;
       color: #ffc107;
+    }
+    /* İkon "Sohbet" rozetinin köşesinde asılı dururken, rozetin metnini
+       kapatmaması için rozete bu ikonun payına düşecek kadar sağ boşluk
+       ekliyoruz (bkz. #sohbetNavBadge). */
+    #sohbetNavBadge {
+      padding-right: 20px;
     }
     /* Dolu/klasik görünümlü altın top ikonu — Material Symbols'daki
        "sports_soccer" simgesi kullanılıyor (UMiTTV player'ıyla aynı ikon). */
@@ -6733,7 +6739,7 @@ body.low-perf .alarm-text {
         <i class="fas fa-hashtag"></i>
         <span>Sohbet</span>
         <span class="live-ball-btn" id="liveBallBtnTop" role="button" tabindex="0" aria-label="Canlı Yayın" title="Canlı Yayın">
-          <span class="material-symbols-outlined live-ball-svg" style="font-size:12px; color:#ffc107;">sports_soccer</span>
+          <span class="material-symbols-outlined live-ball-svg" style="font-size:10px; color:#ffc107;">sports_soccer</span>
           <span class="live-ball-live-dot" id="liveBallDotTop" style="display:none;"></span>
         </span>
       </div>
@@ -15820,6 +15826,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return window.__liveAnonId;
     }
 
+    // Firebase kurallarında yazma izni yoksa (PERMISSION_DENIED) sayaç asla
+    // artmaz; bu durumda en azından kendimizi (izleyen tek kişi olarak) yerel
+    // olarak gösteriyoruz ki rozet "0 kişi izliyor" gibi yanıltıcı kalmasın.
+    let livePresenceWriteFailed = false;
     function liveJoinViewerPresence() {
       if (!firebaseReady || !firebaseDB) { setTimeout(liveJoinViewerPresence, 800); return; }
       if (liveViewerPresenceRef) return; // zaten katılmış
@@ -15829,16 +15839,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         liveViewerPresenceRef.onDisconnect().remove().catch(e => {
           console.log('[Live] onDisconnect kurulamadı:', e && e.message);
         });
-        liveViewerPresenceRef.set(true).catch(e => {
+        liveViewerPresenceRef.set(firebase.database.ServerValue.TIMESTAMP).then(() => {
+          livePresenceWriteFailed = false;
+        }).catch(e => {
           // En sık sebep: Firebase Realtime Database kurallarında 'liveStream/viewers'
           // yoluna yazma izni tanımlı değil (izin reddi = sayaç sonsuza dek 0 kalır,
           // konsolda 'PERMISSION_DENIED' görülür). Bu durumda kuralların
           // 'liveStream' altındaki her alt yola (ya da en azından '/viewers'e)
           // giriş yapmış/anonim kullanıcılar için yazma izni vermesi gerekiyor.
           console.error('[Live] İzleyen sayısı yazılamadı (muhtemelen DB kuralları):', e && e.message);
+          livePresenceWriteFailed = true;
+          const countEl = document.getElementById('liveWatchViewersCount');
+          if (countEl && countEl.textContent === '0') countEl.textContent = '1';
         });
       } catch (e) {
         console.log('[Live] izleyen presence eklenemedi:', e);
+        livePresenceWriteFailed = true;
       }
       liveWatchViewerCount();
     }
@@ -15857,11 +15873,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveViewerCountRef = firebaseDB.ref('liveStream/viewers');
       liveViewerCountRef.on('value', snap => {
         const val = snap.val() || {};
-        const count = Object.keys(val).length;
+        let count = Object.keys(val).length;
+        // Yazma reddedildiyse kendimiz sunucuya kayıt düşemiyoruz demektir;
+        // yine de en az kendimizi (1) sayarak "0 kişi" görünmesini engelliyoruz.
+        if (livePresenceWriteFailed && count < 1) count = 1;
         const countEl = document.getElementById('liveWatchViewersCount');
         if (countEl) countEl.textContent = String(count);
       }, err => {
         console.log('[Live] izleyen sayısı dinlenemedi:', err.message);
+        const countEl = document.getElementById('liveWatchViewersCount');
+        if (countEl) countEl.textContent = '1';
       });
     }
 
@@ -17537,16 +17558,43 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       openForum();
       const doOpen = () => {
         const t = forumTopicsCache.find(x => x.id === topicId);
-        if (t) { openForumTopic(t); return; }
+        if (t) {
+          // Cache'te var görünse bile gerçekten silinmiş olabilir (ör. cache
+          // henüz canlı listener'dan güncellenmedi). Açmadan hemen önce
+          // Firebase'den tek seferlik doğrulama yapıyoruz; böylece "silinmiş
+          // konu" hatası konu ekranı açıldıktan SONRA değil, kart tıklanır
+          // tıklanmaz ve doğru şekilde alınır.
+          firebaseDB.ref('forumTopics/' + topicId).once('value').then(snap => {
+            const val = snap.val();
+            if (val) { openForumTopic({ id: topicId, ...val }); return; }
+            forumHandleMissingTopic(topicId);
+          });
+          return;
+        }
         // Henüz cache'e düşmediyse doğrudan çek
         firebaseDB.ref('forumTopics/' + topicId).once('value').then(snap => {
           const val = snap.val();
           if (val) openForumTopic({ id: topicId, ...val });
-          else showToast('Konu bulunamadı, silinmiş olabilir', 'error');
+          else forumHandleMissingTopic(topicId);
         });
       };
       if (forumTopicsRef) { doOpen(); }
       else { initForumTopicsListener(); setTimeout(doOpen, 400); }
+    }
+
+    // Bir konu artık Firebase'de yoksa (gerçekten silinmiş) ama eski/bayat
+    // önbellekte hâlâ duruyorsa: önbellekten temizleyip listeyi yeniden çiz.
+    // Böylece kart, "silinmiş olabilir" uyarısı her yeniden render'da tekrar
+    // tekrar çıkacağına bir kere gösterilip listeden kalıcı olarak kaybolur.
+    function forumHandleMissingTopic(topicId) {
+      showToast('Konu bulunamadı, silinmiş olabilir', 'error');
+      const before = forumTopicsCache.length;
+      forumTopicsCache = forumTopicsCache.filter(x => x.id !== topicId);
+      if (forumTopicsCache.length !== before) renderForumTopicsList();
+      // Konu ekranı bu konu için açıksa listeye geri dön.
+      if (currentForumTopicId === topicId && typeof showForumList === 'function') {
+        showForumList();
+      }
     }
 
     function openForumTopic(topic) {
