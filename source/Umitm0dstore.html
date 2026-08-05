@@ -8412,6 +8412,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const appItems = notificationData.map(item => ({ ...item, type: 'app' }));
       const commentItems = commentNotifications
         .filter(c => !currentUser || c.uid !== currentUser.uid)
+        .filter(c => c.ts >= currentUserJoinedAt)
         .filter(c => !notifFavOnlyScope || isRelevantAppForNotifications(c.appId))
         .map(c => ({
           id: 'c_' + c.commentId,
@@ -8425,6 +8426,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }));
       const ratingItems = ratingNotifications
         .filter(r => !currentUser || r.uid !== currentUser.uid)
+        .filter(r => r.ts >= currentUserJoinedAt)
         .filter(r => !notifFavOnlyScope || isRelevantAppForNotifications(r.appId))
         .map(r => ({
           id: 'r_' + r.id,
@@ -8437,6 +8439,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }));
       const broadcastItems = broadcastNotifications
         .filter(b => !currentUser || b.uid !== currentUser.uid)
+        .filter(b => b.ts >= currentUserJoinedAt)
         .map(b => ({
           id: 'bc_' + b.id,
           type: 'broadcast',
@@ -8447,6 +8450,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }));
       const liveStreamItems = liveStreamNotifications
         .filter(l => !currentUser || l.uid !== currentUser.uid)
+        .filter(l => l.ts >= currentUserJoinedAt)
         .map(l => ({
           id: 'live_' + l.id,
           type: 'live',
@@ -8457,6 +8461,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }));
       const forumItems = !notifForumEnabled ? [] : forumNotifications
         .filter(f => !currentUser || f.uid !== currentUser.uid)
+        .filter(f => f.ts >= currentUserJoinedAt)
         .filter(f => followedTopics[f.topicId] !== false) // açıkça takipten çıkılmamışsa göster
         .map(f => ({
           id: 'f_' + f.id,
@@ -8470,7 +8475,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // mentionFeed zaten sadece giriş yapan kullanıcının kendi düğümünden gelir, ek uid filtresi gerekmez.
       // Bu düğüm hem @bahsetme hem de takip edilen sohbet kategorisine yeni mesaj bildirimlerini
       // taşıyor (bkz. notifySohbetCategoryFollowers) — topicId'nin 'sohbet_' öneki ile ayırt ediyoruz.
-      const mentionItems = mentionNotifications.map(m => {
+      const mentionItems = mentionNotifications
+        .filter(m => m.ts >= currentUserJoinedAt)
+        .map(m => {
         const isSohbet = typeof m.topicId === 'string' && m.topicId.indexOf('sohbet_') === 0;
         const sohbetCat = isSohbet ? m.topicId.slice('sohbet_'.length) : null;
         return {
@@ -10165,6 +10172,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ==================== FIREBASE AUTH (Google ile Giriş + Onay Sistemi) ====================
     let firebaseAuth = null;
     let currentUser = null;
+    // Kullanıcının kayıt olma zamanı (users/{uid}/requestedAt) — yeni üyelere kayıttan
+    // ÖNCE oluşmuş bildirimlerin (yorum/puan/forum/canlı yayın vb.) gösterilmemesi için
+    // getAllNotificationItems() içinde timestamp karşılaştırmasında kullanılır.
+    // 0 kalırsa (eski hesaplar, admin) filtre etkisiz olur — geriye dönük davranış korunur.
+    let currentUserJoinedAt = 0;
     const ADMIN_EMAIL = 'umitm0d1@gmail.com';
 
     function initAuth() {
@@ -10187,6 +10199,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               await activateVerifiedUser(user);
             }
           } else {
+            currentUserJoinedAt = 0;
             renderAuthUI(user, false, false);
             stopWatchingCommentedApps();
             stopWatchingFollowedTopics();
@@ -10228,6 +10241,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       }
       await saveUserProfile(user, discoveryInfo);
+      // Bildirim geçmişini kayıt anına kadar geri sarmamak için kullanıcının katılım
+      // zamanını yükle (yeni üye ise saveUserProfile bu alanı az önce yazdı).
+      try {
+        const joinedSnap = await firebaseDB.ref('users/' + user.uid + '/requestedAt').once('value');
+        currentUserJoinedAt = joinedSnap.val() || 0;
+      } catch (e) {
+        currentUserJoinedAt = 0;
+      }
       // Kullanıldıktan sonra temizle: aynı sekmede farklı bir hesapla tekrar kayıt olunursa
       // (çıkış yapıp başka Google hesabıyla girişte) eski cevap yanlışlıkla tekrar kullanılmasın.
       try { sessionStorage.removeItem('umitmodPendingDiscoveryInfo'); } catch (e) {}
