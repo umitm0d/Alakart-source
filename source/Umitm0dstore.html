@@ -8197,6 +8197,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // durumundan bağımsız olarak HER ZAMAN tek seferlik bir kontrol yapıyoruz;
         // bu ekstra bir WebSocket bağlantısı açmaz, sadece hafif bir HTTP isteğidir.
         checkForAppUpdate();
+        // Aynı "stale websocket" sorunu mentionFeed/forumFeed gibi bildirim
+        // dinleyicilerini de etkiliyordu: sekme arka plandan öne dönünce eski
+        // bağlantı üzerindeki .on('value') callback'leri artık tetiklenmiyor,
+        // bu yüzden bildirimler ancak sayfa yenilenince (yeni bağlantı kurulunca)
+        // görünüyordu. Çözüm: öne her dönüşte kritik bildirim dinleyicilerini
+        // kapatıp yeniden açıyoruz — taze bir 'value' aboneliği her zaman güncel
+        // veriyle senkron başlar.
+        if (typeof firebaseReady !== 'undefined' && firebaseReady && typeof currentUser !== 'undefined' && currentUser) {
+          try {
+            if (typeof stopMentionNotifications === 'function') stopMentionNotifications();
+            if (typeof initMentionNotifications === 'function') initMentionNotifications();
+            if (typeof stopForumNotifications === 'function') stopForumNotifications();
+            if (typeof initForumNotifications === 'function') initForumNotifications();
+          } catch (e) { console.error('Bildirim dinleyicileri yenilenemedi:', e); }
+        }
       });
 
       // Bildirim izni + SW kaydı burada tamamlandı — kullanıcı zaten girişliyse
@@ -9092,9 +9107,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         initMessaging();
         initMaintenanceWatcher();
         watchMarqueeSettings();
+        watchConnectionStateForNotifRefresh();
       } catch (e) {
         console.error('Firebase başlatılamadı:', e);
       }
+    }
+
+    // Mobil işletim sistemleri arka planda WebSocket bağlantısını kesebiliyor;
+    // Firebase kendini otomatik yeniden bağlıyor ama .on('value') dinleyicileri
+    // bazen eski bağlantı üzerinde "askıda" kalıp yeni veri geldiğinde tetiklenmiyor
+    // (bildirimler ancak sayfa yenilenince görünüyordu). '.info/connected' true'dan
+    // false'a sonra tekrar true'ya döndüğünde (yani gerçek bir kopma/yeniden bağlanma
+    // olduğunda) kritik bildirim dinleyicilerini kapatıp taze açarak bu durumu telafi
+    // ediyoruz. İlk bağlantıda (wasDisconnected henüz false) tetiklenmez.
+    let notifRefreshConnectedRef = null;
+    function watchConnectionStateForNotifRefresh() {
+      if (!firebaseReady || notifRefreshConnectedRef) return;
+      let wasDisconnected = false;
+      notifRefreshConnectedRef = firebaseDB.ref('.info/connected');
+      notifRefreshConnectedRef.on('value', snap => {
+        const connected = snap.val() === true;
+        if (!connected) { wasDisconnected = true; return; }
+        if (!wasDisconnected) return; // ilk bağlantı, yenileme gerekmez
+        wasDisconnected = false;
+        if (!currentUser) return;
+        try {
+          if (typeof stopMentionNotifications === 'function') stopMentionNotifications();
+          if (typeof initMentionNotifications === 'function') initMentionNotifications();
+          if (typeof stopForumNotifications === 'function') stopForumNotifications();
+          if (typeof initForumNotifications === 'function') initForumNotifications();
+          console.warn('[connRefresh] Bağlantı yeniden kuruldu, bildirim dinleyicileri tazelendi.');
+        } catch (e) { console.error('Bağlantı yeniden kurulunca bildirim dinleyicileri yenilenemedi:', e); }
+      });
     }
 
     // Forumun sağ altındaki online barında toplam (kayıtlı) üye sayısını gösterir.
