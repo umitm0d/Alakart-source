@@ -18220,6 +18220,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const date = new Date(p.ts || 0).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
       const t = forumTopicsCache.find(x => x.id === currentForumTopicId);
       const canMark = forumCanMarkBestAnswer(t);
+      const attach = p.attachment ? renderForumAttachmentChip(p.attachment, p.id) : '';
+      const quoteHtml = p.quote ? `<div class="forum-post-quote"><i class="fas fa-quote-left"></i> <b>${escapeHtml(p.quote.userName || 'Kullanıcı')}</b>: ${escapeHtml(p.quote.text || '')}</div>` : '';
+      const postLikeCount = Number(p.likeCount || 0);
+      const postLiked = !!(currentUser && p.likes && p.likes[currentUser.uid]);
       return `
         <div class="forum-post-card best-answer" data-post-id="${escapeHtml(p.id)}">
           <span class="forum-best-answer-badge"><i class="fas fa-check-circle"></i> En İyi Cevap</span>
@@ -18227,8 +18231,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <div class="forum-post-user forum-user-trigger" data-uid="${escapeHtml(p.uid)}" data-user-name="${escapeHtml(forumGetLiveName(p.uid, p.userName) || '')}" style="cursor:pointer;">${avatar} ${escapeHtml(forumGetLiveName(p.uid, p.userName) || 'Kullanıcı')} ${forumRankBadgeHtml(pts, p.uid)}</div>
             <div class="forum-post-index-col"><span class="forum-post-time">${date}</span></div>
           </div>
+          ${quoteHtml}
           <div class="forum-post-text">${forumSanitizeHtml(p.text || '')}</div>
-          ${canMark ? `<div class="forum-post-actions-row"><button class="forum-mark-best-btn active" id="forumUnmarkBestBtn"><i class="fas fa-times"></i> İşareti Kaldır</button></div>` : ''}
+          ${attach}
+          <div class="forum-post-actions-row">
+            <button class="forum-post-like-btn ${postLiked ? 'liked' : ''}" data-post-id="${escapeHtml(p.id)}"><i class="fas fa-heart"></i> <span>${postLikeCount}</span></button>
+            <button class="forum-post-quote-btn" data-post-id="${escapeHtml(p.id)}"><i class="fas fa-quote-right"></i> Alıntıla</button>
+            ${canMark ? `<button class="forum-mark-best-btn active" id="forumUnmarkBestBtn"><i class="fas fa-times"></i> İşareti Kaldır</button>` : ''}
+            <button class="forum-post-report-btn" data-post-id="${escapeHtml(p.id)}" title="Bildir"><i class="fas fa-flag"></i></button>
+          </div>
+          ${forumReactionBarHtml(currentForumTopicId, p.id, p.reactions)}
         </div>`;
     }
 
@@ -18241,17 +18253,56 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (found) {
         section.style.display = 'block';
         card.innerHTML = forumBestAnswerCardBodyHtml(found);
-        document.getElementById('forumUnmarkBestBtn')?.addEventListener('click', () => toggleForumBestAnswer(topic.id, topic.bestAnswerId));
+        forumBindBestAnswerCardEvents(topic, found);
       } else {
         // Sayfalama nedeniyle cache'de yoksa doğrudan çek
         firebaseDB.ref('forumPosts/' + topic.id + '/' + topic.bestAnswerId).once('value').then(snap => {
           const val = snap.val();
           if (!val || currentForumTopicId !== topic.id) return;
+          const p = { id: topic.bestAnswerId, ...val };
           section.style.display = 'block';
-          card.innerHTML = forumBestAnswerCardBodyHtml({ id: topic.bestAnswerId, ...val });
-          document.getElementById('forumUnmarkBestBtn')?.addEventListener('click', () => toggleForumBestAnswer(topic.id, topic.bestAnswerId));
+          card.innerHTML = forumBestAnswerCardBodyHtml(p);
+          forumBindBestAnswerCardEvents(topic, p);
         });
       }
+    }
+
+    // En İyi Cevap kartındaki eklenti indirme, beğeni, alıntı ve işaret
+    // kaldırma butonlarını normal gönderi kartıyla aynı davranışa bağlar.
+    function forumBindBestAnswerCardEvents(topic, p) {
+      document.getElementById('forumUnmarkBestBtn')?.addEventListener('click', () => toggleForumBestAnswer(topic.id, topic.bestAnswerId));
+      const card = document.getElementById('forumBestAnswerCard');
+      if (!card) return;
+      card.querySelectorAll('.forum-attachment-chip').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          if (p.attachment) downloadForumAttachment(p.attachment);
+        });
+      });
+      const likeBtn = card.querySelector('.forum-post-like-btn');
+      if (likeBtn) likeBtn.addEventListener('click', () => toggleForumPostLike(p.id));
+      const quoteBtn = card.querySelector('.forum-post-quote-btn');
+      if (quoteBtn) quoteBtn.addEventListener('click', () => startForumQuoteReply(p));
+      const reportBtn = card.querySelector('.forum-post-report-btn');
+      if (reportBtn) {
+        reportBtn.addEventListener('click', () => {
+          openReportContentModal({
+            targetType: 'post',
+            targetId: p.id,
+            topicId: topic.id,
+            targetUserName: p.userName || 'Kullanıcı',
+            contentSnapshot: forumHtmlToPlainText(p.text || '')
+          });
+        });
+      }
+      card.querySelectorAll('.forum-reaction-chip').forEach(btn => {
+        btn.addEventListener('click', () => toggleForumPostReaction(btn.dataset.topicId, btn.dataset.postId, btn.dataset.emoji));
+      });
+      card.querySelectorAll('.forum-reaction-add-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openForumReactionPicker(btn, btn.dataset.topicId, btn.dataset.postId);
+        });
+      });
     }
 
     async function toggleForumBestAnswer(topicId, postId) {
