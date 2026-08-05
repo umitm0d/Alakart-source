@@ -6996,11 +6996,14 @@ body.low-perf .alarm-text {
         <input type="text" id="liveManageUrlInput" placeholder="https://.../yayin.m3u8">
       </div>
       <div class="live-manage-field">
-        <label>Kaç dakika / saniye sonra başlasın?</label>
+        <label>Maç / Yayın Saati</label>
         <div style="display:flex; gap:10px;">
-          <input type="number" id="liveManageMinutesInput" min="0" max="180" value="0" placeholder="Dakika" style="flex:1;">
-          <input type="number" id="liveManageSecondsInput" min="0" max="59" value="30" placeholder="Saniye" style="flex:1;">
+          <input type="date" id="liveManageDateInput" style="flex:1;">
+          <input type="time" id="liveManageTimeInput" style="flex:1;">
         </div>
+        <small style="color:rgba(255,255,255,0.45); font-size:11.5px; display:block; margin-top:4px;">
+          Tarih boş bırakılırsa: girilen saat geçmediyse bugün, geçtiyse otomatik yarın kabul edilir.
+        </small>
       </div>
       <div class="live-manage-field" id="liveManageErrorField" style="display:none; color:#ff5b5b; font-size:12.5px;"></div>
 
@@ -9242,6 +9245,46 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       if (navigator.vibrate) {
         navigator.vibrate([120, 60, 200]);
+      }
+    }
+
+    // Geri sayım bekleme ekranı açıkken çalan, hafif ve rahatsız etmeyen
+    // "tik" sesi — her saniye bir kez, gerçek bir saat sesine benzer kısa
+    // bir tık. Ekran açılınca başlar, kapanınca veya yayın başlayınca durur.
+    let liveWaitTickIntervalId = null;
+    function playLiveWaitTick() {
+      try {
+        if (!liveStartAudioCtx) {
+          liveStartAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (liveStartAudioCtx.state === 'suspended') {
+          liveStartAudioCtx.resume().catch(() => {});
+        }
+        const ctx = liveStartAudioCtx;
+        const now = ctx.currentTime;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'square';
+        osc.frequency.value = 1250;
+        gain.gain.setValueAtTime(0, now);
+        gain.gain.linearRampToValueAtTime(0.06, now + 0.004);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.1);
+      } catch (e) {
+        console.log('Bekleme tik sesi çalınamadı:', e);
+      }
+    }
+    function startLiveWaitSound() {
+      if (liveWaitTickIntervalId) return; // zaten çalıyor
+      playLiveWaitTick();
+      liveWaitTickIntervalId = setInterval(playLiveWaitTick, 1000);
+    }
+    function stopLiveWaitSound() {
+      if (liveWaitTickIntervalId) {
+        clearInterval(liveWaitTickIntervalId);
+        liveWaitTickIntervalId = null;
       }
     }
 
@@ -16239,6 +16282,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const overlay = document.getElementById('liveWatchOverlay');
       overlay.classList.remove('show');
       if (liveCountdownIntervalId) { clearInterval(liveCountdownIntervalId); liveCountdownIntervalId = null; }
+      stopLiveWaitSound(); // bekleme ekranı kapandı: tik sesi kesin dursun
       liveDestroyPlayer();
       document.querySelector('.umit-teaser-btn')?.classList.remove('hidden');
       liveLeaveViewerPresence();
@@ -16271,6 +16315,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         countdownScreen.style.display = 'flex';
         liveDestroyPlayer();
         if (liveCountdownIntervalId) clearInterval(liveCountdownIntervalId);
+        startLiveWaitSound(); // bekleme ekranı açıldı: tik sesi başlasın
         // Geri sayımdayken izleyen sayısı henüz anlamlı değil, gizli kalır.
         viewersEl?.classList.remove('show');
         const countdownTitleEl = document.getElementById('liveCountdownTitle');
@@ -16281,6 +16326,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (remain <= 0) {
             clearInterval(liveCountdownIntervalId);
             liveCountdownIntervalId = null;
+            stopLiveWaitSound(); // bekleme bitti: tik sesi dursun
             playLiveStartSound(); // geri sayım 0'a ulaştı: açılış sesi
             liveRenderWatchScreen(); // süre doldu, player aşamasına geç
             return;
@@ -16306,6 +16352,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         playerWrap.classList.add('show');
         viewersEl?.classList.add('show');
         if (liveCountdownIntervalId) { clearInterval(liveCountdownIntervalId); liveCountdownIntervalId = null; }
+        stopLiveWaitSound(); // her ihtimale karşı: player açıldıysa tik sesi kesin dursun
         liveInitPlayerIfNeeded(liveCurrentStream.url);
       }
     }
@@ -16717,17 +16764,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function liveOpenManagePanel() {
       if (!liveCanManage()) { showToast('Bu panel için yetkin yok', 'error'); return; }
       document.getElementById('liveManagePanel')?.classList.add('show');
-      // Aktif/bekleyen bir yayın varsa başlık ve link alanlarını onunla doldur
-      // — böylece admin sadece linki değiştirip tekrar "Yayını Başlat"a
-      // basarak yayını güncelleyebilir, sıfırdan yazmak zorunda kalmaz.
+      // Aktif/bekleyen bir yayın varsa başlık, link ve saat alanlarını onunla
+      // doldur — böylece admin sadece linki/saati değiştirip tekrar "Yayını
+      // Başlat"a basarak yayını güncelleyebilir, sıfırdan yazmak zorunda kalmaz.
       const titleInput = document.getElementById('liveManageTitleInput');
       const urlInput = document.getElementById('liveManageUrlInput');
+      const dateInput = document.getElementById('liveManageDateInput');
+      const timeInput = document.getElementById('liveManageTimeInput');
       if (liveCurrentStream && liveCurrentStream.url) {
         if (titleInput) titleInput.value = liveCurrentStream.title || '';
         if (urlInput) urlInput.value = liveCurrentStream.url || '';
+        const startAt = Number(liveCurrentStream.startAt || 0);
+        if (startAt && dateInput && timeInput) {
+          const d = new Date(startAt);
+          const pad = n => String(n).padStart(2, '0');
+          dateInput.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+          timeInput.value = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        }
       } else {
         if (titleInput) titleInput.value = '';
         if (urlInput) urlInput.value = '';
+        if (dateInput) dateInput.value = '';
+        if (timeInput) timeInput.value = '';
       }
       liveUpdateManagePanelState();
     }
@@ -16772,20 +16830,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const errField = document.getElementById('liveManageErrorField');
       const titleInput = document.getElementById('liveManageTitleInput');
       const urlInput = document.getElementById('liveManageUrlInput');
-      const minutesInput = document.getElementById('liveManageMinutesInput');
-      const secondsInput = document.getElementById('liveManageSecondsInput');
+      const dateInput = document.getElementById('liveManageDateInput');
+      const timeInput = document.getElementById('liveManageTimeInput');
       const showErr = (msg) => { if (errField) { errField.textContent = msg; errField.style.display = 'block'; } };
       if (errField) { errField.style.display = 'none'; errField.textContent = ''; }
 
       const title = (titleInput?.value || '').trim().slice(0, 80);
       const url = (urlInput?.value || '').trim();
-      const minutes = Math.max(0, Math.min(180, Number(minutesInput?.value) || 0));
-      const seconds = Math.max(0, Math.min(59, Number(secondsInput?.value) || 0));
+      const timeVal = (timeInput?.value || '').trim(); // "HH:MM"
+      const dateVal = (dateInput?.value || '').trim(); // "YYYY-MM-DD" veya boş
 
       if (!title) { showErr('Başlık boş olamaz'); return; }
       if (!url) { showErr('Yayın linki boş olamaz'); return; }
       if (!/^https:\/\//i.test(url)) { showErr('Geçerli bir link girin (https:// ile başlamalı)'); return; }
-      const totalDelayMs = (minutes * 60 + seconds) * 1000;
+      if (!timeVal) { showErr('Maç saatini girin'); return; }
+
+      const [hh, mm] = timeVal.split(':').map(Number);
+      let startAtDate;
+      if (dateVal) {
+        // Kullanıcı tarihi elle belirttiyse doğrudan o gün/saat kullanılır.
+        const [yyyy, mo, dd] = dateVal.split('-').map(Number);
+        startAtDate = new Date(yyyy, mo - 1, dd, hh, mm, 0, 0);
+      } else {
+        // Tarih girilmediyse: bugünün o saati. Eğer o saat şu ana göre geçtiyse
+        // (örn. şu an 22:00, girilen saat 20:00), maçın yarın olduğu varsayılır.
+        startAtDate = new Date();
+        startAtDate.setHours(hh, mm, 0, 0);
+        if (startAtDate.getTime() <= Date.now()) {
+          startAtDate.setDate(startAtDate.getDate() + 1);
+        }
+      }
+      const startAtMs = startAtDate.getTime();
+      if (!Number.isFinite(startAtMs)) { showErr('Geçerli bir saat girin'); return; }
 
       const btn = document.getElementById('liveManageStartBtn');
       btn.disabled = true;
@@ -16795,7 +16871,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           active: true,
           title,
           url,
-          startAt: Date.now() + totalDelayMs,
+          startAt: startAtMs,
           startedBy: currentUser ? currentUser.uid : null,
           startedByName: currentUser ? (currentUser.displayName || 'Yayıncı') : 'Yayıncı'
         };
@@ -16808,6 +16884,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         liveCloseManagePanel();
         if (titleInput) titleInput.value = '';
         if (urlInput) urlInput.value = '';
+        if (dateInput) dateInput.value = '';
+        if (timeInput) timeInput.value = '';
       } catch (e) {
         console.error('[Live] Yayın başlatılamadı:', e);
         showErr('Yayın başlatılamadı, tekrar dene.');
