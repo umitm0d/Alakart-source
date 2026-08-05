@@ -6600,11 +6600,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <div class="forum-toolbar-title">
         <i class="fas fa-hashtag"></i> <span id="sohbetToolbarCatLabel">Spor</span> Sohbeti
       </div>
-      <div style="font-size:11px; color:var(--text-secondary); display:flex; align-items:center; gap:5px; flex-shrink:0;">
-        <span style="width:7px; height:7px; border-radius:50%; background:var(--primary); display:inline-block; box-shadow:0 0 6px var(--primary);"></span>
+      <div class="forum-online-summary" id="sohbetOnlineSummary" style="font-size:11px; color:var(--text-secondary); display:flex; align-items:center; gap:5px; flex-shrink:0; cursor:pointer; font-weight:600;">
+        <span class="forum-online-dot" style="width:7px; height:7px; box-shadow:0 0 6px #00ff88;"></span>
         <span id="sohbetOnlineCount">Canlı</span>
       </div>
     </div>
+
+    <div class="forum-online-list" id="sohbetOnlineList" style="margin:0 12px;"></div>
 
     <div class="sohbet-cats" id="sohbetCatsList">
       <button class="sohbet-cat-btn active" data-scat="spor"><i class="fas fa-futbol"></i> Spor</button>
@@ -15594,6 +15596,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (pag) pag.style.display = '';
       if (sohbetMessagesRef) { sohbetMessagesRef.off(); sohbetMessagesRef = null; }
       stopSohbetTyping();
+      setSohbetPresenceCat(null);
     }
     document.getElementById('sohbetNavBadge')?.addEventListener('click', () => {
       const isOpen = document.getElementById('sohbetView').style.display !== 'none';
@@ -15704,6 +15707,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     function initSohbetListener(cat) {
       updateSohbetToolbarLabel(cat);
+      setSohbetPresenceCat(cat);
+      renderSohbetOnlineBar();
       if (sohbetMessagesRef) { sohbetMessagesRef.off(); sohbetMessagesRef = null; }
       const listEl = document.getElementById('sohbetMessagesList');
       listEl.innerHTML = '<div class="forum-empty"><i class="fas fa-spinner fa-spin"></i> Mesajlar yükleniyor...</div>';
@@ -18231,6 +18236,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             name: (user.displayName || 'Kullanıcı').slice(0, 40),
             photoURL: safePhotoUrl(user.photoURL) || '',
             ts: Date.now()
+          }).then(() => {
+            // Yeniden bağlanma anında sohbet ekranı zaten açıksa (kısa bir kopma
+            // sonrası) hangi kategoride olduğumuz bilgisini de hemen geri yaz —
+            // aksi halde yukarıdaki set() presence düğümünü sıfırlayınca
+            // kullanıcı sohbette olsa bile "çevrimiçi" listesinden düşüyordu.
+            const sohbetView = document.getElementById('sohbetView');
+            if (sohbetView && sohbetView.style.display !== 'none') {
+              setSohbetPresenceCat(sohbetCurrentCat);
+            }
           });
           // Çevrimdışı olduğu an "son görülme" zamanı otomatik güncellensin (admin paneli için)
           lastSeenRef.onDisconnect().set(firebase.database.ServerValue.TIMESTAMP);
@@ -18242,6 +18256,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         allPresenceRef.on('value', snap => {
           onlineUsersCache = snap.val() || {};
           renderForumOnlineBar();
+          renderSohbetOnlineBar();
         });
       }
     }
@@ -18254,6 +18269,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (allPresenceRef) { allPresenceRef.off(); allPresenceRef = null; }
       onlineUsersCache = {};
       renderForumOnlineBar();
+      renderSohbetOnlineBar();
     }
 
     function renderForumOnlineBar() {
@@ -18270,6 +18286,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     document.getElementById('forumOnlineSummary')?.addEventListener('click', () => {
       document.getElementById('forumOnlineList').classList.toggle('show');
+    });
+
+    // ---------- Sohbet: aynı kategoride kimler çevrimiçi ----------
+    // presence/{uid}/sohbetCat alanına kullanıcının o an hangi sohbet kategorisinde
+    // olduğunu yazar. Sohbetten çıkınca (veya kategori değiştirince eski kategoriden
+    // ayrılınca) null'a çekilir, böylece "aynı sohbette 2 kişi var ama görünmüyor"
+    // sorunu ortadan kalkar — artık her kategori kendi çevrimiçi listesini gösterir.
+    function setSohbetPresenceCat(cat) {
+      if (!presenceRef) return;
+      presenceRef.child('sohbetCat').set(cat || null).catch(() => {});
+    }
+    function renderSohbetOnlineBar() {
+      const countEl = document.getElementById('sohbetOnlineCount');
+      const listEl = document.getElementById('sohbetOnlineList');
+      if (!countEl) return;
+      const users = Object.entries(onlineUsersCache)
+        .map(([uid, u]) => ({ uid, ...u }))
+        .filter(u => u.sohbetCat === sohbetCurrentCat);
+      countEl.textContent = users.length > 0 ? `${users.length} kişi burada` : 'Canlı';
+      if (listEl) {
+        listEl.innerHTML = users.map(u => {
+          const photo = safePhotoUrl(u.photoURL);
+          const avatar = photo ? `<img src="${escapeHtml(photo)}" alt="">` : `<i class="fas fa-user-circle"></i>`;
+          return `<div class="forum-online-chip">${avatar} ${escapeHtml(u.name || 'Kullanıcı')}</div>`;
+        }).join('');
+      }
+    }
+    document.getElementById('sohbetOnlineSummary')?.addEventListener('click', () => {
+      document.getElementById('sohbetOnlineList')?.classList.toggle('show');
     });
 
     /* ====================================================================
