@@ -7595,16 +7595,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           new: true,
           topicId: f.topicId
         }));
-      // mentionFeed zaten sadece giriş yapan kullanıcının kendi düğümünden gelir, ek uid filtresi gerekmez
-      const mentionItems = mentionNotifications.map(m => ({
-        id: 'm_' + m.id,
-        type: 'mention',
-        name: `${m.userName} senden bahsetti`,
-        description: `${m.topicTitle} — görüntülemek için tıkla`,
-        timestamp: m.ts,
-        new: true,
-        topicId: m.topicId
-      }));
+      // mentionFeed zaten sadece giriş yapan kullanıcının kendi düğümünden gelir, ek uid filtresi gerekmez.
+      // Bu düğüm hem @bahsetme hem de takip edilen sohbet kategorisine yeni mesaj bildirimlerini
+      // taşıyor (bkz. notifySohbetCategoryFollowers) — topicId'nin 'sohbet_' öneki ile ayırt ediyoruz.
+      const mentionItems = mentionNotifications.map(m => {
+        const isSohbet = typeof m.topicId === 'string' && m.topicId.indexOf('sohbet_') === 0;
+        return {
+          id: 'm_' + m.id,
+          type: isSohbet ? 'sohbet' : 'mention',
+          name: isSohbet ? `${m.userName} sohbete yazdı` : `${m.userName} senden bahsetti`,
+          description: `${m.topicTitle} — görüntülemek için tıkla`,
+          timestamp: m.ts,
+          new: true,
+          topicId: m.topicId
+        };
+      });
       return [...appItems, ...commentItems, ...ratingItems, ...forumItems, ...mentionItems, ...broadcastItems].filter(item => !isNotifDismissed(item.id));
     }
 
@@ -7869,11 +7874,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const freshOnes = updated.filter(m => !previousIds.has(m.id));
           freshOnes.forEach(m => {
             if (!notifForumEnabled) return;
-            const title = `🔔 ${m.userName} senden bahsetti`;
+            const isSohbet = typeof m.topicId === 'string' && m.topicId.indexOf('sohbet_') === 0;
+            const title = isSohbet ? `💬 ${m.userName} sohbete yazdı` : `🔔 ${m.userName} senden bahsetti`;
             const body = `${m.topicTitle} — görüntülemek için tıkla`;
             showBrowserNotification(title, body, null, 'm_' + m.id, () => {
               closeNotificationPanel();
-              openForumTopicById(m.topicId);
+              if (isSohbet) {
+                openSohbet();
+                const cat = m.topicId.slice('sohbet_'.length);
+                if (cat && SOHBET_CATS.includes(cat) && cat !== sohbetCurrentCat) {
+                  document.querySelectorAll('.sohbet-cat-btn').forEach(b => b.classList.toggle('active', b.dataset.scat === cat));
+                  sohbetCurrentCat = cat;
+                  initSohbetListener(sohbetCurrentCat);
+                  updateSohbetFollowBtnUI();
+                }
+              } else {
+                openForumTopicById(m.topicId);
+              }
             });
           });
         }
@@ -8491,19 +8508,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const isRating = item.type === 'rating';
         const isForum = item.type === 'forum';
         const isMention = item.type === 'mention';
+        const isSohbet = item.type === 'sohbet';
         const isBroadcast = item.type === 'broadcast';
-        const itemType = isComment ? 'comment' : (isRating ? 'rating' : (isForum ? 'forum' : (isMention ? 'mention' : (isBroadcast ? 'broadcast' : 'app'))));
+        const itemType = isComment ? 'comment' : (isRating ? 'rating' : (isForum ? 'forum' : (isMention ? 'mention' : (isSohbet ? 'sohbet' : (isBroadcast ? 'broadcast' : 'app')))));
         
         return `
-          <div class="notification-item ${isUnread ? 'unread' : ''}" data-id="${escapeHtml(item.id)}" data-type="${itemType}" ${(isComment || isRating) ? `data-app-id="${escapeHtml(item.appId)}" data-comment-id="${escapeHtml(item.commentId || '')}"` : ((isForum || isMention) ? `data-topic-id="${escapeHtml(item.topicId)}"` : (isBroadcast ? '' : `data-url="${escapeHtml(item.url || '')}"`))} tabindex="-1">
+          <div class="notification-item ${isUnread ? 'unread' : ''}" data-id="${escapeHtml(item.id)}" data-type="${itemType}" ${(isComment || isRating) ? `data-app-id="${escapeHtml(item.appId)}" data-comment-id="${escapeHtml(item.commentId || '')}"` : ((isForum || isMention || isSohbet) ? `data-topic-id="${escapeHtml(item.topicId)}"` : (isBroadcast ? '' : `data-url="${escapeHtml(item.url || '')}"`))} tabindex="-1">
             <div class="notification-item-header">
               <div class="notification-item-title">
-                ${isComment ? '<i class="fas fa-comment-dots" style="margin-right:6px; opacity:0.8;"></i>' : ''}${isRating ? '<i class="fas fa-star" style="margin-right:6px; opacity:0.8; color:#ffc107;"></i>' : ''}${isForum ? '<i class="fas fa-comments" style="margin-right:6px; opacity:0.8; color:#8a2be2;"></i>' : ''}${isMention ? '<i class="fas fa-at" style="margin-right:6px; opacity:0.8; color:#ff6b6b;"></i>' : ''}${isBroadcast ? '<i class="fas fa-bullhorn" style="margin-right:6px; opacity:0.8; color:#00e676;"></i>' : ''}${safeName}
+                ${isComment ? '<i class="fas fa-comment-dots" style="margin-right:6px; opacity:0.8;"></i>' : ''}${isRating ? '<i class="fas fa-star" style="margin-right:6px; opacity:0.8; color:#ffc107;"></i>' : ''}${isForum ? '<i class="fas fa-comments" style="margin-right:6px; opacity:0.8; color:#8a2be2;"></i>' : ''}${isMention ? '<i class="fas fa-at" style="margin-right:6px; opacity:0.8; color:#ff6b6b;"></i>' : ''}${isSohbet ? '<i class="fas fa-hashtag" style="margin-right:6px; opacity:0.8; color:#00ff88;"></i>' : ''}${isBroadcast ? '<i class="fas fa-bullhorn" style="margin-right:6px; opacity:0.8; color:#00e676;"></i>' : ''}${safeName}
                 ${item.new ? '<span class="notification-new-badge">Yeni</span>' : ''}
               </div>
             </div>
             <div class="notification-item-desc">${safeDesc}</div>
-            ${(!isComment && !isRating && !isForum && !isMention && !isBroadcast) ? `
+            ${(!isComment && !isRating && !isForum && !isMention && !isSohbet && !isBroadcast) ? `
             <div class="notification-item-meta">
               <div class="notification-item-category">
                 <i class="fas fa-tag"></i>
@@ -8551,6 +8569,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const topicId = this.dataset.topicId;
             closeNotificationPanel();
             openForumTopicById(topicId);
+          } else if (type === 'sohbet') {
+            const topicId = this.dataset.topicId; // 'sohbet_{kategori}'
+            closeNotificationPanel();
+            openSohbet();
+            const cat = String(topicId || '').slice('sohbet_'.length);
+            if (cat && SOHBET_CATS.includes(cat) && cat !== sohbetCurrentCat) {
+              document.querySelectorAll('.sohbet-cat-btn').forEach(b => b.classList.toggle('active', b.dataset.scat === cat));
+              sohbetCurrentCat = cat;
+              initSohbetListener(sohbetCurrentCat);
+              updateSohbetFollowBtnUI();
+            }
           } else if (type === 'broadcast') {
             closeNotificationPanel();
           } else {
