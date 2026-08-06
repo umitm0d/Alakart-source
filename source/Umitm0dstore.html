@@ -513,6 +513,18 @@
       width: 7px; height: 7px; border-radius: 50%; background: #ff4757;
       animation: notificationPulse 1.4s ease-in-out infinite;
     }
+    /* Gecikme (canlı noktadan ne kadar geride olduğumuz) rozeti. Sadece
+       gecikme belirgin hale geldiğinde (ör. >8sn) gösteriliyor — küçük
+       doğal HLS buffer farkları için sürekli titreşen bir sayı göstermek
+       gürültü yaratır. Tıklanınca (badge-pill üzerinden) canlı noktaya
+       anında dönülür. */
+    .live-delay-tag {
+      margin-left: 4px; font-weight: 700; opacity: 0.85;
+    }
+    .live-watch-badge-pill.has-delay {
+      cursor: pointer;
+    }
+    .live-watch-badge-pill.has-delay:active { transform: scale(0.96); }
     /* "CANLI" rozetinin altında izleyici sayısı — yeşil, sadece bir yayın
        gerçekten canlıyken (geri sayım bittiğinde) görünür. Öncekinden daha
        büyük/okunaklı: küçük punto+düşük kontrast nedeniyle fark edilmiyordu. */
@@ -8000,7 +8012,7 @@ body.low-perf .alarm-text {
       <div class="live-watch-title" id="liveWatchTitle">Canlı Yayın</div>
       <button class="live-watch-back" id="liveWatchManageBtn" aria-label="Yayını Yönet" title="Yayını Yönet" style="display:none;"><i class="fas fa-gear"></i></button>
       <div class="live-watch-badge" id="liveWatchBadge" title="İzleyenleri gör">
-        <div class="live-watch-badge-pill"><span class="dot"></span> CANLI</div>
+        <div class="live-watch-badge-pill" id="liveWatchBadgePill" title="Anlık yayına dön"><span class="dot"></span> CANLI<span class="live-delay-tag" id="liveDelayTag" style="display:none;"></span></div>
         <div class="live-watch-viewers" id="liveWatchViewers"><span class="dot"></span><span id="liveWatchViewersCount">0</span> kişi izliyor</div>
       </div>
     </div>
@@ -8022,7 +8034,7 @@ body.low-perf .alarm-text {
       <div class="live-player-loading" id="livePlayerLoading"><i class="fas fa-circle-notch"></i></div>
       <div class="live-player-error" id="livePlayerError">
         <i class="fas fa-triangle-exclamation"></i>
-        <div>Yayın açılamadı, bağlantı kesilmiş olabilir.</div>
+        <div id="livePlayerErrorText">Yayın açılamadı, bağlantı kesilmiş olabilir.</div>
       </div>
 
       <!-- Sağ kenarda dikey sürükleme alanı: yukarı kaydır = ses aç, aşağı
@@ -18684,6 +18696,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.getElementById('livePlayerWrap')?.addEventListener('click', unmuteOnce);
     }
 
+    // Hata ekranını gösterirken, mümkünse sebebi ayırt edip kullanıcıya daha
+    // anlaşılır bir mesaj veriyoruz. HLS.js, CORS engeline takılan bir
+    // manifest/level isteğini "networkError" tipinde ve genelde
+    // manifestLoadError / levelLoadError detayıyla, response'ta durum kodu
+    // 0 (tarayıcı CORS'u JS'e hiç sızdırmadığı için) ile bildirir. Bunu ayırt
+    // edip "yayın açılamadı" gibi belirsiz bir mesaj yerine kullanıcının ne
+    // yapması gerektiğini anlayacağı bir metin gösteriyoruz — aksi halde
+    // kullanıcı bunu "site bozuk" sanıp gereksiz yere destek/şikayet açıyor.
+    function liveShowPlayerError(hlsErrorData) {
+      const errorEl = document.getElementById('livePlayerError');
+      const textEl = document.getElementById('livePlayerErrorText');
+      if (textEl) {
+        let isCorsLike = false;
+        if (hlsErrorData && hlsErrorData.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          const details = hlsErrorData.details || '';
+          const netDetails = hlsErrorData.response || {};
+          // response.code === 0, tarayıcının CORS/opak engelleme yüzünden
+          // gerçek HTTP durum kodunu JS'e hiç iletmediği klasik imzadır.
+          const isLoadError = /manifestLoadError|levelLoadError|manifestLoadTimeOut|levelLoadTimeOut/.test(details);
+          if (isLoadError && (netDetails.code === 0 || netDetails.code === undefined)) {
+            isCorsLike = true;
+          }
+        }
+        if (isCorsLike) {
+          textEl.textContent = 'Yayın kaynağına bu tarayıcıdan erişilemiyor (kaynak sunucu engelliyor olabilir). Farklı bir ağ/tarayıcı deneyin ya da yayıncıya bildirin.';
+        } else {
+          textEl.textContent = 'Yayın açılamadı, bağlantı kesilmiş olabilir.';
+        }
+      }
+      errorEl?.classList.add('show');
+    }
+
     function liveInitPlayerIfNeeded(url) {
       if (liveCurrentPlayingUrl === url && liveHlsInstance) return; // zaten oynatılıyor
       liveDestroyPlayer();
@@ -18695,6 +18739,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveUnmuteHintShown = false;
       loadingEl?.classList.add('show');
       errorEl?.classList.remove('show');
+      const errorTextEl = document.getElementById('livePlayerErrorText');
+      if (errorTextEl) errorTextEl.textContent = 'Yayın açılamadı, bağlantı kesilmiş olabilir.';
 
       // Manifest belirli sürede gelmezse (CORS engeli, ölü link, sonsuz bekleme
       // yaratan fatal-olmayan hatalar vb.) kullanıcıyı sonsuza dek döndürmek
@@ -18704,7 +18750,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (loadingEl && loadingEl.classList.contains('show')) {
           console.error('[Live] Yayın zaman aşımına uğradı (15sn içinde manifest gelmedi):', url);
           loadingEl.classList.remove('show');
-          errorEl?.classList.add('show');
+          liveShowPlayerError(null);
         }
       }, 15000);
 
@@ -18721,6 +18767,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           loadingEl?.classList.remove('show');
           liveSafePlay(video);
           liveBuildQualityMenu(hls, data && data.levels);
+          liveStartDelayIndicator();
         });
         hls.on(Hls.Events.LEVEL_SWITCHED, (event, data) => {
           liveUpdateQualityLabel(hls, data.level);
@@ -18780,7 +18827,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               try { hls.recoverMediaError(); return; } catch (e) {}
             }
             loadingEl?.classList.remove('show');
-            errorEl?.classList.add('show');
+            liveShowPlayerError(data);
           }
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -18793,11 +18840,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }, { once: true });
         video.addEventListener('error', () => {
           loadingEl?.classList.remove('show');
-          errorEl?.classList.add('show');
+          // Safari'nin native <video> error event'i CORS/network detayını
+          // HLS.js kadar netleştirmiyor (sadece MediaError kodu verir),
+          // bu yüzden burada genel mesajla bırakıyoruz.
+          liveShowPlayerError(null);
         }, { once: true });
       } else {
         loadingEl?.classList.remove('show');
-        errorEl?.classList.add('show');
+        liveShowPlayerError(null);
       }
 
       liveSetupControlsAutoHide();
@@ -18836,10 +18886,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function liveBuildQualityMenu(hls, levels) {
       const menu = document.getElementById('liveQualityMenu');
       if (!menu || !levels || !levels.length) return;
-      let html = '<div class="live-quality-opt" data-level="-1" style="padding:8px 10px; border-radius:6px; cursor:pointer; font-size:12.5px; color:#fff;">Otomatik</div>';
+      const activeLevel = hls.currentLevel;
+      const autoStyle = activeLevel === -1 ? 'background:rgba(0,255,136,0.12); color:var(--primary); font-weight:700;' : 'color:#fff;';
+      let html = `<div class="live-quality-opt" data-level="-1" style="padding:8px 10px; border-radius:6px; cursor:pointer; font-size:12.5px; ${autoStyle}">Otomatik</div>`;
       levels.forEach((lvl, i) => {
         const label = lvl.height ? (lvl.height + 'p') : (Math.round((lvl.bitrate || 0) / 1000) + ' kbps');
-        html += `<div class="live-quality-opt" data-level="${i}" style="padding:8px 10px; border-radius:6px; cursor:pointer; font-size:12.5px; color:#fff;">${label}</div>`;
+        const optStyle = activeLevel === i ? 'background:rgba(0,255,136,0.12); color:var(--primary); font-weight:700;' : 'color:#fff;';
+        html += `<div class="live-quality-opt" data-level="${i}" style="padding:8px 10px; border-radius:6px; cursor:pointer; font-size:12.5px; ${optStyle}">${label}</div>`;
       });
       menu.innerHTML = html;
       menu.querySelectorAll('.live-quality-opt').forEach(opt => {
@@ -18851,6 +18904,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           hls.currentLevel = lvl; // -1 = otomatik (ABR)
           menu.style.display = 'none';
           if (lvl === -1) {
+            // Otomatik moda dönüldüğünde etiketi hemen "Oto" yap; birazdan
+            // gelecek LEVEL_SWITCHED eventi gerçek çözünürlüğü ekleyip
+            // "Oto 720p" haline getirecek (aşağıdaki liveUpdateQualityLabel).
             document.getElementById('liveQualityLabel').textContent = 'Oto';
           }
         });
@@ -18859,12 +18915,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function liveUpdateQualityLabel(hls, levelIndex) {
       const labelEl = document.getElementById('liveQualityLabel');
       if (!labelEl || !hls || !hls.levels || !hls.levels[levelIndex]) return;
-      // currentLevel -1 iken de bir seviye otomatik seçilip oynatılıyor;
-      // kullanıcı "Otomatik" seçtiyse (hls.currentLevel === -1) etiketi "Oto" bırakıyoruz,
-      // manuel seçimde ise gerçek çözünürlüğü gösteriyoruz.
-      if (hls.currentLevel !== -1) {
-        const lvl = hls.levels[levelIndex];
-        labelEl.textContent = lvl.height ? (lvl.height + 'p') : 'Kalite';
+      const lvl = hls.levels[levelIndex];
+      const resLabel = lvl.height ? (lvl.height + 'p') : 'Kalite';
+      // currentLevel -1 iken kullanıcı "Otomatik" seçmiştir (ABR aktif) ama
+      // hangi çözünürlüğün o an gerçekten oynatıldığını görmek faydalı —
+      // bu yüzden manuel seçimde sade "720p", otomatik modda "Oto 720p"
+      // gösteriyoruz. Böylece "Oto" etiketi tek başına anlamsız kalmıyor,
+      // ABR'nin o an ne seçtiğini de anında gösteriyor.
+      if (hls.currentLevel === -1) {
+        labelEl.textContent = 'Oto ' + resLabel;
+      } else {
+        labelEl.textContent = resLabel;
       }
     }
     document.getElementById('liveQualityBtn')?.addEventListener('click', (e) => {
@@ -18906,6 +18967,68 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.addEventListener('click', () => {
       const menu = document.getElementById('liveQualityMenu');
       if (menu) menu.style.display = 'none';
+    });
+
+    // ---------- Gecikme (canlı noktadan ne kadar geride) göstergesi ----------
+    // hls.liveSyncPosition, HLS.js'in "canlı" kabul ettiği en güncel oynatma
+    // noktasıdır; video.currentTime ile arasındaki fark kullanıcının canlıdan
+    // ne kadar geride olduğunu verir. Ağ/tampon dalgalanmalarıyla bu değer
+    // sürekli küçük küsuratlarla oynayacağından, yalnızca belirgin bir
+    // gecikme (>8sn) oluştuğunda rozeti gösteriyoruz; küçük farklar için
+    // sürekli yanıp sönen bir sayı kullanıcıyı gereksiz rahatsız eder.
+    let liveDelayIntervalId = null;
+    const LIVE_DELAY_SHOW_THRESHOLD = 8; // saniye
+
+    function liveStartDelayIndicator() {
+      liveStopDelayIndicator();
+      liveDelayIntervalId = setInterval(() => {
+        const hls = liveHlsInstance;
+        const video = document.getElementById('livePlayerVideo');
+        const tagEl = document.getElementById('liveDelayTag');
+        const pillEl = document.getElementById('liveWatchBadgePill');
+        if (!hls || !video || !tagEl || !pillEl) return;
+        // liveSyncPosition sadece HLS.js kullanılırken (native Safari HLS'te
+        // yok) mevcuttur; o durumda gecikme göstergesini gizli tutuyoruz.
+        const syncPos = hls.liveSyncPosition;
+        if (typeof syncPos !== 'number' || isNaN(syncPos) || !video.duration) {
+          tagEl.style.display = 'none';
+          pillEl.classList.remove('has-delay');
+          return;
+        }
+        const delay = Math.max(0, syncPos - video.currentTime);
+        if (delay >= LIVE_DELAY_SHOW_THRESHOLD) {
+          const rounded = Math.round(delay);
+          tagEl.textContent = rounded < 60 ? `-${rounded}sn` : `-${Math.round(rounded / 60)}dk`;
+          tagEl.style.display = 'inline';
+          pillEl.classList.add('has-delay');
+        } else {
+          tagEl.style.display = 'none';
+          pillEl.classList.remove('has-delay');
+        }
+      }, 2000);
+    }
+
+    function liveStopDelayIndicator() {
+      if (liveDelayIntervalId) { clearInterval(liveDelayIntervalId); liveDelayIntervalId = null; }
+      const tagEl = document.getElementById('liveDelayTag');
+      const pillEl = document.getElementById('liveWatchBadgePill');
+      if (tagEl) tagEl.style.display = 'none';
+      if (pillEl) pillEl.classList.remove('has-delay');
+    }
+
+    // "CANLI" rozetine dokununca anlık yayına atla. İzleyenler panelini açan
+    // mevcut liveWatchBadge tıklamasıyla çakışmasın diye stopPropagation
+    // kullanıyoruz ve sadece pill (rozetin kendisi) üzerinde dinliyoruz —
+    // "kişi izliyor" satırına dokunma hâlâ izleyenler panelini açacak.
+    document.getElementById('liveWatchBadgePill')?.addEventListener('click', (e) => {
+      const hls = liveHlsInstance;
+      const video = document.getElementById('livePlayerVideo');
+      if (!hls || !video || typeof hls.liveSyncPosition !== 'number') return;
+      e.stopPropagation();
+      try {
+        video.currentTime = hls.liveSyncPosition;
+        liveSafePlay(video);
+      } catch (err) {}
     });
 
     // ---------- Maç anketi (canlı yayın izleme ekranı) ----------
@@ -19200,6 +19323,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try { liveHlsInstance.destroy(); } catch (e) {}
         liveHlsInstance = null;
       }
+      liveStopDelayIndicator();
       liveCurrentPlayingUrl = null;
       if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
       if (liveBufferStallTimeoutId) { clearTimeout(liveBufferStallTimeoutId); liveBufferStallTimeoutId = null; }
