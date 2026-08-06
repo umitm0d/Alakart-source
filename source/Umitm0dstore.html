@@ -874,6 +874,7 @@
       flex-shrink: 0;
       position: relative;
       cursor: grab;
+      touch-action: none;
     }
     .live-chat-panel-head:active { cursor: grabbing; }
     /* Sürükleyerek kapatma tutamacı: başlık şeridinin üst-orta kısmında ince
@@ -898,6 +899,10 @@
       padding: 10px 14px;
       display: flex; flex-direction: column; gap: 8px;
       -webkit-overflow-scrolling: touch;
+      /* Dikey pan (scroll) tarayıcıya bırakılıyor ki liste kaydırması akıcı
+         kalsın; aşağı-çekme-ile-kapatma eşiği aşılınca JS preventDefault
+         ile devralıyor (bkz. initLiveChatSwipeToClose). */
+      touch-action: pan-y;
     }
     .live-chat-msg { display: flex; gap: 8px; align-items: flex-start; }
     .live-chat-msg-avatar {
@@ -19781,18 +19786,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       let lastMoveX = 0, lastMoveY = 0;
       let velocity = 0; // px/ms, pozitif = kapatma yönünde
       let activePointerId = null;
+      let captureEl = null; // pointer capture'ın alınacağı element (head ya da liste)
       // Sürükleme başlamadan önce küçük bir eşik: bu kadar hareket etmeden
       // "dragging" saymıyoruz, böylece basit bir tıklama (tap) sürüklemeyle
       // karışmıyor ve altındaki buton/ikonun click'i normal şekilde çalışır.
       const DRAG_START_THRESHOLD = 6;
 
-      function onStart(e) {
+      function onStart(e, sourceEl) {
         if (!liveChatPanelOpen) return;
         // Başlıktaki butonlara (anket/kapat) dokunuşlarda sürükleme takibi
         // yine başlasın (elle sürüklenebilsinler) ama biz burada engellemiyoruz;
         // asıl korumayı "movedEnough" eşiği sağlıyor: gerçek bir tap ise
         // transform hiç değişmeyecek ve tarayıcı normal click'i kendi üretecek.
         activePointerId = e.pointerId;
+        captureEl = sourceEl || head;
         dragging = true;
         movedEnough = false;
         axis = isLandscapeMode() ? 'x' : 'y';
@@ -19814,9 +19821,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           movedEnough = true;
           // Gerçek bir sürükleme başladı: artık animasyonsuz takip edip
           // altındaki elemente (video) tıklama sızmasın diye capture alalım.
+          // ÖNEMLİ: capture, sürüklemenin başladığı elemente (head VEYA
+          // liste) alınmalı — yanlış elemente capture almak pointermove
+          // olaylarının tarayıcının kendi scroll/tap-delay mantığına
+          // takılıp atlamalı/gecikmeli gelmesine, dolayısıyla kasmaya ve
+          // "birkaç denemede kapanma" hissine yol açıyordu.
           panel.style.transition = 'none';
-          head.setPointerCapture && head.setPointerCapture(e.pointerId);
+          if (captureEl && captureEl.setPointerCapture) {
+            try { captureEl.setPointerCapture(e.pointerId); } catch (err) {}
+          }
         }
+        e.preventDefault && e.preventDefault();
         const clamped = Math.max(0, delta); // sadece kapatma yönünü uygula
         panel.style.transform = axis === 'x' ? `translateX(${clamped}px)` : `translateY(${clamped}px)`;
 
@@ -19855,7 +19870,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       head.addEventListener('pointerdown', (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0) return;
-        onStart(e);
+        onStart(e, head);
       });
       head.addEventListener('pointermove', onMove);
       head.addEventListener('pointerup', onEnd);
@@ -19871,6 +19886,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // böylece kullanıcı mesajları yukarı kaydırırken (normal scroll)
       // kapatma sürüklemesiyle çakışma olmaz; liste en üstteyse ilk aşağı
       // hareket kapatma sürüklemesi olarak yorumlanır.
+      //
+      // touch-action: pan-y kalıyor (yukarı scroll serbest); eşik aşılıp
+      // movedEnough=true olduğu anda onMove içinde preventDefault + doğru
+      // elemente pointer capture alınıyor, böylece tarayıcı bu noktadan
+      // sonra native scroll'u devre dışı bırakıp olayları kesintisiz bize
+      // yönlendiriyor — önceki kasma/gecikme ve "birkaç denemede kapanma"
+      // sorunu buradan kaynaklanıyordu.
       const listEl = document.getElementById('liveChatPanelList');
       if (listEl) {
         let listDragCandidate = false;
@@ -19879,7 +19901,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (isLandscapeMode()) return; // yatayda kapatma yönü farklı, liste sürüklemesi devre dışı
           // Sadece liste zaten en üstteyse aday ol; değilse bu bir scroll'dur.
           listDragCandidate = listEl.scrollTop <= 0;
-          if (listDragCandidate) onStart(e);
+          if (listDragCandidate) onStart(e, listEl);
         });
         listEl.addEventListener('pointermove', (e) => {
           if (!listDragCandidate || !dragging) return;
