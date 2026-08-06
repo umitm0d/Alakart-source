@@ -656,6 +656,50 @@
     }
     .live-player-ctrl-btn.sync-active { animation: liveSyncPulse 1.8s ease-in-out infinite; }
 
+    /* Sağ kenar ses kaydırma şeridi: dokunup yukarı/aşağı sürükleyerek ses
+       seviyesini ayarlar. Şerit görünmez (sadece dokunuşu yakalar); ekranda
+       yalnızca kaydırırken beliren gösterge (ikon + dolu çubuk + yüzde) var. */
+    .live-volume-swipe-zone {
+      position: absolute; top: 0; right: 0; bottom: 0;
+      width: 72px;
+      z-index: 5;
+      touch-action: none;
+    }
+    .live-volume-indicator {
+      position: absolute;
+      top: 50%; right: 18px; transform: translateY(-50%);
+      display: none;
+      flex-direction: column; align-items: center;
+      gap: 8px;
+      background: rgba(var(--surface-rgb-inv), 0.55);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 16px;
+      padding: 14px 10px;
+      pointer-events: none;
+    }
+    .live-volume-indicator.show { display: flex; }
+    .live-volume-indicator-icon {
+      color: #fff; font-size: 16px;
+    }
+    .live-volume-indicator-track {
+      width: 5px; height: 90px;
+      border-radius: 3px;
+      background: rgba(255,255,255,0.2);
+      display: flex; align-items: flex-end;
+      overflow: hidden;
+    }
+    .live-volume-indicator-fill {
+      width: 100%;
+      background: var(--primary);
+      border-radius: 3px;
+      height: 100%;
+      transition: height 0.05s linear;
+    }
+    .live-volume-indicator-pct {
+      color: #fff; font-size: 11px; font-weight: 600;
+    }
+
     /* Kapatma seçim modalı: "Bu cihaz + diğerleri" / "Sadece bu cihaz"
        .live-watch-overlay (z-index:100050) İÇİNDE tetiklendiği için bu modal
        ondan daha yüksek bir z-index'te olmalı, aksi halde X butonuna basınca
@@ -7125,6 +7169,19 @@ body.low-perf .alarm-text {
       <div class="live-player-error" id="livePlayerError">
         <i class="fas fa-triangle-exclamation"></i>
         <div>Yayın açılamadı, bağlantı kesilmiş olabilir.</div>
+      </div>
+
+      <!-- Sağ kenarda dikey sürükleme alanı: yukarı kaydır = ses aç, aşağı
+           kaydır = ses kıs. Sadece bu dar şerit dokunuşları yakalar, geri
+           kalan video alanı (göster/gizle, çift dokunma) etkilenmez. -->
+      <div class="live-volume-swipe-zone" id="liveVolumeSwipeZone">
+        <div class="live-volume-indicator" id="liveVolumeIndicator">
+          <div class="live-volume-indicator-icon"><i class="fas fa-volume-high" id="liveVolumeIndicatorIcon"></i></div>
+          <div class="live-volume-indicator-track">
+            <div class="live-volume-indicator-fill" id="liveVolumeIndicatorFill"></div>
+          </div>
+          <div class="live-volume-indicator-pct" id="liveVolumeIndicatorPct">100%</div>
+        </div>
       </div>
       <div class="live-player-controls" id="livePlayerControls">
         <div class="live-player-btn-row">
@@ -17260,10 +17317,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (liveViewerCountRef) return;
       if (!firebaseReady || !firebaseDB) { setTimeout(liveWatchViewerCount, 800); return; }
       liveViewerCountRef = firebaseDB.ref('liveStream/viewers');
+      let liveLastViewerCount = null;
       liveViewerCountRef.on('value', snap => {
         const val = snap.val() || {};
         liveViewersMap = val;
         const count = Object.keys(val).length;
+        // Başka bir cihaz (ör. telefon "sadece bu cihazdan çık" ile presence'ını
+        // sildiğinde) her viewers/ değişiminde bu callback TV'de de tetiklenir.
+        // Sayı gerçekten değişmediyse DOM'a dokunmuyoruz — TV'de video oynarken
+        // gereksiz textContent/reflow, buffer stall recovery ile üst üste binip
+        // görünür bir takılma yaratabiliyordu.
+        if (count === liveLastViewerCount) return;
+        liveLastViewerCount = count;
         const countEl = document.getElementById('liveWatchViewersCount');
         if (countEl) countEl.textContent = String(count);
         // İzleyen listesi paneli açıksa gerçek zamanlı güncelle.
@@ -17403,15 +17468,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         hls.on(Hls.Events.ERROR, (event, data) => {
           console.error('[Live] HLS hata:', data && data.type, data && data.details, data);
           // bufferStalledError fatal değildir ama HLS.js her zaman kendiliğinden
-          // toparlanamayabilir; buffer tıkandığında akışı yeniden başlatarak
-          // video'nun donuk kalmasını engelliyoruz.
+          // toparlanamayabilir. ÖNCEKİ davranış her seferinde hls.startLoad()
+          // çağırıyordu — bu, akışı sıfırdan yeniden başlatıp canlı noktaya
+          // yeniden hizalar (liveSyncDurationCount ile) ve TV'de kısa ama fark
+          // edilir donma/atlama yaratıyordu. Özellikle bir başka cihaz (telefon)
+          // "sadece bu cihazdan çık" ile izleyen presence'ını silince, aynı anda
+          // gelen viewer-count re-render ile üst üste binip donma daha belirgin
+          // hissediliyordu. Şimdi önce HAFİF bir toparlanma deneniyor: buffer'ı
+          // hiç sıfırlamadan sadece videoyu küçük bir adım ileri kaydırıp devam
+          // ettirmeyi deniyoruz (media clock'u oynatıcıya "uyandır" sinyali).
+          // Bu birkaç kez üst üste yetmezse (kalıcı stall), ancak o zaman tam
+          // startLoad() ile yeniden başlatıyoruz.
           if (data && !data.fatal && data.details === 'bufferStalledError') {
             if (liveBufferStallTimeoutId) clearTimeout(liveBufferStallTimeoutId);
+            hls.__stallCount = (hls.__stallCount || 0) + 1;
             liveBufferStallTimeoutId = setTimeout(() => {
               liveBufferStallTimeoutId = null;
-              if (liveHlsInstance === hls) {
-                try { hls.startLoad(); } catch (e) {}
+              if (liveHlsInstance !== hls) return;
+              const v = document.getElementById('livePlayerVideo');
+              // İlk 2 stall'da: video'yu çok küçük ileri atlatarak (nudge)
+              // takılan buffer'ı kendiliğinden akmaya zorla — bu, tam
+              // startLoad()'a göre çok daha az görünür bir müdahale.
+              if (hls.__stallCount <= 2 && v && v.buffered && v.buffered.length) {
+                try {
+                  const bufferedEnd = v.buffered.end(v.buffered.length - 1);
+                  if (bufferedEnd > v.currentTime) {
+                    v.currentTime = Math.min(bufferedEnd - 0.1, v.currentTime + 0.3);
+                  }
+                  liveSafePlay(v);
+                } catch (e) {}
+                return;
               }
+              // Nudge yetmediyse (kalıcı/tekrarlayan stall): tam yeniden başlat.
+              try { hls.startLoad(); } catch (e) {}
+              hls.__stallCount = 0;
             }, 2000);
             return;
           }
@@ -17451,6 +17541,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       liveSetupControlsAutoHide();
+      liveSetupVolumeSwipe();
     }
 
     function liveDestroyPlayer() {
@@ -17511,6 +17602,111 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         topbar?.classList.add('hidden-controls');
       }
     });
+
+    // ---- Sağ kenar sürükleyerek ses ayarı ----
+    // Video alanının sağ kenarında dar bir dikey şerit: parmakla/mouse ile
+    // basılı tutup yukarı sürüklemek sesi artırır, aşağı sürüklemek azaltır.
+    // Referans: telefon ekranlarındaki çoğu video oynatıcıda (YouTube, native
+    // galeri vb.) kullanılan standart "sağ kenar = ses, sol kenar = parlaklık"
+    // davranışının ses kısmı. Burada sadece ses tarafı isteniyor.
+    let liveVolumeSwipeActive = false;
+    let liveVolumeSwipeStartY = 0;
+    let liveVolumeSwipeStartVal = 1;
+    let liveVolumeIndicatorHideTimeoutId = null;
+
+    function liveUpdateVolumeIndicator(vol) {
+      const fillEl = document.getElementById('liveVolumeIndicatorFill');
+      const pctEl = document.getElementById('liveVolumeIndicatorPct');
+      const iconEl = document.getElementById('liveVolumeIndicatorIcon');
+      const pct = Math.round(vol * 100);
+      if (fillEl) fillEl.style.height = pct + '%';
+      if (pctEl) pctEl.textContent = pct + '%';
+      if (iconEl) {
+        iconEl.className = pct === 0 ? 'fas fa-volume-xmark'
+          : pct < 50 ? 'fas fa-volume-low'
+          : 'fas fa-volume-high';
+      }
+    }
+
+    function liveShowVolumeIndicator() {
+      const el = document.getElementById('liveVolumeIndicator');
+      if (!el) return;
+      el.classList.add('show');
+      if (liveVolumeIndicatorHideTimeoutId) clearTimeout(liveVolumeIndicatorHideTimeoutId);
+      liveVolumeIndicatorHideTimeoutId = setTimeout(() => {
+        el.classList.remove('show');
+      }, 900);
+    }
+
+    function liveSetupVolumeSwipe() {
+      const zone = document.getElementById('liveVolumeSwipeZone');
+      const video = document.getElementById('livePlayerVideo');
+      if (!zone || !video || zone.__swipeBound) return;
+      zone.__swipeBound = true;
+
+      const onStart = (clientY) => {
+        liveVolumeSwipeActive = true;
+        liveVolumeSwipeStartY = clientY;
+        // Sessize alınmışsa (ör. otomatik oynatma engeli yüzünden) sürüklemeye
+        // 0'dan değil, videonun GERÇEK seviyesinden başla — muted true iken
+        // volume genelde son değerinde kalır, o yüzden gösterge tutarlı olsun
+        // diye muted durumunu 0 kabul ediyoruz.
+        liveVolumeSwipeStartVal = video.muted ? 0 : video.volume;
+        liveShowVolumeIndicator();
+        liveUpdateVolumeIndicator(liveVolumeSwipeStartVal);
+      };
+      const onMove = (clientY) => {
+        if (!liveVolumeSwipeActive) return;
+        // Şeridin yaklaşık yüksekliğinin tamamını (yukarı ucundan aşağı ucuna)
+        // %0-%100 aralığına eşliyoruz: her ~1.8px sürükleme %1 ses demek —
+        // TV/telefon ekranlarında rahat, hassas ama aşırı ince olmayan bir
+        // hassasiyet için ayarlandı.
+        const deltaY = liveVolumeSwipeStartY - clientY; // yukarı = pozitif
+        const deltaVol = deltaY / 180; // 180px = uçtan uca tam ses değişimi
+        let newVol = liveVolumeSwipeStartVal + deltaVol;
+        newVol = Math.max(0, Math.min(1, newVol));
+        video.volume = newVol;
+        video.muted = newVol === 0;
+        liveUpdateVolumeIndicator(newVol);
+        liveShowVolumeIndicator();
+      };
+      const onEnd = () => {
+        liveVolumeSwipeActive = false;
+      };
+
+      // Touch (telefon/tablet/dokunmatik TV)
+      zone.addEventListener('touchstart', (e) => {
+        e.stopPropagation();
+        onStart(e.touches[0].clientY);
+      }, { passive: true });
+      zone.addEventListener('touchmove', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onMove(e.touches[0].clientY);
+      }, { passive: false });
+      zone.addEventListener('touchend', (e) => {
+        e.stopPropagation();
+        onEnd();
+      }, { passive: true });
+
+      // Mouse / TV uzaktan kumanda + fare imlecini destekleyen TVBox'lar
+      zone.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        onStart(e.clientY);
+        const onMouseMove = (ev) => onMove(ev.clientY);
+        const onMouseUp = () => {
+          onEnd();
+          document.removeEventListener('mousemove', onMouseMove);
+          document.removeEventListener('mouseup', onMouseUp);
+        };
+        document.addEventListener('mousemove', onMouseMove);
+        document.addEventListener('mouseup', onMouseUp);
+      });
+
+      // Şeride herhangi bir dokunuş/tıklama, altındaki video'nun kontrol
+      // göster/gizle toggle'ını TETİKLEMESİN — sadece ses ayarı için kullanılsın.
+      zone.addEventListener('click', (e) => e.stopPropagation());
+    }
 
     // ---- Ekran modu (Boyut) — UMiTTV player'ıyla birebir aynı 3'lü döngü:
     // contain (orijinal oran) → cover (kırparak kaplar) → none (esnetir, tam
