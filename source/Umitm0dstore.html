@@ -22479,6 +22479,79 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // level === 0: modal da forum da açık değil — tarayıcı zaten geri gitti
         // (ya da PWA'da uygulamadan çıkma davranışı devam eder).
       });
+
+      // ------------------------------------------------------------------------
+      // GİRİŞ (authGate) EKRANINDA "TEKRAR BAS, ÇIK" DAVRANIŞI
+      // ------------------------------------------------------------------------
+      // Ana sayfada, kullanıcı henüz giriş yapmamışsa #authGate ekranı (login)
+      // gösterilir. Bu ekrandayken geri tuşuna/gestüre basınca (yukarıdaki
+      // popstate handler'ı modal/forum bulamayıp hiçbir şey yapmadığında)
+      // uygulamadan direkt çıkmak yerine, native Android uygulamalarındaki gibi
+      // "Çıkmak için tekrar geri tuşuna bas" uyarısı gösterip 2 saniye içinde
+      // ikinci kez basılırsa gerçekten çıkışa izin veriyoruz.
+      let authGateExitArmed = false;
+      let authGateExitArmedTimer = null;
+      const AUTH_GATE_EXIT_WINDOW_MS = 2000;
+
+      function isAuthGateVisible() {
+        const gate = document.getElementById('authGate');
+        if (!gate) return false;
+        return getComputedStyle(gate).display !== 'none';
+      }
+
+      // Login ekranı görünürken her zaman bir history guard'ı olsun ki geri
+      // tuşu doğrudan tarayıcı/uygulama geçmişine gitmeden bizim popstate
+      // dinleyicimize düşsün. authGate görünürlüğü değiştikçe (giriş
+      // yapılınca gizlenir, çıkış yapılınca tekrar gösterilir) buna göre
+      // guard ekleyip kaldırıyoruz.
+      let authGateGuardPushed = false;
+      function syncAuthGateBackGuard() {
+        const visible = isAuthGateVisible();
+        if (visible && !authGateGuardPushed) {
+          pushBackGuardState();
+          authGateGuardPushed = true;
+        } else if (!visible) {
+          authGateGuardPushed = false;
+          authGateExitArmed = false;
+          if (authGateExitArmedTimer) { clearTimeout(authGateExitArmedTimer); authGateExitArmedTimer = null; }
+        }
+      }
+      (function watchAuthGateVisibility() {
+        const gate = document.getElementById('authGate');
+        if (!gate) return;
+        syncAuthGateBackGuard();
+        const mo = new MutationObserver(syncAuthGateBackGuard);
+        mo.observe(gate, { attributes: true, attributeFilter: ['style', 'class'] });
+      })();
+
+      window.addEventListener('popstate', () => {
+        // Üstteki ana popstate dinleyicisi zaten açık modal/forum varsa onu
+        // kapatıp burada devam etmeyecek şekilde return ediyor; bu ikinci
+        // dinleyici sadece login ekranı görünürken ve başka kapatılacak bir
+        // şey yokken devreye girer.
+        if (!isAuthGateVisible()) return;
+        if (findVisibleBackClosable()) return; // başka bir modal zaten kapatıldı
+
+        if (!authGateExitArmed) {
+          authGateExitArmed = true;
+          // Tekrar basılabilmesi için history'ye yeniden bir guard ekle.
+          pushBackGuardState();
+          if (typeof showToast === 'function') {
+            showToast('Çıkmak için tekrar geri tuşuna bas', 'info');
+          }
+          authGateExitArmedTimer = setTimeout(() => {
+            authGateExitArmed = false;
+            authGateExitArmedTimer = null;
+          }, AUTH_GATE_EXIT_WINDOW_MS);
+          return;
+        }
+        // İkinci basış: pencere içindeyiz. Bu popstate zaten bizim eklediğimiz
+        // guard'ı tüketti (tarayıcı geçmişinde bir adım geri gitti); burada
+        // TEKRAR pushBackGuardState() çağırmayarak bir sonraki geri
+        // tuşunun/gestürün gerçekten uygulamadan çıkmasına izin veriyoruz.
+        if (authGateExitArmedTimer) { clearTimeout(authGateExitArmedTimer); authGateExitArmedTimer = null; }
+        authGateExitArmed = false;
+      });
     })();
   </script>
 
