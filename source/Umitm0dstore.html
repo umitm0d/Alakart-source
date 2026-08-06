@@ -658,6 +658,26 @@
     }
     .live-player-ctrl-btn.sync-active { animation: liveSyncPulse 1.8s ease-in-out infinite; }
 
+    /* TVBox butonu: ekran yansıtma yerine, senkronizasyon ile uyumlu şekilde
+       ekranı yatay çevirip TV/kutu cihazlarına uygun boyutu ayarlamak için.
+       İkonun altında küçük "TVBOX" etiketi görünür. Aktifken (yatay kilit
+       açıkken) senkronizasyon butonuyla aynı vurgu stiliyle yeşile döner. */
+    .live-player-ctrl-btn.tvbox-btn {
+      width: auto; min-width: 52px; padding: 0 10px;
+      flex-direction: column; gap: 1px;
+    }
+    .live-player-ctrl-btn.tvbox-btn .tvbox-label {
+      font-size: 8px; font-weight: 700; letter-spacing: 0.4px;
+      line-height: 1; text-transform: uppercase;
+    }
+    .live-player-ctrl-btn.tvbox-active {
+      background: var(--primary);
+      color: #06110c;
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(0,255,136,0.25), 0 4px 16px rgba(0,255,136,0.45);
+    }
+    .live-player-ctrl-btn.tvbox-active:active { transform: scale(0.9); }
+
     /* Sağ kenar ses kaydırma şeridi: dokunup yukarı/aşağı sürükleyerek ses
        seviyesini ayarlar. Şerit görünmez (sadece dokunuşu yakalar); ekranda
        yalnızca kaydırırken beliren gösterge (ikon + dolu çubuk + yüzde) var.
@@ -7193,6 +7213,7 @@ body.low-perf .alarm-text {
           <button class="live-player-ctrl-btn" id="liveFullscreenBtn" title="Tam ekran"><i class="fas fa-up-right-and-down-left-from-center"></i></button>
           <button class="live-player-ctrl-btn" id="liveCastBtn" title="Ekranı yansıt"><i class="fas fa-tv"></i></button>
           <button class="live-player-ctrl-btn" id="liveSyncBtn" title="TV cihazlarınla senkronize et"><i class="fas fa-arrows-rotate"></i></button>
+          <button class="live-player-ctrl-btn tvbox-btn" id="liveTvboxBtn" title="TVBox için ekranı yatay çevir ve boyutu ayarla"><i class="fas fa-mobile-screen-button" id="liveTvboxIcon"></i><span class="tvbox-label">TVBox</span></button>
           <button class="live-player-ctrl-btn" id="liveNotifToggleBtn" title="Yayın bildirimleri açık"><i class="fas fa-bell" id="liveNotifToggleIcon"></i></button>
           <button class="live-player-ctrl-btn" id="livePlayerCloseBtn" title="Yayını kapat"><i class="fas fa-xmark"></i></button>
         </div>
@@ -17188,6 +17209,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveInitNotifToggleBtn();
       liveJoinViewerPresence();
       if (typeof liveRenderSyncBtn === 'function') liveRenderSyncBtn();
+      if (typeof liveRenderTvboxBtn === 'function') liveRenderTvboxBtn();
     }
 
     function liveCloseWatch() {
@@ -17211,6 +17233,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveDestroyPlayer();
       document.querySelector('.umit-teaser-btn')?.classList.remove('hidden');
       liveLeaveViewerPresence();
+      // TVBox modu açık kalmış olabilir — izleme ekranı kapanınca yatay
+      // kilidi kaldır ki kullanıcı ana sayfada istemsizce yatay kalmasın.
+      if (liveTvboxActive) {
+        try {
+          if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+            screen.orientation.unlock();
+          }
+        } catch (e) { /* yoksay */ }
+        liveTvboxActive = false;
+        if (typeof liveRenderTvboxBtn === 'function') liveRenderTvboxBtn();
+      }
       // İzleme ekranı kapanınca yayın hâlâ canlıysa zıplama tekrar başlasın.
       liveOnStreamStateChanged();
     }
@@ -17981,6 +18014,78 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         console.error('[Live] Yansıtma hatası:', e);
         showToast('Ekran yansıtma başlatılamadı', 'error');
+      }
+    });
+
+    // ==================== TVBOX (yatay çevir + boyut ayarla) ====================
+    // Ekran yansıtma (Remote Playback/Chromecast) yerine, senkronizasyon ile
+    // uyumlu bir alternatif: TVBox/Android kutu cihazlarda genelde yansıtma
+    // API'si desteklenmez ya da anlamsızdır (zaten TV'nin kendi ekranındadır),
+    // bu yüzüzden bu buton yerine cihazın kendi ekranını TV'ye uygun şekilde
+    // yatay (landscape) döndürüp, video boyut modunu da TV için en uygun
+    // moda (cover) getirir. Senkronizasyon (liveSyncBtn) açıkken bu diğer
+    // cihazları etkilemez, sadece BU cihazın görünümünü ayarlar — dolayısıyla
+    // senkronizasyonla birlikte sorunsuz kullanılabilir.
+    let liveTvboxActive = false;
+    function liveRenderTvboxBtn() {
+      const btn = document.getElementById('liveTvboxBtn');
+      const icon = document.getElementById('liveTvboxIcon');
+      if (!btn || !icon) return;
+      btn.classList.toggle('tvbox-active', liveTvboxActive);
+      icon.className = liveTvboxActive ? 'fas fa-mobile-screen' : 'fas fa-mobile-screen-button';
+      btn.title = liveTvboxActive
+        ? 'TVBox modu açık — yatay kilit ve TV boyutu aktif'
+        : 'TVBox için ekranı yatay çevir ve boyutu ayarla';
+    }
+    async function liveApplyTvboxSize() {
+      // TV ekranlarında video genelde ekranı tam kaplasın istenir; oran
+      // sığdırma yerine kırparak kaplayan "cover" moduna geçiriyoruz.
+      const video = document.getElementById('livePlayerVideo');
+      if (!video) return;
+      const coverIdx = liveObjectFits.indexOf('cover');
+      if (coverIdx !== -1 && liveObjectFitIdx !== coverIdx) {
+        liveObjectFitIdx = coverIdx;
+        video.classList.remove('video-contain', 'video-cover', 'video-none');
+        video.classList.add('video-cover');
+        liveUpdateFitIcon();
+      }
+    }
+    document.getElementById('liveTvboxBtn')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      liveShowControls();
+      try {
+        if (!liveTvboxActive) {
+          // Ekranı yatay çevir (destekleniyorsa kilitle, desteklenmiyorsa
+          // sadece kullanıcıya elle çevirmesi için uyarı göster).
+          try {
+            if (screen.orientation && typeof screen.orientation.lock === 'function') {
+              await screen.orientation.lock('landscape');
+            } else {
+              showToast('Cihazını yatay konuma çevir', 'info');
+            }
+          } catch (orientErr) {
+            console.log('[Live] TVBox yatay kilit desteklenmiyor:', orientErr && orientErr.message);
+            showToast('Cihazını yatay konuma çevir', 'info');
+          }
+          await liveApplyTvboxSize();
+          liveTvboxActive = true;
+          liveRenderTvboxBtn();
+          showToast('TVBox modu açıldı — yatay + TV boyutu', 'success');
+        } else {
+          try {
+            if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+              screen.orientation.unlock();
+            }
+          } catch (unlockErr) {
+            console.log('[Live] TVBox kilit kaldırılamadı:', unlockErr && unlockErr.message);
+          }
+          liveTvboxActive = false;
+          liveRenderTvboxBtn();
+          showToast('TVBox modu kapatıldı', 'info');
+        }
+      } catch (err) {
+        console.error('[Live] TVBox modu hatası:', err);
+        showToast('TVBox modu ayarlanamadı', 'error');
       }
     });
 
