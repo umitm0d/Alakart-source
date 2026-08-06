@@ -122,6 +122,20 @@
       overscroll-behavior-y: contain;
     }
 
+    /* Tarayıcının body'yi Fullscreen API ile tam ekrana alırken uyguladığı
+       varsayılan User-Agent stilini (genelde width/height:100% + bazen
+       overflow kısıtlaması) kendi scroll davranışımızla çakışmayacak şekilde
+       geçersiz kılar — body her zaman kendi dikey scroll'unu koruyabilsin
+       diye burada overflow-y açıkça 'auto' bırakılıyor. Modal açıkken zaten
+       html.scroll-locked devreye girip bunu ezer (yukarıdaki kural daha
+       sonra tanımlandığı ve !important kullandığı için önceliklidir). */
+    body:fullscreen, body:-webkit-full-screen {
+      width: 100%;
+      height: 100%;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
     /* Modal açıkken arka planın (html dahil) scroll etmesini kesin olarak engeller.
        Sadece body.style.overflow='hidden' yetmiyor çünkü mobil Chrome'da <html> kendi
        scroll'unu sürdürebiliyor; bu yüzden body'yi fixed'leyip <html>'i de kilitliyoruz. */
@@ -8068,6 +8082,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // başlamayı DENER (tarayıcılar kullanıcı etkileşimi olmadan fullscreen
     // API'sini genelde reddeder, bu yüzden ilk gerçek dokunuşta/tıklamada
     // devreye giren bir "auto-request" yaklaşımı kullanılıyor, bkz. altta).
+    //
+    // ÖNEMLİ: document.documentElement (<html>) yerine document.body
+    // fullscreen'e alınıyor. Sebep: tarayıcıların <html> için uyguladığı
+    // varsayılan :fullscreen User-Agent stili (overflow:hidden vb.) bazı
+    // mobil tarayıcılarda tam ekrandan çıkıldıktan SONRA da temizlenmeyip
+    // sayfanın tamamen scroll edilemez kalmasına yol açıyordu — "tam ekran
+    // yapınca ve çıkınca scroll olmuyor" sorunu tam olarak buydu. body'yi
+    // fullscreen yapmak bu UA davranışını <html> üzerinden değil <body>
+    // üzerinden tetikler ve biz zaten <body> scroll'unu kendi kilit
+    // sistemimizle (lockBodyScroll/unlockBodyScroll) yönettiğimiz için daha
+    // öngörülebilir. Ayrıca her fullscreenchange'de scroll ile ilgili tüm
+    // stiller elle "onarılıyor" (bkz. __fixScrollAfterFullscreenChange).
     // ========================================
     const APP_FULLSCREEN_PREF_KEY = 'appFullscreenEnabled';
     let appFullscreenPref = false;
@@ -8092,8 +8118,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Tarayıcının fullscreen'e girerken/çıkarken <html>/<body>'ye zorla
+    // uyguladığı (veya bazı cihazlarda çıkışta temizlemeyi unuttuğu) scroll
+    // kısıtlamalarını elle onarır. html.scroll-locked class'ı AKTİF DEĞİLSE
+    // (yani gerçekten bir modal açık değilse) hem html hem body'nin scroll
+    // edebilir durumda olduğunu garanti eder.
+    function __fixScrollAfterFullscreenChange() {
+      // Bir modal (scroll-locked) zaten açıksa ona müdahale etme — o kendi
+      // kilidini kendi yönetiyor.
+      if (document.documentElement.classList.contains('scroll-locked')) return;
+      document.documentElement.style.overflow = '';
+      document.documentElement.style.height = '';
+      document.body.style.overflow = '';
+      document.body.style.position = '';
+      document.body.style.top = '';
+      document.body.style.height = '';
+    }
+
     async function toggleAppFullscreen() {
-      const el = document.documentElement;
+      const el = document.body;
       try {
         if (!isAppFullscreenActive()) {
           await (el.requestFullscreen ? el.requestFullscreen() : el.webkitRequestFullscreen && el.webkitRequestFullscreen());
@@ -8107,11 +8150,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         console.error('[Tam Ekran] Değiştirilemedi:', e);
         showToast('Tam ekran desteklenmiyor', 'error');
       }
+      // Fullscreen API'nin geçişi bitirmesi bir sonraki mikro görevde (event
+      // sırası) gerçekleşebildiği için stil onarımını kısa bir gecikmeyle de
+      // tekrar deniyoruz — bazı Android WebView'lerde tek seferlik onarım
+      // geçiş tamamlanmadan çalışıp etkisiz kalabiliyordu.
+      __fixScrollAfterFullscreenChange();
+      setTimeout(__fixScrollAfterFullscreenChange, 50);
+      setTimeout(__fixScrollAfterFullscreenChange, 300);
       updateAppFullscreenBtn();
     }
 
-    document.addEventListener('fullscreenchange', updateAppFullscreenBtn);
-    document.addEventListener('webkitfullscreenchange', updateAppFullscreenBtn);
+    document.addEventListener('fullscreenchange', () => {
+      updateAppFullscreenBtn();
+      __fixScrollAfterFullscreenChange();
+      setTimeout(__fixScrollAfterFullscreenChange, 50);
+    });
+    document.addEventListener('webkitfullscreenchange', () => {
+      updateAppFullscreenBtn();
+      __fixScrollAfterFullscreenChange();
+      setTimeout(__fixScrollAfterFullscreenChange, 50);
+    });
 
     // Sayfa açılışında: tercih daha önce "açık" olarak kaydedildiyse otomatik
     // tam ekrana geçmeyi dener. Tarayıcılar (Chrome/Android dahil) kullanıcı
@@ -8126,7 +8184,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         document.removeEventListener('click', tryAutoFullscreen);
         document.removeEventListener('touchend', tryAutoFullscreen);
         if (!appFullscreenPref || isAppFullscreenActive()) return;
-        const el = document.documentElement;
+        const el = document.body;
         try {
           await (el.requestFullscreen ? el.requestFullscreen() : el.webkitRequestFullscreen && el.webkitRequestFullscreen());
         } catch (e) {
