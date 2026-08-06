@@ -17305,6 +17305,53 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let liveCurrentPlayingUrl = null;
     let livePlayerTimeoutId = null;
     let liveBufferStallTimeoutId = null;
+
+    // play() çağrısını güvenli şekilde dener: tarayıcı sesli otomatik oynatmayı
+    // engellerse (özellikle senkronizasyon ile UZAKTAN, kullanıcı dokunuşu
+    // olmadan açılan TV/diğer cihazlarda NotAllowedError fırlatır), videoyu
+    // SESSİZE alıp tekrar dener — böylece ekran siyah kalmaz, en azından
+    // görüntü sessiz başlar ve kullanıcı "sesi aç" düğmesiyle açabilir.
+    function liveSafePlay(video) {
+      if (!video) return;
+      const attempt = video.play();
+      if (attempt && typeof attempt.catch === 'function') {
+        attempt.catch(err => {
+          console.warn('[Live] Sesli otomatik oynatma engellendi, sessize alınıp tekrar deneniyor:', err && err.name);
+          if (!video.muted) {
+            video.muted = true;
+            liveShowUnmuteHint();
+            const retry = video.play();
+            if (retry && typeof retry.catch === 'function') {
+              retry.catch(err2 => {
+                // Sessizken bile oynatılamadıysa gerçek bir hata var — hata ekranını göster.
+                console.error('[Live] Sessiz oynatma da başarısız:', err2);
+                document.getElementById('livePlayerLoading')?.classList.remove('show');
+                document.getElementById('livePlayerError')?.classList.add('show');
+              });
+            }
+          }
+        });
+      }
+    }
+
+    // Sessize alınarak başlatıldığında kullanıcıya kısa bir "sesi aç" ipucu
+    // gösterir; ses butonu zaten cast/senkron butonlarının yanında olduğundan
+    // burada ayrıca yeni bir buton eklemek yerine mevcut toast'ı kullanıyoruz.
+    let liveUnmuteHintShown = false;
+    function liveShowUnmuteHint() {
+      if (liveUnmuteHintShown) return;
+      liveUnmuteHintShown = true;
+      showToast('Yayın sessiz açıldı, sesi açmak için videoya dokun', 'info');
+      const video = document.getElementById('livePlayerVideo');
+      const unmuteOnce = () => {
+        if (video && video.muted) video.muted = false;
+        video?.removeEventListener('click', unmuteOnce);
+        document.getElementById('livePlayerWrap')?.removeEventListener('click', unmuteOnce);
+      };
+      video?.addEventListener('click', unmuteOnce, { once: true });
+      document.getElementById('livePlayerWrap')?.addEventListener('click', unmuteOnce, { once: true });
+    }
+
     function liveInitPlayerIfNeeded(url) {
       if (liveCurrentPlayingUrl === url && liveHlsInstance) return; // zaten oynatılıyor
       liveDestroyPlayer();
@@ -17313,6 +17360,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const loadingEl = document.getElementById('livePlayerLoading');
       const errorEl = document.getElementById('livePlayerError');
       if (!video) return;
+      liveUnmuteHintShown = false;
       loadingEl?.classList.add('show');
       errorEl?.classList.remove('show');
 
@@ -17339,7 +17387,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
           loadingEl?.classList.remove('show');
-          video.play().catch(() => {});
+          liveSafePlay(video);
         });
         hls.on(Hls.Events.ERROR, (event, data) => {
           console.error('[Live] HLS hata:', data && data.type, data && data.details, data);
@@ -17380,7 +17428,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         video.addEventListener('loadedmetadata', () => {
           if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
           loadingEl?.classList.remove('show');
-          video.play().catch(() => {});
+          liveSafePlay(video);
         }, { once: true });
         video.addEventListener('error', () => {
           loadingEl?.classList.remove('show');
@@ -17690,9 +17738,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           liveRenderSyncBtn();
           showToast('Senkronizasyon açıldı — TV PIN\'li cihazlarında da açılacak', 'success');
         } else {
-          // Butona tekrar basarak kapatmak istiyorsa da aynı seçim ekranını
-          // göster (X butonuyla aynı davranış tutarlı olsun).
-          liveShowCloseChoice();
+          // Buton zaten bir toggle: tekrar basınca senkronizasyonu doğrudan
+          // kapat (soru sormadan) — TV dahil tüm senkronize cihazlarda yayın
+          // kapanır. "2 seçenekli" soru sadece player'ın X (kapat) butonuna
+          // basıldığında sorulur.
+          await ref.set({ action: 'close-all', ts: Date.now(), originDeviceId: myDeviceId });
+          liveSyncActive = false;
+          liveRenderSyncBtn();
+          showToast('Senkronizasyon kapatıldı', 'info');
         }
       } catch (err) {
         console.error('[Live] Senkronizasyon güncellenemedi:', err);
