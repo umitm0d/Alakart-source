@@ -17194,6 +17194,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!liveIsWatchOpen) return; // zaten kapalı, kilidi ikinci kez açma
       liveIsWatchOpen = false;
       unlockBodyScroll(); // arka plan scroll kilidini kaldır
+      // Fullscreen açıkken doğrudan "X" ile kapatılmışsa (fullscreenchange
+      // event'i çalışmadan) toast hâlâ livePlayerWrap içinde kalmış olabilir —
+      // her ihtimale karşı normal yerine geri koy.
+      if (typeof __restoreToastFromFullscreenLayer === 'function') __restoreToastFromFullscreenLayer();
+      // Yayından çıkarken fullscreen'de kalınmış olabilir, tarayıcıyı da
+      // normale döndür — aksi halde küçülen/kapanan video ile fullscreen
+      // durumu senkron kalmaz.
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        (document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen && document.webkitExitFullscreen())?.catch?.(() => {});
+      }
       const overlay = document.getElementById('liveWatchOverlay');
       overlay.classList.remove('show');
       if (liveCountdownIntervalId) { clearInterval(liveCountdownIntervalId); liveCountdownIntervalId = null; }
@@ -17784,6 +17794,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       showToast(`Ekran: ${mode}`, 'info');
       liveShowControls();
     });
+    // touchend'i de burada durduruyoruz — video'nun manuel çift-dokunma
+    // algılayıcısına kadar yükselip (bubble) yanlışlıkla tam ekranı
+    // tetiklemesini (ya da sayaç bozulmasını) engeller. Ekran Modu butonuna
+    // art arda hızlı basıldığında bu olmadan boyut değiştirmek zorlaşıyordu.
+    document.getElementById('liveFitBtn')?.addEventListener('touchend', (e) => {
+      e.stopPropagation();
+    }, { passive: true });
 
     // Tam ekran (buton VE videoya çift dokunma/çift tıklama ile tetiklenir)
     async function liveToggleFullscreen() {
@@ -17791,7 +17808,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const btn = document.getElementById('liveFullscreenBtn');
       if (!wrap) return;
       try {
-        if (!document.fullscreenElement) {
+        if (!document.fullscreenElement && !document.webkitFullscreenElement) {
           await (wrap.requestFullscreen ? wrap.requestFullscreen() : wrap.webkitRequestFullscreen && wrap.webkitRequestFullscreen());
           btn?.classList.add('active');
         } else {
@@ -17805,26 +17822,97 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveShowControls();
     }
     document.getElementById('liveFullscreenBtn')?.addEventListener('click', liveToggleFullscreen);
-    document.addEventListener('fullscreenchange', () => {
+
+    // Toast bildirimi normalde sayfanın genel body'sinde duran, position:fixed
+    // bir eleman. Tarayıcının Fullscreen API'si bir elementi (livePlayerWrap)
+    // tam ekrana aldığında, o element ayrı bir "top layer"da render edilir ve
+    // bu katmanın DIŞINDA kalan HİÇBİR eleman (z-index ne olursa olsun) artık
+    // görünmez. Bu yüzden tam ekrandayken "Ekran: cover" gibi toast'lar hiç
+    // görünmüyordu. Çözüm: fullscreen'e girerken toast elementini GEÇİCİ
+    // olarak livePlayerWrap'in İÇİNE taşıyoruz (aynı top layer'da olsun diye),
+    // fullscreen'den çıkınca orijinal yerine (body sonu) geri koyuyoruz.
+    let __toastOriginalParent = null;
+    let __toastOriginalNextSibling = null;
+    function __moveToastIntoFullscreenLayer() {
+      const toastEl = document.getElementById('toastNotification');
+      const wrap = document.getElementById('livePlayerWrap');
+      if (!toastEl || !wrap || toastEl.parentNode === wrap) return;
+      __toastOriginalParent = toastEl.parentNode;
+      __toastOriginalNextSibling = toastEl.nextSibling;
+      wrap.appendChild(toastEl);
+    }
+    function __restoreToastFromFullscreenLayer() {
+      const toastEl = document.getElementById('toastNotification');
+      if (!toastEl || !__toastOriginalParent) return;
+      if (__toastOriginalNextSibling) {
+        __toastOriginalParent.insertBefore(toastEl, __toastOriginalNextSibling);
+      } else {
+        __toastOriginalParent.appendChild(toastEl);
+      }
+      __toastOriginalParent = null;
+      __toastOriginalNextSibling = null;
+    }
+
+    // Tarayıcının kendi geri tuşu/Esc/sistem gesture'ıyla (bizim butonumuz
+    // DIŞINDA) fullscreen'den çıkılabilir — bu durumda liveCloseWatch() hiç
+    // çalışmaz, sadece bu event tetiklenir. Böyle bir çıkışta izleme ekranı
+    // (liveWatchOverlay) hâlâ açık kalmaya devam eder, bu da beklenen
+    // davranıştır (kullanıcı sadece tam ekrandan çıktı, yayını kapatmadı).
+    // Fakat bazı Android WebView/TVBox'larda bu geçişte livePlayerControls
+    // katmanının pointer-events durumu veya body scroll kilidi tutarsız
+    // kalabiliyor ("tam ekrandan çıkınca ana sayfa dokunmatiği çalışmıyor,
+    // ancak normale dönünce düzeliyor" belirtisi tam olarak buydu) — bu
+    // yüzden her fullscreenchange'de kontrolleri ve pointer-events durumunu
+    // zorla normale döndürüyoruz.
+    function __onFullscreenChange() {
+      const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
       const btn = document.getElementById('liveFullscreenBtn');
-      if (btn) btn.classList.toggle('active', !!document.fullscreenElement);
-    });
+      if (btn) btn.classList.toggle('active', isFs);
+      if (isFs) {
+        __moveToastIntoFullscreenLayer();
+      } else {
+        __restoreToastFromFullscreenLayer();
+        // Fullscreen'den (tarayıcı geri tuşu/Esc ile) çıkıldığında kontrol
+        // katmanının görünür ve dokunulabilir kalmasını garanti et — bazı
+        // cihazlarda opacity/pointer-events geçişi takılı kalabiliyor.
+        const controls = document.getElementById('livePlayerControls');
+        const topbar = document.getElementById('liveWatchTopbar');
+        controls?.classList.remove('hidden-controls');
+        topbar?.classList.remove('hidden-controls');
+        if (liveIsWatchOpen) liveShowControls();
+      }
+    }
+    document.addEventListener('fullscreenchange', __onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', __onFullscreenChange);
 
     // Videoya çift tıklama/çift dokunma: tam ekrana geç, tekrar çift
     // tıklanınca/dokununca normale dön. dblclick masaüstü fare için,
     // touchend tabanlı manuel çift-dokunma algılaması mobil dokunmatik
     // ekranlar için (mobil tarayıcılarda dblclick her zaman güvenilir
     // tetiklenmeyebiliyor).
+    // ÖNEMLİ: bu dinleyiciler videoNUN KENDİSİNE bağlı, ama alt kontrol
+    // butonları (fit/fullscreen/cast/sync/bildirim/kapat) video'nun ÜZERİNDE
+    // konumlanan .live-player-controls katmanının içinde yer alıyor. Butona
+    // hızlı art arda basıldığında (ör. ekran boyutunu birkaç kez değiştirmek
+    // için Ekran Modu butonuna üst üste dokunmak) bu touchend'ler video
+    // elemanına kadar yükselip (bubble) manuel çift-dokunma sayacını da
+    // tetikleyebiliyordu — bu da "boyut değiştirmeye çalışırken aniden tam
+    // ekrana geçme/boyut değiştirmemesi" sorununa yol açıyordu. Çözüm: olay
+    // hedefi (e.target) bir kontrol butonunun içindeyse bu dinleyiciler hiç
+    // devreye girmesin.
     (function initLiveVideoDoubleTap() {
       const video = document.getElementById('livePlayerVideo');
       if (!video) return;
+      const isCtrlBtnTarget = (e) => !!(e.target && e.target.closest && e.target.closest('.live-player-ctrl-btn'));
       video.addEventListener('dblclick', (e) => {
+        if (isCtrlBtnTarget(e)) return;
         e.preventDefault();
         e.stopPropagation();
         liveToggleFullscreen();
       });
       let lastTapTs = 0;
       video.addEventListener('touchend', (e) => {
+        if (isCtrlBtnTarget(e)) return;
         const now = Date.now();
         if (now - lastTapTs < 320) {
           e.preventDefault();
