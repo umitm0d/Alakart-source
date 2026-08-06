@@ -22,10 +22,31 @@ jobs:
         env:
           TOKEN: ${{ secrets.DISPATCH_TOKEN }}
         run: |
-          curl -X POST \
+          if [ -z "$TOKEN" ]; then
+            echo "::error::DISPATCH_TOKEN secret'ı tanımlı değil. Repo Settings > Secrets and variables > Actions kısmından ekleyin."
+            exit 1
+          fi
+
+          # ÖNEMLİ DÜZELTME: eski haliyle curl'de -f (fail-on-error) yoktu.
+          # Bu yüzden GitHub API 401/403/404 gibi bir hata dönse bile curl
+          # exit code 0 ile çıkıyor, adım YEŞİL görünüyordu — ama Alakart
+          # reposundaki asıl deploy workflow'u hiç tetiklenmiyordu. Aşağıda
+          # HTTP durum kodunu ayrıca yakalayıp 2xx dışında bir kod gelirse
+          # adımı bilerek FAIL ettiriyoruz, cevabı da log'a yazdırıyoruz.
+          HTTP_STATUS=$(curl -s -o /tmp/dispatch_response.json -w "%{http_code}" -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             https://api.github.com/repos/umitm0d/Alakart/actions/workflows/deploy-pages.yml/dispatches \
-            -d '{"ref":"main"}'
-          echo "✅ Alakart reposundaki deploy workflow'u tetiklendi"
+            -d '{"ref":"main"}')
+
+          echo "GitHub API HTTP durum kodu: $HTTP_STATUS"
+          echo "GitHub API cevabı:"
+          cat /tmp/dispatch_response.json 2>/dev/null || echo "(boş cevap - beklenen davranış, workflow_dispatch başarılı olduğunda 204 döner ve gövde olmaz)"
+
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            echo "::error::Alakart reposundaki deploy workflow'u tetiklenemedi (HTTP $HTTP_STATUS). Olası sebepler: DISPATCH_TOKEN süresi dolmuş/geçersiz, token'ın Alakart reposu üzerinde 'Actions: Read and write' izni yok, ya da workflow dosya adı (deploy-pages.yml) Alakart reposundaki default branch'te bulunamıyor."
+            exit 1
+          fi
+
+          echo "✅ Alakart reposundaki deploy workflow'u tetiklendi (HTTP $HTTP_STATUS)"
