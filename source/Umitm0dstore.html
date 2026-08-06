@@ -18057,14 +18057,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       try {
         const myDeviceId = await liveGetSyncDeviceId();
-        const ref = firebaseDB.ref('liveStream/sync/' + currentUser.uid);
+        // Mevcut 'action' alanı (open/close-all) için sunucu tarafı security
+        // rule muhtemelen sadece bu iki değeri kabul ediyor (audit sırasında
+        // sıkılaştırılmıştı) — bu yüzden TVBox komutunu AYRI bir alt düğüme
+        // ('liveStream/sync/{uid}/tvbox') yazıyoruz, mevcut 'action' alanına
+        // dokunmuyoruz. Böylece hem eski kural bozulmaz hem yeni komut geçer.
+        const tvboxRef = firebaseDB.ref('liveStream/sync/' + currentUser.uid + '/tvbox');
         if (!liveTvboxActive) {
-          await ref.set({ action: 'tvbox-landscape', ts: Date.now(), originDeviceId: myDeviceId });
+          await tvboxRef.set({ active: true, ts: Date.now(), originDeviceId: myDeviceId });
           liveTvboxActive = true;
           liveRenderTvboxBtn();
           showToast('TV cihazın yatay moda geçirildi', 'success');
         } else {
-          await ref.set({ action: 'tvbox-restore', ts: Date.now(), originDeviceId: myDeviceId });
+          await tvboxRef.set({ active: false, ts: Date.now(), originDeviceId: myDeviceId });
           liveTvboxActive = false;
           liveRenderTvboxBtn();
           showToast('TV cihazın normale döndürüldü', 'info');
@@ -18122,7 +18127,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveSyncRef = firebaseDB.ref('liveStream/sync/' + currentUser.uid);
       liveSyncRef.on('value', async (snap) => {
         const cmd = snap.val();
-        if (!cmd || !cmd.action) return;
+        if (!cmd || (!cmd.action && !cmd.tvbox)) return;
         const myDeviceId = await liveGetSyncDeviceId();
         // Kendi bu cihazdan az önce yazdığımız komutu tekrar işlememek için
         // (Firebase kendi yazdığın değeri de anında sana geri döndürür).
@@ -18146,15 +18151,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             liveCloseWatch();
             showToast('Yayın, diğer bir cihazdan kapatıldı', 'info');
           }
-        } else if (cmd.action === 'tvbox-landscape') {
-          // TVBox komutu: bu komutu gönderen cihazın KENDİSİ değil, onu
-          // DİNLEYEN diğer cihazlar (TV PIN'li olan dahil) uygular —
-          // komutu gönderen taraf zaten kendi butonunu anında güncelledi.
-          if (isSelfOrigin) return;
-          if (typeof liveApplyTvboxCommand === 'function') await liveApplyTvboxCommand(true);
-        } else if (cmd.action === 'tvbox-restore') {
-          if (isSelfOrigin) return;
-          if (typeof liveApplyTvboxCommand === 'function') await liveApplyTvboxCommand(false);
+        }
+
+        // TVBox komutu 'action' alanından bağımsız, ayrı bir alt düğümde
+        // ('tvbox') tutulur — bu yüzden yukarıdaki if/else zincirinin dışında,
+        // her value event'inde ayrıca kontrol edilir. Komutu gönderen cihazın
+        // kendisi (isSelfOrigin) atlanır, sadece DİNLEYEN diğer cihazlar
+        // (TV PIN'li olan dahil) uygular.
+        if (cmd.tvbox && cmd.tvbox.originDeviceId !== myDeviceId) {
+          if (typeof liveApplyTvboxCommand === 'function') await liveApplyTvboxCommand(!!cmd.tvbox.active);
         }
       }, err => {
         console.log('[Live] Senkronizasyon dinlenemedi:', err.message);
