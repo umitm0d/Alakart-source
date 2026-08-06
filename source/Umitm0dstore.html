@@ -19698,12 +19698,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // toggle'ını tetiklemesin.
     document.getElementById('liveChatPanel')?.addEventListener('click', (e) => e.stopPropagation());
 
-    // ---- Aşağı sürükleyerek kapatma (swipe-down-to-close) ----
-    // Panelin başlık şeridinden (liveChatPanelHead) tutup aşağı sürükleyince
-    // panel parmağı takip eder; yeterince aşağı çekilirse (panel yüksekliğinin
-    // ~%28'i veya hızlı bir "flick") kapanır, aksi halde yerine geri döner.
-    // Mesaj listesi kendi scroll'unu kaybetmesin diye sürükleme SADECE başlık
-    // şeridinde başlıyor; listenin içinden sürüklemeye izin vermiyoruz.
+    // ---- Sürükleyerek kapatma (swipe-to-close) ----
+    // Panelin başlık şeridinden (liveChatPanelHead) tutup sürükleyince panel
+    // parmağı takip eder; yeterince çekilirse (panel boyutunun ~%28'i veya
+    // hızlı bir "flick") kapanır, aksi halde yerine geri döner.
+    // Yön, panelin o an nasıl açıldığına göre otomatik seçilir: dikey modda
+    // panel alttan translateY ile açıldığı için AŞAĞI sürükleme kapatır;
+    // yatay modda (bkz. CSS @media orientation:landscape) panel sağdan
+    // translateX ile açıldığı için SAĞA sürükleme kapatır. Panel kapanış
+    // yönü CSS'teki .live-chat-panel.show transform kuralıyla birebir
+    // eşleşmeli, aksi halde sürükleme paneli yanlış yöne götürür.
     //
     // ÖNEMLİ: touchstart/touchend VE pointerdown/pointerup mobilde AYNI
     // dokunuş için art arda tetiklenir. İkisini birden dinlemek onStart/onEnd'i
@@ -19718,14 +19722,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const head = document.querySelector('#liveChatPanel .live-chat-panel-head');
       if (!panel || !head) return;
 
+      const landscapeQuery = window.matchMedia ? window.matchMedia('(orientation: landscape)') : null;
+      function isLandscapeMode() {
+        return !!(landscapeQuery && landscapeQuery.matches);
+      }
+
       let dragging = false;
       let movedEnough = false; // gerçek bir sürükleme mi yoksa sade bir "tap" mi
-      let startY = 0;
-      let currentY = 0;
-      let panelHeight = 0;
+      let axis = 'y'; // sürükleme başladığı andaki yön: 'y' (dikey/aşağı) veya 'x' (yatay/sağa)
+      let startX = 0, startY = 0;
+      let currentX = 0, currentY = 0;
+      let panelSize = 0; // eksene göre panel yüksekliği ya da genişliği
       let lastMoveTs = 0;
-      let lastMoveY = 0;
-      let velocity = 0; // px/ms, pozitif = aşağı
+      let lastMoveX = 0, lastMoveY = 0;
+      let velocity = 0; // px/ms, pozitif = kapatma yönünde
       let activePointerId = null;
       // Sürükleme başlamadan önce küçük bir eşik: bu kadar hareket etmeden
       // "dragging" saymıyoruz, böylece basit bir tıklama (tap) sürüklemeyle
@@ -19741,35 +19751,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         activePointerId = e.pointerId;
         dragging = true;
         movedEnough = false;
-        startY = e.clientY;
-        currentY = e.clientY;
-        panelHeight = panel.getBoundingClientRect().height || 1;
+        axis = isLandscapeMode() ? 'x' : 'y';
+        startX = e.clientX; startY = e.clientY;
+        currentX = e.clientX; currentY = e.clientY;
+        const rect = panel.getBoundingClientRect();
+        panelSize = (axis === 'x' ? rect.width : rect.height) || 1;
         lastMoveTs = Date.now();
-        lastMoveY = e.clientY;
+        lastMoveX = e.clientX; lastMoveY = e.clientY;
         velocity = 0;
       }
 
       function onMove(e) {
         if (!dragging || e.pointerId !== activePointerId) return;
-        currentY = e.clientY;
-        const dy = currentY - startY;
+        currentX = e.clientX; currentY = e.clientY;
+        const delta = axis === 'x' ? (currentX - startX) : (currentY - startY);
         if (!movedEnough) {
-          if (Math.abs(dy) < DRAG_START_THRESHOLD) return; // henüz tap sayılır, bekle
+          if (Math.abs(delta) < DRAG_START_THRESHOLD) return; // henüz tap sayılır, bekle
           movedEnough = true;
           // Gerçek bir sürükleme başladı: artık animasyonsuz takip edip
           // altındaki elemente (video) tıklama sızmasın diye capture alalım.
           panel.style.transition = 'none';
           head.setPointerCapture && head.setPointerCapture(e.pointerId);
         }
-        const clamped = Math.max(0, dy); // sadece aşağı yönü uygula
-        panel.style.transform = `translateY(${clamped}px)`;
+        const clamped = Math.max(0, delta); // sadece kapatma yönünü uygula
+        panel.style.transform = axis === 'x' ? `translateX(${clamped}px)` : `translateY(${clamped}px)`;
 
         const now = Date.now();
         const dt = now - lastMoveTs;
         if (dt > 0) {
-          velocity = (e.clientY - lastMoveY) / dt;
+          velocity = axis === 'x' ? (currentX - lastMoveX) / dt : (currentY - lastMoveY) / dt;
           lastMoveTs = now;
-          lastMoveY = e.clientY;
+          lastMoveX = currentX; lastMoveY = currentY;
         }
       }
 
@@ -19785,15 +19797,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         panel.style.transition = '';
         panel.style.transform = '';
-        const dy = Math.max(0, currentY - startY);
-        const draggedRatio = dy / panelHeight;
-        // Panelin ~%28'inden fazla çekildiyse VEYA hızlı bir aşağı "flick"
+        const delta = axis === 'x' ? Math.max(0, currentX - startX) : Math.max(0, currentY - startY);
+        const draggedRatio = delta / panelSize;
+        // Panelin ~%28'inden fazla çekildiyse VEYA hızlı bir "flick"
         // yapıldıysa (hız eşiği), sürükleme az olsa bile kapat.
         if (draggedRatio > 0.28 || velocity > 0.6) {
           liveCloseChatPanel();
         }
         // Eşik geçilmediyse: transform zaten temizlendi, CSS geçişiyle
-        // panel .show durumundaki yerine (translateY(0)) yumuşakça döner.
+        // panel .show durumundaki yerine (translateX(0)/translateY(0))
+        // yumuşakça döner.
       }
 
       head.addEventListener('pointerdown', (e) => {
