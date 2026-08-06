@@ -6544,6 +6544,18 @@ body.low-perf .alarm-text {
       animation: pulse-dot 2s infinite;
     }
     @keyframes pulse-dot { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+    /* Sohbet badge'i üzerindeki "okunmamış mesaj var" göstergesi: kullanıcı
+       sohbet ekranında değilken herhangi bir kategoriye yeni mesaj gelirse
+       belirir, sohbet ekranı açılınca kaybolur. */
+    #sohbetNavBadge .sohbet-unread-dot {
+      display: none;
+      position: absolute; top: -3px; right: -3px;
+      width: 10px; height: 10px; border-radius: 50%;
+      background: #00ff88;
+      box-shadow: 0 0 8px #00ff88, 0 0 0 2px var(--bg, #0a0a0f);
+      animation: pulse-dot 2s infinite;
+    }
+    #sohbetNavBadge .sohbet-unread-dot.show { display: block; }
     .forum-online-list {
       display: none;
       flex-wrap: wrap;
@@ -8311,6 +8323,7 @@ body.low-perf .alarm-text {
       <div class="badge" id="sohbetNavBadge" style="cursor:pointer; border:1px solid rgba(0,255,136,0.4); position:relative;">
         <i class="fas fa-hashtag"></i>
         <span>Sohbet</span>
+        <span class="sohbet-unread-dot" id="sohbetUnreadDot"></span>
       </div>
       <div class="badge" id="deviceCodeBadge" title="Bu cihazın aktarım kodu" style="cursor:pointer; border:1px solid rgba(79,168,255,0.4);">
         <i class="fas fa-satellite-dish"></i>
@@ -11415,6 +11428,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         initMaintenanceWatcher();
         watchMarqueeSettings();
         watchConnectionStateForNotifRefresh();
+        // Sohbet ekranı henüz açılmamış olsa bile, header'daki Sohbet
+        // badge'inde okunmamış mesaj göstergesi çalışabilsin diye arka plan
+        // izlemesini burada başlatıyoruz (sohbetStartUnreadWatch kendi
+        // içinde zaten açıkken tekrar başlatmayı engelliyor).
+        if (typeof sohbetStartUnreadWatch === 'function') sohbetStartUnreadWatch();
         initRemoteDownloadReceiver();
       } catch (e) {
         console.error('Firebase başlatılamadı:', e);
@@ -20901,6 +20919,59 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let sohbetTypingClearTimer = null;
     const SOHBET_TYPING_STALE_MS = 6000; // bu süreden eski "yazıyor" kayıtları göz ardı edilir
 
+    // ---------- Sohbet okunmamış mesaj göstergesi (badge üzerindeki yeşil nokta) ----------
+    // Amaç: kullanıcı Sohbet ekranında DEĞİLKEN herhangi bir kategoriye yeni
+    // mesaj gelirse header'daki Sohbet badge'inde küçük bir nokta belirsin;
+    // sohbet ekranı açılınca kaybolsun. Ekran açıkken zaten mesajlar canlı
+    // görünüyor, bu yüzden nokta sadece ekran kapalıyken anlamlı.
+    let sohbetUnreadRefs = [];
+    let sohbetUnreadWatchStarted = false;
+    function sohbetGetLastSeenTs() {
+      try { return parseInt(localStorage.getItem('umitmodSohbetLastSeenTs') || '0', 10) || 0; } catch (e) { return 0; }
+    }
+    function sohbetSetLastSeenTs(ts) {
+      try { localStorage.setItem('umitmodSohbetLastSeenTs', String(ts)); } catch (e) {}
+    }
+    function sohbetMarkAllRead() {
+      sohbetSetLastSeenTs(Date.now());
+      document.getElementById('sohbetUnreadDot')?.classList.remove('show');
+    }
+    function sohbetShowUnreadDot() {
+      // Sohbet ekranı bu sırada açıksa (ör. sekmeler arası hızlı geçiş) hiç
+      // gösterme — açıkken zaten mesajlar canlı akıyor.
+      const sohbetOpen = document.getElementById('sohbetView')?.style.display !== 'none';
+      if (sohbetOpen) return;
+      document.getElementById('sohbetUnreadDot')?.classList.add('show');
+    }
+    // Tüm sohbet kategorilerine hafif birer dinleyici koyar: sadece en son
+    // mesajı (limitToLast(1)) izler, tüm geçmişi indirmez. Herhangi bir
+    // kategoride "son görüldü" zamanından sonra atılmış ve başkasına ait bir
+    // mesaj görürse badge'de noktayı gösterir.
+    function sohbetStartUnreadWatch() {
+      if (sohbetUnreadWatchStarted) return;
+      if (!firebaseReady || !firebaseDB) return;
+      sohbetUnreadWatchStarted = true;
+      SOHBET_CATS.forEach(cat => {
+        const ref = firebaseDB.ref('chatMessages/' + cat).limitToLast(1);
+        ref.on('value', snap => {
+          const val = snap.val();
+          if (!val) return;
+          const msgs = Object.values(val);
+          const last = msgs[msgs.length - 1];
+          if (!last || !last.ts) return;
+          if (last.ts <= sohbetGetLastSeenTs()) return; // zaten görülmüş/eski
+          if (currentUser && last.uid === currentUser.uid) return; // kendi mesajımız
+          sohbetShowUnreadDot();
+        });
+        sohbetUnreadRefs.push(ref);
+      });
+    }
+    function sohbetStopUnreadWatch() {
+      sohbetUnreadRefs.forEach(ref => { try { ref.off(); } catch (e) {} });
+      sohbetUnreadRefs = [];
+      sohbetUnreadWatchStarted = false;
+    }
+
     function openSohbet() {
       document.querySelectorAll('main, .search-container, .stats-section, .categories-nav, .filter-section, .hero, .pagination-container').forEach(el => { el.style.display = 'none'; });
       document.getElementById('forumView').style.display = 'none';
@@ -20912,6 +20983,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       initSohbetListener(sohbetCurrentCat);
       if (currentUser) watchSohbetCategoryFollows(currentUser);
       updateSohbetFollowBtnUI();
+      // Sohbet ekranı açıldı: okunmamış göstergesini kaldır ve "son görüldü"
+      // zamanını şimdiye çek, ekran kapalıyken gelen izleme de duraklasın.
+      sohbetMarkAllRead();
+      sohbetStopUnreadWatch();
     }
     // Sohbeti açar ve verilen kategoriye geçer. Bildirim tıklamalarında (canlı dinleyici,
     // ?sohbetCat= deep link ve NOTIFICATION_CLICK postMessage'ı) ortak kullanılır.
@@ -20935,6 +21010,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (sohbetMessagesRef) { sohbetMessagesRef.off(); sohbetMessagesRef = null; }
       stopSohbetTyping();
       setSohbetPresenceCat(null);
+      // Sohbet ekranından çıkıldı: "son görüldü" zamanını şimdiye çekip
+      // (bu anki mesajları okunmuş sayarak) tüm kategorileri arka planda
+      // izlemeye başla — biri mesaj atarsa badge üzerinde nokta belirsin.
+      sohbetMarkAllRead();
+      sohbetStartUnreadWatch();
     }
     document.getElementById('sohbetNavBadge')?.addEventListener('click', () => {
       const isOpen = document.getElementById('sohbetView').style.display !== 'none';
