@@ -8283,10 +8283,27 @@ body.low-perf .alarm-text {
       // — kurulu PWA/WebAPK içinde genelde işe yarar, normal tarayıcı
       // sekmesinde tarayıcı bunu güvenlik gereği sessizce yok sayabilir.
       // window.close() işe yaramasa bile, düz siyah bir katman tüm
-      // arayüzün üstüne anında kapatılır — kullanıcı için uygulama görsel
-      // olarak kapanmış olur, sayfa içeriği yok edilmez/başka adrese
-      // yönlendirilmez.
+      // arayüzün üstüne anında kapatılır.
+      //
+      // ÖNEMLİ DÜZELTME: Ask Bahçem'de panicClose() window.close()'dan ÖNCE
+      // tüm canlı Firebase dinleyicilerini kapatıyor — burada da aynısı
+      // gerekiyordu ama eksikti. Umit'in kendi arka planda çalışan OTOMATİK
+      // GÜNCELLEME sistemi var (checkForAppUpdate periyodik kontrolü +
+      // Firebase system/appVersion canlı dinleyicisi + service worker
+      // controllerchange olayı) ve bunların hepsi belirli durumlarda
+      // window.location.reload() / location.replace() ile sayfayı SESSİZCE
+      // YENİLİYORDU. window.close() bu WebView'da sayfayı gerçekten
+      // kapatamadığından, siyah katmanın ARKASINDA bu mekanizmalar çalışmaya
+      // devam ediyor ve bir noktada sayfayı yeniliyordu — kullanıcı bunu
+      // "Kapat'a basınca giriş ekranına gidip tekrar açılıyor" olarak
+      // görüyordu (taze sayfa yüklemesi → auth gate anlık görünür →
+      // Firebase oturumu geri yükler → uygulama tekrar açılır). Artık
+      // window.__umitAppClosing bayrağı, bu reload/replace çağrılarının
+      // hepsini (checkForAppUpdate, announceAppUpdate, applyAppUpdateNow,
+      // service worker controllerchange) baştan engelliyor.
       function umitTryCloseApp() {
+        try { window.__umitAppClosing = true; } catch (e) {}
+        try { if (typeof firebaseDB !== 'undefined' && firebaseDB) firebaseDB.ref('system/appVersion').off(); } catch (e) {}
         try { window.close(); } catch (e) {}
         try {
           let blk = document.getElementById('umitAppCloseBlackout');
@@ -9098,6 +9115,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     function applyAppUpdateNow() {
+      if (window.__umitAppClosing) return;
       const url = new URL(window.location.href);
       url.searchParams.set('_v', Date.now());
       window.location.replace(url.toString());
@@ -9118,6 +9136,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }, true);
 
     function announceAppUpdate(remoteVersion) {
+      if (window.__umitAppClosing) return;
       // Aynı sürüme geçmeyi art arda deneyip döngüye girmeyelim: aynı remoteVersion'a
       // son 20 saniye içinde zaten bir reload denediysek ve hâlâ aynı fark bildiriliyorsa
       // (muhtemelen reload bir CDN/WebView cache'i yüzünden işe yaramıyordur, ya da hash
@@ -9144,6 +9163,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     async function checkForAppUpdate() {
+      if (window.__umitAppClosing) return;
       const versionLooksUnset = !APP_BUILD_VERSION || APP_BUILD_VERSION.indexOf('__') === 0 || APP_BUILD_VERSION.indexOf('APP_BUILD') !== -1;
       console.log('[Update] checkForAppUpdate çalıştı, localVersion=' + APP_BUILD_VERSION + ', versionLooksUnset=' + versionLooksUnset);
       if (!versionLooksUnset) {
@@ -10370,6 +10390,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // reloadingForSW bayrağı ile sonsuz döngüye girmesini engelliyoruz.
         let reloadingForSW = false;
         navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (window.__umitAppClosing) return;
           if (reloadingForSW) return;
           reloadingForSW = true;
           console.log('[SW] Yeni sürüm devraldı, sayfa yenileniyor');
