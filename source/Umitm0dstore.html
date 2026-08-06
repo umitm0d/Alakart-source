@@ -19694,53 +19694,85 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ~%28'i veya hızlı bir "flick") kapanır, aksi halde yerine geri döner.
     // Mesaj listesi kendi scroll'unu kaybetmesin diye sürükleme SADECE başlık
     // şeridinde başlıyor; listenin içinden sürüklemeye izin vermiyoruz.
+    //
+    // ÖNEMLİ: touchstart/touchend VE pointerdown/pointerup mobilde AYNI
+    // dokunuş için art arda tetiklenir. İkisini birden dinlemek onStart/onEnd'i
+    // iki kez çağırır ve daha kötüsü, touch-action:none ile birleşince
+    // butonların (chevron/anket) normal click event'inin senteslenmesini
+    // engelleyebilir — bu da "hiçbir buton tepki vermiyor" hissi yaratır.
+    // Bu yüzden SADECE Pointer Events kullanıyoruz (modern tüm tarayıcılarda
+    // touch, mouse ve pen'i tek API ile kapsar); ayrı touch listener'ları
+    // eklemiyoruz.
     (function initLiveChatSwipeToClose() {
       const panel = document.getElementById('liveChatPanel');
       const head = document.querySelector('#liveChatPanel .live-chat-panel-head');
       if (!panel || !head) return;
 
       let dragging = false;
+      let movedEnough = false; // gerçek bir sürükleme mi yoksa sade bir "tap" mi
       let startY = 0;
       let currentY = 0;
       let panelHeight = 0;
       let lastMoveTs = 0;
       let lastMoveY = 0;
       let velocity = 0; // px/ms, pozitif = aşağı
+      let activePointerId = null;
+      // Sürükleme başlamadan önce küçük bir eşik: bu kadar hareket etmeden
+      // "dragging" saymıyoruz, böylece basit bir tıklama (tap) sürüklemeyle
+      // karışmıyor ve altındaki buton/ikonun click'i normal şekilde çalışır.
+      const DRAG_START_THRESHOLD = 6;
 
-      function onStart(clientY, target) {
+      function onStart(e) {
         if (!liveChatPanelOpen) return;
-        // Başlıktaki butonlara (anket/kapat) dokunuşları sürükleme başlatmasın;
-        // o butonlar kendi click davranışını korusun.
-        if (target && target.closest && target.closest('button')) return;
+        // Başlıktaki butonlara (anket/kapat) dokunuşlarda sürükleme takibi
+        // yine başlasın (elle sürüklenebilsinler) ama biz burada engellemiyoruz;
+        // asıl korumayı "movedEnough" eşiği sağlıyor: gerçek bir tap ise
+        // transform hiç değişmeyecek ve tarayıcı normal click'i kendi üretecek.
+        activePointerId = e.pointerId;
         dragging = true;
-        startY = clientY;
-        currentY = clientY;
+        movedEnough = false;
+        startY = e.clientY;
+        currentY = e.clientY;
         panelHeight = panel.getBoundingClientRect().height || 1;
         lastMoveTs = Date.now();
-        lastMoveY = clientY;
+        lastMoveY = e.clientY;
         velocity = 0;
-        // Sürükleme sırasında geçiş animasyonu parmağı geciktirmesin.
-        panel.style.transition = 'none';
       }
 
-      function onMove(clientY) {
-        if (!dragging) return;
-        currentY = clientY;
-        const dy = Math.max(0, currentY - startY); // sadece aşağı yönü uygula
-        panel.style.transform = `translateY(${dy}px)`;
+      function onMove(e) {
+        if (!dragging || e.pointerId !== activePointerId) return;
+        currentY = e.clientY;
+        const dy = currentY - startY;
+        if (!movedEnough) {
+          if (Math.abs(dy) < DRAG_START_THRESHOLD) return; // henüz tap sayılır, bekle
+          movedEnough = true;
+          // Gerçek bir sürükleme başladı: artık animasyonsuz takip edip
+          // altındaki elemente (video) tıklama sızmasın diye capture alalım.
+          panel.style.transition = 'none';
+          head.setPointerCapture && head.setPointerCapture(e.pointerId);
+        }
+        const clamped = Math.max(0, dy); // sadece aşağı yönü uygula
+        panel.style.transform = `translateY(${clamped}px)`;
 
         const now = Date.now();
         const dt = now - lastMoveTs;
         if (dt > 0) {
-          velocity = (clientY - lastMoveY) / dt;
+          velocity = (e.clientY - lastMoveY) / dt;
           lastMoveTs = now;
-          lastMoveY = clientY;
+          lastMoveY = e.clientY;
         }
       }
 
-      function onEnd() {
-        if (!dragging) return;
+      function onEnd(e) {
+        if (!dragging || (activePointerId !== null && e.pointerId !== activePointerId)) return;
         dragging = false;
+        activePointerId = null;
+        if (!movedEnough) {
+          // Gerçek bir sürükleme olmadı (sade bir tap/tıklama) — transform'a
+          // hiç dokunmadık, tarayıcı bu dokunuşu normal click olarak
+          // senteslesin (chevron/anket butonları böylece normal çalışır).
+          return;
+        }
         panel.style.transition = '';
         panel.style.transform = '';
         const dy = Math.max(0, currentY - startY);
@@ -19754,34 +19786,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // panel .show durumundaki yerine (translateY(0)) yumuşakça döner.
       }
 
-      // Touch events (mobil)
-      head.addEventListener('touchstart', (e) => {
-        if (e.touches.length !== 1) return;
-        onStart(e.touches[0].clientY, e.target);
-      }, { passive: true });
-      head.addEventListener('touchmove', (e) => {
-        if (!dragging || e.touches.length !== 1) return;
-        onMove(e.touches[0].clientY);
-      }, { passive: true });
-      head.addEventListener('touchend', onEnd);
-      head.addEventListener('touchcancel', onEnd);
-
-      // Pointer/mouse events (masaüstü test ve pointer-destekli cihazlar için)
       head.addEventListener('pointerdown', (e) => {
         if (e.pointerType === 'mouse' && e.button !== 0) return;
-        onStart(e.clientY, e.target);
-        if (dragging) head.setPointerCapture && head.setPointerCapture(e.pointerId);
+        onStart(e);
       });
-      head.addEventListener('pointermove', (e) => {
-        if (!dragging) return;
-        onMove(e.clientY);
-      });
+      head.addEventListener('pointermove', onMove);
       head.addEventListener('pointerup', onEnd);
       head.addEventListener('pointercancel', onEnd);
 
-      // Sürükleme başlık üzerindeyken başlığın kendi click'ini (varsa) veya
-      // altındaki video toggle'ını tetiklemesin.
-      head.style.touchAction = 'none';
+      // Ek güvence: başlıktaki butonlar (anket/kapat) üzerinde başlayan
+      // dokunuşlar sürükleme mantığına hiç girmesin — pointerdown capture
+      // aşamasında yakalanıp durduruluyor, böylece bu butonların click'i
+      // swipe koduyla hiçbir şekilde etkileşime giremez.
+      const headButtons = head.querySelectorAll('button');
+      headButtons.forEach(btn => {
+        btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+      });
+
       head.style.cursor = 'grab';
     })();
 
