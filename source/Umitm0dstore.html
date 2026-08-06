@@ -868,10 +868,23 @@
     .live-chat-panel.show { transform: translateY(0); pointer-events: auto; }
     .live-chat-panel-head {
       display: flex; align-items: center; justify-content: space-between;
-      padding: 12px 16px;
+      padding: 16px 16px 12px;
       font-size: 13.5px; font-weight: 700; color: #fff;
       border-bottom: 1px solid rgba(255,255,255,0.08);
       flex-shrink: 0;
+      position: relative;
+      cursor: grab;
+    }
+    .live-chat-panel-head:active { cursor: grabbing; }
+    /* Sürükleyerek kapatma tutamacı: başlık şeridinin üst-orta kısmında ince
+       bir çizgi, kullanıcıya panelin aşağı çekilerek kapatılabileceğini
+       ima eder. Kendisi tıklanamaz (dekoratif); sürükleme tüm başlık
+       şeridinden başlatılabilir. */
+    .live-chat-panel-drag-handle {
+      position: absolute; top: 6px; left: 50%; transform: translateX(-50%);
+      width: 36px; height: 4px; border-radius: 3px;
+      background: rgba(255,255,255,0.25);
+      pointer-events: none;
     }
     .live-chat-panel-head i { color: var(--primary); margin-right: 6px; }
     .live-chat-panel-close {
@@ -8031,6 +8044,7 @@ body.low-perf .alarm-text {
          sağdan kayan bir panel olarak CSS ile konumlanır. -->
     <div class="live-chat-panel" id="liveChatPanel">
       <div class="live-chat-panel-head">
+        <div class="live-chat-panel-drag-handle" aria-hidden="true"></div>
         <span><i class="fas fa-comments"></i> Canlı Sohbet</span>
         <div style="display:flex; align-items:center; gap:6px;">
           <button class="live-chat-panel-close" id="liveMatchPollBtn" title="Maç anketi" style="border:1px solid rgba(0,255,136,0.35);"><i class="fas fa-square-poll-vertical"></i></button>
@@ -19673,6 +19687,103 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Panele dokunma/tıklama, altındaki video'nun göster/gizle kontrol
     // toggle'ını tetiklemesin.
     document.getElementById('liveChatPanel')?.addEventListener('click', (e) => e.stopPropagation());
+
+    // ---- Aşağı sürükleyerek kapatma (swipe-down-to-close) ----
+    // Panelin başlık şeridinden (liveChatPanelHead) tutup aşağı sürükleyince
+    // panel parmağı takip eder; yeterince aşağı çekilirse (panel yüksekliğinin
+    // ~%28'i veya hızlı bir "flick") kapanır, aksi halde yerine geri döner.
+    // Mesaj listesi kendi scroll'unu kaybetmesin diye sürükleme SADECE başlık
+    // şeridinde başlıyor; listenin içinden sürüklemeye izin vermiyoruz.
+    (function initLiveChatSwipeToClose() {
+      const panel = document.getElementById('liveChatPanel');
+      const head = document.querySelector('#liveChatPanel .live-chat-panel-head');
+      if (!panel || !head) return;
+
+      let dragging = false;
+      let startY = 0;
+      let currentY = 0;
+      let panelHeight = 0;
+      let lastMoveTs = 0;
+      let lastMoveY = 0;
+      let velocity = 0; // px/ms, pozitif = aşağı
+
+      function onStart(clientY, target) {
+        if (!liveChatPanelOpen) return;
+        // Başlıktaki butonlara (anket/kapat) dokunuşları sürükleme başlatmasın;
+        // o butonlar kendi click davranışını korusun.
+        if (target && target.closest && target.closest('button')) return;
+        dragging = true;
+        startY = clientY;
+        currentY = clientY;
+        panelHeight = panel.getBoundingClientRect().height || 1;
+        lastMoveTs = Date.now();
+        lastMoveY = clientY;
+        velocity = 0;
+        // Sürükleme sırasında geçiş animasyonu parmağı geciktirmesin.
+        panel.style.transition = 'none';
+      }
+
+      function onMove(clientY) {
+        if (!dragging) return;
+        currentY = clientY;
+        const dy = Math.max(0, currentY - startY); // sadece aşağı yönü uygula
+        panel.style.transform = `translateY(${dy}px)`;
+
+        const now = Date.now();
+        const dt = now - lastMoveTs;
+        if (dt > 0) {
+          velocity = (clientY - lastMoveY) / dt;
+          lastMoveTs = now;
+          lastMoveY = clientY;
+        }
+      }
+
+      function onEnd() {
+        if (!dragging) return;
+        dragging = false;
+        panel.style.transition = '';
+        panel.style.transform = '';
+        const dy = Math.max(0, currentY - startY);
+        const draggedRatio = dy / panelHeight;
+        // Panelin ~%28'inden fazla çekildiyse VEYA hızlı bir aşağı "flick"
+        // yapıldıysa (hız eşiği), sürükleme az olsa bile kapat.
+        if (draggedRatio > 0.28 || velocity > 0.6) {
+          liveCloseChatPanel();
+        }
+        // Eşik geçilmediyse: transform zaten temizlendi, CSS geçişiyle
+        // panel .show durumundaki yerine (translateY(0)) yumuşakça döner.
+      }
+
+      // Touch events (mobil)
+      head.addEventListener('touchstart', (e) => {
+        if (e.touches.length !== 1) return;
+        onStart(e.touches[0].clientY, e.target);
+      }, { passive: true });
+      head.addEventListener('touchmove', (e) => {
+        if (!dragging || e.touches.length !== 1) return;
+        onMove(e.touches[0].clientY);
+      }, { passive: true });
+      head.addEventListener('touchend', onEnd);
+      head.addEventListener('touchcancel', onEnd);
+
+      // Pointer/mouse events (masaüstü test ve pointer-destekli cihazlar için)
+      head.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        onStart(e.clientY, e.target);
+        if (dragging) head.setPointerCapture && head.setPointerCapture(e.pointerId);
+      });
+      head.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        onMove(e.clientY);
+      });
+      head.addEventListener('pointerup', onEnd);
+      head.addEventListener('pointercancel', onEnd);
+
+      // Sürükleme başlık üzerindeyken başlığın kendi click'ini (varsa) veya
+      // altındaki video toggle'ını tetiklemesin.
+      head.style.touchAction = 'none';
+      head.style.cursor = 'grab';
+    })();
 
     function liveInitChatListener() {
       if (typeof firebaseReady === 'undefined' || !firebaseReady || !firebaseDB) {
