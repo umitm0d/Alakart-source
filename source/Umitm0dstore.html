@@ -7211,9 +7211,8 @@ body.low-perf .alarm-text {
         <div class="live-player-btn-row">
           <button class="live-player-ctrl-btn" id="liveFitBtn" title="Ekran Modu"><span class="material-symbols-outlined" id="liveFitIcon" style="font-size:18px;">fit_screen</span></button>
           <button class="live-player-ctrl-btn" id="liveFullscreenBtn" title="Tam ekran"><i class="fas fa-up-right-and-down-left-from-center"></i></button>
-          <button class="live-player-ctrl-btn" id="liveCastBtn" title="Ekranı yansıt"><i class="fas fa-tv"></i></button>
           <button class="live-player-ctrl-btn" id="liveSyncBtn" title="TV cihazlarınla senkronize et"><i class="fas fa-arrows-rotate"></i></button>
-          <button class="live-player-ctrl-btn tvbox-btn" id="liveTvboxBtn" title="TVBox için ekranı yatay çevir ve boyutu ayarla"><i class="fas fa-mobile-screen-button" id="liveTvboxIcon"></i><span class="tvbox-label">TVBox</span></button>
+          <button class="live-player-ctrl-btn tvbox-btn" id="liveTvboxBtn" title="TV cihazının ekranını yatay çevir ve boyutu ayarla"><i class="fas fa-mobile-screen-button" id="liveTvboxIcon"></i><span class="tvbox-label">TVBox</span></button>
           <button class="live-player-ctrl-btn" id="liveNotifToggleBtn" title="Yayın bildirimleri açık"><i class="fas fa-bell" id="liveNotifToggleIcon"></i></button>
           <button class="live-player-ctrl-btn" id="livePlayerCloseBtn" title="Yayını kapat"><i class="fas fa-xmark"></i></button>
         </div>
@@ -17233,14 +17232,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveDestroyPlayer();
       document.querySelector('.umit-teaser-btn')?.classList.remove('hidden');
       liveLeaveViewerPresence();
-      // TVBox modu açık kalmış olabilir — izleme ekranı kapanınca yatay
-      // kilidi kaldır ki kullanıcı ana sayfada istemsizce yatay kalmasın.
+      // TVBox modu açık kalmış olabilir — izleme ekranı kapanınca bu
+      // cihazın kendi yatay kilidini kaldır (varsa) ve buton durumunu sıfırla.
+      // Not: burada sync komutu GÖNDERİLMEZ — sadece bu cihazın kendi
+      // görünümü/durumu temizlenir.
       if (liveTvboxActive) {
-        try {
-          if (screen.orientation && typeof screen.orientation.unlock === 'function') {
-            screen.orientation.unlock();
-          }
-        } catch (e) { /* yoksay */ }
+        if (typeof liveApplyTvboxCommand === 'function') liveApplyTvboxCommand(false);
         liveTvboxActive = false;
         if (typeof liveRenderTvboxBtn === 'function') liveRenderTvboxBtn();
       }
@@ -17986,46 +17983,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveShowControls();
     });
 
-    // Ekranı yansıt (Remote Playback API — Chromecast/Smart View vb. destekleyen cihazlarda)
-    document.getElementById('liveCastBtn')?.addEventListener('click', async () => {
-      const video = document.getElementById('livePlayerVideo');
-      liveShowControls();
-      try {
-        if (video && video.remote && typeof video.remote.prompt === 'function') {
-          await video.remote.prompt();
-        } else if (document.pictureInPictureEnabled) {
-          // Yansıtma API'si yoksa (bazı Android WebView/tarayıcılarda) en yakın
-          // muadil olarak Picture-in-Picture'ı deniyoruz.
-          if (document.pictureInPictureElement) {
-            await document.exitPictureInPicture();
-          } else {
-            await video.requestPictureInPicture();
-          }
-        } else {
-          showToast('Bu cihazda ekran yansıtma desteklenmiyor', 'error');
-        }
-      } catch (e) {
-        // Kullanıcı sistem seçim kutusunu (Chromecast/Smart View listesi) kendi
-        // isteğiyle kapattıysa bu bir hata değil, iptal — sessizce geç.
-        const isUserDismiss = e && (e.name === 'NotAllowedError' || /dismissed/i.test(e.message || ''));
-        if (isUserDismiss) {
-          console.log('[Live] Yansıtma iptal edildi (kullanıcı kapattı).');
-          return;
-        }
-        console.error('[Live] Yansıtma hatası:', e);
-        showToast('Ekran yansıtma başlatılamadı', 'error');
-      }
-    });
-
-    // ==================== TVBOX (yatay çevir + boyut ayarla) ====================
-    // Ekran yansıtma (Remote Playback/Chromecast) yerine, senkronizasyon ile
-    // uyumlu bir alternatif: TVBox/Android kutu cihazlarda genelde yansıtma
-    // API'si desteklenmez ya da anlamsızdır (zaten TV'nin kendi ekranındadır),
-    // bu yüzüzden bu buton yerine cihazın kendi ekranını TV'ye uygun şekilde
-    // yatay (landscape) döndürüp, video boyut modunu da TV için en uygun
-    // moda (cover) getirir. Senkronizasyon (liveSyncBtn) açıkken bu diğer
-    // cihazları etkilemez, sadece BU cihazın görünümünü ayarlar — dolayısıyla
-    // senkronizasyonla birlikte sorunsuz kullanılabilir.
+    // ==================== TVBOX (TV cihazını yatay çevir + boyut ayarla) ====================
+    // Bu buton ekran yansıtma DEĞİLDİR; senkronizasyon ile
+    // uyumlu bir alternatif: bu buton, bu cihazın kendi ekranını DEĞİL, aynı
+    // hesapla (TV PIN dahil) senkronize olan TV/kutu cihazının ekranını
+    // yatay (landscape) çevirip video boyutunu TV'ye uygun "cover" moduna
+    // getirir. Bunun için mevcut senkronizasyon komut düğümü
+    // ('liveStream/sync/{uid}') kullanılır: 'tvbox-landscape' komutu TV
+    // tarafında yakalanıp uygulanır, tekrar basılınca 'tvbox-restore' ile
+    // geri alınır. Bu yüzden TVBox butonunun çalışması için senkronizasyonun
+    // (liveSyncBtn) açık olması ve TV PIN'li cihazın giriş yapmış + izleme
+    // ekranını açmış olması gerekir.
     let liveTvboxActive = false;
     function liveRenderTvboxBtn() {
       const btn = document.getElementById('liveTvboxBtn');
@@ -18034,43 +18002,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       btn.classList.toggle('tvbox-active', liveTvboxActive);
       icon.className = liveTvboxActive ? 'fas fa-mobile-screen' : 'fas fa-mobile-screen-button';
       btn.title = liveTvboxActive
-        ? 'TVBox modu açık — yatay kilit ve TV boyutu aktif'
-        : 'TVBox için ekranı yatay çevir ve boyutu ayarla';
+        ? 'TVBox modu açık — TV cihazında yatay + TV boyutu aktif'
+        : 'TV cihazının ekranını yatay çevir ve boyutu ayarla';
     }
-    async function liveApplyTvboxSize() {
-      // TV ekranlarında video genelde ekranı tam kaplasın istenir; oran
-      // sığdırma yerine kırparak kaplayan "cover" moduna geçiriyoruz.
+    // Bu cihaz TV PIN'li ise ve sync komutu 'tvbox-landscape'/'tvbox-restore'
+    // olarak gelirse burada uygulanır (bkz. liveInitSyncListener içindeki çağrı).
+    async function liveApplyTvboxCommand(makeActive) {
       const video = document.getElementById('livePlayerVideo');
-      if (!video) return;
-      const coverIdx = liveObjectFits.indexOf('cover');
-      if (coverIdx !== -1 && liveObjectFitIdx !== coverIdx) {
-        liveObjectFitIdx = coverIdx;
-        video.classList.remove('video-contain', 'video-cover', 'video-none');
-        video.classList.add('video-cover');
-        liveUpdateFitIcon();
-      }
-    }
-    document.getElementById('liveTvboxBtn')?.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      liveShowControls();
       try {
-        if (!liveTvboxActive) {
-          // Ekranı yatay çevir (destekleniyorsa kilitle, desteklenmiyorsa
-          // sadece kullanıcıya elle çevirmesi için uyarı göster).
+        if (makeActive) {
           try {
             if (screen.orientation && typeof screen.orientation.lock === 'function') {
               await screen.orientation.lock('landscape');
-            } else {
-              showToast('Cihazını yatay konuma çevir', 'info');
             }
           } catch (orientErr) {
             console.log('[Live] TVBox yatay kilit desteklenmiyor:', orientErr && orientErr.message);
-            showToast('Cihazını yatay konuma çevir', 'info');
           }
-          await liveApplyTvboxSize();
-          liveTvboxActive = true;
-          liveRenderTvboxBtn();
-          showToast('TVBox modu açıldı — yatay + TV boyutu', 'success');
+          if (video) {
+            const coverIdx = liveObjectFits.indexOf('cover');
+            if (coverIdx !== -1) {
+              liveObjectFitIdx = coverIdx;
+              video.classList.remove('video-contain', 'video-cover', 'video-none');
+              video.classList.add('video-cover');
+              liveUpdateFitIcon();
+            }
+          }
         } else {
           try {
             if (screen.orientation && typeof screen.orientation.unlock === 'function') {
@@ -18079,13 +18035,43 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           } catch (unlockErr) {
             console.log('[Live] TVBox kilit kaldırılamadı:', unlockErr && unlockErr.message);
           }
-          liveTvboxActive = false;
-          liveRenderTvboxBtn();
-          showToast('TVBox modu kapatıldı', 'info');
         }
       } catch (err) {
-        console.error('[Live] TVBox modu hatası:', err);
-        showToast('TVBox modu ayarlanamadı', 'error');
+        console.error('[Live] TVBox komutu uygulanamadı:', err);
+      }
+    }
+    document.getElementById('liveTvboxBtn')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      liveShowControls();
+      if (!currentUser || !currentUser.uid) {
+        showToast('TVBox için giriş yapmalısın', 'error');
+        return;
+      }
+      if (!firebaseReady || !firebaseDB) {
+        showToast('Sunucuya bağlanılamadı, tekrar dene', 'error');
+        return;
+      }
+      if (!liveSyncActive) {
+        showToast('Önce senkronizasyonu (TV cihazlarınla senkronize et) aç', 'error');
+        return;
+      }
+      try {
+        const myDeviceId = await liveGetSyncDeviceId();
+        const ref = firebaseDB.ref('liveStream/sync/' + currentUser.uid);
+        if (!liveTvboxActive) {
+          await ref.set({ action: 'tvbox-landscape', ts: Date.now(), originDeviceId: myDeviceId });
+          liveTvboxActive = true;
+          liveRenderTvboxBtn();
+          showToast('TV cihazın yatay moda geçirildi', 'success');
+        } else {
+          await ref.set({ action: 'tvbox-restore', ts: Date.now(), originDeviceId: myDeviceId });
+          liveTvboxActive = false;
+          liveRenderTvboxBtn();
+          showToast('TV cihazın normale döndürüldü', 'info');
+        }
+      } catch (err) {
+        console.error('[Live] TVBox komutu gönderilemedi:', err);
+        showToast('TVBox komutu gönderilemedi', 'error');
       }
     });
 
@@ -18160,6 +18146,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             liveCloseWatch();
             showToast('Yayın, diğer bir cihazdan kapatıldı', 'info');
           }
+        } else if (cmd.action === 'tvbox-landscape') {
+          // TVBox komutu: bu komutu gönderen cihazın KENDİSİ değil, onu
+          // DİNLEYEN diğer cihazlar (TV PIN'li olan dahil) uygular —
+          // komutu gönderen taraf zaten kendi butonunu anında güncelledi.
+          if (isSelfOrigin) return;
+          if (typeof liveApplyTvboxCommand === 'function') await liveApplyTvboxCommand(true);
+        } else if (cmd.action === 'tvbox-restore') {
+          if (isSelfOrigin) return;
+          if (typeof liveApplyTvboxCommand === 'function') await liveApplyTvboxCommand(false);
         }
       }, err => {
         console.log('[Live] Senkronizasyon dinlenemedi:', err.message);
