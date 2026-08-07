@@ -1310,6 +1310,10 @@
     .live-manage-field input:focus, .live-manage-field select:focus {
       outline: none; border-color: rgba(255,71,87,0.5);
     }
+    /* Admin'in başlattığı yayın linki mod/yayıncıbaşı gözünden bulanıklaştırılır. */
+    .live-manage-field input.live-url-blurred {
+      filter: blur(6px); pointer-events: none; user-select: none; caret-color: transparent;
+    }
     .live-manage-active-box {
       background: rgba(255,71,87,0.08);
       border: 1px solid rgba(255,71,87,0.25);
@@ -9167,8 +9171,11 @@ body.low-perf .alarm-text {
         <input type="text" id="liveManageTitleInput" maxlength="80" placeholder="Örn: Galatasaray - Fenerbahçe">
       </div>
       <div class="live-manage-field">
-        <label>Yayın Linki (m3u veya m3u8)</label>
+        <label id="liveManageUrlLabel">Yayın Linki (m3u veya m3u8)</label>
         <input type="text" id="liveManageUrlInput" placeholder="https://.../yayin.m3u8">
+        <small id="liveManageUrlBlurNote" style="display:none; color:#ffc107; font-size:11.5px; margin-top:4px;">
+          <i class="fas fa-lock"></i> Bu link admin tarafından paylaşıldı, gizlilik nedeniyle görüntülenemez.
+        </small>
       </div>
       <div class="live-manage-field">
         <label>Maç / Yayın Saati</label>
@@ -22527,9 +22534,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const urlInput = document.getElementById('liveManageUrlInput');
       const dateInput = document.getElementById('liveManageDateInput');
       const timeInput = document.getElementById('liveManageTimeInput');
+      const urlBlurNote = document.getElementById('liveManageUrlBlurNote');
+      // Admin, yayını başlatan admin olsa bile her zaman kendi linkini görür.
+      // Mod/yayıncıbaşı ise: yayını admin başlattıysa link gizlenir (blur),
+      // kendileri veya başka bir mod/yayıncıbaşı başlattıysa normal görünür.
+      const viewerIsAdmin = currentUser && currentUser.email === ADMIN_EMAIL;
+      const streamStartedByAdmin = !!(liveCurrentStream && liveCurrentStream.startedByIsAdmin);
+      const shouldBlurUrl = streamStartedByAdmin && !viewerIsAdmin;
       if (liveCurrentStream && liveCurrentStream.url) {
         if (titleInput) titleInput.value = liveCurrentStream.title || '';
-        if (urlInput) urlInput.value = liveCurrentStream.url || '';
+        if (urlInput) urlInput.value = shouldBlurUrl ? '••••••••••••••••••••••••' : (liveCurrentStream.url || '');
         const startAt = Number(liveCurrentStream.startAt || 0);
         if (startAt && dateInput && timeInput) {
           const d = new Date(startAt);
@@ -22543,6 +22557,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (dateInput) dateInput.value = '';
         if (timeInput) timeInput.value = '';
       }
+      if (urlInput) {
+        urlInput.classList.toggle('live-url-blurred', shouldBlurUrl);
+        urlInput.readOnly = shouldBlurUrl;
+      }
+      if (urlBlurNote) urlBlurNote.style.display = shouldBlurUrl ? 'block' : 'none';
       liveUpdateManagePanelState();
     }
     function liveCloseManagePanel() {
@@ -22592,9 +22611,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (errField) { errField.style.display = 'none'; errField.textContent = ''; }
 
       const title = (titleInput?.value || '').trim().slice(0, 80);
-      const url = (urlInput?.value || '').trim();
+      let url = (urlInput?.value || '').trim();
       const timeVal = (timeInput?.value || '').trim(); // "HH:MM"
       const dateVal = (dateInput?.value || '').trim(); // "YYYY-MM-DD" veya boş
+
+      // Link admin tarafından başlatılmış ve blurlanmışsa, o input zaten
+      // readOnly olduğu için içeriği hep gizli "••••" placeholder'ı olur.
+      // Böyle bir durumda link alanı değişmemiş sayılır: mevcut gerçek
+      // (gizli) linki koruyarak diğer alanları (başlık/saat) güncellemeye
+      // izin verilir, ama gizli link asla üzerine "••••" yazılmaz.
+      const urlBlurNote = document.getElementById('liveManageUrlBlurNote');
+      const isUrlCurrentlyBlurred = urlInput?.classList.contains('live-url-blurred');
+      if (isUrlCurrentlyBlurred && liveCurrentStream && liveCurrentStream.url) {
+        url = liveCurrentStream.url;
+      }
 
       if (!title) { showErr('Başlık boş olamaz'); return; }
       if (!url) { showErr('Yayın linki boş olamaz'); return; }
@@ -22636,7 +22666,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           startAt: startAtMs,
           streamId,
           startedBy: currentUser ? currentUser.uid : null,
-          startedByName: currentUser ? (currentUser.displayName || 'Yayıncı') : 'Yayıncı'
+          startedByName: currentUser ? (currentUser.displayName || 'Yayıncı') : 'Yayıncı',
+          // Admin linkini mod/yayıncıbaşından blurlamak için: yayını başlatan
+          // kişi admin ise bu true yazılır. Firebase kuralı bu alanın sadece
+          // gerçek admin tarafından ve doğru şekilde yazılabilmesini zorunlu kılar.
+          startedByIsAdmin: !!(currentUser && currentUser.email === ADMIN_EMAIL)
         };
         await firebaseDB.ref('liveStream/current').set(payload);
         // Sadece gerçekten yeni bir yayın başlatıldığında (var olan bir yayının
