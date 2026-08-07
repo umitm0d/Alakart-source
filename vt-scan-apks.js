@@ -313,7 +313,9 @@ async function main() {
     fs.writeFileSync(WRITE_BACK_TO, JSON.stringify(merged, null, 2));
     console.log(`✅ vtVerdict alanları ${WRITE_BACK_TO} içine işlendi.`);
   } else {
-    console.log('Bu dosyayı kendi apps.json kaynağına (vtVerdict alanı olarak) birleştirip yayınla.');
+    console.log(`Bu dosya (${OUTPUT_FILE}), Umitm0dstore.html içindeki fetchAndMergeVtResults()`);
+    console.log('tarafından beklenen adrese (public Alakart reposu, main dalı, kök dizin)');
+    console.log('push edilecek — deploy-pages.yml içindeki bir sonraki adım bunu yapıyor.');
   }
 }
 
