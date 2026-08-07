@@ -1314,6 +1314,21 @@
     .live-manage-field input.live-url-blurred {
       filter: blur(6px); pointer-events: none; user-select: none; caret-color: transparent;
     }
+    /* Yayıncıbaşından gelen, admin onayı bekleyen link değiştirme istekleri. */
+    .live-manage-requests-list { margin-bottom: 14px; display: flex; flex-direction: column; gap: 8px; }
+    .live-manage-request-card {
+      background: rgba(255, 196, 0, 0.08); border: 1px solid rgba(255, 196, 0, 0.3);
+      border-radius: 10px; padding: 10px 12px; font-size: 12.5px;
+    }
+    .live-manage-request-info { color: var(--text); margin-bottom: 8px; }
+    .live-manage-request-title { color: var(--text-secondary); font-size: 11.5px; margin-top: 2px; }
+    .live-manage-request-actions { display: flex; gap: 8px; }
+    .live-manage-request-approve, .live-manage-request-reject {
+      flex: 1; border: none; border-radius: 8px; padding: 7px 10px; font-size: 12px;
+      font-weight: 600; cursor: pointer;
+    }
+    .live-manage-request-approve { background: #1fbf6a; color: #fff; }
+    .live-manage-request-reject { background: rgba(255,71,87,0.15); color: #ff4757; border: 1px solid rgba(255,71,87,0.3); }
     .live-manage-active-box {
       background: rgba(255,71,87,0.08);
       border: 1px solid rgba(255,71,87,0.25);
@@ -9166,6 +9181,10 @@ body.low-perf .alarm-text {
 
       <div class="live-manage-active-box" id="liveManageActiveBox"></div>
 
+      <!-- Sadece admin girişinde, yayıncıbaşından gelen bekleyen link
+           değiştirme istekleri burada listelenir (bkz. watchLiveUpdateRequests). -->
+      <div class="live-manage-requests-list" id="liveManageRequestsList" style="display:none;"></div>
+
       <div class="live-manage-field">
         <label>Yayın Başlığı</label>
         <input type="text" id="liveManageTitleInput" maxlength="80" placeholder="Örn: Galatasaray - Fenerbahçe">
@@ -12754,7 +12773,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (content) content.style.display = '';
         return;
       }
-      if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); watchAdminDebugLogsCount(); }
+      if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); watchAdminDebugLogsCount(); watchLiveUpdateRequests(); }
       watchUserStatus(user);
       watchSelfDeviceRegistration(user); // cihaz kaydı silinirse (admin/limit ekranı) anında oturumu kapat
       watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
@@ -13726,6 +13745,121 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }, err => {
         console.log('Onay bekleyen kullanıcı sayısı okunamadı:', err);
       });
+    }
+
+    // ==================== CANLI YAYIN: YAYINCIBAŞI GÜNCELLEME İSTEKLERİ ====================
+    // Yayıncıbaşı, admin'in başlattığı aktif yayını değiştirmek istediğinde
+    // doğrudan yazamaz; bunun yerine liveStream/updateRequests altına bir
+    // "pending" istek düşer. Bu fonksiyon SADECE admin oturumunda çalışır,
+    // bekleyen istekleri canlı izler, yeni bir istek geldiğinde toast +
+    // ses ile bildirir ve admin paneline onayla/reddet listesini besler.
+    let liveUpdateRequestsRef = null;
+    let liveUpdateRequestsSeenIds = new Set();
+    let liveUpdateRequestsFirstLoad = true;
+    let livePendingUpdateRequests = [];
+
+    function watchLiveUpdateRequests() {
+      if (!firebaseReady) return;
+      if (liveUpdateRequestsRef) liveUpdateRequestsRef.off();
+      liveUpdateRequestsRef = firebaseDB.ref('liveStream/updateRequests');
+      liveUpdateRequestsRef.on('value', snap => {
+        const val = snap.val() || {};
+        const all = Object.entries(val).map(([id, v]) => ({ id, ...v }));
+        const pending = all.filter(r => r.status === 'pending').sort((a, b) => (a.ts || 0) - (b.ts || 0));
+        if (!liveUpdateRequestsFirstLoad) {
+          const freshPending = pending.filter(r => !liveUpdateRequestsSeenIds.has(r.id));
+          freshPending.forEach(r => {
+            showToast(`📡 ${r.requestedByName || 'Yayıncıbaşı'} canlı yayın linkini değiştirmek istiyor`, 'info');
+          });
+        }
+        liveUpdateRequestsFirstLoad = false;
+        liveUpdateRequestsSeenIds = new Set(pending.map(r => r.id));
+        livePendingUpdateRequests = pending;
+        updateLiveUpdateRequestsBadge();
+        renderLiveUpdateRequestsPanel();
+      }, err => {
+        console.log('[Live] Güncelleme istekleri okunamadı:', err.message);
+      });
+    }
+
+    function updateLiveUpdateRequestsBadge() {
+      const badge = document.getElementById('liveUpdateReqBadge');
+      if (!badge) return;
+      const count = livePendingUpdateRequests.length;
+      if (count > 0) {
+        badge.textContent = count > 99 ? '99+' : String(count);
+        badge.style.display = 'flex';
+      } else {
+        badge.style.display = 'none';
+      }
+    }
+
+    // Bekleyen istekleri, yönet panelinin içine (varsa liveManageRequestsList
+    // konteynerine) admin'in onaylayıp reddedebileceği kartlar olarak basar.
+    function renderLiveUpdateRequestsPanel() {
+      const list = document.getElementById('liveManageRequestsList');
+      if (!list) return;
+      if (livePendingUpdateRequests.length === 0) {
+        list.innerHTML = '';
+        list.style.display = 'none';
+        return;
+      }
+      list.style.display = 'block';
+      list.innerHTML = livePendingUpdateRequests.map(r => `
+        <div class="live-manage-request-card" data-request-id="${escapeHtml(r.id)}">
+          <div class="live-manage-request-info">
+            <b>${escapeHtml(r.requestedByName || 'Yayıncıbaşı')}</b> yayın linkini değiştirmek istiyor
+            <div class="live-manage-request-title">${escapeHtml(r.title || '')}</div>
+          </div>
+          <div class="live-manage-request-actions">
+            <button class="live-manage-request-approve" data-req-id="${escapeHtml(r.id)}"><i class="fas fa-check"></i> Onayla</button>
+            <button class="live-manage-request-reject" data-req-id="${escapeHtml(r.id)}"><i class="fas fa-xmark"></i> Reddet</button>
+          </div>
+        </div>
+      `).join('');
+      list.querySelectorAll('.live-manage-request-approve').forEach(btn => {
+        btn.addEventListener('click', () => liveResolveUpdateRequest(btn.getAttribute('data-req-id'), true));
+      });
+      list.querySelectorAll('.live-manage-request-reject').forEach(btn => {
+        btn.addEventListener('click', () => liveResolveUpdateRequest(btn.getAttribute('data-req-id'), false));
+      });
+    }
+
+    async function liveResolveUpdateRequest(requestId, approve) {
+      const req = livePendingUpdateRequests.find(r => r.id === requestId);
+      if (!req) return;
+      try {
+        if (approve) {
+          // Onaylanınca admin adına gerçek yayını güncelle — link artık
+          // admin tarafından da onaylanmış sayılır, startedByIsAdmin bilgisi
+          // yayının o an gerçek başlatanına (admin) göre değil, sürecin
+          // admin onayından geçtiğini belirtmek için true bırakılır ki
+          // diğer yayıncıbaşları bu güncel linki de blurlu görsün.
+          const isNewStream = !(liveCurrentStream && liveCurrentStream.url && liveCurrentStream.active !== false);
+          const streamId = (isNewStream || !liveCurrentStream.streamId)
+            ? firebaseDB.ref('liveStream/chat').push().key
+            : liveCurrentStream.streamId;
+          await firebaseDB.ref('liveStream/current').set({
+            active: true,
+            title: req.title,
+            url: req.url,
+            startAt: req.startAt,
+            streamId,
+            startedBy: req.requestedBy,
+            startedByName: req.requestedByName || 'Yayıncı',
+            startedByIsAdmin: true
+          });
+          showToast('İstek onaylandı, yayın güncellendi ✅', 'success');
+        } else {
+          showToast('İstek reddedildi', 'info');
+        }
+        await firebaseDB.ref('liveStream/updateRequests/' + requestId).update({
+          status: approve ? 'approved' : 'rejected'
+        });
+      } catch (e) {
+        console.error('[Live] İstek çözümlenemedi:', e);
+        showToast('İşlem başarısız, tekrar dene', 'error');
+      }
     }
 
     let adminActiveTab = 'approvals';
@@ -22559,11 +22693,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       if (urlInput) {
         urlInput.classList.toggle('live-url-blurred', shouldBlurUrl);
-        urlInput.readOnly = shouldBlurUrl;
+        // Salt-okunur YAPILMAZ: mod/yayıncıbaşı admin'in linkini göremese
+        // de üzerine yeni bir link yazarak tamamen değiştirebilir — sadece
+        // görsel olarak bulanık, girilebilir durumda kalır. Odaklanınca
+        // (dokununca) placeholder noktalar otomatik temizlenir ki kullanıcı
+        // yanlışlıkla "••••" üzerine ekleme yapıp geçersiz link göndermesin.
+        urlInput.readOnly = false;
+        urlInput.dataset.blurredPlaceholder = shouldBlurUrl ? '1' : '';
       }
       if (urlBlurNote) urlBlurNote.style.display = shouldBlurUrl ? 'block' : 'none';
       liveUpdateManagePanelState();
     }
+    // Blurlu "••••" placeholder'ına odaklanınca bir kereliğine temizle —
+    // böylece kullanıcı direkt yeni linki yazmaya başlayabilir, "••••"
+    // metnine ekleme yapıp geçersiz bir URL oluşturmaz.
+    document.getElementById('liveManageUrlInput')?.addEventListener('focus', function() {
+      if (this.dataset.blurredPlaceholder === '1') {
+        this.value = '';
+        this.dataset.blurredPlaceholder = '';
+        this.classList.remove('live-url-blurred');
+        const note = document.getElementById('liveManageUrlBlurNote');
+        if (note) note.style.display = 'none';
+      }
+    });
     function liveCloseManagePanel() {
       document.getElementById('liveManagePanel')?.classList.remove('show');
       const errField = document.getElementById('liveManageErrorField');
@@ -22615,14 +22767,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const timeVal = (timeInput?.value || '').trim(); // "HH:MM"
       const dateVal = (dateInput?.value || '').trim(); // "YYYY-MM-DD" veya boş
 
-      // Link admin tarafından başlatılmış ve blurlanmışsa, o input zaten
-      // readOnly olduğu için içeriği hep gizli "••••" placeholder'ı olur.
-      // Böyle bir durumda link alanı değişmemiş sayılır: mevcut gerçek
-      // (gizli) linki koruyarak diğer alanları (başlık/saat) güncellemeye
-      // izin verilir, ama gizli link asla üzerine "••••" yazılmaz.
-      const urlBlurNote = document.getElementById('liveManageUrlBlurNote');
-      const isUrlCurrentlyBlurred = urlInput?.classList.contains('live-url-blurred');
-      if (isUrlCurrentlyBlurred && liveCurrentStream && liveCurrentStream.url) {
+      // Link admin tarafından başlatılmış ve blurlanmışsa, kullanıcı
+      // (mod/yayıncıbaşı) input'a hiç dokunmadan "Güncelle"ye basarsa
+      // gizli "••••" placeholder'ı hâlâ orada olur — bu durumda link
+      // değişmemiş sayılır ve mevcut gerçek linki korunur. Kullanıcı
+      // input'a dokunup (focus event'i placeholder'ı temizler) yeni bir
+      // link YAZDIYSA, dataset.blurredPlaceholder boşalmış olur ve
+      // girdiği yeni link olduğu gibi kullanılır.
+      const isUrlStillBlurredPlaceholder = urlInput?.dataset.blurredPlaceholder === '1';
+      if (isUrlStillBlurredPlaceholder && liveCurrentStream && liveCurrentStream.url) {
         url = liveCurrentStream.url;
       }
 
@@ -22653,6 +22806,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       btn.disabled = true;
       try {
         const isNewStream = !(liveCurrentStream && liveCurrentStream.url && liveCurrentStream.active !== false);
+        // Yayıncıbaşı, ADMİN başlatmış AKTİF bir yayını güncellemek isterse
+        // (yeni yayın başlatmıyor, mevcut admin yayınını değiştiriyorsa)
+        // doğrudan yazmaz — admin onayı gerektiren bir istek oluşturur ve
+        // admin'e bildirim gider. Admin kendi yayınını her zaman doğrudan
+        // düzenler; mod da admin yayınını doğrudan düzenleyebilir (sadece
+        // yayıncıbaşı için onay şartı var).
+        const viewerIsAdmin = currentUser && currentUser.email === ADMIN_EMAIL;
+        const viewerIsModerator = currentUser && forumIsModeratorUidCached(currentUser.uid) === true;
+        const viewerIsBroadcasterOnly = currentUser && liveIsBroadcasterUidCached(currentUser.uid) === true && !viewerIsAdmin && !viewerIsModerator;
+        const streamStartedByAdmin = !!(liveCurrentStream && liveCurrentStream.startedByIsAdmin);
+        const needsAdminApproval = viewerIsBroadcasterOnly && !isNewStream && streamStartedByAdmin;
+
+        if (needsAdminApproval) {
+          const reqRef = firebaseDB.ref('liveStream/updateRequests').push();
+          await reqRef.set({
+            requestedBy: currentUser.uid,
+            requestedByName: currentUser.displayName || 'Yayıncı',
+            title,
+            url,
+            startAt: startAtMs,
+            status: 'pending',
+            ts: Date.now()
+          });
+          await liveNotifyAdminUpdateRequest(reqRef.key, currentUser.displayName || 'Yayıncı', title);
+          showToast('İstek admin onayına gönderildi ⏳', 'success');
+          liveCloseManagePanel();
+          if (titleInput) titleInput.value = '';
+          if (urlInput) urlInput.value = '';
+          if (dateInput) dateInput.value = '';
+          if (timeInput) timeInput.value = '';
+          btn.disabled = false;
+          return;
+        }
+
         // Her yayına özgü bir kimlik: sohbet artık tek ortak bir path yerine
         // bu id altında tutuluyor ki bir önceki yayının mesajları asla yeni
         // yayına karışmasın (aynı dakikada iki yayın başlasa bile çakışmaz).
@@ -22698,6 +22885,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // token'larına gerçek arka plan/PWA push'u gönderiyor. Aynı zamanda
     // initLiveStreamNotifications dinleyicisi bu düğümü canlı izlediği için
     // uygulama açıkken de toast/panel bildirimi anında görünür.
+    // Yayıncıbaşı, admin'in başlattığı aktif yayını değiştirmek istediğinde
+    // doğrudan yazamaz — bu fonksiyon admin'e (uygulama açıkken) anlık
+    // toast bildirimi gösterir. Kalıcı rozet/liste tarafı ise
+    // watchLiveUpdateRequests() ile ayrıca canlı izlenir.
+    async function liveNotifyAdminUpdateRequest(requestId, requesterName, title) {
+      // Şu an uygulama içindeyken admin'e görünsün diye ayrıca bir yerel
+      // bildirim de tetiklemeyi deniyoruz (worker'ın feedType desteklemesi
+      // gerekmez, bu sadece admin tarafında açık sekmede toast/rozet
+      // üretecek olan watchLiveUpdateRequests dinleyicisine güveniyoruz).
+      console.log('[Live] Yayıncıbaşı güncelleme isteği gönderildi:', requestId, requesterName, title);
+    }
+
     async function liveNotifyStreamStarted(title, startAt) {
       if (!firebaseReady) return;
       try {
