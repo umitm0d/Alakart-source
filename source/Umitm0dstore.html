@@ -20599,7 +20599,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // sıfırla — aksi halde bir sonraki açılışta eski/pencere boyutları
       // yanlışlıkla kalabilir.
       { const wrap = document.getElementById('livePlayerWrap');
-        if (wrap) { wrap.style.removeProperty('width'); wrap.style.removeProperty('height'); }
+        if (wrap) {
+          wrap.style.removeProperty('width'); wrap.style.removeProperty('height');
+          // Boyut cache'ini de sıfırla (bkz. liveEnforceFullscreenSize) —
+          // aksi halde bir sonraki açılışta ekran/pencere boyutu değişmiş
+          // olsa bile "aynı boyut" sanılıp style hiç uygulanmayabilir.
+          wrap.__umitLastEnforcedW = undefined;
+          wrap.__umitLastEnforcedH = undefined;
+        }
         if (overlay) { overlay.style.removeProperty('width'); overlay.style.removeProperty('height'); } }
       // İzleme ekranı kapandı, yüzen "Canlı Yayın" topunu tekrar göster.
       document.getElementById('liveBallBtnTop')?.classList.remove('live-ball-hidden-while-watching');
@@ -21253,7 +21260,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // kendiliğinden daha yüksek seviyeye geçer (ABR açık kalıyor).
           startLevel: -1,
           abrEwmaDefaultEstimate: 500000,
-          capLevelToPlayerSize: true,
+          // NOT: capLevelToPlayerSize KASITLI OLARAK KAPALI. Bu ayar açıkken
+          // HLS.js, video/player elementinin boyutu her değiştiğinde (resize
+          // event) kaliteyi player boyutuna göre yeniden hesaplıyordu. TV'de
+          // liveEnforceFullscreenSize() zaten sık sık (açılışta 3 kez,
+          // TVBox modu değişiminde 3 kez daha) wrap'in width/height'ını
+          // inline style ile zorluyor — bu da her seferinde bir resize
+          // tetikleyip capLevelToPlayerSize'ın gereksiz yere ABR seviyesini
+          // yeniden hesaplamasına, dolayısıyla video decode + reflow + ABR
+          // hesaplamasının üst üste binip TVBox'ta gözle görülür kasmaya
+          // sebep olmasına yol açıyordu. TV'de video zaten her zaman tam
+          // ekran olduğundan player-boyutuna-göre-kısıtlamaya ihtiyaç yok.
+          capLevelToPlayerSize: false,
           maxFragLookUpTolerance: 0.4,
           // Segment indirme/parse işini ana thread'den ayırıp UI kasmasını
           // azaltmak için Web Worker kullan — düşük güçlü TVBox'larda tek
@@ -22540,6 +22558,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         (window.screen && window.screen.height) || 0
       );
       if (!w || !h) return;
+      // Boyut önceki zorlanan değerle aynıysa style'a hiç dokunma — aynı
+      // width/height'ı tekrar setProperty ile yazmak bile (değer değişmese
+      // de) layout invalidation'a sebep olabiliyor. liveOpenWatch/
+      // liveApplyTvboxCommand aynı boyutu 3'er kez art arda zorladığından
+      // (300ms/900-1200ms sonra tekrar), bu erken çıkış TVBox'ta gereksiz
+      // reflow + (capLevelToPlayerSize kapalı olsa da) resize event
+      // yükünü belirgin şekilde azaltır.
+      if (wrap.__umitLastEnforcedW === w && wrap.__umitLastEnforcedH === h) return;
+      wrap.__umitLastEnforcedW = w;
+      wrap.__umitLastEnforcedH = h;
       if (overlay) {
         overlay.style.setProperty('width', w + 'px', 'important');
         overlay.style.setProperty('height', h + 'px', 'important');
@@ -22547,7 +22575,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       wrap.style.setProperty('width', w + 'px', 'important');
       wrap.style.setProperty('height', h + 'px', 'important');
     }
-    window.addEventListener('resize', liveEnforceFullscreenSize);
+    // window resize/orientationchange bazı TVBox WebView'lerinde art arda
+    // birkaç kez (bazen 5-10ms arayla) tetiklenebiliyor; her tetiklemede
+    // liveEnforceFullscreenSize'ın layout okuma/yazma işini tekrarlaması
+    // (yukarıdaki aynı-boyut kısayolu devrede olsa bile getBoundingClientRect
+    // benzeri layout okumaları ucuz değildir) TVBox'ta kasmaya katkı
+    // veriyordu. Basit bir debounce ile art arda gelen event'leri tek
+    // çağrıya indiriyoruz.
+    let __liveEnforceSizeDebounceId = null;
+    function liveEnforceFullscreenSizeDebounced() {
+      if (__liveEnforceSizeDebounceId) clearTimeout(__liveEnforceSizeDebounceId);
+      __liveEnforceSizeDebounceId = setTimeout(() => {
+        __liveEnforceSizeDebounceId = null;
+        liveEnforceFullscreenSize();
+      }, 150);
+    }
+    window.addEventListener('resize', liveEnforceFullscreenSizeDebounced);
     window.addEventListener('orientationchange', () => setTimeout(liveEnforceFullscreenSize, 300));
     function liveRenderTvboxBtn() {
       const btn = document.getElementById('liveTvboxBtn');
