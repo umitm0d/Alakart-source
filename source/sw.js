@@ -88,7 +88,7 @@ let checkIntervalId = null;
 // Uygulama sürümlerinin son bilinen halini kalıcı olarak (Cache Storage'da)
 // tutuyoruz — SW her birkaç dakikada bir kapanıp yeniden başlayabildiği için
 // bunu bellekte (JS değişkeninde) tutmak veriyi kaybettiriyordu.
-const APP_VERSIONS_CACHE = 'umitmod-app-versions-v1';
+const APP_VERSIONS_CACHE = 'umitmod-app-versions-v2';
 const SNAPSHOT_KEY = 'https://umitmod.local/__app_versions_snapshot__';
 
 async function loadAppVersionsSnapshot() {
@@ -168,9 +168,17 @@ async function checkForNewNotifications() {
     // Önceki bilinen id -> version haritası (kalıcı, Cache Storage'dan)
     const prevMap = await loadAppVersionsSnapshot();
 
-    // Şimdiki id -> version haritası
+    // Şimdiki id -> imza haritası (version + url + size birlikte — bazen
+    // apk linki değişip version numarası unutulup güncellenmeyebiliyor,
+    // bu yüzden sadece version'a değil üçüne birden bakıyoruz)
     const newMap = {};
-    data.forEach(app => { newMap[app.id] = app.version || ''; });
+    data.forEach(app => {
+      newMap[app.id] = JSON.stringify({
+        version: app.version || '',
+        url: app.url || '',
+        size: app.size || ''
+      });
+    });
 
     if (prevMap === null) {
       // İlk çalıştırma: mevcut durumu sessizce kaydet, hiçbir şey için bildirim gösterme
@@ -180,14 +188,17 @@ async function checkForNewNotifications() {
     }
 
     for (const app of data) {
-      const prevVersion = prevMap[app.id];
-      if (prevVersion === undefined) {
+      const prevSig = prevMap[app.id];
+      const currSig = newMap[app.id];
+      if (prevSig === undefined) {
         // Bu id önceki snapshot'ta hiç yoktu -> yeni eklenmiş uygulama
         console.log('[SW] 🆕 Yeni uygulama:', app.name);
         await showAppEventNotification(app, 'added');
-      } else if (prevVersion !== (app.version || '')) {
-        // Aynı uygulama ama sürüm numarası değişmiş -> güncellenmiş
-        console.log('[SW] 🔄 Güncellenmiş uygulama:', app.name, prevVersion, '->', app.version);
+      } else if (prevSig !== currSig) {
+        // Aynı uygulama ama version/url/size'dan biri değişmiş -> güncellenmiş
+        let prevVersion = app.version || '';
+        try { prevVersion = JSON.parse(prevSig).version || prevVersion; } catch (e) {}
+        console.log('[SW] 🔄 Güncellenmiş uygulama:', app.name, prevSig, '->', currSig);
         await showAppEventNotification(app, 'updated', prevVersion);
       }
     }
@@ -207,7 +218,9 @@ async function showAppEventNotification(app, kind, prevVersion) {
       : `🔄 ${app.name} güncellendi`;
     const body = kind === 'added'
       ? `Yeni uygulama: v${version}`
-      : `${app.name} apk v${version} sürümüne güncellendi${prevVersion ? ' (önceki: v' + prevVersion + ')' : ''}`;
+      : (prevVersion && prevVersion !== version
+          ? `${app.name} apk v${version} sürümüne güncellendi (önceki: v${prevVersion})`
+          : `${app.name} apk dosyası güncellendi (v${version})`);
 
     const options = {
       body,
