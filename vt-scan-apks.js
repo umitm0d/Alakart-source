@@ -2,7 +2,56 @@ const fetch = require('node-fetch');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const VT_API_KEY = process.env.VT_API_KEY;
+// YEDEK KEY DESTEĞİ: VT_API_KEY virgülle ayrılmış birden fazla anahtar içerebilir
+// (ör. "anahtar1,anahtar2,anahtar3"). Ücretsiz VT anahtarları dakikada 4 / günde 500
+// istekle sınırlı; büyük bir mod listesinde tek anahtar günlük kotayı bitirip build'i
+// sürekli hataya düşürebiliyordu. Artık bir anahtar kota/rate-limit hatası (429 veya
+// "quota" içeren mesaj) verirse otomatik olarak sıradaki anahtara geçilip aynı istek
+// tekrar deneniyor — build sadece TÜM anahtarlar tükendiğinde hata veriyor.
+const VT_API_KEYS = (process.env.VT_API_KEY || '')
+  .split(',')
+  .map(k => k.trim())
+  .filter(Boolean);
+let vtKeyIndex = 0;
+let allVtKeysExhausted = false;
+function currentVtKey() {
+  return VT_API_KEYS[vtKeyIndex];
+}
+function hasNextVtKey() {
+  return vtKeyIndex < VT_API_KEYS.length - 1;
+}
+function advanceVtKey(reason) {
+  if (!hasNextVtKey()) {
+    allVtKeysExhausted = true;
+    return false;
+  }
+  vtKeyIndex += 1;
+  console.log(`  🔁 VT anahtarı değiştirildi (${reason}) — anahtar ${vtKeyIndex + 1}/${VT_API_KEYS.length} kullanılıyor.`);
+  return true;
+}
+// Bir VT isteğinin kota/rate-limit yüzünden mi başarısız olduğunu anlar.
+function isQuotaError(status, bodyText) {
+  if (status === 429) return true;
+  const t = (bodyText || '').toLowerCase();
+  return t.includes('quota') || t.includes('rate limit') || t.includes('rate_limit');
+}
+// fetch'i VT anahtarıyla çağırır; kota hatası alırsa sıradaki anahtarla otomatik
+// tekrar dener (sıradaki anahtar kalmayana kadar). headerBuilder, geçerli anahtarı
+// alıp o istek için header objesini üretir (endpoint'ten endpoint'e header farklı
+// olabildiği için — ör. form-data'da Content-Type de var).
+async function vtFetch(url, buildOptions) {
+  for (;;) {
+    const key = currentVtKey();
+    const res = await fetch(url, buildOptions(key));
+    if (res.ok || res.status === 404) return res;
+    const bodyText = await res.clone().text().catch(() => '');
+    if (isQuotaError(res.status, bodyText) && advanceVtKey(`HTTP ${res.status}`)) {
+      continue; // sıradaki anahtarla aynı isteği tekrar dene
+    }
+    return res; // kota hatası değil, ya da denenecek anahtar kalmadı — olduğu gibi döndür
+  }
+}
+
 // DÜZELTME: Artık deploy pipeline'ından (build sırasında) çalıştırıldığı için
 // uygulama listesi ağdan bir URL ile değil, doğrudan repo'daki dosyadan (source/umitm0d.json)
 // okunabiliyor — APPS_JSON_URL_OVERRIDE bir dosya yoluysa onu, yoksa (elle/lokal
@@ -27,10 +76,14 @@ if (!APPS_JSON_URL && !APPS_JSON_FILE) {
   process.exit(1);
 }
 
-if (!VT_API_KEY) {
+if (VT_API_KEYS.length === 0) {
   console.error('HATA: VT_API_KEY ortam değişkeni tanımlı değil.');
-  console.error('Kullanım: VT_API_KEY=senin_anahtarin node vt-scan-apks.js');
+  console.error('Kullanım: VT_API_KEY=anahtar1 node vt-scan-apks.js');
+  console.error('Birden fazla (yedek) anahtar için virgülle ayırın: VT_API_KEY=anahtar1,anahtar2');
   process.exit(1);
+}
+if (VT_API_KEYS.length > 1) {
+  console.log(`ℹ️ ${VT_API_KEYS.length} VT anahtarı tanımlı, ilk anahtar kota/rate-limit hatası verirse otomatik sıradakine geçilecek.`);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -48,9 +101,9 @@ function sha256(buffer) {
 
 // Önce hash ile VT'de daha önce taranmış mı diye bak (yükleme yapmadan, kota harcamadan)
 async function checkExistingReport(hash) {
-  const res = await fetch(`https://www.virustotal.com/api/v3/files/${hash}`, {
-    headers: { 'x-apikey': VT_API_KEY },
-  });
+  const res = await vtFetch(`https://www.virustotal.com/api/v3/files/${hash}`, (key) => ({
+    headers: { 'x-apikey': key },
+  }));
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`VT rapor sorgusu başarısız: ${res.status}`);
   const json = await res.json();
@@ -60,9 +113,9 @@ async function checkExistingReport(hash) {
 const LARGE_FILE_THRESHOLD = 32 * 1024 * 1024; // 32MB — VT üstü için özel upload URL istiyor
 
 async function getUploadUrl() {
-  const res = await fetch('https://www.virustotal.com/api/v3/files/upload_url', {
-    headers: { 'x-apikey': VT_API_KEY },
-  });
+  const res = await vtFetch('https://www.virustotal.com/api/v3/files/upload_url', (key) => ({
+    headers: { 'x-apikey': key },
+  }));
   if (!res.ok) throw new Error(`VT upload_url alınamadı: ${res.status}`);
   const json = await res.json();
   return json.data; // özel yükleme URL'si
@@ -70,8 +123,6 @@ async function getUploadUrl() {
 
 async function uploadAndScan(buffer, filename) {
   const FormData = require('form-data');
-  const form = new FormData();
-  form.append('file', buffer, filename);
 
   // 32MB'den büyük dosyalar standart /files endpoint'ini kabul etmiyor (413 hatası verir),
   // bunlar için önce özel bir yükleme URL'si almamız gerekiyor.
@@ -83,10 +134,13 @@ async function uploadAndScan(buffer, filename) {
     console.log(`  dosya ${(buffer.length / 1024 / 1024).toFixed(1)}MB, büyük dosya yükleme URL'si kullanılıyor...`);
   }
 
-  const uploadRes = await fetch(targetUrl, {
-    method: 'POST',
-    headers: { 'x-apikey': VT_API_KEY },
-    body: form,
+  // NOT: form-data akışları tek kullanımlıktır — anahtar değişip isteği tekrar
+  // denememiz gerekirse (kota hatası), her denemede TAZE bir FormData nesnesi
+  // oluşturmamız gerekiyor, aksi halde ikinci deneme boş gövde gönderir.
+  const uploadRes = await vtFetch(targetUrl, (key) => {
+    const form = new FormData();
+    form.append('file', buffer, filename);
+    return { method: 'POST', headers: { 'x-apikey': key }, body: form };
   });
   if (!uploadRes.ok) throw new Error(`VT yükleme başarısız: ${uploadRes.status}`);
   const uploadJson = await uploadRes.json();
@@ -97,9 +151,9 @@ async function uploadAndScan(buffer, filename) {
   let analysisData;
   while (status !== 'completed') {
     await sleep(15000);
-    const analysisRes = await fetch(`https://www.virustotal.com/api/v3/analyses/${analysisId}`, {
-      headers: { 'x-apikey': VT_API_KEY },
-    });
+    const analysisRes = await vtFetch(`https://www.virustotal.com/api/v3/analyses/${analysisId}`, (key) => ({
+      headers: { 'x-apikey': key },
+    }));
     analysisData = await analysisRes.json();
     status = analysisData.data.attributes.status;
     console.log(`  ...analiz durumu: ${status}`);
@@ -169,6 +223,16 @@ async function main() {
       console.log(`[yeniden taranıyor] ${app.name}: url değişmiş (yeni sürüm), önceki tarama geçersiz.`);
     }
 
+    // TÜM anahtarlar kota/rate-limit yüzünden tükendiyse: bu ve kalan tüm
+    // uygulamaları taramaya ÇALIŞMADAN atlıyoruz (build'i kilitlemek yerine).
+    // Zaten var olan bir sonuç varsa onu koruyoruz, yoksa "atlandı" olarak işaretliyoruz —
+    // her iki durumda da bir sonraki build'de (kota yenilendiğinde) otomatik yeniden denenir.
+    if (allVtKeysExhausted) {
+      console.log(`[atlanıyor] ${app.name}: tüm VT anahtarları tükendi, bir sonraki build'de tekrar denenecek.`);
+      if (prev) results[app.id] = prev;
+      continue;
+    }
+
     try {
       console.log(`[${app.name}] indiriliyor...`);
       const buffer = await downloadFile(app.url);
@@ -220,6 +284,9 @@ async function main() {
   }
 
   console.log(`\nTamamlandı. Sonuçlar ${OUTPUT_FILE} dosyasına yazıldı.`);
+  if (allVtKeysExhausted) {
+    console.log('⚠️ Tüm VT anahtarları kota/rate-limit yüzünden tükendi — taranamayan modlar bir sonraki build\'de tekrar denenecek.');
+  }
 
   if (WRITE_BACK_TO) {
     // Her uygulamaya kendi tarama sonucunu 'vtVerdict' alanı olarak işleyip
