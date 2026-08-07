@@ -19847,6 +19847,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const LIVE_STREAM_PROXY = 'https://proxy.umitmodpremiumtr.workers.dev/?stream=';
     const LIVE_STREAM_PROXY2 = 'https://turk.sadecenjoy.workers.dev/proxy?url=';
     const LIVE_STREAM_PROXY3 = 'https://proxy.umittv.workers.dev/?url=';
+    // App24 (AppCreator24 WebView) tespiti — umidotivi'deki ile aynı mantık.
+    // Bu WebView'lerin altında native ExoPlayer <video> HLS'i handle ediyor;
+    // HLS.js/MSE üzerinden gidilirse XHR'a browser'ın mixed-content/CORS
+    // kısıtlamaları uygulanıyor ve Vavoo worker segment fetch'leri
+    // (fragLoadError/networkError) burada başarısız oluyordu. Native
+    // video.src ise bu kısıtlamalara tabi değil — ExoPlayer isteği kendisi
+    // yapıyor. bkz. umidotivi9: isVavooWorker + _isApp24WebView dalı.
+    const _isApp24WebView = (navigator.userAgent || '').toLowerCase().includes('okhttp');
+    // Bilinen Vavoo/Vavoo-benzeri resolve worker'ları — bunlar zaten kendi
+    // içinde resolve+proxy yapıp HLS döner, App24'te native ile en güvenilir
+    // şekilde açılırlar. Domain listesini elle tutmak yerine genel bir imza
+    // kullanıyoruz: "/play/<id>" path'ine sahip herhangi bir workers.dev
+    // (özel domain dahil, ör. umitmodder.workers.dev) worker linki.
+    function liveUrlIsVavooWorker(url) {
+      const u = (url || '').toLowerCase();
+      if (!u.includes('workers.dev')) return false;
+      return /\/play\/[a-z0-9]+/i.test(u)
+        || u.includes('vavootobir.umitm0d.workers.dev')
+        || u.includes('umittv.sadecenjoy.workers.dev')
+        || u.includes('kanks.umitm0d2.workers.dev');
+    }
     // TVBox/Android TV tespiti — sayfanın başındaki erken tespitle aynı mantık
     // (marka listesi + Mobile-yok testi + touch/genişlik sezgisi). Live player
     // bu bayrağa göre daha hafif bir HLS.js konfigürasyonu ve daha az agresif
@@ -20651,6 +20672,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // hiç girmeden native <video> ile, proxy fallback zinciriyle açıyoruz.
       if (!liveUrlIsHls(url)) {
         liveStartNativeMediaWithFallback(url);
+        return;
+      }
+
+      // App24 WebView + Vavoo worker linki (ör. .../play/<id>) → HLS.js/MSE'yi
+      // hiç devreye sokmadan native video.src ile aç. ExoPlayer segment
+      // isteklerini kendisi yapar, tarayıcı CORS/mixed-content kısıtlaması
+      // uygulanmaz — worker'ın döndürdüğü manifestteki ham CDN segment
+      // adresleri (http:// dahil) burada sorunsuz oynar.
+      if (_isApp24WebView && liveUrlIsVavooWorker(url)) {
+        loadingEl?.classList.add('show');
+        video.src = url;
+        video.load();
+        const onReady = () => {
+          loadingEl?.classList.remove('show');
+          liveSafePlay(video);
+        };
+        video.addEventListener('loadedmetadata', onReady, { once: true });
+        video.addEventListener('error', () => {
+          console.error('[Live] App24 native vavoo hata, HLS.js ile tekrar deneniyor');
+          liveDestroyPlayer({ keepUrl: true });
+          const needsProxy2 = liveUrlNeedsProxy(url);
+          const chain2 = needsProxy2
+            ? [LIVE_STREAM_PROXY + encodeURIComponent(url), LIVE_STREAM_PROXY2 + encodeURIComponent(url), LIVE_STREAM_PROXY3 + encodeURIComponent(url)]
+            : [url, LIVE_STREAM_PROXY + encodeURIComponent(url), LIVE_STREAM_PROXY2 + encodeURIComponent(url), LIVE_STREAM_PROXY3 + encodeURIComponent(url)];
+          liveStartHlsPlayback(chain2[0], video, loadingEl, errorEl, chain2.slice(1));
+        }, { once: true });
+        video.play().catch(() => {});
         return;
       }
 
