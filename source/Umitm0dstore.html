@@ -12136,6 +12136,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function initAuth() {
       try {
         firebaseAuth = firebase.auth();
+        // TV'de "her açılışta tekrar QR/kod ile giriş sorma, cihazı hatırla" isteği
+        // için Firebase Auth oturumunun kalıcı depoda (IndexedDB/localStorage) tutulmasını
+        // AÇIKÇA istiyoruz. Web SDK varsayılan olarak zaten LOCAL persistence kullanır,
+        // ama bazı Android TVBox WebView'leri (özellikle AppCreator24 gibi wrapper'lar)
+        // IndexedDB'yi kısıtlı/farklı davranışla desteklediği için bu satır olmadan bazı
+        // cihazlarda oturum sessizce SESSION'a düşüp uygulama kapanınca kayboluyordu —
+        // TV her açılışta yeniden QR/kod istiyordu. setPersistence çağrısı auth henüz
+        // başlamadan (herhangi bir sign-in'den ÖNCE) yapılmalı; bu yüzden en başta.
+        firebaseAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(e => {
+          console.warn('Auth persistence LOCAL ayarlanamadı (bazı TV WebView\'lerinde IndexedDB kısıtlı olabilir):', e && e.message);
+        });
         handleGoogleRedirectResult();
         firebaseAuth.onAuthStateChanged(async user => {
           currentUser = user;
@@ -12224,7 +12235,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Cihaz senkronizasyonu: limit doluysa cihaz yönetim ekranı gösterilir ve
       // uygulamanın geri kalanı (admin paneli, takip listeleri, presence vb.) başlatılmaz.
       const deviceOk = await enforceDeviceLimit(user);
-      if (!deviceOk) return;
+      if (!deviceOk) {
+        // ÖNEMLİ: TV'de QR/kod ile giriş, custom token doğrulanır doğrulanmaz
+        // (bkz. showAuthGateApprovingTransition) marka temalı "Ümit, girişinizi
+        // onaylıyor..." ekranını gösteriyordu — ama bu noktada cihaz limiti
+        // doluysa gerçek durum "onaylanıyor" değil, "bir cihaz kaldırman
+        // gerekiyor"dur. #deviceLimitGate (showDeviceLimitGate ile açılan)
+        // #authGate'in ARKASINDA kalıp görünmez oluyordu ve kullanıcı hiçbir
+        // şey göremeden sonsuza dek "onaylanıyor" yazısında takılı kalıyordu.
+        // Burada #authGate'i tamamen kapatıp devre dışı bırakıyoruz ki altındaki
+        // (artık daha yüksek z-index'e sahip) cihaz limiti ekranı görünür olsun.
+        const gate = document.getElementById('authGate');
+        const content = document.getElementById('appContent');
+        if (gate) { delete gate.dataset.approving; delete gate.dataset.approvingCloseScheduled; gate.style.display = 'none'; }
+        if (content) content.style.display = '';
+        return;
+      }
       if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); watchAdminDebugLogsCount(); }
       watchUserStatus(user);
       watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
@@ -16205,6 +16231,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             } else if (chkData && chkData.status === 'expired') {
               stopTvQrPolling();
               if (statusEl) statusEl.innerHTML = '<i class="fas fa-clock" style="color:#ff6b6b;"></i> Kodun süresi doldu';
+            } else if (chkData && chkData.ok === false && chkData.code) {
+              // Session onaylandı AMA registerDeviceForUid başarısız oldu (ör. cihaz
+              // limiti dolu — worker bu durumda token DÖNDÜRMEDEN {ok:false,
+              // code:'DEVICE_LIMIT',...} döner ve session'ı zaten sildi). Önceden bu
+              // dal hiç ele alınmıyordu: polling sessizce devam edip hiçbir zaman
+              // tekrar 'approved' görmüyordu (session silindiği için NOT_FOUND'a
+              // düşüyordu) — kullanıcı "Bekleniyor..." ekranında sonsuza dek kalıyordu.
+              stopTvQrPolling();
+              if (chkData.code === 'DEVICE_LIMIT') {
+                if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> Cihaz limiti dolu, telefonundan bir cihaz kaldır ve tekrar dene';
+              } else {
+                if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> Giriş yapılamadı, tekrar dene';
+              }
+            } else if (chkData && chkData.ok === false && chkData.error === 'NOT_FOUND') {
+              // Session bulunamadı (süresi dolup silinmiş ya da zaten bir kez
+              // kullanılıp tüketilmiş olabilir) — sonsuza dek "Bekleniyor..."
+              // yazmak yerine kullanıcıyı bilgilendirip pollingi durduruyoruz.
+              stopTvQrPolling();
+              if (statusEl) statusEl.innerHTML = '<i class="fas fa-clock" style="color:#ff6b6b;"></i> Kodun süresi doldu, yenile';
             }
           } catch (e) {
             // Ağ hatalarında sessizce yeniden dener, kullanıcıyı rahatsız etmez.
@@ -16525,7 +16570,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       hideDeviceLimitGate();
       const gate = document.createElement('div');
       gate.id = 'deviceLimitGate';
-      gate.style.cssText = 'position:fixed; inset:0; z-index:99998; background:#0a0a0fee; display:flex; align-items:center; justify-content:center; padding:20px;';
+      gate.style.cssText = 'position:fixed; inset:0; z-index:9999999; background:#0a0a0fee; display:flex; align-items:center; justify-content:center; padding:20px;';
       const rows = devices.map(d => `
         <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:rgba(255,255,255,0.05); border-radius:10px; padding:10px 12px; margin-bottom:8px;">
           <div style="text-align:left; min-width:0;">
