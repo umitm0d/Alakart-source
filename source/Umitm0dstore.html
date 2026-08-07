@@ -19847,6 +19847,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const LIVE_STREAM_PROXY = 'https://proxy.umitmodpremiumtr.workers.dev/?stream=';
     const LIVE_STREAM_PROXY2 = 'https://turk.sadecenjoy.workers.dev/proxy?url=';
     const LIVE_STREAM_PROXY3 = 'https://proxy.umittv.workers.dev/?url=';
+    // TVBox/Android TV tespiti — sayfanın başındaki erken tespitle aynı mantık
+    // (marka listesi + Mobile-yok testi + touch/genişlik sezgisi). Live player
+    // bu bayrağa göre daha hafif bir HLS.js konfigürasyonu ve daha az agresif
+    // UI güncellemesi (kalite menüsü, stall-recovery) kullanır — düşük güçlü
+    // TVBox donanımında ana thread'i tıkayan işlemler kasma/donmaya yol açıyordu.
+    function liveIsTvDevice() {
+      try {
+        const ua = navigator.userAgent || '';
+        return /AndroidTV|GoogleTV|SMART-TV|SmartTV|BRAVIA|AFT[A-Z]?\d|Tizen|WebOS|VIDAA|CrKey|Hisense|MiBOX|MiTV|SHIELD|X96|H96|A95X|MXQ|TX3|T95|Q96/i.test(ua)
+          || (/Android/i.test(ua) && !/Mobile/i.test(ua))
+          || (typeof window !== 'undefined' && !('ontouchstart' in window) && screen.width >= 1000 && (navigator.maxTouchPoints || 0) === 0);
+      } catch (e) { return false; }
+    }
     // Bu domainler zaten kendi başına m3u8/medya döndüren Worker'lar veya
     // proxy gerektirmeyen kaynaklar — proxy'den GEÇİRİLMEZ, direkt açılır.
     const LIVE_DIRECT_DOMAINS = ['workers.dev', 'localhost', '127.0.0.1'];
@@ -20641,47 +20654,90 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return;
       }
 
-      // http:// (mixed content) veya Referer/UA korumalı bilinen kaynaklar
-      // proxy'den geçirilir; CDN/worker kaynakları direkt açılır.
-      const effectiveUrl = liveUrlNeedsProxy(url) ? (LIVE_STREAM_PROXY + encodeURIComponent(url)) : url;
+      // Deneme sırası: önce ham/direkt URL (worker/CDN kaynakları çoğu zaman
+      // proxy'siz çalışır ve daha hızlıdır), olmazsa sırayla proxy1→2→3.
+      // Önceden workers.dev kaynakları HİÇ proxy denemeden tek seferde hata
+      // ekranına düşüyordu (worker geçici olarak yanıt vermeyince yayın hiç
+      // açılmıyordu) — şimdi native fallback zincirindeki gibi HLS.js de
+      // otomatik olarak alternatif proxy'leri deniyor.
+      const needsProxy = liveUrlNeedsProxy(url);
+      const rawChain = needsProxy
+        ? [LIVE_STREAM_PROXY + encodeURIComponent(url), LIVE_STREAM_PROXY2 + encodeURIComponent(url), LIVE_STREAM_PROXY3 + encodeURIComponent(url)]
+        : [url, LIVE_STREAM_PROXY + encodeURIComponent(url), LIVE_STREAM_PROXY2 + encodeURIComponent(url), LIVE_STREAM_PROXY3 + encodeURIComponent(url)];
 
-      liveStartHlsPlayback(effectiveUrl, video, loadingEl, errorEl);
+      liveStartHlsPlayback(rawChain[0], video, loadingEl, errorEl, rawChain.slice(1));
     }
 
     // HLS.js kurulumunu ayrı bir fonksiyona aldık ki hem normal açılışta hem
-    // de proxy fallback denemelerinde (aşağıdaki native fallback zincirinde
-    // değil, olası ileri kullanım için) tekrar kullanılabilsin.
-    function liveStartHlsPlayback(effectiveUrl, video, loadingEl, errorEl) {
+    // de proxy fallback denemelerinde tekrar kullanılabilsin.
+    // remainingUrls: bu URL başarısız olursa sırayla denenecek diğer
+    // adaylar (ham/direkt URL + proxy1/2/3). Worker geçici olarak yanıt
+    // vermeyince (ör. nowtv.umitm0d.workers.dev hatası) artık tek denemede
+    // pes edip hata ekranı göstermek yerine otomatik olarak sıradaki
+    // kaynağa geçiyoruz — native fallback zincirindeki davranışın aynısı.
+    function liveStartHlsPlayback(effectiveUrl, video, loadingEl, errorEl, remainingUrls) {
+      remainingUrls = remainingUrls || [];
+      const isTv = liveIsTvDevice();
+
+      function tryNextOrFail(errData) {
+        if (remainingUrls.length > 0) {
+          const next = remainingUrls[0];
+          const rest = remainingUrls.slice(1);
+          showToast('Alternatif bağlantı deneniyor...', 'info');
+          liveDestroyPlayer({ keepUrl: true });
+          liveStartHlsPlayback(next, video, loadingEl, errorEl, rest);
+          return;
+        }
+        loadingEl?.classList.remove('show');
+        liveShowPlayerError(errData || null);
+      }
 
       // Manifest belirli sürede gelmezse (CORS engeli, ölü link, sonsuz bekleme
       // yaratan fatal-olmayan hatalar vb.) kullanıcıyı sonsuza dek döndürmek
-      // yerine hata ekranını gösteriyoruz.
+      // yerine sıradaki kaynağa geçiyoruz (ya da hiç kalmadıysa hata gösteriyoruz).
+      // TV cihazlarda ağ genelde daha yavaş/değişken olduğu için süreyi biraz
+      // uzatıyoruz, gereksiz yere erken fallback'e düşmesin.
       if (livePlayerTimeoutId) clearTimeout(livePlayerTimeoutId);
       livePlayerTimeoutId = setTimeout(() => {
         if (loadingEl && loadingEl.classList.contains('show')) {
-          console.error('[Live] Yayın zaman aşımına uğradı (15sn içinde manifest gelmedi):', effectiveUrl);
-          loadingEl.classList.remove('show');
-          liveShowPlayerError(null);
+          console.error('[Live] Yayın zaman aşımına uğradı (manifest gelmedi):', effectiveUrl);
+          livePlayerTimeoutId = null;
+          tryNextOrFail(null);
         }
-      }, 15000);
+      }, isTv ? 20000 : 15000);
 
       // m3u/m3u8 her ikisi de HLS.js'in native olarak beslenebildiği metin
       // playlist formatları — m3u dosyaları da genelde tekli HLS/direkt akış
       // linki içerdiği için aynı yöntemle deneniyor.
       if (window.Hls && window.Hls.isSupported()) {
-        // NOT: Ümit TV/UMiDoTiVi'den entegre edilen TVBox-özel HLS config'i
-        // ve kademeli stall-recovery telefon tarafında donmaya sebep olduğu
-        // için GERİ ALINDI. Orijinal (ve telefonda sorunsuz çalışan) basit
-        // konfigürasyona dönülüyor. Chat panel performans düzeltmesi ve
-        // OK/geri tuşu davranış düzeltmeleri bu geri almadan etkilenmiyor.
-        const hls = new Hls({
+        // TVBox/Android TV'de düşük güçlü donanım ana thread'i tıkayan büyük
+        // buffer hedeflerinden ve sık seviye/kalite hesaplamalarından kolay
+        // etkileniyor. Telefonda sorunsuz çalışan config'i olduğu gibi
+        // bırakıp SADECE TV'de daha hafif bir profil kullanıyoruz — böylece
+        // telefon davranışı hiç değişmiyor.
+        const hlsConfig = isTv ? {
+          maxBufferLength: 30,
+          maxMaxBufferLength: 45,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 6,
+          backBufferLength: 15,
+          maxBufferHole: 0.5,
+          // TV'de düşük başlangıç kalitesiyle başlamak ilk açılışta takılmayı
+          // azaltır; HLS.js akış devam ettikçe bant genişliğine göre
+          // kendiliğinden daha yüksek seviyeye geçer (ABR açık kalıyor).
+          startLevel: -1,
+          abrEwmaDefaultEstimate: 500000,
+          capLevelToPlayerSize: true,
+          maxFragLookUpTolerance: 0.4
+        } : {
           maxBufferLength: 60,
           maxMaxBufferLength: 90,
           liveSyncDurationCount: 5,
           liveMaxLatencyDurationCount: 10,
           backBufferLength: 30,
           maxBufferHole: 0.5
-        });
+        };
+        const hls = new Hls(hlsConfig);
         liveHlsInstance = hls;
         hls.loadSource(effectiveUrl);
         hls.attachMedia(video);
@@ -20689,7 +20745,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
           loadingEl?.classList.remove('show');
           liveSafePlay(video);
-          liveBuildQualityMenu(hls, data && data.levels);
+          // TV'de kalite menüsü inşası (DOM oluşturma + layout) ana thread'i
+          // video ilk kare boyanırken meşgul edip görünür bir "takılma" hissi
+          // yaratıyordu — ilk kareyi boyamaya öncelik verip menüyü bir sonraki
+          // frame'e erteliyoruz. Telefonda davranış aynı (gecikme yok).
+          const buildMenu = () => liveBuildQualityMenu(hls, data && data.levels);
+          if (isTv) { requestAnimationFrame(() => setTimeout(buildMenu, 0)); }
+          else { buildMenu(); }
           liveStartDelayIndicator();
           // Video gerçekten oynamaya başladığı an TV'de boyutu bir kez daha
           // zorluyoruz — bazı TVBox'larda bu ana kadar wrap/overlay henüz
@@ -20706,7 +20768,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // hiç sıfırlamadan sadece videoyu küçük bir adım ileri kaydırıp devam
           // ettirmeyi deniyoruz (media clock'u oynatıcıya "uyandır" sinyali).
           // Bu birkaç kez üst üste yetmezse (kalıcı stall), ancak o zaman tam
-          // startLoad() ile yeniden başlatıyoruz.
+          // startLoad() ile yeniden başlatıyoruz. TV'de nudge penceresini
+          // biraz kısaltıyoruz — TV donanımında stall genelde daha uzun sürdüğü
+          // için erken müdahale ekranda donmuş görüntü kalma süresini azaltır.
           if (data && !data.fatal && data.details === 'bufferStalledError') {
             if (liveBufferStallTimeoutId) clearTimeout(liveBufferStallTimeoutId);
             hls.__stallCount = (hls.__stallCount || 0) + 1;
@@ -20730,15 +20794,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               // Nudge yetmediyse (kalıcı/tekrarlayan stall): tam yeniden başlat.
               try { hls.startLoad(); } catch (e) {}
               hls.__stallCount = 0;
-            }, 2000);
+            }, isTv ? 1500 : 2000);
             return;
           }
           if (data && data.fatal) {
             if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
             // Ağ hatalarında bir kez daha denemek genelde işe yarar (özellikle
             // ilk manifest isteği CORS/soğuk-başlangıç yüzünden düşerse);
-            // media hatalarında recoverMediaError kurtarabilir. Diğer fatal
-            // durumlarda hata ekranını göster.
+            // media hatalarında recoverMediaError kurtarabilir. İkisi de
+            // yetmezse (ör. Worker kalıcı olarak yanıt vermiyor) artık hata
+            // ekranı göstermek yerine sıradaki kaynağa (proxy) geçiyoruz.
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !hls.__retried) {
               hls.__retried = true;
               try { hls.startLoad(); return; } catch (e) {}
@@ -20747,8 +20812,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               hls.__mediaRetried = true;
               try { hls.recoverMediaError(); return; } catch (e) {}
             }
-            loadingEl?.classList.remove('show');
-            liveShowPlayerError(data);
+            tryNextOrFail(data);
           }
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -20761,11 +20825,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (typeof liveEnforceFullscreenSize === 'function') liveEnforceFullscreenSize();
         }, { once: true });
         video.addEventListener('error', () => {
-          loadingEl?.classList.remove('show');
           // Safari'nin native <video> error event'i CORS/network detayını
-          // HLS.js kadar netleştirmiyor (sadece MediaError kodu verir),
-          // bu yüzden burada genel mesajla bırakıyoruz.
-          liveShowPlayerError(null);
+          // HLS.js kadar netleştirmiyor (sadece MediaError kodu verir), ama
+          // yine de sıradaki proxy kaynağına geçmeyi deniyoruz.
+          tryNextOrFail(null);
         }, { once: true });
       } else {
         loadingEl?.classList.remove('show');
@@ -21331,7 +21394,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       window.addEventListener('resize', liveMiniPositionIntoView);
     })();
 
-    function liveDestroyPlayer() {
+    // opts.keepUrl: proxy fallback zinciri sırasında aynı yayına yeniden
+    // bağlanacağımız için liveCurrentPlayingUrl'i ve izleyici/ses gösterge
+    // state'ini SIFIRLAMIYORUZ — aksi halde her fallback denemesi UI'da
+    // gereksiz bir titreme/reset'e yol açar.
+    function liveDestroyPlayer(opts) {
+      const keepUrl = opts && opts.keepUrl;
       if (liveHlsInstance) {
         try { liveHlsInstance.destroy(); } catch (e) {}
         liveHlsInstance = null;
@@ -21342,7 +21410,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // (video.src'i yeni yayının üzerine yazmamasını) sağlıyoruz.
       liveNativePlaybackActive = false;
       liveStopDelayIndicator();
-      liveCurrentPlayingUrl = null;
+      if (!keepUrl) liveCurrentPlayingUrl = null;
       if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
       if (liveBufferStallTimeoutId) { clearTimeout(liveBufferStallTimeoutId); liveBufferStallTimeoutId = null; }
       const video = document.getElementById('livePlayerVideo');
@@ -21351,6 +21419,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         video.removeAttribute('src');
         try { video.load(); } catch (e) {}
       }
+      if (keepUrl) return; // UI/gösterge state'ine dokunma — sadece player'ı sıfırla
       const loadingEl = document.getElementById('livePlayerLoading');
       const errorEl = document.getElementById('livePlayerError');
       loadingEl?.classList.remove('show');
