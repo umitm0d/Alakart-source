@@ -20855,6 +20855,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       };
       video?.addEventListener('click', unmuteOnce);
       document.getElementById('livePlayerWrap')?.addEventListener('click', unmuteOnce);
+      // TVBox'ta senkronizasyonla UZAKTAN, kullanıcı dokunuşu olmadan açılan
+      // yayınlarda dokunma imkanı olmayabilir (kumandayla yönetiliyor) —
+      // bu yüzden herhangi bir kumanda tuşuna (OK/Enter/yön tuşları) basınca
+      // da sesi açıyoruz, kullanıcı yayını sonsuza dek sessiz izlemek zorunda
+      // kalmasın.
+      if (liveIsTvDevice()) {
+        const unmuteOnKey = (e) => {
+          if (!video || !video.muted) {
+            document.removeEventListener('keydown', unmuteOnKey);
+            return;
+          }
+          video.muted = false;
+          document.removeEventListener('keydown', unmuteOnKey);
+        };
+        document.addEventListener('keydown', unmuteOnKey);
+      }
     }
 
     // Hata ekranını gösterirken, mümkünse sebebi ayırt edip kullanıcıya daha
@@ -21197,7 +21213,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           startLevel: -1,
           abrEwmaDefaultEstimate: 500000,
           capLevelToPlayerSize: true,
-          maxFragLookUpTolerance: 0.4
+          maxFragLookUpTolerance: 0.4,
+          // Segment indirme/parse işini ana thread'den ayırıp UI kasmasını
+          // azaltmak için Web Worker kullan — düşük güçlü TVBox'larda tek
+          // thread'de hem video decode hem segment parse yapılması arayüzün
+          // (menü, kumanda odak geçişleri) donuk hissettirmesine yol açıyordu.
+          enableWorker: true,
+          // Gereksiz sık bant genişliği yeniden hesaplaması/level switch
+          // denemeleri, zaten kısıtlı olan TV CPU'sunda ekstra iş yaratıyor —
+          // ABR açık kalsın ama daha az agresif kontrol etsin.
+          abrBandWidthUpFactor: 0.7,
+          testBandwidth: true
         } : {
           maxBufferLength: 60,
           maxMaxBufferLength: 90,
@@ -21231,6 +21257,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
         hls.on(Hls.Events.LEVEL_SWITCHED, (event, data) => {
           liveUpdateQualityLabel(hls, data.level);
+        });
+        // Yayın gerçekten akmaya devam ettiğini (yeni bir segment başarıyla
+        // buffer'a girdiğini) gösterir — bu noktada önceki stall/restart
+        // sayaçlarını sıfırlıyoruz ki geçmişteki geçici bir donma, çok daha
+        // sonra oluşan alakasız bir stall'da yanlışlıkla "kalıcı donma"
+        // sayılıp gereksiz yere yedek linke atlamasın.
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          hls.__stallCount = 0;
+          hls.__restartCount = 0;
         });
         hls.on(Hls.Events.ERROR, (event, data) => {
           // bufferStalledError fatal:false + otomatik kendini toparlıyor —
@@ -21275,6 +21310,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               // startLoad() de art arda birkaç kez (3+) yetmiyorsa yayın
               // gerçekten donmuş demektir — varsa bir sonraki yedek linke
               // otomatik geçiyoruz; yedek yoksa eskisi gibi startLoad ile devam.
+              // ÖNEMLİ: __restartCount'u burada SIFIRLAMIYORUZ — önceden her
+              // startLoad() denemesinden sonra hem __stallCount hem
+              // __restartCount sıfırlanıyordu, bu yüzden ardışık stall'lar
+              // hep 1'den başlayıp restartCount hiçbir zaman 3'e ulaşmıyor,
+              // yayın TV'de sonsuza dek "toparlanmaya çalışıyor" durumunda
+              // kalıp hem donuk görünüyor hem de tekrarlayan startLoad()
+              // çağrıları TV'nin CPU'sunu meşgul edip UI'ı da kasıyordu.
+              // Artık sayaç sadece gerçekten yeni bir video karesi oynamaya
+              // başladığında (bkz. hls.on(FRAG_BUFFERED)) sıfırlanıyor.
               hls.__restartCount = (hls.__restartCount || 0) + 1;
               if (hls.__restartCount >= 3 && liveStreamLinkList.length > 1) {
                 hls.__restartCount = 0;
@@ -21284,7 +21328,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 return;
               }
               try { hls.startLoad(); } catch (e) {}
-              hls.__stallCount = 0;
+              // __stallCount kasıtlı olarak sıfırlanmıyor — bir sonraki stall
+              // event'i geldiğinde nudge'ı tekrar denemek yerine doğrudan
+              // yeniden başlatma/geçiş sayacına katkı yapsın, aksi halde
+              // TV'de aynı döngüde sonsuza dek nudge deneniyordu.
             }, isTv ? 1500 : 2000);
             return;
           }
