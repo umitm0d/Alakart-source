@@ -738,6 +738,51 @@
       user-select: none;
       opacity: 0.9;
     }
+    /* Kanal değişim banner'ı: kumanda yön tuşu / dokunmatik kaydırma ile
+       yedek linke geçildiğinde ekranın üst ortasında kısaca beliren şerit.
+       "Ümitmod" imzası Dancing Script (el yazısı) fontuyla, ana metin ise
+       net okunaklı olsun diye normal font ile yazılır. */
+    .live-channel-banner {
+      position: absolute;
+      top: 14%;
+      left: 50%;
+      transform: translate(-50%, -12px);
+      background: rgba(10, 10, 15, 0.82);
+      border: 1px solid rgba(0, 255, 136, 0.4);
+      border-radius: 14px;
+      padding: 10px 22px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      opacity: 0;
+      pointer-events: none;
+      z-index: 60;
+      box-shadow: 0 8px 26px rgba(0,0,0,0.5), 0 0 20px rgba(0,255,136,0.15);
+      backdrop-filter: blur(6px);
+      transition: opacity 0.25s ease, transform 0.25s ease;
+    }
+    .live-channel-banner.show {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+    .live-channel-banner-text {
+      font-family: 'Outfit', sans-serif;
+      font-weight: 700;
+      font-size: 16px;
+      color: #fff;
+      letter-spacing: 0.3px;
+      text-shadow: 0 0 10px rgba(0,255,136,0.5);
+    }
+    .live-channel-banner-sig {
+      font-family: 'Dancing Script', cursive;
+      font-weight: 700;
+      font-size: 15px;
+      color: var(--primary);
+      text-shadow: 0 0 6px rgba(0,255,136,0.85), 0 0 14px rgba(0,255,136,0.5);
+      letter-spacing: 0.5px;
+      margin-top: -2px;
+    }
     /* ---------- Mini oynatıcı (uygulama içi "PIP" yerine) ----------
        PIP butonuna basınca livePlayerWrap, overlay'den çıkıp buraya taşınır:
        ekranda sürüklenebilir, dokununca tam ekrana dönen küçük bir kutu. */
@@ -9102,6 +9147,13 @@ body.low-perf .alarm-text {
           </div>
           <div class="live-volume-indicator-pct" id="liveVolumeIndicatorPct">100%</div>
         </div>
+      </div>
+      <!-- Kanal değişim banner'ı: yukarı/aşağı ile yedek link geçişinde
+           ekranın üst ortasında kısa süreliğine beliren, "Ümitmod" el yazısı
+           imzalı bildirim şeridi. -->
+      <div class="live-channel-banner" id="liveChannelBanner">
+        <span class="live-channel-banner-text" id="liveChannelBannerText">Ana Yayın</span>
+        <span class="live-channel-banner-sig">Ümitmod</span>
       </div>
       <div class="live-player-controls" id="livePlayerControls">
         <div class="live-player-btn-row-wrap">
@@ -20693,17 +20745,62 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return list.filter(Boolean);
     }
 
+    // ---- Geçiş sırasında "atlama" sorunu düzeltmesi ----
+    // liveStartPlayerForUrl asenkron (ön kontrol fetch'i içeriyor); kumandada
+    // yön tuşuna hızlı art arda basılınca eski çağrılar yarıda kalıp yeni
+    // çağrılarla çakışıyor, bu da 1→3→2 gibi tutarsız sıçramalara yol
+    // açıyordu. Bunu tek bir "geçiş kuyruğu" ile çözüyoruz: bir geçiş
+    // sürerken gelen yeni istekler hedef index'i günceller ama YENİ bir
+    // oynatma başlatmaz; mevcut geçiş bittiğinde hedef, başlangıçtakinden
+    // farklıysa otomatik olarak son istenen indekse geçilir. Böylece art arda
+    // hızlı basışlarda ekranda sadece SON basılan kanal açılır, aradakiler
+    // atlanmaz ama gereksiz ara oynatmalar da yapılmaz.
+    let liveLinkSwitchInFlight = false;
+    let liveLinkSwitchPendingIdx = null;
+
     function liveSwitchToLinkIndex(idx, reason) {
       if (!liveStreamLinkList.length) return;
       if (idx < 0) idx = liveStreamLinkList.length - 1;
       if (idx >= liveStreamLinkList.length) idx = 0;
+      if (liveLinkSwitchInFlight) {
+        // Devam eden bir geçiş varken yeni istek geldi: sadece hedefi
+        // güncelle, mevcut geçiş tamamlanınca otomatik devam edecek.
+        liveLinkSwitchPendingIdx = idx;
+        liveShowChannelBanner(idx);
+        return;
+      }
+      liveLinkSwitchInFlight = true;
       liveStreamLinkIdx = idx;
+      liveShowChannelBanner(idx);
       const nextUrl = liveStreamLinkList[idx];
-      const label = idx === 0 ? 'Ana yayın' : `Yedek link ${idx}`;
-      showToast(`${label} deneniyor...`, 'info');
       liveDestroyPlayer();
       liveCurrentPlayingUrl = null;
-      liveStartPlayerForUrl(nextUrl);
+      liveStartPlayerForUrl(nextUrl, () => {
+        liveLinkSwitchInFlight = false;
+        if (liveLinkSwitchPendingIdx !== null && liveLinkSwitchPendingIdx !== liveStreamLinkIdx) {
+          const pending = liveLinkSwitchPendingIdx;
+          liveLinkSwitchPendingIdx = null;
+          liveSwitchToLinkIndex(pending, 'queued');
+        } else {
+          liveLinkSwitchPendingIdx = null;
+        }
+      });
+    }
+
+    // ---- Kanal değişim banner'ı: "Ümitmod" el yazısı imzasıyla, ekranın
+    // üst ortasında kısa süreliğine beliren bir bildirim şeridi. Ana yayın
+    // için "Ana Yayın", yedekler için "Yedek Link N" yazar. ----
+    let liveChannelBannerHideTimeoutId = null;
+    function liveShowChannelBanner(idx) {
+      const banner = document.getElementById('liveChannelBanner');
+      const textEl = document.getElementById('liveChannelBannerText');
+      if (!banner || !textEl) return;
+      textEl.textContent = idx === 0 ? 'Ana Yayın' : `Yedek Link ${idx}`;
+      banner.classList.add('show');
+      if (liveChannelBannerHideTimeoutId) clearTimeout(liveChannelBannerHideTimeoutId);
+      liveChannelBannerHideTimeoutId = setTimeout(() => {
+        banner.classList.remove('show');
+      }, 1800);
     }
 
     // Yayın donduğunda (kalıcı/tekrarlayan stall, tryNextOrFail'in de tükendiği
@@ -20729,14 +20826,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Asıl oynatma başlatma mantığı: hem ilk açılışta hem de yedek linke
-    // manuel/otomatik geçişte kullanılır.
-    function liveStartPlayerForUrl(url) {
+    // manuel/otomatik geçişte kullanılır. onDispatched: link ön kontrolden
+    // geçip oynatıcıya verildiğinde (ya da ön kontrol atlandığında) çağrılır —
+    // liveSwitchToLinkIndex'teki geçiş kilidini bu noktada serbest bırakıyoruz.
+    function liveStartPlayerForUrl(url, onDispatched) {
       liveDestroyPlayer();
       liveCurrentPlayingUrl = url;
       const video = document.getElementById('livePlayerVideo');
       const loadingEl = document.getElementById('livePlayerLoading');
       const errorEl = document.getElementById('livePlayerError');
-      if (!video) return;
+      if (!video) { if (onDispatched) onDispatched(); return; }
       liveUnmuteHintShown = false;
       loadingEl?.classList.add('show');
       errorEl?.classList.remove('show');
@@ -20755,7 +20854,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // olur) kontrolü atlayıp normal akışa (player'ın kendi hata/retry
       // zinciri) bırakıyoruz — false negatif üretmemek için sadece gerçekten
       // OKUYABİLDİĞİMİZ içerik HTML ise engelliyoruz.
-      liveGuardedStartPlayer(url, video, loadingEl, errorEl);
+      liveGuardedStartPlayer(url, video, loadingEl, errorEl, onDispatched);
     }
 
     function liveIsLikelyAdOrHtmlContent(text) {
@@ -20768,13 +20867,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return /<html|<!doctype|kostenlos weiterschauen|vypn|app herunterladen|download.*app/i.test(head);
     }
 
-    function liveGuardedStartPlayer(url, video, loadingEl, errorEl) {
+    function liveGuardedStartPlayer(url, video, loadingEl, errorEl, onDispatched) {
       // Proxy/relay Worker linkleri (workers.dev) genelde zaten kendi
       // tarafında doğrulama yapıyor ve CORS'a takılmıyor — bunlarda ön
       // kontrolü atlayıp doğrudan oynatıcıya giriyoruz (gecikme yaratmasın).
       const skipPreflight = (url || '').toLowerCase().includes('workers.dev');
       if (skipPreflight || typeof fetch !== 'function') {
         liveDispatchToPlayer(url, video, loadingEl, errorEl);
+        if (onDispatched) onDispatched();
         return;
       }
       const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -20783,9 +20883,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         .then(res => res.text())
         .then(text => {
           if (timeoutId) clearTimeout(timeoutId);
-          if (liveCurrentPlayingUrl !== url) return; // bu arada değişti, sonucu yok say
+          if (liveCurrentPlayingUrl !== url) { if (onDispatched) onDispatched(); return; } // bu arada değişti, sonucu yok say
           if (liveIsLikelyAdOrHtmlContent(text)) {
             console.warn('[Live] Ön kontrolde reklam/HTML içerik tespit edildi, sıradaki kaynağa geçiliyor:', url);
+            if (onDispatched) onDispatched();
             if (!liveAutoSwitchOnFreeze()) {
               // Yedek link yoksa normal player akışına bırak (proxy zinciri kendi
               // hata mekanizmasıyla deneyecek, en kötü ihtimalle hata ekranı çıkar).
@@ -20794,12 +20895,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             return;
           }
           liveDispatchToPlayer(url, video, loadingEl, errorEl);
+          if (onDispatched) onDispatched();
         })
         .catch(() => {
           if (timeoutId) clearTimeout(timeoutId);
           // CORS/network/timeout: içeriği okuyamadık, güvenli tarafta kalıp
           // normal akışa bırakıyoruz — burada asla yanlışlıkla engellemeyiz.
           if (liveCurrentPlayingUrl === url) liveDispatchToPlayer(url, video, loadingEl, errorEl);
+          if (onDispatched) onDispatched();
         });
     }
 
