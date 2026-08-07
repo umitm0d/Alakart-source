@@ -8244,6 +8244,15 @@ body.low-perf .alarm-text {
       height: clamp(140px, 24vh, 220px) !important;
       margin: 0 auto;
     }
+    /* QR görseli (canvas/img) her zaman kutuyu tam doldursun — kütüphanenin
+       ürettiği sabit piksel boyutu kutudan küçük kalıp telefon kamerasının
+       uzaktan okuyamamasına yol açmasın. */
+    #authGateQrCanvas canvas,
+    #authGateQrCanvas img {
+      width: 100% !important;
+      height: 100% !important;
+      display: block;
+    }
     html.tv-device #authGateQrWrap > div:nth-of-type(2) {
       font-size: clamp(12.5px, 1.7vh, 15px) !important;
       letter-spacing: 0.2px;
@@ -16307,6 +16316,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           </div>
           <button id="profileGenTvPinBtn" style="width:100%; background:rgba(0,255,136,0.12); border:1px solid rgba(0,255,136,0.3); color:#00ff88; border-radius:10px; padding:9px 12px; font-size:12.5px; font-weight:700; cursor:pointer;"><i class="fas fa-key"></i> TV PIN Oluştur</button>
           <div id="profileTvPinStatus" style="color:#6a6a78; font-size:10.5px; margin-top:6px;">TV'nde Üye ID'n ile birlikte bu PIN'i gir. PIN 10 dakika geçerlidir ve tek kullanımlıktır.</div>
+          <button id="profileScanTvQrBtn" style="width:100%; background:rgba(255,176,32,0.12); border:1px solid rgba(255,176,32,0.3); color:#ffb020; border-radius:10px; padding:9px 12px; font-size:12.5px; font-weight:700; cursor:pointer; margin-top:8px;"><i class="fas fa-qrcode"></i> TV'deki QR'ı Tara</button>
+          <div style="color:#6a6a78; font-size:10.5px; margin-top:6px;">Telefonunun kamerası TV ekranındaki kodu okumazsa, bu butonla uygulama içinden tarayıp girişi buradan onaylayabilirsin.</div>
         </div>
         <div style="display:flex; gap:8px;">
           <div id="profileFollowingCard" style="flex:1; background:rgba(138,43,226,0.08); border:1px solid rgba(138,43,226,0.25); border-radius:12px; padding:10px 12px; text-align:center; cursor:pointer;">
@@ -17143,7 +17154,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         tvQrCurrentSession = data.sessionId;
         const qrUrl = TV_AUTH_URL + '?session=' + encodeURIComponent(data.sessionId);
         canvas.innerHTML = '';
-        new QRCode(canvas, { text: qrUrl, width: 152, height: 152, colorDark: '#0a0a0f', colorLight: '#ffffff' });
+        // TV'lerde kutu CSS ile clamp(140px, 24vh, 220px) aralığında büyüyebiliyor
+        // (bkz. html.tv-device #authGateQrCanvas), ama QR görseli burada sabit
+        // 152px üretiliyordu — kutu büyüyünce görsel ortada küçük kalıyor ya da
+        // tarayıcı onu gererek bulanıklaştırıyordu. Düşük çözünürlüklü TVBox
+        // ekranlarında (960x540 gibi) bu, telefon kamerasının kodu hiç
+        // algılayamamasına yol açıyor. Artık gerçek kutu boyutu ölçülüp QR o
+        // boyutta (üst sınır 260px) üretiliyor, ayrıca hata düzeltme seviyesi
+        // yüksek tutuluyor ki uzaktan/açılı okumalarda da çözülebilsin.
+        const isTv = document.documentElement.classList.contains('tv-device');
+        const boxSize = Math.max(152, Math.min(260, Math.round(canvas.getBoundingClientRect().width) || 152));
+        new QRCode(canvas, {
+          text: qrUrl,
+          width: boxSize,
+          height: boxSize,
+          colorDark: '#0a0a0f',
+          colorLight: '#ffffff',
+          correctLevel: QRCode.CorrectLevel.H
+        });
+        // qrcodejs varsayılan olarak bir <canvas> VE eski taraycılar için gizli
+        // bir <img> üretir; bazı TV WebView'lerinde <canvas> yerine <img>
+        // görünür kalabiliyor ve img'nin genişlik/yükseklik attribute'u boxSize
+        // olsa da CSS ile 100% genişlemesi gerekiyor, yoksa küçük kalır.
+        canvas.querySelectorAll('img, canvas').forEach(el => {
+          el.style.width = '100%';
+          el.style.height = '100%';
+          el.style.imageRendering = 'pixelated';
+        });
         if (statusEl) statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Bekleniyor...';
         const expiresAt = data.expiresAt || (Date.now() + 5 * 60 * 1000);
         tvQrPollInterval = setInterval(async () => {
@@ -28417,5 +28454,153 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     })();
   </script>
 
+  <!-- Uygulama içi QR tarayıcı: TV ekranındaki QR'ı telefon kamerasıyla okuyamayan
+       kullanıcılar için, uygulamanın kendi kamera erişimiyle QR'ı okuyup TV
+       oturumunu doğrudan onaylar (tarayıcıya hiç gitmeden). -->
+  <div id="tvQrScanModal" style="display:none; position:fixed; inset:0; z-index:100060; background:rgba(6,6,10,0.92); backdrop-filter:blur(6px); align-items:center; justify-content:center; flex-direction:column; padding:20px;">
+    <div style="width:100%; max-width:360px; display:flex; flex-direction:column; align-items:center; gap:14px;">
+      <div style="display:flex; align-items:center; justify-content:space-between; width:100%;">
+        <div style="color:#e0e0e8; font-size:15px; font-weight:700;"><i class="fas fa-qrcode" style="color:#ffb020;"></i> TV'deki QR'ı Tara</div>
+        <button id="tvQrScanCloseBtn" type="button" style="background:none; border:none; color:#9a9aa8; font-size:20px; cursor:pointer; line-height:1;"><i class="fas fa-times"></i></button>
+      </div>
+      <div style="position:relative; width:100%; aspect-ratio:1/1; background:#000; border-radius:16px; overflow:hidden; border:1px solid rgba(255,255,255,0.12);">
+        <video id="tvQrScanVideo" playsinline muted style="width:100%; height:100%; object-fit:cover;"></video>
+        <div style="position:absolute; inset:12%; border:2px solid rgba(0,255,136,0.55); border-radius:14px; pointer-events:none;"></div>
+      </div>
+      <div id="tvQrScanStatus" style="color:#8a8a98; font-size:12.5px; text-align:center; display:flex; align-items:center; gap:6px;"><i class="fas fa-circle-notch fa-spin"></i> Kamera açılıyor...</div>
+    </div>
+  </div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+  <script>
+    // ---------- Uygulama içi QR tarayıcı (telefon tarafı) ----------
+    // TV'de gösterilen QR, TV_AUTH_URL + '?session=' + sessionId biçiminde bir link
+    // kodluyor. Kamera bu linki okuyunca, sayfayı o adrese hiç götürmeden sessionId'yi
+    // ayıklayıp mevcut approveTvSession akışını (maybeApproveTvSessionFromUrl'daki ile
+    // aynı worker action) doğrudan çağırıyoruz. Böylece sistem kamerasının QR'ı
+    // algılayamadığı (küçük ekran, düşük çözünürlüklü TV, parlama vb.) durumlarda da
+    // kullanıcı TV girişini uygulamanın içinden tamamlayabiliyor.
+    let tvQrScanStream = null;
+    let tvQrScanRAF = null;
+
+    function extractTvSessionIdFromScannedText(text) {
+      if (!text) return null;
+      try {
+        const url = new URL(text);
+        const sid = url.searchParams.get('session');
+        if (sid) return sid;
+      } catch (e) {
+        // URL değilse, düz session id yazılmış olabilir — olduğu gibi dene.
+      }
+      return /^[A-Za-z0-9_-]{4,64}$/.test(text.trim()) ? text.trim() : null;
+    }
+
+    async function approveTvSessionById(sessionId) {
+      const statusEl = document.getElementById('tvQrScanStatus');
+      const user = firebaseAuth.currentUser;
+      if (!user) {
+        if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> Önce giriş yapmalısın';
+        return false;
+      }
+      if (statusEl) statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> TV girişi onaylanıyor...';
+      try {
+        const idToken = await user.getIdToken();
+        const deviceId = await getDeviceId();
+        const res = await fetch(FORUM_PUSH_WORKER_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'approveTvSession', sessionId, idToken, deviceId })
+        });
+        const data = await res.json().catch(() => null);
+        if (data && data.ok) {
+          if (statusEl) statusEl.innerHTML = '<i class="fas fa-check" style="color:#00ff88;"></i> TV\'de giriş yapıldı ✓';
+          showToast('TV girişi onaylandı', 'success');
+          return true;
+        }
+        if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> Onaylanamadı, kodun süresi dolmuş olabilir';
+        return false;
+      } catch (e) {
+        console.error('QR ile TV onayı başarısız:', e);
+        if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> Bir hata oluştu, tekrar dene';
+        return false;
+      }
+    }
+
+    function stopTvQrScan() {
+      if (tvQrScanRAF) { cancelAnimationFrame(tvQrScanRAF); tvQrScanRAF = null; }
+      if (tvQrScanStream) {
+        tvQrScanStream.getTracks().forEach(t => t.stop());
+        tvQrScanStream = null;
+      }
+    }
+
+    function closeTvQrScanModal() {
+      stopTvQrScan();
+      const modal = document.getElementById('tvQrScanModal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    async function openTvQrScanModal() {
+      if (typeof jsQR === 'undefined') {
+        showToast('QR tarayıcı yüklenemedi, internetini kontrol et', 'error');
+        return;
+      }
+      const modal = document.getElementById('tvQrScanModal');
+      const video = document.getElementById('tvQrScanVideo');
+      const statusEl = document.getElementById('tvQrScanStatus');
+      if (!modal || !video) return;
+      modal.style.display = 'flex';
+      if (statusEl) statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Kamera açılıyor...';
+
+      try {
+        tvQrScanStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' } },
+          audio: false
+        });
+      } catch (e) {
+        console.error('Kamera açılamadı:', e);
+        if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> Kameraya erişilemedi, izin verildiğinden emin ol';
+        return;
+      }
+
+      video.srcObject = tvQrScanStream;
+      await video.play().catch(() => {});
+      if (statusEl) statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> QR aranıyor...';
+
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      let handled = false;
+
+      function tick() {
+        if (handled) return;
+        if (video.readyState === video.HAVE_ENOUGH_DATA) {
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'dontInvert' });
+          if (code && code.data) {
+            const sessionId = extractTvSessionIdFromScannedText(code.data);
+            if (sessionId) {
+              handled = true;
+              stopTvQrScan();
+              approveTvSessionById(sessionId).then(ok => {
+                if (ok) setTimeout(closeTvQrScanModal, 1200);
+              });
+              return;
+            }
+          }
+        }
+        tvQrScanRAF = requestAnimationFrame(tick);
+      }
+      tvQrScanRAF = requestAnimationFrame(tick);
+    }
+
+    document.getElementById('tvQrScanCloseBtn')?.addEventListener('click', closeTvQrScanModal);
+    document.addEventListener('click', (e) => {
+      if (e.target && e.target.closest && e.target.closest('#profileScanTvQrBtn')) {
+        openTvQrScanModal();
+      }
+    });
+  </script>
 </body>
 </html>
