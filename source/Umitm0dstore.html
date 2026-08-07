@@ -9225,6 +9225,13 @@ body.low-perf .alarm-text {
           <label><i class="fas fa-lock"></i> Admin'in aktif yayını — linki göremezsin</label>
           <input type="text" id="liveManageQuickUrlInput" placeholder="Yeni yayın linkini buraya yapıştır (https://.../yayin.m3u8)">
         </div>
+        <div class="live-manage-field">
+          <label style="font-size:11.5px; opacity:0.8;">Yedek Linkler (opsiyonel, en fazla 4)</label>
+          <input type="text" id="liveManageQuickBackup1Input" placeholder="Yedek link 1" style="margin-bottom:6px;">
+          <input type="text" id="liveManageQuickBackup2Input" placeholder="Yedek link 2" style="margin-bottom:6px;">
+          <input type="text" id="liveManageQuickBackup3Input" placeholder="Yedek link 3" style="margin-bottom:6px;">
+          <input type="text" id="liveManageQuickBackup4Input" placeholder="Yedek link 4">
+        </div>
         <button class="live-manage-btn live-manage-btn-start" id="liveManageQuickUpdateBtn" style="width:100%;">
           <i class="fas fa-paper-plane"></i> Linki Güncelle (Admin Onayına Gönder)
         </button>
@@ -9238,6 +9245,11 @@ body.low-perf .alarm-text {
       <div class="live-manage-field" id="liveManageUrlField">
         <label id="liveManageUrlLabel">Yayın Linki (m3u veya m3u8)</label>
         <input type="text" id="liveManageUrlInput" placeholder="https://.../yayin.m3u8">
+        <label style="font-size:11.5px; opacity:0.8; margin-top:8px; display:block;">Yedek Linkler (opsiyonel, en fazla 4 — yayın donarsa otomatik/manuel geçilir)</label>
+        <input type="text" id="liveManageBackup1Input" placeholder="Yedek link 1" style="margin-bottom:6px;">
+        <input type="text" id="liveManageBackup2Input" placeholder="Yedek link 2" style="margin-bottom:6px;">
+        <input type="text" id="liveManageBackup3Input" placeholder="Yedek link 3" style="margin-bottom:6px;">
+        <input type="text" id="liveManageBackup4Input" placeholder="Yedek link 4">
       </div>
       <div class="live-manage-field" id="liveManageDateField">
         <label>Maç / Yayın Saati</label>
@@ -20432,7 +20444,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         viewersEl?.classList.add('show');
         if (liveCountdownIntervalId) { clearInterval(liveCountdownIntervalId); liveCountdownIntervalId = null; }
         stopLiveWaitSound(); // her ihtimale karşı: player açıldıysa tik sesi kesin dursun
-        liveInitPlayerIfNeeded(liveCurrentStream.url);
+        liveInitPlayerIfNeeded(liveCurrentStream.url, liveCurrentStream.backupUrls);
       }
     }
 
@@ -20668,8 +20680,57 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       errorEl?.classList.add('show');
     }
 
-    function liveInitPlayerIfNeeded(url) {
+    // ---- Yedek yayın linkleri (ana + en fazla 4 yedek) ----
+    // liveStreamLinkList: seçilebilecek tüm linkler (index 0 = ana link).
+    // liveStreamLinkIdx: şu an oynatılmakta olan linkin listedeki indeksi.
+    // Kanal donduğunda (kalıcı stall) otomatik olarak sıradaki linke geçilir;
+    // ayrıca kumanda yön tuşları / dokunmatik dikey kaydırma ile manuel geçiş yapılabilir.
+    let liveStreamLinkList = [];
+    let liveStreamLinkIdx = 0;
+
+    function liveBuildLinkList(mainUrl, backupUrls) {
+      const list = [mainUrl].concat(Array.isArray(backupUrls) ? backupUrls : []);
+      return list.filter(Boolean);
+    }
+
+    function liveSwitchToLinkIndex(idx, reason) {
+      if (!liveStreamLinkList.length) return;
+      if (idx < 0) idx = liveStreamLinkList.length - 1;
+      if (idx >= liveStreamLinkList.length) idx = 0;
+      liveStreamLinkIdx = idx;
+      const nextUrl = liveStreamLinkList[idx];
+      const label = idx === 0 ? 'Ana yayın' : `Yedek link ${idx}`;
+      showToast(`${label} deneniyor...`, 'info');
+      liveDestroyPlayer();
+      liveCurrentPlayingUrl = null;
+      liveStartPlayerForUrl(nextUrl);
+    }
+
+    // Yayın donduğunda (kalıcı/tekrarlayan stall, tryNextOrFail'in de tükendiği
+    // durum) otomatik olarak listedeki bir sonraki linke geçer. Elle seçilen
+    // link listesi tükenmişse (son linkteyse) başa sarar, sonsuz denemeyi
+    // önlemek için art arda otomatik geçişler arasında kısa bir bekleme uygulanır.
+    let liveAutoSwitchCooldown = false;
+    function liveAutoSwitchOnFreeze() {
+      if (liveStreamLinkList.length <= 1) return false;
+      if (liveAutoSwitchCooldown) return false;
+      liveAutoSwitchCooldown = true;
+      setTimeout(() => { liveAutoSwitchCooldown = false; }, 4000);
+      const nextIdx = (liveStreamLinkIdx + 1) % liveStreamLinkList.length;
+      liveSwitchToLinkIndex(nextIdx, 'freeze');
+      return true;
+    }
+
+    function liveInitPlayerIfNeeded(url, backupUrls) {
+      liveStreamLinkList = liveBuildLinkList(url, backupUrls);
+      liveStreamLinkIdx = 0;
       if (liveCurrentPlayingUrl === url && (liveHlsInstance || liveNativePlaybackActive)) return; // zaten oynatılıyor
+      liveStartPlayerForUrl(url);
+    }
+
+    // Asıl oynatma başlatma mantığı: hem ilk açılışta hem de yedek linke
+    // manuel/otomatik geçişte kullanılır.
+    function liveStartPlayerForUrl(url) {
       liveDestroyPlayer();
       liveCurrentPlayingUrl = url;
       const video = document.getElementById('livePlayerVideo');
@@ -20771,6 +20832,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           liveStartHlsPlayback(next, video, loadingEl, errorEl, rest);
           return;
         }
+        // Proxy zinciri de tükendi: elimizde yedek yayın linki varsa (admin
+        // panelinden eklenmiş) hata ekranı göstermeden sıradaki yedek linke geç.
+        if (liveAutoSwitchOnFreeze()) return;
         loadingEl?.classList.remove('show');
         liveShowPlayerError(errData || null);
       }
@@ -20886,6 +20950,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 return;
               }
               // Nudge yetmediyse (kalıcı/tekrarlayan stall): tam yeniden başlat.
+              // startLoad() de art arda birkaç kez (3+) yetmiyorsa yayın
+              // gerçekten donmuş demektir — varsa bir sonraki yedek linke
+              // otomatik geçiyoruz; yedek yoksa eskisi gibi startLoad ile devam.
+              hls.__restartCount = (hls.__restartCount || 0) + 1;
+              if (hls.__restartCount >= 3 && liveStreamLinkList.length > 1) {
+                hls.__restartCount = 0;
+                hls.__stallCount = 0;
+                console.warn('[Live] Yayın kalıcı olarak dondu, yedek linke geçiliyor');
+                liveAutoSwitchOnFreeze();
+                return;
+              }
               try { hls.startLoad(); } catch (e) {}
               hls.__stallCount = 0;
             }, isTv ? 1500 : 2000);
@@ -20931,6 +21006,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       liveSetupControlsAutoHide();
       liveSetupVolumeSwipe();
+      liveSetupChannelSwipe();
       setTimeout(liveUpdateCtrlScrollHints, 200);
     }
 
@@ -21021,6 +21097,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       tryPlay(startUrl, fallbacks);
       liveSetupControlsAutoHide();
       liveSetupVolumeSwipe();
+      liveSetupChannelSwipe();
       setTimeout(liveUpdateCtrlScrollHints, 200);
     }
 
@@ -21621,6 +21698,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (firstBtn) firstBtn.focus();
     }, true);
 
+    // ---- TVBox/Android TV kumandası: yukarı/aşağı yön tuşları ile yedek
+    // link geçişi. Kontroller GİZLİYKEN (yani odak bir kontrol butonunda
+    // değilken) çalışır — kontroller açıkken yön tuşları normal buton
+    // gezinmesi için kullanılabilsin diye buraya karışmıyoruz. ----
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown' && e.key !== 'Up' && e.key !== 'Down') return;
+      const overlay = document.getElementById('liveWatchOverlay');
+      if (!overlay || !overlay.classList.contains('show')) return;
+      if (liveStreamLinkList.length <= 1) return;
+      const controls = document.getElementById('livePlayerControls');
+      // Kontroller görünürken ve odak bir kontrol butonundaysa native
+      // gezinmeye karışma.
+      if (controls && !controls.classList.contains('hidden-controls')) {
+        if (document.activeElement && document.activeElement.closest && document.activeElement.closest('.live-player-ctrl-btn')) return;
+      }
+      // Sohbet/metin girişindeyken tuşu yakalama.
+      const active = document.activeElement;
+      const isTyping = active && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable);
+      if (isTyping) return;
+      e.preventDefault();
+      const isDown = (e.key === 'ArrowDown' || e.key === 'Down');
+      const nextIdx = isDown ? liveStreamLinkIdx + 1 : liveStreamLinkIdx - 1;
+      liveSwitchToLinkIndex(nextIdx, 'manual-key');
+    });
+
     // ---- Sağ kenar sürükleyerek ses ayarı ----
     // Video alanının sağ kenarında dar bir dikey şerit: parmakla/mouse ile
     // basılı tutup yukarı sürüklemek sesi artırır, aşağı sürüklemek azaltır.
@@ -21737,6 +21839,67 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.addEventListener('visibilitychange', () => {
         if (document.hidden && liveVolumeSwipeActive) onEnd();
       });
+    }
+
+    // ---- Dokunmatik: video alanının ORTA kısmında dikey kaydırma ile
+    // yedek yayın linki değiştirme (donma anında elle geçiş için). Sağ
+    // kenar şeridi (ses ayarı) ve kontrol butonları bu alandan hariç
+    // tutulur — sadece video'nun orta/geniş bölgesindeki dikey sürükleme
+    // yakalanır. Kısa/yatay kaydırmalar (tıklama, göster/gizle toggle)
+    // etkilenmesin diye belirli bir mesafe eşiği aranıyor.
+    let liveChannelSwipeStartY = null;
+    let liveChannelSwipeStartX = null;
+    let liveChannelSwipeHandled = false;
+    const LIVE_CHANNEL_SWIPE_THRESHOLD = 60; // px
+
+    function liveSetupChannelSwipe() {
+      const wrap = document.getElementById('livePlayerWrap');
+      if (!wrap || wrap.__channelSwipeBound) return;
+      wrap.__channelSwipeBound = true;
+
+      const isInExcludedZone = (target) => {
+        return !!(target.closest && (
+          target.closest('#liveVolumeSwipeZone') ||
+          target.closest('.live-player-ctrl-btn') ||
+          target.closest('#livePlayerControls')
+        ));
+      };
+
+      wrap.addEventListener('touchstart', (e) => {
+        if (liveStreamLinkList.length <= 1) return;
+        if (isInExcludedZone(e.target)) return;
+        const t = e.touches[0];
+        liveChannelSwipeStartY = t.clientY;
+        liveChannelSwipeStartX = t.clientX;
+        liveChannelSwipeHandled = false;
+      }, { passive: true });
+
+      wrap.addEventListener('touchmove', (e) => {
+        if (liveChannelSwipeStartY === null || liveChannelSwipeHandled) return;
+        if (liveStreamLinkList.length <= 1) return;
+        const t = e.touches[0];
+        const deltaY = t.clientY - liveChannelSwipeStartY;
+        const deltaX = t.clientX - liveChannelSwipeStartX;
+        // Dikey hareket, yatay hareketten belirgin şekilde büyük olmalı ki
+        // yanlışlıkla köşeye kayan bir dokunuş tetiklemesin.
+        if (Math.abs(deltaY) > LIVE_CHANNEL_SWIPE_THRESHOLD && Math.abs(deltaY) > Math.abs(deltaX) * 1.5) {
+          liveChannelSwipeHandled = true;
+          const isDown = deltaY > 0; // aşağı kaydır = sonraki, yukarı kaydır = önceki
+          const nextIdx = isDown ? liveStreamLinkIdx + 1 : liveStreamLinkIdx - 1;
+          liveSwitchToLinkIndex(nextIdx, 'manual-swipe');
+        }
+      }, { passive: true });
+
+      wrap.addEventListener('touchend', () => {
+        liveChannelSwipeStartY = null;
+        liveChannelSwipeStartX = null;
+        liveChannelSwipeHandled = false;
+      }, { passive: true });
+      wrap.addEventListener('touchcancel', () => {
+        liveChannelSwipeStartY = null;
+        liveChannelSwipeStartX = null;
+        liveChannelSwipeHandled = false;
+      }, { passive: true });
     }
 
     // ---- Ekran modu (Boyut) — UMiTTV player'ıyla birebir aynı 3'lü döngü:
@@ -23057,11 +23220,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const streamStartedByAdmin = !!(liveCurrentStream && liveCurrentStream.startedByIsAdmin);
       const useQuickUpdateOnly = streamStartedByAdmin && !viewerIsAdmin && !!(liveCurrentStream && liveCurrentStream.url);
 
+      const quickBackupInputs = [
+        document.getElementById('liveManageQuickBackup1Input'),
+        document.getElementById('liveManageQuickBackup2Input'),
+        document.getElementById('liveManageQuickBackup3Input'),
+        document.getElementById('liveManageQuickBackup4Input')
+      ];
+      const backupInputs = [
+        document.getElementById('liveManageBackup1Input'),
+        document.getElementById('liveManageBackup2Input'),
+        document.getElementById('liveManageBackup3Input'),
+        document.getElementById('liveManageBackup4Input')
+      ];
+
       if (useQuickUpdateOnly) {
         // Admin'in linkine hiç dokunmuyoruz: normal formu tamamen gizleyip
         // sadece boş "yeni link" kutusunu gösteriyoruz.
         if (quickBox) quickBox.style.display = 'block';
         if (quickUrlInput) quickUrlInput.value = '';
+        quickBackupInputs.forEach(inp => { if (inp) inp.value = ''; });
         if (quickErr) { quickErr.style.display = 'none'; quickErr.textContent = ''; }
         if (titleField) titleField.style.display = 'none';
         if (urlField) urlField.style.display = 'none';
@@ -23076,6 +23253,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (liveCurrentStream && liveCurrentStream.url) {
           if (titleInput) titleInput.value = liveCurrentStream.title || '';
           if (urlInput) urlInput.value = liveCurrentStream.url || '';
+          const existingBackups = Array.isArray(liveCurrentStream.backupUrls) ? liveCurrentStream.backupUrls : [];
+          backupInputs.forEach((inp, i) => { if (inp) inp.value = existingBackups[i] || ''; });
           const startAt = Number(liveCurrentStream.startAt || 0);
           if (startAt && dateInput && timeInput) {
             const d = new Date(startAt);
@@ -23086,6 +23265,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } else {
           if (titleInput) titleInput.value = '';
           if (urlInput) urlInput.value = '';
+          backupInputs.forEach(inp => { if (inp) inp.value = ''; });
           if (dateInput) dateInput.value = '';
           if (timeInput) timeInput.value = '';
         }
@@ -23179,6 +23359,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       const url = (quickUrlInput?.value || '').trim();
       if (!url) { showErr('Yeni yayın linkini girin'); return; }
+      const quickBackupUrls = [
+        document.getElementById('liveManageQuickBackup1Input'),
+        document.getElementById('liveManageQuickBackup2Input'),
+        document.getElementById('liveManageQuickBackup3Input'),
+        document.getElementById('liveManageQuickBackup4Input')
+      ].map(inp => (inp?.value || '').trim()).filter(Boolean);
       if (!/^https?:\/\//i.test(url)) { showErr('Geçerli bir link girin (http:// veya https:// ile başlamalı)'); return; }
       if (!liveCurrentStream || !liveCurrentStream.url) { showErr('Güncellenecek aktif bir yayın bulunamadı'); return; }
 
@@ -23201,6 +23387,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             requestedByName: currentUser.displayName || 'Yayıncı',
             title,
             url,
+            backupUrls: quickBackupUrls,
             startAt: startAtMs,
             status: 'pending',
             ts: Date.now()
@@ -23212,6 +23399,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // korunur, sadece url değişir.
           await firebaseDB.ref('liveStream/current').update({
             url,
+            backupUrls: quickBackupUrls,
             startedByIsAdmin: false
           });
           showToast('Yayın linki güncellendi ✅', 'success');
@@ -23237,6 +23425,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       const title = (titleInput?.value || '').trim().slice(0, 80);
       let url = (urlInput?.value || '').trim();
+      const backupUrls = [
+        document.getElementById('liveManageBackup1Input'),
+        document.getElementById('liveManageBackup2Input'),
+        document.getElementById('liveManageBackup3Input'),
+        document.getElementById('liveManageBackup4Input')
+      ].map(inp => (inp?.value || '').trim()).filter(Boolean);
       const timeVal = (timeInput?.value || '').trim(); // "HH:MM"
       const dateVal = (dateInput?.value || '').trim(); // "YYYY-MM-DD" veya boş
 
@@ -23286,6 +23480,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             requestedByName: currentUser.displayName || 'Yayıncı',
             title,
             url,
+            backupUrls,
             startAt: startAtMs,
             status: 'pending',
             ts: Date.now()
@@ -23311,6 +23506,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           active: true,
           title,
           url,
+          backupUrls,
           startAt: startAtMs,
           streamId,
           startedBy: currentUser ? currentUser.uid : null,
