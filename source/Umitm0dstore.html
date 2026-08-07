@@ -20856,6 +20856,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // m3u/m3u8 her ikisi de HLS.js'in native olarak beslenebildiği metin
       // playlist formatları — m3u dosyaları da genelde tekli HLS/direkt akış
       // linki içerdiği için aynı yöntemle deneniyor.
+      // ---- Sahte manifest tespiti: bazı ücretsiz IPTV kaynakları (özellikle
+      // kool.to/VYPN tabanlı linkler) zaman zaman gerçek .m3u8 yerine bir
+      // "reklamı indir/uygulamayı kur" HTML sayfası döndürüyor. HLS.js bunu
+      // varsayılan olarak network hatası saymayabiliyor (200 OK + metin
+      // içerik), video sonsuza dek boş/donmuş kalıyor. Bu yüzden playlist
+      // loader'ı extend edip, gelen manifestin gerçekten "#EXTM3U" ile
+      // başlayıp başlamadığını kontrol ediyoruz — başlamıyorsa (reklam HTML'i,
+      // JSON hata, boş yanıt vb.) bunu manuel bir network hatası olarak
+      // fırlatıyoruz ki mevcut fallback zinciri (proxy → yedek link) devreye girsin.
+      class UmitFakeManifestGuardLoader extends Hls.DefaultConfig.loader {
+        constructor(config) { super(config); }
+        load(context, config, callbacks) {
+          const isPlaylist = context.type === 'manifest' || context.type === 'level';
+          if (!isPlaylist) { super.load(context, config, callbacks); return; }
+          const originalOnSuccess = callbacks.onSuccess;
+          callbacks.onSuccess = (response, stats, ctx, networkDetails) => {
+            const text = typeof response.data === 'string' ? response.data : '';
+            if (!text || text.trimStart().indexOf('#EXTM3U') !== 0) {
+              console.warn('[Live] Manifest yerine geçersiz/reklam içeriği geldi, hata olarak işleniyor');
+              if (callbacks.onError) {
+                callbacks.onError(
+                  { code: 0, text: 'Geçersiz manifest içeriği (muhtemelen reklam/engelleme sayfası)' },
+                  ctx,
+                  networkDetails
+                );
+              }
+              return;
+            }
+            originalOnSuccess(response, stats, ctx, networkDetails);
+          };
+          super.load(context, config, callbacks);
+        }
+      }
+
       if (window.Hls && window.Hls.isSupported()) {
         // TVBox/Android TV'de düşük güçlü donanım ana thread'i tıkayan büyük
         // buffer hedeflerinden ve sık seviye/kalite hesaplamalarından kolay
@@ -20875,14 +20909,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           startLevel: -1,
           abrEwmaDefaultEstimate: 500000,
           capLevelToPlayerSize: true,
-          maxFragLookUpTolerance: 0.4
+          maxFragLookUpTolerance: 0.4,
+          pLoader: UmitFakeManifestGuardLoader
         } : {
           maxBufferLength: 60,
           maxMaxBufferLength: 90,
           liveSyncDurationCount: 5,
           liveMaxLatencyDurationCount: 10,
           backBufferLength: 30,
-          maxBufferHole: 0.5
+          maxBufferHole: 0.5,
+          pLoader: UmitFakeManifestGuardLoader
         };
         const hls = new Hls(hlsConfig);
         liveHlsInstance = hls;
