@@ -83,9 +83,36 @@ self.addEventListener('push', event => {
   }
 });
 
-let lastNotificationIds = new Set();
 let checkIntervalId = null;
-let isFirstCheck = true;
+
+// Uygulama sürümlerinin son bilinen halini kalıcı olarak (Cache Storage'da)
+// tutuyoruz — SW her birkaç dakikada bir kapanıp yeniden başlayabildiği için
+// bunu bellekte (JS değişkeninde) tutmak veriyi kaybettiriyordu.
+const APP_VERSIONS_CACHE = 'umitmod-app-versions-v1';
+const SNAPSHOT_KEY = 'https://umitmod.local/__app_versions_snapshot__';
+
+async function loadAppVersionsSnapshot() {
+  try {
+    const cache = await caches.open(APP_VERSIONS_CACHE);
+    const res = await cache.match(SNAPSHOT_KEY);
+    if (!res) return null; // hiç kayıt yok -> ilk çalıştırma
+    return await res.json();
+  } catch (e) {
+    console.error('[SW] snapshot okunamadı:', e);
+    return null;
+  }
+}
+
+async function saveAppVersionsSnapshot(map) {
+  try {
+    const cache = await caches.open(APP_VERSIONS_CACHE);
+    await cache.put(SNAPSHOT_KEY, new Response(JSON.stringify(map), {
+      headers: { 'Content-Type': 'application/json' }
+    }));
+  } catch (e) {
+    console.error('[SW] snapshot kaydedilemedi:', e);
+  }
+}
 
 self.addEventListener('install', event => {
   console.log('[SW] Service Worker yüklendi');
@@ -122,7 +149,7 @@ function startBackgroundCheck() {
 
 async function checkForNewNotifications() {
   try {
-    console.log('[SW] 🔍 Bildirim kontrolü yapılıyor...');
+    console.log('[SW] 🔍 Uygulama güncelleme kontrolü yapılıyor...');
 
     const response = await fetch(CONFIG.API_URL + '?t=' + Date.now(), {
       cache: 'no-store',
@@ -136,61 +163,70 @@ async function checkForNewNotifications() {
     }
 
     const data = await response.json();
-    console.log('[SW] 📦 API yanıtı:', data.length, 'toplam bildirim');
+    console.log('[SW] 📦 API yanıtı:', data.length, 'uygulama');
 
-    // İlk kontrolde mevcut bildirimleri gösterme, sadece kaydet
-    if (isFirstCheck) {
-      data.forEach(item => {
-        if (item.new) {
-          lastNotificationIds.add(item.id);
-        }
-      });
-      isFirstCheck = false;
-      console.log('[SW] İlk kontrol - Mevcut bildirimler kaydedildi');
+    // Önceki bilinen id -> version haritası (kalıcı, Cache Storage'dan)
+    const prevMap = await loadAppVersionsSnapshot();
+
+    // Şimdiki id -> version haritası
+    const newMap = {};
+    data.forEach(app => { newMap[app.id] = app.version || ''; });
+
+    if (prevMap === null) {
+      // İlk çalıştırma: mevcut durumu sessizce kaydet, hiçbir şey için bildirim gösterme
+      await saveAppVersionsSnapshot(newMap);
+      console.log('[SW] İlk kontrol - mevcut sürümler kaydedildi, bildirim gösterilmedi');
       return;
     }
 
-    // Yeni bildirimleri bul
-    const newNotifications = data.filter(item => {
-      const isNew = item.new === true;
-      const notShownBefore = !lastNotificationIds.has(item.id);
-      return isNew && notShownBefore;
-    });
-
-    console.log('[SW] ✨ Yeni bildirim sayısı:', newNotifications.length);
-
-    // Her yeni bildirim için sistem bildirimi göster
-    for (const notif of newNotifications) {
-      console.log('[SW] 📢 Bildirim gösteriliyor:', notif.name);
-      await showSystemNotification(notif);
-      lastNotificationIds.add(notif.id);
+    for (const app of data) {
+      const prevVersion = prevMap[app.id];
+      if (prevVersion === undefined) {
+        // Bu id önceki snapshot'ta hiç yoktu -> yeni eklenmiş uygulama
+        console.log('[SW] 🆕 Yeni uygulama:', app.name);
+        await showAppEventNotification(app, 'added');
+      } else if (prevVersion !== (app.version || '')) {
+        // Aynı uygulama ama sürüm numarası değişmiş -> güncellenmiş
+        console.log('[SW] 🔄 Güncellenmiş uygulama:', app.name, prevVersion, '->', app.version);
+        await showAppEventNotification(app, 'updated', prevVersion);
+      }
     }
+
+    await saveAppVersionsSnapshot(newMap);
 
   } catch (error) {
     console.error('[SW] ❌ Hata:', error);
   }
 }
 
-async function showSystemNotification(notif) {
+async function showAppEventNotification(app, kind, prevVersion) {
   try {
+    const version = app.version || '—';
+    const title = kind === 'added'
+      ? `🆕 ${app.name} eklendi`
+      : `🔄 ${app.name} güncellendi`;
+    const body = kind === 'added'
+      ? `Yeni uygulama: v${version}`
+      : `${app.name} apk v${version} sürümüne güncellendi${prevVersion ? ' (önceki: v' + prevVersion + ')' : ''}`;
+
     const options = {
-      body: notif.description || 'Yeni içerik mevcut!',
+      body,
       icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
       badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/umitmod_full_192.png',
       vibrate: [300, 100, 300, 100, 300],
-      tag: 'umitmod-' + notif.id,
+      tag: 'umitmod-app-' + app.id + '-' + version,
       requireInteraction: true,
       silent: false,
       timestamp: Date.now(),
       data: {
-        url: notif.url || self.registration.scope,
-        id: notif.id,
-        name: notif.name
+        url: app.url || self.registration.scope,
+        id: app.id,
+        name: app.name
       }
     };
 
-    await self.registration.showNotification('📬 ' + notif.name, options);
-    console.log('[SW] ✅ Bildirim gösterildi:', notif.name);
+    await self.registration.showNotification(title, options);
+    console.log('[SW] ✅ Bildirim gösterildi:', title);
 
   } catch (error) {
     console.error('[SW] ⚠️ Bildirim gösterme hatası:', error);
