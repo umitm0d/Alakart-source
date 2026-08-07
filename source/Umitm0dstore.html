@@ -19835,6 +19835,46 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let liveStreamRef = null;
     let liveCountdownIntervalId = null;
     let liveHlsInstance = null;
+
+    // ==================== YAYIN LİNKİ ROUTİNG (umidotivi'den taşındı) ====================
+    // Bazı kaynaklar (özellikle karşı taraf User-Agent/Referer kontrolü
+    // yapan ya da http:// olduğu için mixed-content'e takılan sunucular)
+    // tarayıcıdan doğrudan açılamaz — tarayıcı JS'ten gerçek bir User-Agent
+    // header'ı göndermek mümkün değildir. Bu yüzden böyle kaynaklar bir
+    // Cloudflare Worker proxy'sinden geçirilir (Worker sunucu tarafında
+    // doğru User-Agent/Referer ile isteği yapıp içeriği geri döner).
+    const LIVE_STREAM_PROXY = 'https://proxy.umitmodpremiumtr.workers.dev/?stream=';
+    const LIVE_STREAM_PROXY2 = 'https://turk.sadecenjoy.workers.dev/proxy?url=';
+    const LIVE_STREAM_PROXY3 = 'https://proxy.umittv.workers.dev/?url=';
+    // Bu domainler zaten kendi başına m3u8/medya döndüren Worker'lar veya
+    // proxy gerektirmeyen kaynaklar — proxy'den GEÇİRİLMEZ, direkt açılır.
+    const LIVE_DIRECT_DOMAINS = ['workers.dev', 'localhost', '127.0.0.1'];
+    // Yüksek çözünürlüklü büyük CDN'ler — bunlar genelde CORS/UA sorunu
+    // çıkarmaz, direkt açmak daha hızlı ve güvenilirdir.
+    const LIVE_HIGH_RES_DIRECT_DOMAINS = [
+      'daioncdn.net', 'akamaihd.net', 'akamaized.net', 'fastly.net',
+      'cloudfront.net', 'cdn77.com', 'trt.com.tr', 'trtworld.com'
+    ];
+    function liveUrlIsHls(url) {
+      const u = (url || '').toLowerCase();
+      // .mkv/.mp4/.avi gibi belirgin doğrudan medya uzantıları varsa HLS
+      // DEĞİLDİR — bu kontrol workers.dev genellemesinden önce yapılır,
+      // çünkü bazı worker'lar doğrudan .mkv/.mp4 dosyası da döndürebilir.
+      if (u.includes('.mkv') || u.includes('.mp4') || u.includes('.avi')) return false;
+      // Bilinen proxy/relay Worker'lar (uzantısız da olsa) her zaman m3u8/HLS
+      // döndürür — umidotivi'deki aynı varsayım.
+      if (u.includes('workers.dev')) return true;
+      return u.includes('.m3u8') || u.includes('/live/') || u.includes('/hls/') || u.includes('playlist');
+    }
+    function liveUrlNeedsProxy(url) {
+      const isDirect = LIVE_DIRECT_DOMAINS.some(d => url.includes(d));
+      if (isDirect) return false;
+      const isHighResDirect = LIVE_HIGH_RES_DIRECT_DOMAINS.some(d => url.includes(d));
+      if (isHighResDirect) return false;
+      // http:// (mixed content, https sayfadan açılamaz) → proxy zorunlu
+      if (url.startsWith('http:')) return true;
+      return false;
+    }
     let liveControlsHideTimeoutId = null;
     let liveIsWatchOpen = false;
 
@@ -20580,7 +20620,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     function liveInitPlayerIfNeeded(url) {
-      if (liveCurrentPlayingUrl === url && liveHlsInstance) return; // zaten oynatılıyor
+      if (liveCurrentPlayingUrl === url && (liveHlsInstance || liveNativePlaybackActive)) return; // zaten oynatılıyor
       liveDestroyPlayer();
       liveCurrentPlayingUrl = url;
       const video = document.getElementById('livePlayerVideo');
@@ -20593,13 +20633,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const errorTextEl = document.getElementById('livePlayerErrorText');
       if (errorTextEl) errorTextEl.textContent = 'Yayın açılamadı, bağlantı kesilmiş olabilir.';
 
+      // .m3u8/HLS değilse (ör. .mkv, .mp4 doğrudan medya dosyası) HLS.js'e
+      // hiç girmeden native <video> ile, proxy fallback zinciriyle açıyoruz.
+      if (!liveUrlIsHls(url)) {
+        liveStartNativeMediaWithFallback(url);
+        return;
+      }
+
+      // http:// (mixed content) veya Referer/UA korumalı bilinen kaynaklar
+      // proxy'den geçirilir; CDN/worker kaynakları direkt açılır.
+      const effectiveUrl = liveUrlNeedsProxy(url) ? (LIVE_STREAM_PROXY + encodeURIComponent(url)) : url;
+
+      liveStartHlsPlayback(effectiveUrl, video, loadingEl, errorEl);
+    }
+
+    // HLS.js kurulumunu ayrı bir fonksiyona aldık ki hem normal açılışta hem
+    // de proxy fallback denemelerinde (aşağıdaki native fallback zincirinde
+    // değil, olası ileri kullanım için) tekrar kullanılabilsin.
+    function liveStartHlsPlayback(effectiveUrl, video, loadingEl, errorEl) {
+
       // Manifest belirli sürede gelmezse (CORS engeli, ölü link, sonsuz bekleme
       // yaratan fatal-olmayan hatalar vb.) kullanıcıyı sonsuza dek döndürmek
       // yerine hata ekranını gösteriyoruz.
       if (livePlayerTimeoutId) clearTimeout(livePlayerTimeoutId);
       livePlayerTimeoutId = setTimeout(() => {
         if (loadingEl && loadingEl.classList.contains('show')) {
-          console.error('[Live] Yayın zaman aşımına uğradı (15sn içinde manifest gelmedi):', url);
+          console.error('[Live] Yayın zaman aşımına uğradı (15sn içinde manifest gelmedi):', effectiveUrl);
           loadingEl.classList.remove('show');
           liveShowPlayerError(null);
         }
@@ -20623,7 +20682,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           maxBufferHole: 0.5
         });
         liveHlsInstance = hls;
-        hls.loadSource(url);
+        hls.loadSource(effectiveUrl);
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
           if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
@@ -20693,7 +20752,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         // Safari/iOS: native HLS desteği
-        video.src = url;
+        video.src = effectiveUrl;
         video.addEventListener('loadedmetadata', () => {
           if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
           loadingEl?.classList.remove('show');
@@ -20712,6 +20771,96 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         liveShowPlayerError(null);
       }
 
+      liveSetupControlsAutoHide();
+      liveSetupVolumeSwipe();
+      setTimeout(liveUpdateCtrlScrollHints, 200);
+    }
+
+    // .m3u8 olmayan doğrudan medya dosyaları (.mkv, .mp4 vb.) için: HLS.js
+    // hiç devreye girmez, native <video> tag kullanılır. Bazı kaynaklar
+    // (özellikle http:// olanlar veya User-Agent/Referer kontrolü yapan
+    // sunucular) tarayıcıdan direkt açılamayabilir — bu yüzden önce direkt
+    // deneniyor, olmazsa proxy zinciri (2→1→3) sırayla denenir. umidotivi
+    // projesindeki aynı fallback deseni (bkz. _tryPlayMkv).
+    let liveNativePlaybackActive = false;
+    function liveStartNativeMediaWithFallback(rawUrl) {
+      const video = document.getElementById('livePlayerVideo');
+      const loadingEl = document.getElementById('livePlayerLoading');
+      if (!video) return;
+      liveNativePlaybackActive = true;
+
+      const proxy1 = LIVE_STREAM_PROXY + encodeURIComponent(rawUrl);
+      const proxy2 = LIVE_STREAM_PROXY2 + encodeURIComponent(rawUrl);
+      const proxy3 = LIVE_STREAM_PROXY3 + encodeURIComponent(rawUrl);
+      // http:// (mixed content, https sayfadan direkt açılamaz) ise direkt
+      // denemeyi atlayıp baştan proxy ile başlıyoruz — aksi halde tarayıcı
+      // isteği daha başlamadan sessizce engeller ve zaman kaybederiz.
+      const startUrl = rawUrl.startsWith('http:') ? proxy1 : rawUrl;
+      const fallbacks = rawUrl.startsWith('http:') ? [proxy2, proxy3] : [proxy1, proxy2, proxy3];
+
+      function tryPlay(url, remainingFallbacks) {
+        if (liveNativePlaybackActive === false) return; // player bu sırada kapatıldı
+        video.src = url;
+        video.load();
+        let settled = false;
+        const stallTimeout = setTimeout(() => {
+          if (settled || liveNativePlaybackActive === false) return;
+          if (video.readyState < 2) {
+            settled = true;
+            video.removeEventListener('error', errHandler);
+            if (remainingFallbacks.length > 0) {
+              const next = remainingFallbacks[0];
+              showToast('Alternatif bağlantı deneniyor...', 'info');
+              tryPlay(next, remainingFallbacks.slice(1));
+            } else {
+              loadingEl?.classList.remove('show');
+              liveShowPlayerError(null);
+            }
+          }
+        }, 9000);
+
+        const playPromise = video.play();
+        if (playPromise) {
+          playPromise.then(() => {
+            if (settled || liveNativePlaybackActive === false) return;
+            settled = true;
+            clearTimeout(stallTimeout);
+            loadingEl?.classList.remove('show');
+            if (typeof liveEnforceFullscreenSize === 'function') liveEnforceFullscreenSize();
+          }).catch(e => {
+            if (e && e.name === 'AbortError') return;
+            if (settled || liveNativePlaybackActive === false) return;
+            settled = true;
+            clearTimeout(stallTimeout);
+            if (remainingFallbacks.length > 0) {
+              const next = remainingFallbacks[0];
+              showToast('Alternatif bağlantı deneniyor...', 'info');
+              tryPlay(next, remainingFallbacks.slice(1));
+            } else {
+              loadingEl?.classList.remove('show');
+              liveShowPlayerError(null);
+            }
+          });
+        }
+
+        const errHandler = function() {
+          if (settled || liveNativePlaybackActive === false) return;
+          settled = true;
+          clearTimeout(stallTimeout);
+          video.removeEventListener('error', errHandler);
+          if (remainingFallbacks.length > 0) {
+            const next = remainingFallbacks[0];
+            showToast('Alternatif bağlantı deneniyor...', 'info');
+            tryPlay(next, remainingFallbacks.slice(1));
+          } else {
+            loadingEl?.classList.remove('show');
+            liveShowPlayerError(null);
+          }
+        };
+        video.addEventListener('error', errHandler, { once: true });
+      }
+
+      tryPlay(startUrl, fallbacks);
       liveSetupControlsAutoHide();
       liveSetupVolumeSwipe();
       setTimeout(liveUpdateCtrlScrollHints, 200);
@@ -21186,6 +21335,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try { liveHlsInstance.destroy(); } catch (e) {}
         liveHlsInstance = null;
       }
+      // Native (.mkv/.mp4) oynatım fallback zinciri hâlâ devam ediyor
+      // olabilir (setTimeout/play().then zincirinde) — bayrağı false
+      // yaparak bu asenkron denemelerin artık hiçbir şey yapmamasını
+      // (video.src'i yeni yayının üzerine yazmamasını) sağlıyoruz.
+      liveNativePlaybackActive = false;
       liveStopDelayIndicator();
       liveCurrentPlayingUrl = null;
       if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
