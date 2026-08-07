@@ -12224,6 +12224,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             stopWatchingMyFollowing();
             stopWatchingSohbetCategoryFollows();
             stopPresence();
+            stopWatchingSelfDevice(); // cihaz kaydı dinleyicisini kapat, aksi halde eski uid'e sızabilir
             // Çıkış yapıldı: bu cihazın senkronizasyon dinleyicisini kapat, aksi
             // halde bir sonraki (farklı hesapla) girişte eski uid'in referansı
             // sızıp yanlış hesabın komutlarını dinlemeye devam edebilir.
@@ -12297,6 +12298,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); watchAdminDebugLogsCount(); }
       watchUserStatus(user);
+      watchSelfDeviceRegistration(user); // cihaz kaydı silinirse (admin/limit ekranı) anında oturumu kapat
       watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
       registerFcmToken(user); // arka planda push token'ını kaydet (hata olursa sessiz geçer)
       // Bu cihaz (TV PIN ile giriş yapılan Android TV dahil) artık kimliği belli
@@ -12498,6 +12500,41 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         showOptions();
         overlay.style.display = 'flex';
       });
+    }
+
+    // Bu cihazın kendi kaydını (users/{uid}/devices/{deviceId}) canlı dinler.
+    // Admin (Cihazlar panelinden "Kaldır") ya da kullanıcının kendisi (cihaz
+    // limiti ekranından "Kaldır") bu cihazı sildiğinde, kayıt DB'den kalkar
+    // ama Firebase Auth oturumu ve sekme/uygulama hâlâ açık kalabiliyordu —
+    // kullanıcı sayfayı kapatıp açana kadar uygulamayı kullanmaya devam
+    // edebiliyordu. Bu dinleyici, kendi cihaz kaydı kaybolduğu anda oturumu
+    // kapatıp login ekranına döndürür.
+    let selfDeviceRef = null;
+    function watchSelfDeviceRegistration(user) {
+      if (!firebaseReady || !user || !deviceSyncEnabled()) return;
+      if (selfDeviceRef) { selfDeviceRef.off(); selfDeviceRef = null; }
+      getDeviceId().then(deviceId => {
+        if (!currentUser || currentUser.uid !== user.uid) return; // bu arada kullanıcı değişmiş olabilir
+        selfDeviceRef = firebaseDB.ref('users/' + user.uid + '/devices/' + deviceId);
+        selfDeviceRef.on('value', snap => {
+          if (snap.exists()) return; // kayıt hâlâ duruyor, her şey normal
+          // Kayıt daha önce hiç oluşmamış olabilir (registerDevice henüz
+          // tamamlanmadan bu dinleyici kurulduysa) — o yüzden sadece daha
+          // önce görüp de şimdi kaybolan bir durumda çıkış yapıyoruz.
+          if (!selfDeviceRef._umitSeenOnce) return;
+          console.log('[Cihaz] Bu cihazın kaydı kaldırılmış, oturum kapatılıyor.');
+          if (selfDeviceRef) { selfDeviceRef.off(); selfDeviceRef = null; }
+          try { firebaseAuth.signOut(); } catch (e) {}
+          showToast('Bu cihaz hesaptan kaldırıldı, tekrar giriş yapman gerekiyor.', 'error');
+        });
+        // Kayıt en az bir kez var olarak görüldüyse bayrak koyuyoruz; ilk
+        // yükleme anında henüz registerDevice tamamlanmamışsa yanlışlıkla
+        // hemen çıkış yaptırmamak için bu ayrım gerekli.
+        selfDeviceRef.once('value').then(s => { if (s.exists() && selfDeviceRef) selfDeviceRef._umitSeenOnce = true; });
+      }).catch(() => {});
+    }
+    function stopWatchingSelfDevice() {
+      if (selfDeviceRef) { selfDeviceRef.off(); selfDeviceRef = null; }
     }
 
     // Kullanıcının approved ve banned alanlarını canlı dinler, herhangi biri değişince ekranı günceller
