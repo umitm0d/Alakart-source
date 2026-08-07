@@ -1310,9 +1310,20 @@
     .live-manage-field input:focus, .live-manage-field select:focus {
       outline: none; border-color: rgba(255,71,87,0.5);
     }
-    /* Admin'in başlattığı yayın linki mod/yayıncıbaşı gözünden bulanıklaştırılır. */
-    .live-manage-field input.live-url-blurred {
-      filter: blur(6px); pointer-events: none; user-select: none; caret-color: transparent;
+    /* Mod/yayıncıbaşı, admin'in aktif yayınını değiştirmek istediğinde
+       kullandığı hızlı-güncelleme kutusu — admin'in gerçek linki bu kutuya
+       hiçbir zaman yazılmaz, her açılışta boş başlar. */
+    .live-manage-quickupdate-box {
+      background: rgba(255, 71, 87, 0.06); border: 1px solid rgba(255, 71, 87, 0.25);
+      border-radius: 12px; padding: 14px; margin-bottom: 16px;
+    }
+    .live-manage-quickupdate-box label {
+      display: block; font-size: 12.5px; color: #ffb020; margin-bottom: 8px; font-weight: 600;
+    }
+    .live-manage-quickupdate-box input {
+      width: 100%; padding: 11px 13px; border-radius: 10px; margin-bottom: 10px;
+      background: rgba(var(--surface-rgb), 0.06); border: 1px solid rgba(var(--surface-rgb), 0.12);
+      color: var(--text); font-size: 14px; font-family: inherit;
     }
     /* Yayıncıbaşından gelen, admin onayı bekleyen link değiştirme istekleri. */
     .live-manage-requests-list { margin-bottom: 14px; display: flex; flex-direction: column; gap: 8px; }
@@ -9193,18 +9204,32 @@ body.low-perf .alarm-text {
            değiştirme istekleri burada listelenir (bkz. watchLiveUpdateRequests). -->
       <div class="live-manage-requests-list" id="liveManageRequestsList" style="display:none;"></div>
 
-      <div class="live-manage-field">
+      <!-- Mod/yayıncıbaşı, ADMİN'in başlattığı aktif bir yayını değiştirmek
+           istediğinde: admin'in linkini hiçbir şekilde göremesin diye (blurlu
+           bile olsa DOM'a asla konmaz) ayrı, hep boş başlayan bir kutucuk
+           kullanılır. İstediği an sadece yeni linki yapıştırıp "Güncelle"ye
+           basar; onay admin'e gider. Bu kutucuk sadece bu senaryoda görünür
+           (bkz. liveOpenManagePanel / liveUpdateManagePanelState). -->
+      <div class="live-manage-quickupdate-box" id="liveManageQuickUpdateBox" style="display:none;">
+        <div class="live-manage-field">
+          <label><i class="fas fa-lock"></i> Admin'in aktif yayını — linki göremezsin</label>
+          <input type="text" id="liveManageQuickUrlInput" placeholder="Yeni yayın linkini buraya yapıştır (https://.../yayin.m3u8)">
+        </div>
+        <button class="live-manage-btn live-manage-btn-start" id="liveManageQuickUpdateBtn" style="width:100%;">
+          <i class="fas fa-paper-plane"></i> Linki Güncelle (Admin Onayına Gönder)
+        </button>
+        <div id="liveManageQuickUpdateError" style="display:none; color:#ff5b5b; font-size:12.5px; margin-top:8px;"></div>
+      </div>
+
+      <div class="live-manage-field" id="liveManageTitleField">
         <label>Yayın Başlığı</label>
         <input type="text" id="liveManageTitleInput" maxlength="80" placeholder="Örn: Galatasaray - Fenerbahçe">
       </div>
-      <div class="live-manage-field">
+      <div class="live-manage-field" id="liveManageUrlField">
         <label id="liveManageUrlLabel">Yayın Linki (m3u veya m3u8)</label>
         <input type="text" id="liveManageUrlInput" placeholder="https://.../yayin.m3u8">
-        <small id="liveManageUrlBlurNote" style="display:none; color:#ffc107; font-size:11.5px; margin-top:4px;">
-          <i class="fas fa-lock"></i> Bu link admin tarafından paylaşıldı, gizlilik nedeniyle görüntülenemez.
-        </small>
       </div>
-      <div class="live-manage-field">
+      <div class="live-manage-field" id="liveManageDateField">
         <label>Maç / Yayın Saati</label>
         <div style="display:flex; gap:10px;">
           <input type="date" id="liveManageDateInput" style="flex:1;">
@@ -9216,13 +9241,14 @@ body.low-perf .alarm-text {
       </div>
       <div class="live-manage-field" id="liveManageErrorField" style="display:none; color:#ff5b5b; font-size:12.5px;"></div>
 
-      <div class="live-manage-actions">
+      <div class="live-manage-actions" id="liveManageMainActions">
         <button class="live-manage-btn live-manage-btn-cancel" id="liveManageCancelBtn">Vazgeç</button>
         <button class="live-manage-btn live-manage-btn-start" id="liveManageStartBtn"><i class="fas fa-play"></i> Yayını Başlat</button>
       </div>
       <div class="live-manage-actions" id="liveManageStopRow" style="display:none;">
         <button class="live-manage-btn live-manage-btn-stop" id="liveManageStopBtn"><i class="fas fa-stop"></i> Yayını Sonlandır</button>
       </div>
+
     </div>
   </div>
 
@@ -10776,8 +10802,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Kapalıyken gelen bir "canlı yayın güncelleme isteği" push bildirimine
       // tıklanıp siteye ?liveUpdateRequest=<id> ile gelindiyse (sadece admin
       // için anlamlı) doğrudan yönet panelini o istek vurgulanmış halde aç.
+      // NOT: Bu noktada firebaseAuth.onAuthStateChanged henüz tetiklenmemiş
+      // olabilir (currentUser hâlâ null) — openLiveUpdateRequestById içindeki
+      // admin kontrolü bu yüzden erken ve sessizce çıkıyordu. Auth durumunun
+      // netleşmesini bekleyip öyle çağırıyoruz.
       const liveUpdateReqParam = new URLSearchParams(window.location.search).get('liveUpdateRequest');
-      if (liveUpdateReqParam) openLiveUpdateRequestById(liveUpdateReqParam);
+      if (liveUpdateReqParam) waitForAuthThenOpenLiveUpdateRequest(liveUpdateReqParam);
     }
     
     const NOTIFICATION_API = '__APPS_JSON_URL__';
@@ -13852,11 +13882,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!req) return;
       try {
         if (approve) {
-          // Onaylanınca admin adına gerçek yayını güncelle — link artık
-          // admin tarafından da onaylanmış sayılır, startedByIsAdmin bilgisi
-          // yayının o an gerçek başlatanına (admin) göre değil, sürecin
-          // admin onayından geçtiğini belirtmek için true bırakılır ki
-          // diğer yayıncıbaşları bu güncel linki de blurlu görsün.
+          // Onaylanınca gerçek yayını, isteği gönderen yayıncıbaşı adına
+          // güncelle. startedByIsAdmin BİLEREK false/istek sahibine göre
+          // yazılıyor — önceki haliyle burası hep "true" yazıyordu, bu da
+          // onaylanan yayının admin başlatmış GİBİ işaretlenmesine ve
+          // yayıncıbaşının onay aldıktan SONRA bile linki bir daha asla
+          // doğrudan düzenleyemeyip her seferinde tekrar onay istemek
+          // zorunda kalmasına yol açıyordu (sonsuz onay döngüsü). Artık
+          // onaylanan yayın isteği gönderenin kendi yayını sayılıyor;
+          // admin isterse zaten kendi panelinden istediği an müdahale edebilir.
           const isNewStream = !(liveCurrentStream && liveCurrentStream.url && liveCurrentStream.active !== false);
           const streamId = (isNewStream || !liveCurrentStream.streamId)
             ? firebaseDB.ref('liveStream/chat').push().key
@@ -13869,7 +13903,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             streamId,
             startedBy: req.requestedBy,
             startedByName: req.requestedByName || 'Yayıncı',
-            startedByIsAdmin: true
+            startedByIsAdmin: false
           });
           showToast('İstek onaylandı, yayın güncellendi ✅', 'success');
         } else {
@@ -22683,61 +22717,62 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function liveOpenManagePanel() {
       if (!liveCanManage()) { showToast('Bu panel için yetkin yok', 'error'); return; }
       document.getElementById('liveManagePanel')?.classList.add('show');
-      // Aktif/bekleyen bir yayın varsa başlık, link ve saat alanlarını onunla
-      // doldur — böylece admin sadece linki/saati değiştirip tekrar "Yayını
-      // Başlat"a basarak yayını güncelleyebilir, sıfırdan yazmak zorunda kalmaz.
       const titleInput = document.getElementById('liveManageTitleInput');
       const urlInput = document.getElementById('liveManageUrlInput');
       const dateInput = document.getElementById('liveManageDateInput');
       const timeInput = document.getElementById('liveManageTimeInput');
-      const urlBlurNote = document.getElementById('liveManageUrlBlurNote');
-      // Admin, yayını başlatan admin olsa bile her zaman kendi linkini görür.
-      // Mod/yayıncıbaşı ise: yayını admin başlattıysa link gizlenir (blur),
-      // kendileri veya başka bir mod/yayıncıbaşı başlattıysa normal görünür.
+      const quickBox = document.getElementById('liveManageQuickUpdateBox');
+      const quickUrlInput = document.getElementById('liveManageQuickUrlInput');
+      const quickErr = document.getElementById('liveManageQuickUpdateError');
+      const titleField = document.getElementById('liveManageTitleField');
+      const urlField = document.getElementById('liveManageUrlField');
+      const dateField = document.getElementById('liveManageDateField');
+      const mainActions = document.getElementById('liveManageMainActions');
+      // Admin, yayını başlatan admin olsa bile her zaman kendi paneliyle
+      // doğrudan düzenler. Mod/yayıncıbaşı ise: yayını admin başlattıysa
+      // admin'in linkini HİÇBİR ŞEKİLDE (blurlu bile olsa) DOM'a koymuyoruz —
+      // onun yerine ayrı, her açılışta boş başlayan bir "hızlı güncelle"
+      // kutucuğu gösteriyoruz; kendileri veya başka bir mod/yayıncıbaşı
+      // başlattıysa normal form (dolu, doğrudan düzenlenebilir) görünür.
       const viewerIsAdmin = currentUser && currentUser.email === ADMIN_EMAIL;
       const streamStartedByAdmin = !!(liveCurrentStream && liveCurrentStream.startedByIsAdmin);
-      const shouldBlurUrl = streamStartedByAdmin && !viewerIsAdmin;
-      if (liveCurrentStream && liveCurrentStream.url) {
-        if (titleInput) titleInput.value = liveCurrentStream.title || '';
-        if (urlInput) urlInput.value = shouldBlurUrl ? '••••••••••••••••••••••••' : (liveCurrentStream.url || '');
-        const startAt = Number(liveCurrentStream.startAt || 0);
-        if (startAt && dateInput && timeInput) {
-          const d = new Date(startAt);
-          const pad = n => String(n).padStart(2, '0');
-          dateInput.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-          timeInput.value = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-        }
+      const useQuickUpdateOnly = streamStartedByAdmin && !viewerIsAdmin && !!(liveCurrentStream && liveCurrentStream.url);
+
+      if (useQuickUpdateOnly) {
+        // Admin'in linkine hiç dokunmuyoruz: normal formu tamamen gizleyip
+        // sadece boş "yeni link" kutusunu gösteriyoruz.
+        if (quickBox) quickBox.style.display = 'block';
+        if (quickUrlInput) quickUrlInput.value = '';
+        if (quickErr) { quickErr.style.display = 'none'; quickErr.textContent = ''; }
+        if (titleField) titleField.style.display = 'none';
+        if (urlField) urlField.style.display = 'none';
+        if (dateField) dateField.style.display = 'none';
+        if (mainActions) mainActions.style.display = 'none';
       } else {
-        if (titleInput) titleInput.value = '';
-        if (urlInput) urlInput.value = '';
-        if (dateInput) dateInput.value = '';
-        if (timeInput) timeInput.value = '';
+        if (quickBox) quickBox.style.display = 'none';
+        if (titleField) titleField.style.display = '';
+        if (urlField) urlField.style.display = '';
+        if (dateField) dateField.style.display = '';
+        if (mainActions) mainActions.style.display = '';
+        if (liveCurrentStream && liveCurrentStream.url) {
+          if (titleInput) titleInput.value = liveCurrentStream.title || '';
+          if (urlInput) urlInput.value = liveCurrentStream.url || '';
+          const startAt = Number(liveCurrentStream.startAt || 0);
+          if (startAt && dateInput && timeInput) {
+            const d = new Date(startAt);
+            const pad = n => String(n).padStart(2, '0');
+            dateInput.value = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+            timeInput.value = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+          }
+        } else {
+          if (titleInput) titleInput.value = '';
+          if (urlInput) urlInput.value = '';
+          if (dateInput) dateInput.value = '';
+          if (timeInput) timeInput.value = '';
+        }
       }
-      if (urlInput) {
-        urlInput.classList.toggle('live-url-blurred', shouldBlurUrl);
-        // Salt-okunur YAPILMAZ: mod/yayıncıbaşı admin'in linkini göremese
-        // de üzerine yeni bir link yazarak tamamen değiştirebilir — sadece
-        // görsel olarak bulanık, girilebilir durumda kalır. Odaklanınca
-        // (dokununca) placeholder noktalar otomatik temizlenir ki kullanıcı
-        // yanlışlıkla "••••" üzerine ekleme yapıp geçersiz link göndermesin.
-        urlInput.readOnly = false;
-        urlInput.dataset.blurredPlaceholder = shouldBlurUrl ? '1' : '';
-      }
-      if (urlBlurNote) urlBlurNote.style.display = shouldBlurUrl ? 'block' : 'none';
       liveUpdateManagePanelState();
     }
-    // Blurlu "••••" placeholder'ına odaklanınca bir kereliğine temizle —
-    // böylece kullanıcı direkt yeni linki yazmaya başlayabilir, "••••"
-    // metnine ekleme yapıp geçersiz bir URL oluşturmaz.
-    document.getElementById('liveManageUrlInput')?.addEventListener('focus', function() {
-      if (this.dataset.blurredPlaceholder === '1') {
-        this.value = '';
-        this.dataset.blurredPlaceholder = '';
-        this.classList.remove('live-url-blurred');
-        const note = document.getElementById('liveManageUrlBlurNote');
-        if (note) note.style.display = 'none';
-      }
-    });
     // Admin, "canlı yayın güncelleme isteği" push bildirimine tıklayınca
     // (uygulama kapalıyken ?liveUpdateRequest=<id> ile açılış, ya da açıkken
     // service worker'dan gelen NOTIFICATION_CLICK mesajı) doğrudan buraya
@@ -22760,6 +22795,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // dinleyicinin ilk snapshot'ını bekleyip öyle açıyoruz.
       if (liveUpdateRequestsRef) { doOpen(); }
       else { watchLiveUpdateRequests(); setTimeout(doOpen, 500); }
+    }
+
+    // Sayfa yeni açıldığında (bildirime tıklanıp ?liveUpdateRequest=<id> ile
+    // gelindiğinde) firebaseAuth.onAuthStateChanged henüz tetiklenmemiş ve
+    // currentUser hâlâ null olabilir — bu durumda openLiveUpdateRequestById
+    // içindeki admin kontrolü sessizce çıkıp paneli hiç açmıyordu. Burada
+    // currentUser dolana kadar (veya makul bir süre) bekleyip öyle açıyoruz.
+    function waitForAuthThenOpenLiveUpdateRequest(requestId, attempt = 0) {
+      if (currentUser) { openLiveUpdateRequestById(requestId); return; }
+      // ~6 saniye boyunca (20 x 300ms) auth'un netleşmesini bekle; hâlâ
+      // gelmediyse (gerçekten admin değil ya da oturum kapalıysa) sessizce vazgeç.
+      if (attempt >= 20) return;
+      setTimeout(() => waitForAuthThenOpenLiveUpdateRequest(requestId, attempt + 1), 300);
     }
 
     function liveCloseManagePanel() {
@@ -22798,6 +22846,67 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Mod/yayıncıbaşı, admin'in aktif yayınını değiştirmek için kullandığı
+    // "hızlı güncelle" kutucuğu — admin'in linkini hiç görmeden, sadece yeni
+    // linki girip gönderir. Mod ise yayın doğrudan güncellenir (mevcut
+    // yetkilendirme mantığıyla aynı — mod zaten admin yayınını doğrudan
+    // düzenleyebiliyordu, sadece artık admin'in eski linkini görmüyor).
+    // Yayıncıbaşı ise admin onayı gerektiren bir istek oluşturur.
+    document.getElementById('liveManageQuickUpdateBtn')?.addEventListener('click', async () => {
+      const quickUrlInput = document.getElementById('liveManageQuickUrlInput');
+      const quickErr = document.getElementById('liveManageQuickUpdateError');
+      const showErr = (msg) => { if (quickErr) { quickErr.textContent = msg; quickErr.style.display = 'block'; } };
+      if (quickErr) { quickErr.style.display = 'none'; quickErr.textContent = ''; }
+
+      const url = (quickUrlInput?.value || '').trim();
+      if (!url) { showErr('Yeni yayın linkini girin'); return; }
+      if (!/^https:\/\//i.test(url)) { showErr('Geçerli bir link girin (https:// ile başlamalı)'); return; }
+      if (!liveCurrentStream || !liveCurrentStream.url) { showErr('Güncellenecek aktif bir yayın bulunamadı'); return; }
+
+      const btn = document.getElementById('liveManageQuickUpdateBtn');
+      btn.disabled = true;
+      try {
+        // Başlık ve saat admin'in girdiği haliyle korunur — mod/yayıncıbaşı
+        // sadece linki değiştiriyor, başka bir şeye erişimi/ihtiyacı yok.
+        const title = liveCurrentStream.title || '';
+        const startAtMs = Number(liveCurrentStream.startAt || Date.now());
+
+        const viewerIsAdmin = currentUser && currentUser.email === ADMIN_EMAIL;
+        const viewerIsModerator = currentUser && forumIsModeratorUidCached(currentUser.uid) === true;
+        const viewerIsBroadcasterOnly = currentUser && liveIsBroadcasterUidCached(currentUser.uid) === true && !viewerIsAdmin && !viewerIsModerator;
+
+        if (viewerIsBroadcasterOnly) {
+          const reqRef = firebaseDB.ref('liveStream/updateRequests').push();
+          await reqRef.set({
+            requestedBy: currentUser.uid,
+            requestedByName: currentUser.displayName || 'Yayıncı',
+            title,
+            url,
+            startAt: startAtMs,
+            status: 'pending',
+            ts: Date.now()
+          });
+          await liveNotifyAdminUpdateRequest(reqRef.key, currentUser.displayName || 'Yayıncı', title);
+          showToast('İstek admin onayına gönderildi ⏳', 'success');
+        } else {
+          // Mod: doğrudan günceller. streamId ve startedBy/startedByName
+          // korunur, sadece url değişir.
+          await firebaseDB.ref('liveStream/current').update({
+            url,
+            startedByIsAdmin: false
+          });
+          showToast('Yayın linki güncellendi ✅', 'success');
+        }
+        liveCloseManagePanel();
+        if (quickUrlInput) quickUrlInput.value = '';
+      } catch (e) {
+        console.error('[Live] Hızlı güncelleme başarısız:', e);
+        showErr('Güncelleme başarısız, tekrar dene.');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     document.getElementById('liveManageStartBtn')?.addEventListener('click', async () => {
       const errField = document.getElementById('liveManageErrorField');
       const titleInput = document.getElementById('liveManageTitleInput');
@@ -22811,18 +22920,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       let url = (urlInput?.value || '').trim();
       const timeVal = (timeInput?.value || '').trim(); // "HH:MM"
       const dateVal = (dateInput?.value || '').trim(); // "YYYY-MM-DD" veya boş
-
-      // Link admin tarafından başlatılmış ve blurlanmışsa, kullanıcı
-      // (mod/yayıncıbaşı) input'a hiç dokunmadan "Güncelle"ye basarsa
-      // gizli "••••" placeholder'ı hâlâ orada olur — bu durumda link
-      // değişmemiş sayılır ve mevcut gerçek linki korunur. Kullanıcı
-      // input'a dokunup (focus event'i placeholder'ı temizler) yeni bir
-      // link YAZDIYSA, dataset.blurredPlaceholder boşalmış olur ve
-      // girdiği yeni link olduğu gibi kullanılır.
-      const isUrlStillBlurredPlaceholder = urlInput?.dataset.blurredPlaceholder === '1';
-      if (isUrlStillBlurredPlaceholder && liveCurrentStream && liveCurrentStream.url) {
-        url = liveCurrentStream.url;
-      }
 
       if (!title) { showErr('Başlık boş olamaz'); return; }
       if (!url) { showErr('Yayın linki boş olamaz'); return; }
@@ -23022,7 +23119,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // ayrıca eski/geriye dönük 'current' path'i de her ihtimale karşı
         // temizlenir. Böylece bu yayının mesajları asla bir sonrakine taşınmaz.
         const chatPathToClear = liveChatPath();
-        await firebaseDB.ref('liveStream/current').remove();
+        // NOT: liveStream/current TAMAMEN silinmiyor (eskiden .remove()
+        // kullanılıyordu) — sadece active:false yazılıyor. Böylece admin
+        // panele tekrar girdiğinde son kullanılan link/başlık/saat hâlâ
+        // formda dolu gelir, admin aynı linki tekrar yazmak zorunda kalmaz.
+        // hasStream kontrolleri zaten kod genelinde "active !== false" şartını
+        // aradığı için izleyiciler yayının bittiğini doğru şekilde görür.
+        await firebaseDB.ref('liveStream/current').update({ active: false });
         firebaseDB.ref(chatPathToClear).remove().catch(() => {});
         if (chatPathToClear !== 'liveStream/chat/current') {
           firebaseDB.ref('liveStream/chat/current').remove().catch(() => {});
