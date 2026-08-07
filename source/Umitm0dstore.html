@@ -19797,66 +19797,135 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // playlist formatları — m3u dosyaları da genelde tekli HLS/direkt akış
       // linki içerdiği için aynı yöntemle deneniyor.
       if (window.Hls && window.Hls.isSupported()) {
-        // Önceki ayar (maxBufferLength:30, liveSyncDurationCount:3) düşük/orta
-        // hızlı bağlantılarda "kasa kasa ama donmadan" (yavaşlatılmış gibi)
-        // ilerleme hissi yaratıyordu: HLS.js canlı noktaya SADECE 3 segment
-        // arkada kalmaya zorlandığı için, ağ segment indirme hızını
-        // tutturamadığında sürekli küçük stall + "nudge" (küçük ileri atlama)
-        // döngüsüne giriyor — bu, videoyu görsel olarak ağır/yavaş oynatılıyor
-        // gibi hissettiriyordu. maxBufferLength'i artırıp canlı senkron
-        // penceresini biraz gevşeterek HLS.js'e önden daha fazla tampon
-        // biriktirme (ve böylece ağ dalgalanmalarını sindirme) payı veriyoruz.
-        // TVBox (Mibox, X96, MXQ vb.) cihazlar zayıf CPU + kısıtlı RAM'e
-        // sahip: masaüstü/telefon için iyi olan büyük buffer (60-90sn) bu
-        // cihazlarda JS worker'sız parse + GC duraklamalarıyla birleşince
-        // "kasma/donma" olarak hissediliyordu. TV'de buffer'ı KÜÇÜLTÜP
-        // (RAM baskısını azalt) ama ağ retry sürelerini UZATIP (zayıf
-        // Wi-Fi'a tolerans) dengeliyoruz. enableWorker ile parse ana
-        // thread dışına alınıyor — TV'de arayüz donmasının en sık
-        // nedenlerinden biri buydu.
-        // DÜZELTME: bir önceki denemede TV için liveSyncDurationCount:3 /
-        // maxBufferLength:20 kullanıldı — ama bu, dosyanın kendi geçmiş
-        // notlarının (yukarıda) tarif ettiği "kasa kasa/yavaşlatılmış gibi"
-        // sorunun TAM sebebiydi: HLS.js canlı noktaya az sayıda segment
-        // arkada kalmaya zorlanınca, ağ segment indirme hızını
-        // tutturamadığında sürekli nudge/stall döngüsüne girip görüntüyü
-        // yavaşlatılmış gibi gösteriyor. Bu yüzden senkron penceresi ve
-        // buffer telefon/masaüstüyle AYNI (gevşek) tutuluyor; TV'ye özel
-        // olarak sadece worker (ana thread'i parse'tan kurtarır) ve daha
-        // toleranslı ağ retry süreleri ekleniyor — bunlar buffer/senkron
-        // davranışını değiştirmediği için "kasa kasa" riskini artırmaz.
+        // ---- Ümit TV / UMiDoTiVi player'ından entegre edilmiş TVBox
+        // konfigürasyonu ve kademeli stall-recovery sistemi. Ümit TV'de
+        // TVBox'ta (Mibox vb.) kasma/donma yaşanmıyor, bu ayarlar orada
+        // üretimde test edilmiş: küçük buffer (RAM dostu) + sıfır
+        // back-buffer + temkinli ABR + App24 WebView worker istisnası +
+        // kademeli (play→seekToLiveEdge→kalite düşür→sert restart) recovery.
+        const _isApp24WebView = (navigator.userAgent || '').toLowerCase().includes('okhttp');
         const isTvDevice = document.documentElement.classList.contains('tv-device');
-        const hlsConfig = isTvDevice ? {
-          enableWorker: true,
-          maxBufferLength: 60,
-          maxMaxBufferLength: 90,
-          liveSyncDurationCount: 5,
-          liveMaxLatencyDurationCount: 10,
-          backBufferLength: 20,
+        const hlsConfig = {
+          enableWorker: !_isApp24WebView,   // App24 WebView'da Worker desteği yok → crash önle
+          debug: false,
+          lowLatencyMode: false,
+          liveSyncDurationCount: 3,              // live edge stabilizasyonu — titreme/atlama önlenir
+          liveMaxLatencyDurationCount: Infinity, // otomatik seekToLiveEdge kapalı — uzun donma önlenir
+
+          // Canlı yayın buffer: TVBox RAM dostu küçük tampon
+          backBufferLength: 0,                   // geri buffer sıfır — RAM tamamen öne
+          maxBufferLength: isTvDevice ? 12 : 30,
+          maxMaxBufferLength: isTvDevice ? 24 : 60,
+          maxBufferSize: isTvDevice ? 30 * 1024 * 1024 : 60 * 1024 * 1024,
           maxBufferHole: 0.5,
-          // TVBox Wi-Fi'ı genelde zayıf/aralıklı: varsayılan retry
-          // sürelerini uzatarak geçici kopmalarda hata ekranına düşmeden
-          // toparlanma şansını artırıyoruz. ABR/senkron davranışına dokunmuyor.
-          fragLoadingMaxRetry: 8,
-          fragLoadingRetryDelay: 1000,
-          fragLoadingMaxRetryTimeout: 20000,
-          manifestLoadingMaxRetry: 6,
-          manifestLoadingRetryDelay: 1000,
-          levelLoadingMaxRetry: 6,
-          levelLoadingRetryDelay: 1000
-        } : {
-          enableWorker: true,
-          maxBufferLength: 60,
-          maxMaxBufferLength: 90,
-          liveSyncDurationCount: 5,
-          liveMaxLatencyDurationCount: 10,
-          backBufferLength: 30,
-          maxBufferHole: 0.5
+          maxLoadingDelay: 4,
+
+          // Retry: zayıf/aralıklı TVBox Wi-Fi'ına tolerans
+          fragLoadingMaxRetry: 6,
+          fragLoadingRetryDelay: 200,
+          fragLoadingMaxRetryTimeout: 8000,
+          fragLoadingTimeOut: 25000,
+          manifestLoadingMaxRetry: 4,
+          manifestLoadingTimeOut: 12000,
+          levelLoadingMaxRetry: 4,
+          levelLoadingTimeOut: 12000,
+          nudgeMaxRetry: 6,
+          nudgeOffset: 0.2,
+          maxFragLookUpTolerance: 0.3,
+
+          // ABR: yüksek kalitede başla, değişimlerde temkinli kal (sık level
+          // switch TVBox GPU/CPU'sunda ek kasmaya sebep oluyordu)
+          abrEwmaDefaultEstimate: 5000000,
+          abrEwmaFastLive: 3,
+          abrEwmaSlowLive: 12,
+          abrBandWidthFactor: 0.85,
+          abrBandWidthUpFactor: 0.70,
+          testBandwidth: true,
+
+          startLevel: -1,
+          autoStartLoad: true,
+          startFragPrefetch: false,
+          capLevelToPlayerSize: false,
+          appendErrorMaxRetry: 15,
+          enableSoftwareAES: true,
+          maxAudioFramesDrift: 3,
+          stretchShortVideoTrack: true,
+          initialLiveManifestSize: 1,
+          progressive: false
         };
         const hls = new Hls(hlsConfig);
         liveHlsInstance = hls;
         hls.loadSource(url);
         hls.attachMedia(video);
+
+        // Kademeli stall-recovery: Ümit TV'deki merkezi onStall sisteminin
+        // sadeleştirilmiş hâli. Önce sadece play() dener (ağ geçici titredi,
+        // müdahale etme), yetmezse seekToLiveEdge, yetmezse kaliteyi düşür,
+        // en sonunda kaynağı sıfırdan yeniden yükler. Her aşama arada bekleme
+        // süresi bırakır — erken/agresif müdahale "kasa kasa" hissi yaratıyordu.
+        let liveStallCount = 0;
+        let liveLastRecoveryTime = 0;
+        let liveRecoveryLock = false;
+        const liveOnStall = () => {
+          if (liveRecoveryLock) return;
+          try {
+            const buf = video.buffered;
+            const bufAhead = buf && buf.length > 0 ? buf.end(buf.length - 1) - video.currentTime : 0;
+            if (bufAhead > 3) { if (video.paused) liveSafePlay(video); return; }
+          } catch (e) {}
+          const now = Date.now();
+          if (now - liveLastRecoveryTime < 2000) return;
+          liveRecoveryLock = true;
+          liveLastRecoveryTime = now;
+          liveStallCount++;
+          if (liveStallCount <= 3) {
+            try { if (video.paused) liveSafePlay(video); } catch (e) {}
+            setTimeout(() => { liveRecoveryLock = false; }, 800);
+          } else if (liveStallCount <= 7) {
+            try { hls.stopLoad(); } catch (e) {}
+            setTimeout(() => {
+              try { hls.startLoad(-1); liveSafePlay(video); } catch (e) {}
+              liveRecoveryLock = false;
+            }, 1000);
+          } else if (liveStallCount <= 12) {
+            try {
+              if (hls.levels && hls.levels.length > 1) {
+                const midLvl = Math.floor(hls.levels.length / 2);
+                hls.nextLevel = liveStallCount <= 9 ? midLvl : 0;
+              }
+              hls.stopLoad();
+              setTimeout(() => {
+                try { hls.startLoad(-1); liveSafePlay(video); } catch (e) {}
+                liveRecoveryLock = false;
+              }, 800);
+            } catch (e) { liveRecoveryLock = false; }
+          } else {
+            liveStallCount = 0;
+            liveRecoveryLock = false;
+            console.warn('[Live] Kalıcı stall — yayın yeniden başlatılıyor');
+            const restartUrl = url;
+            setTimeout(() => liveInitPlayerIfNeeded(restartUrl), 300);
+          }
+        };
+        const liveOnPlaying = () => {
+          liveStallCount = 0;
+          liveRecoveryLock = false;
+        };
+        // Önceki kanaldan kalan dinleyicileri temizle — video elementi
+        // liveDestroyPlayer'da load() ile sıfırlanıyor ama addEventListener
+        // ile eklenenler bundan etkilenmez; temizlenmezse kanal değiştikçe
+        // birikip her stall'da birden fazla recovery tetiklenir (asıl
+        // "kasma" hislerinden biri budur).
+        if (video.__liveStallHandlers) {
+          video.removeEventListener('waiting', video.__liveStallHandlers.onStall);
+          video.removeEventListener('stalled', video.__liveStallHandlers.onStall);
+          video.removeEventListener('playing', video.__liveStallHandlers.onPlaying);
+        }
+        video.__liveStallHandlers = { onStall: liveOnStall, onPlaying: liveOnPlaying };
+        video.addEventListener('waiting', liveOnStall);
+        video.addEventListener('stalled', liveOnStall);
+        video.addEventListener('playing', liveOnPlaying);
+
         hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
           if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
           loadingEl?.classList.remove('show');
@@ -19873,49 +19942,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
         hls.on(Hls.Events.ERROR, (event, data) => {
           console.error('[Live] HLS hata:', data && data.type, data && data.details, data);
-          // bufferStalledError fatal değildir ama HLS.js her zaman kendiliğinden
-          // toparlanamayabilir. ÖNCEKİ davranış her seferinde hls.startLoad()
-          // çağırıyordu — bu, akışı sıfırdan yeniden başlatıp canlı noktaya
-          // yeniden hizalar (liveSyncDurationCount ile) ve TV'de kısa ama fark
-          // edilir donma/atlama yaratıyordu. Özellikle bir başka cihaz (telefon)
-          // "sadece bu cihazdan çık" ile izleyen presence'ını silince, aynı anda
-          // gelen viewer-count re-render ile üst üste binip donma daha belirgin
-          // hissediliyordu. Şimdi önce HAFİF bir toparlanma deneniyor: buffer'ı
-          // hiç sıfırlamadan sadece videoyu küçük bir adım ileri kaydırıp devam
-          // ettirmeyi deniyoruz (media clock'u oynatıcıya "uyandır" sinyali).
-          // Bu birkaç kez üst üste yetmezse (kalıcı stall), ancak o zaman tam
-          // startLoad() ile yeniden başlatıyoruz.
-          if (data && !data.fatal && data.details === 'bufferStalledError') {
-            if (liveBufferStallTimeoutId) clearTimeout(liveBufferStallTimeoutId);
-            hls.__stallCount = (hls.__stallCount || 0) + 1;
-            liveBufferStallTimeoutId = setTimeout(() => {
-              liveBufferStallTimeoutId = null;
-              if (liveHlsInstance !== hls) return;
-              const v = document.getElementById('livePlayerVideo');
-              // İlk stall'da: video'yu çok küçük ileri atlatarak (nudge)
-              // takılan buffer'ı kendiliğinden akmaya zorla — bu, tam
-              // startLoad()'a göre çok daha az görünür bir müdahale.
-              // NOT: eşik önceden 2 idi; art arda birden çok nudge, ağ
-              // segment indirme hızını gerçekten tutturamıyorsa videonun
-              // "yavaşlatılmış gibi" ilerlemesine (kasa kasa ama donmadan)
-              // sebep oluyordu. Artık sadece TEK nudge deneniyor; ikinci
-              // stall gelirse doğrudan tam yeniden başlatmaya geçiyoruz.
-              if (hls.__stallCount <= 1 && v && v.buffered && v.buffered.length) {
-                try {
-                  const bufferedEnd = v.buffered.end(v.buffered.length - 1);
-                  if (bufferedEnd > v.currentTime) {
-                    v.currentTime = Math.min(bufferedEnd - 0.1, v.currentTime + 0.3);
-                  }
-                  liveSafePlay(v);
-                } catch (e) {}
-                return;
-              }
-              // Nudge yetmediyse (kalıcı/tekrarlayan stall): tam yeniden başlat.
-              try { hls.startLoad(); } catch (e) {}
-              hls.__stallCount = 0;
-            }, 2000);
-            return;
-          }
           if (data && data.fatal) {
             if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
             // Ağ hatalarında bir kez daha denemek genelde işe yarar (özellikle
