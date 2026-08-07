@@ -19997,6 +19997,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let forumSelectedNewAttach = null;   // { name, type, size, data } - yeni konu için
     let forumSelectedReplyAttach = null; // aynı şekil - cevap için
     let forumEditingTopicId = null;      // düzenlenen konu id'si (null = yeni konu modu)
+    let forumRemoveExistingAttach = false; // düzenlemede "Kaldır" ile mevcut (kayıtlı) dosyanın silinmesi istendi mi
     let forumTypingRef = null;
     let forumTypingSelfRef = null;
     let forumTypingLastWriteAt = 0;
@@ -26484,6 +26485,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const result = forumBuildAttachmentFromText(nameInput.value, contentInput.value, 'forumNewTopicError');
       if (result) {
         forumSelectedNewAttach = result;
+        forumRemoveExistingAttach = false; // yeni dosya (yapıştırılan içerik) seçildi, "kaldır" isteği geçersiz
         forumSetAttachChip('forumNewTopicAttachName', 'forumNewTopicAttachRemoveBtn', `${result.name} (${(result.size / 1024).toFixed(0)} KB)`);
         document.getElementById('forumNewTopicPasteWrap').style.display = 'none';
         nameInput.value = '';
@@ -26520,6 +26522,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const result = await forumHandleFileSelect(file, 'forumNewTopicError');
       if (result) {
         forumSelectedNewAttach = result;
+        forumRemoveExistingAttach = false; // yeni dosya seçildi, artık "kaldır" isteği geçersiz
         forumSetAttachChip('forumNewTopicAttachName', 'forumNewTopicAttachRemoveBtn', `${result.name} (${(result.size / 1024).toFixed(0)} KB)`);
       } else {
         this.value = '';
@@ -26539,6 +26542,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Yanlış dosya seçilirse göndermeden önce kaldırabilmek için "X" butonları
     document.getElementById('forumNewTopicAttachRemoveBtn')?.addEventListener('click', function() {
       forumSelectedNewAttach = null;
+      // Düzenleme modunda ve konunun zaten kayıtlı bir dosyası varsa, "X" ile
+      // kaldırma isteği geldiğinde bunu işaretle — aksi halde submit sırasında
+      // forumSelectedNewAttach null olduğu için Firebase'e hiç "attachment"
+      // güncellemesi gönderilmiyor ve eski dosya kayıtta kalmaya devam ediyordu.
+      if (forumEditingTopicId) forumRemoveExistingAttach = true;
       document.getElementById('forumNewTopicAttachInput').value = '';
       forumSetAttachChip('forumNewTopicAttachName', 'forumNewTopicAttachRemoveBtn', '');
       const wrap = document.getElementById('forumNewTopicPasteWrap');
@@ -27582,6 +27590,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!currentUser) { showToast('Konu açmak için giriş yapmalısın', 'error'); return; }
       forumEditingTopicId = null;
       forumSelectedNewAttach = null;
+      forumRemoveExistingAttach = false;
       document.getElementById('forumNewTopicModalTitle').innerHTML = '<i class="fas fa-plus-circle"></i> Yeni Konu Aç';
       document.getElementById('forumNewTopicSubmit').innerHTML = '<i class="fas fa-paper-plane"></i> Konuyu Yayınla';
       document.getElementById('forumNewTopicTitle').value = '';
@@ -27611,6 +27620,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!forumCanEditTopic(t)) { showToast('Bu konuyu düzenleme yetkin yok', 'error'); return; }
       forumEditingTopicId = t.id;
       forumSelectedNewAttach = null;
+      forumRemoveExistingAttach = false;
       document.getElementById('forumNewTopicModalTitle').innerHTML = '<i class="fas fa-pen"></i> Konuyu Düzenle';
       document.getElementById('forumNewTopicSubmit').innerHTML = '<i class="fas fa-check"></i> Değişiklikleri Kaydet';
       document.getElementById('forumNewTopicTitle').value = t.title || '';
@@ -27633,6 +27643,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       modal.classList.remove('show');
       if (wasOpen) unlockBodyScroll();
       forumEditingTopicId = null;
+      forumRemoveExistingAttach = false;
       // X ile (kaydetmeden) kapatılırsa da "içerik yapıştır" fallback kutusu
       // temizlensin — aksi halde bir sonraki açılışta eski içerik görünüp
       // kullanıcıya "değişiklik uygulanmamış/eski hâliyle kalmış" izlenimi
@@ -27710,8 +27721,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (!forumCanEditTopic(existing)) { errorEl.textContent = 'Bu konuyu düzenleme yetkin yok.'; return; }
           const updates = { title, category };
           if (body) updates.body = body; else updates.body = null;
+          // Yeni bir dosya seçildiyse onunla değiştir; "Kaldır" (X) ile mevcut
+          // dosyanın silinmesi istendiyse Firebase'e null gönderip alanı
+          // gerçekten temizle. Firebase'in update() metodu, payload'da hiç
+          // bulunmayan alanlara dokunmaz — bu yüzden önceden "kaldırma"
+          // isteği payload'a hiç yansımıyor, eski dosya veritabanında kalmaya
+          // devam ediyordu (kullanıcı dosyayı görünürde sildiği hâlde konuda
+          // hâlâ görünmesi sorununun kaynağı buydu).
           if (forumSelectedNewAttach) updates.attachment = forumSelectedNewAttach;
+          else if (forumRemoveExistingAttach) updates.attachment = null;
           await firebaseDB.ref('forumTopics/' + editingId).update(updates);
+          forumRemoveExistingAttach = false;
 
           closeForumNewTopicModal();
           showToast('Konu güncellendi!', 'success');
