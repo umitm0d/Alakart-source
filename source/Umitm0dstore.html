@@ -10953,6 +10953,55 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Firebase push-key tabanlı yorum bildirimi id'lerini aynı mantıkla karşılaştırabilmek için)
     // Not: readNotifications artık {id, ts} nesneleri olarak tutulur (ts = okunma zamanı),
     // böylece haftalık otomatik temizlik yapılabiliyor. Eski formattaki düz id dizileriyle de uyumludur.
+    // Okunmuş/silinmiş bildirim durumunu Firebase'e yazar (debounce'suz, küçük veri).
+    // Kullanıcı giriş yapmamışsa hiçbir şey yapmaz — sadece yerel IndexedDB kalır.
+    function syncNotifStateToFirebase() {
+      if (!firebaseReady || !currentUser) return;
+      try {
+        firebaseDB.ref('users/' + currentUser.uid + '/notifState').set({
+          read: readNotifications,
+          dismissed: dismissedNotifications,
+          updatedAt: Date.now()
+        }).catch(() => {});
+      } catch (e) {}
+    }
+
+    // Kullanıcı giriş yaptığında (activateVerifiedUser içinden çağrılır) Firebase'deki
+    // notifState ile bu cihazın yerel (IndexedDB) kopyasını birleştirir. Böylece bir
+    // bildirim herhangi bir cihazda bir kez okunmuş/silinmişse, başka bir cihazda ya da
+    // bu cihazın verisi temizlendikten sonra tekrar "okunmamış" görünmez.
+    async function mergeNotifStateFromFirebase(user) {
+      if (!user) return;
+      try {
+        const snap = await firebaseDB.ref('users/' + user.uid + '/notifState').once('value');
+        const remote = snap.val();
+        if (!remote) {
+          // Firebase'de kayıt yoksa (ilk senkron), bu cihazdaki mevcut durumu yükle.
+          syncNotifStateToFirebase();
+          return;
+        }
+        const remoteRead = Array.isArray(remote.read) ? remote.read : [];
+        const remoteDismissed = Array.isArray(remote.dismissed) ? remote.dismissed : [];
+        // Okunmuşları id bazında birleştir (iki taraftan biri okumuşsa okunmuş sayılır).
+        const readMap = new Map();
+        [...readNotifications, ...remoteRead].forEach(r => {
+          const rid = String(typeof r === 'object' && r !== null ? r.id : r);
+          const rts = (typeof r === 'object' && r !== null ? r.ts : null) || Date.now();
+          const existing = readMap.get(rid);
+          if (!existing || rts < existing.ts) readMap.set(rid, { id: rid, ts: rts });
+        });
+        readNotifications = Array.from(readMap.values());
+        dismissedNotifications = [...new Set([...dismissedNotifications, ...remoteDismissed].map(String))];
+        await dbSet('readNotifications', readNotifications);
+        await dbSet('dismissedNotifications', dismissedNotifications);
+        // Birleşmiş sonucu geri yaz ki her iki taraf da güncel kalsın.
+        syncNotifStateToFirebase();
+        updateNotificationUI();
+      } catch (e) {
+        console.error('Bildirim durumu Firebase ile birleştirilemedi:', e);
+      }
+    }
+
     function isNotifRead(id) {
       return readNotifications.some(r => String(typeof r === 'object' && r !== null ? r.id : r) === String(id));
     }
@@ -10960,6 +11009,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!isNotifRead(id)) {
         readNotifications.push({ id: id, ts: Date.now() });
         await dbSet('readNotifications', readNotifications);
+        // Cihazlar arası kalıcı olsun diye Firebase'e de yaz — aksi halde okunmuş
+        // bildirimler sadece bu cihazın yerel IndexedDB'sinde kalır ve kullanıcı
+        // başka bir cihazda (ya da veri temizlendikten sonra bu cihazda) giriş
+        // yaptığında aynı bildirimler tekrar "okunmamış" görünür.
+        syncNotifStateToFirebase();
         return true;
       }
       return false;
@@ -11074,6 +11128,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const now = Date.now();
       unreadIds.forEach(id => readNotifications.push({ id, ts: now }));
       await dbSet('readNotifications', readNotifications);
+      syncNotifStateToFirebase();
       updateNotificationUI();
     }
 
@@ -11084,6 +11139,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const ids = allItems.map(item => String(item.id));
       dismissedNotifications = [...new Set([...dismissedNotifications, ...ids])];
       await dbSet('dismissedNotifications', dismissedNotifications);
+      syncNotifStateToFirebase();
       updateNotificationUI();
     }
 
@@ -12897,6 +12953,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } catch (e) {
         currentUserJoinedAt = 0;
       }
+      // Okunmuş/silinmiş bildirim durumunu Firebase'deki kayıtla birleştir — bu
+      // cihazda hiç okunmamış görünen ama başka bir cihazda zaten okunmuş/silinmiş
+      // bildirimler tekrar "yeni" sayılmasın (bkz. mergeNotifStateFromFirebase).
+      await mergeNotifStateFromFirebase(user);
       // Kullanıldıktan sonra temizle: aynı sekmede farklı bir hesapla tekrar kayıt olunursa
       // (çıkış yapıp başka Google hesabıyla girişte) eski cevap yanlışlıkla tekrar kullanılmasın.
       try { sessionStorage.removeItem('umitmodPendingDiscoveryInfo'); } catch (e) {}
