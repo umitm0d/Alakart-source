@@ -7,6 +7,22 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
+  <script>
+    // ==== TV/TVBox erken tespiti (senkron, ilk paint öncesi) ====
+    // authGate ve genel arayüz TV'de doğru/optimize render edilsin diye
+    // <html> öğesine mümkün olan en erken anda 'tv-device' sınıfı ekleniyor.
+    // Böylece login ekranı (authGate) TV'de dikey taşan/scroll gerektiren
+    // hâliyle değil, doğrudan yatay+sığdırılmış hâliyle boyanıyor (flash yok).
+    (function () {
+      try {
+        var ua = navigator.userAgent || '';
+        var isTv = /AndroidTV|GoogleTV|SMART-TV|SmartTV|BRAVIA|AFT[A-Z]?\d|Tizen|WebOS|VIDAA|CrKey|Hisense|MiBOX|MiTV|SHIELD|X96|H96|A95X|MXQ|TX3|T95|Q96/i.test(ua)
+          // Dokunmatik olmayan + geniş ekran + kaba işaretçi: çoğu TVBox/TV tarayıcısı
+          || (!('ontouchstart' in window) && screen.width >= 1000 && (navigator.maxTouchPoints || 0) === 0);
+        if (isTv) document.documentElement.classList.add('tv-device');
+      } catch (e) {}
+    })();
+  </script>
   
   <!-- APK İndirme için Önemli Meta Etiketler -->
   <meta name="mobile-web-app-capable" content="yes" />
@@ -5746,6 +5762,21 @@ body.low-perf .alarm-text {
     body.low-perf * {
       scroll-behavior: auto !important;
     }
+
+    /* TVBox/Android TV: blur (backdrop-filter) zayıf GPU'larda en pahalı
+       efektlerden biri — uygulama genelinde kapatılıyor. low-perf sınıfı
+       zaten animasyon/transition/transform'u kısıyor; bu ek kural sadece
+       blur'u kapatıp gölgeleri sadeleştiriyor. */
+    html.tv-device * {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+    }
+    html.tv-device *[style*="box-shadow"],
+    html.tv-device .app-card,
+    html.tv-device .modal,
+    html.tv-device .cm-box {
+      box-shadow: none !important;
+    }
     
     /* Performans Modu Sorgu Modal */
     .perf-modal {
@@ -7601,6 +7632,62 @@ body.low-perf .alarm-text {
         padding-bottom: 40px !important;
       }
     }
+
+    /* ==================== TVBOX / ANDROID TV OPTİMİZASYONU ====================
+       <html> öğesine sayfa daha ilk boyanmadan (bkz. <head> içindeki erken
+       tespit script'i) 'tv-device' sınıfı ekleniyor. Buradaki kurallar iki işi
+       çözüyor:
+       1) Login (authGate) ekranı TV'de dikey/tek sütun kalıp taşmasın diye
+          yatay iki sütuna (logo+başlık solda, giriş seçenekleri sağda) geçer
+          ve tamamı ekrana sığar — kaydırmaya gerek kalmaz.
+       2) Zayıf TVBox GPU/CPU'larında takılma/donmayı azaltmak için blur,
+          gölge ve animasyon gibi pahalı efektler baştan kısılır (low-perf
+          modunun JS ile geç aktifleşmesini beklemeden). */
+    html.tv-device #authGate {
+      flex-direction: row !important;
+      flex-wrap: wrap;
+      align-content: center;
+      justify-content: center;
+      gap: 28px;
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 20px 32px !important;
+      max-height: 100vh;
+      overflow-y: auto;
+    }
+    html.tv-device #authGate > img#authGateLogo,
+    html.tv-device #authGate > div:first-of-type {
+      flex: 0 0 auto;
+      width: 220px;
+    }
+    html.tv-device #authGate > button,
+    html.tv-device #authGate > div[style*="max-width:300px"],
+    html.tv-device #authGate > div#authGateEmailForm,
+    html.tv-device #authGate > div#authGateCodeForm {
+      width: 320px !important;
+      max-width: 320px !important;
+    }
+    html.tv-device #authGate {
+      align-items: center !important;
+    }
+    html.tv-device #authGate .telegram-section { flex-basis: 100%; }
+    /* D-pad/uzaktan kumanda ile odaklanabilir öğeler net görünsün */
+    html.tv-device #authGate button:focus-visible,
+    html.tv-device #authGate input:focus-visible {
+      outline: 3px solid #00ff88 !important;
+      outline-offset: 2px;
+    }
+    /* Zayıf TVBox donanımında pahalı efektleri baştan kıs */
+    html.tv-device #authGate,
+    html.tv-device #authGate * {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      animation: none !important;
+      transition: opacity 0.1s ease !important;
+    }
+    @media (orientation: portrait) {
+      html.tv-device #authGate { flex-direction: column !important; }
+    }
     </style>
     <!-- Firebase SDK (İndirme Sayacı + Puanlama/Yorum için) -->
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
@@ -9392,6 +9479,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Performans Modu İlk Açılış Sorgusu
     // ========================================
     async function checkDevicePerformance() {
+      // TVBox/Android TV: modal sormadan direkt düşük performans moduna geç.
+      // Bu cihazlarda genelde zayıf GPU/CPU var ve kullanıcı TV kumandasıyla
+      // bir modal'a cevap vermek zorunda kalmamalı — sessizce optimize ediyoruz.
+      if (document.documentElement.classList.contains('tv-device')) {
+        document.body.classList.add('low-perf');
+        if (!(await dbGet('perfPreference'))) await dbSet('perfPreference', 'low');
+        return;
+      }
       // Daha önce tercih yapılmış mı kontrol et
       const perfPreference = await dbGet('perfPreference');
       if (perfPreference) {
