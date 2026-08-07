@@ -14088,9 +14088,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const safeUserName = escapeHtml(u.name || 'İsimsiz');
           const safeUserEmail = escapeHtml(u.email || '');
           const safeUserPhoto = safePhotoUrl(u.photoURL);
-          // İsmi olmayan (İsimsiz) VE profil fotoğrafı olmayan kullanıcılar şüpheli/bot
-          // olabileceğinden admin bunları tek tıkla onaylayamasın — sadece yasakla/sil aktif kalsın.
-          const noIdentity = !u.name && !safeUserPhoto;
+          // DÜZELTME: Daha önce sadece isim VE foto ikisi de yoksa onay kilitleniyordu.
+          // Ama forceNickname ekranı ikisini de ayrı ayrı zorunlu kılıyor — yani normal
+          // akıştan geçmiş HİÇBİR kullanıcının ismi eksik olamaz (fotoğrafı Google'dan
+          // geldiği için zaten dolu olsa bile). Admin panelinde "İsimsiz" görünen bir
+          // kullanıcı, zorunlu profil ekranını atlamış (ör. eski/bozuk oturum, migrate
+          // edilmemiş eski kayıt) demektir — bu yüzden isim tek başına eksikse de
+          // onay kilitlenmeli, foto durumuna bakılmaksızın.
+          const noIdentity = !u.name;
           // Keşif bilgisi: kullanıcı kayıt olurken "nereden duydun" sorusuna verdiği cevap.
           // Sadece admin görsün diye users/{uid} altında tutuluyor, burada gösteriyoruz.
           const discoveryLabelMap = { telegram: 'ÜmitMod Telegram', friend: 'Arkadaştan', other: 'Diğer' };
@@ -14128,8 +14133,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         list.querySelectorAll('.adminActionBtn').forEach(btn => {
           btn.addEventListener('click', async () => {
+            // İkinci güvenlik katmanı: disabled attribute'u zaten tıklamayı engelliyor,
+            // ama DOM üzerinden elle etkinleştirilmiş olabileceğine karşı burada da
+            // isim kontrolü yapıp isimsiz kullanıcının onaylanmasını engelliyoruz.
+            if (btn.disabled) return;
             const uid = btn.getAttribute('data-uid');
             const action = btn.getAttribute('data-action');
+            if (action === 'approve') {
+              try {
+                const nameSnap = await firebaseDB.ref('users/' + uid + '/name').once('value');
+                if (!nameSnap.val()) {
+                  showToast('Bu kullanıcı henüz profil adını belirlemedi, onaylanamaz.', 'error');
+                  return;
+                }
+              } catch (e) {
+                console.error('Onay öncesi isim kontrolü yapılamadı:', e);
+                return;
+              }
+            }
             try {
               await firebaseDB.ref('users/' + uid + '/approved').set(action === 'approve');
               loadAdminPanel();
@@ -16560,7 +16581,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     document.getElementById('adminUsersBulkApproveBtn')?.addEventListener('click', () => {
       runBulkUserAction(
-        uid => firebaseDB.ref('users/' + uid + '/approved').set(true),
+        // DÜZELTME: Toplu onaylama, tek tek onaylama butonlarındaki isim kontrolünü
+        // (bkz. adminActionBtn/presenceActionBtn handler'ları) atlıyordu — seçilen
+        // grupta ismi olmayan bir kullanıcı varsa bile koşulsuz onaylanıyordu.
+        async uid => {
+          const nameSnap = await firebaseDB.ref('users/' + uid + '/name').once('value');
+          if (!nameSnap.val()) return; // isimsiz kullanıcı toplu onaydan sessizce atlanır
+          await firebaseDB.ref('users/' + uid + '/approved').set(true);
+        },
         '{n} kullanıcı onaylansın mı?',
         '{n} kullanıcı onaylandı'
       );
@@ -16686,6 +16714,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const isBroadcaster = liveIsBroadcasterUidCached(u.uid);
           const kickedUntil = Number(u.kickedUntil || 0);
           const isKicked = kickedUntil > Date.now();
+          // DÜZELTME: Onaylar sekmesindeki aynı korumayı (isim eksikse onay kilitli) burada
+          // da uyguluyoruz — bu liste (Kullanıcılar/Presence paneli) daha önce hiç kontrol
+          // etmeden "Onayla" butonunu aktif bırakıyordu, forceNickname akışını atlamış bir
+          // kullanıcı buradan da tek tıkla onaylanabiliyordu.
+          const noIdentity = !u.name;
           const membershipBadge = isSelf ? '' : `<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:6px; ${banned ? 'background:rgba(255,80,80,0.15); color:#ff5b5b;' : approved ? 'background:rgba(0,255,136,0.15); color:#00ff88;' : 'background:rgba(255,176,32,0.15); color:#ffb020;'}">${banned ? 'Engelli' : approved ? 'Onaylı' : 'Bekliyor'}</span>${isModerator ? '<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:4px; background:rgba(79,168,255,0.15); color:#4fa8ff;">Moderatör</span>' : ''}${isBroadcaster ? '<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:4px; background:rgba(255,71,87,0.15); color:#ff4757;">Yayıncıbaşı</span>' : ''}${isKicked ? `<span style="font-size:10px; padding:3px 7px; border-radius:7px; margin-left:4px; background:rgba(255,176,32,0.15); color:#ffb020;" title="${escapeHtml(u.kickReason || '')}">Atıldı (${formatDurationTr(kickedUntil - Date.now())})</span>` : ''}`;
           // Onay bekleyen (henüz approved olmayan, banlı olmayan) kullanıcılar için:
           // güvenlik ID'si ve "nereden keşfettin" bilgisini admin'e göster.
@@ -16697,7 +16730,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               </div>` : '';
           const actionBtns = isSelf ? '' : `
               <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
-                <button data-uid="${u.uid}" data-action="${approved ? 'revoke' : 'approve'}" class="presenceActionBtn" style="background:${approved ? 'rgba(255,80,80,0.12)' : 'rgba(0,255,136,0.15)'}; border:none; color:${approved ? '#ff6b6b' : '#00ff88'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
+                <button data-uid="${u.uid}" data-action="${approved ? 'revoke' : 'approve'}" class="presenceActionBtn" ${(!approved && noIdentity) ? 'disabled title="İsimsiz kullanıcılar onaylanamaz"' : ''} style="background:${approved ? 'rgba(255,80,80,0.12)' : (noIdentity ? 'rgba(255,255,255,0.06)' : 'rgba(0,255,136,0.15)')}; border:none; color:${approved ? '#ff6b6b' : (noIdentity ? '#5a5a68' : '#00ff88')}; border-radius:8px; padding:6px 10px; font-size:11px; ${(!approved && noIdentity) ? 'cursor:not-allowed; opacity:0.6;' : 'cursor:pointer;'} white-space:nowrap;">
                   ${approved ? 'Kaldır' : 'Onayla'}
                 </button>
                 <button data-uid="${u.uid}" data-ban-action="${banned ? 'unban' : 'ban'}" class="presenceBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
@@ -16758,8 +16791,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         list.querySelectorAll('.presenceActionBtn').forEach(btn => {
           btn.addEventListener('click', async () => {
+            // İkinci güvenlik katmanı: bkz. adminActionBtn handler'ındaki aynı not.
+            if (btn.disabled) return;
             const uid = btn.getAttribute('data-uid');
             const action = btn.getAttribute('data-action');
+            if (action === 'approve') {
+              try {
+                const nameSnap = await firebaseDB.ref('users/' + uid + '/name').once('value');
+                if (!nameSnap.val()) {
+                  showToast('Bu kullanıcı henüz profil adını belirlemedi, onaylanamaz.', 'error');
+                  return;
+                }
+              } catch (e) {
+                console.error('Onay öncesi isim kontrolü yapılamadı:', e);
+                return;
+              }
+            }
             try {
               await firebaseDB.ref('users/' + uid + '/approved').set(action === 'approve');
               loadAdminUsersPresence();
