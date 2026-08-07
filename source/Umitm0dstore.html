@@ -12468,7 +12468,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const banned = val.banned === true;
         const kickedUntil = Number(val.kickedUntil || 0);
         const kicked = kickedUntil > Date.now();
-        renderAuthUI(user, approved, banned, kicked, kickedUntil, val.kickReason || '');
+        // DB'deki (varsa) nick/foto'yu da geçiyoruz: QR/kod ile TV girişinde Auth
+        // nesnesinin displayName/photoURL'i boş olabilir (custom token bunları taşımaz),
+        // ama kullanıcı DB'de zaten bir nick/foto belirlemişse onay ekranında "hoşgeldin"
+        // mesajında ve avatarda gerçek profili göstermek için asıl kaynak burasıdır.
+        renderAuthUI(user, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '');
         if (kicked) scheduleKickExpiryRecheck(user, kickedUntil);
         // İsim/foto zorunluluğu admin onayından bağımsız çalışmalı: aksi halde bir kullanıcı
         // hiç isim/foto belirlemeden kayıt olup "Bekliyor" ekranında takılı kalabiliyor ve
@@ -12725,11 +12729,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const existing = snap.val();
         const isAdmin = user.email === ADMIN_EMAIL;
         const updates = {
-          name: user.displayName || '',
           email: user.email || '',
-          photoURL: user.photoURL || '',
           lastLogin: Date.now()
         };
+        // ÖNEMLİ: QR/kod ile TV girişinde Firebase custom token kullanılır ve custom
+        // token'lar displayName/photoURL TAŞIMAZ — yani user.displayName ve user.photoURL
+        // burada NEREDEYSE HER ZAMAN boştur, hesabın telefonda zaten belirlenmiş nick/foto'su
+        // olsa bile. Eskiden bu alanlar koşulsuz '' ile üzerine yazılıyordu; bu da telefonda
+        // ayarlanmış nick/fotoğrafı DB'de SİLİYOR, checkForceNickname bunu görüp TV'yi
+        // "isim/foto belirlemelisin" ekranına düşürüyordu — kullanıcının "onaylıyor deyip
+        // login'e geri dönüyor" olarak yaşadığı asıl sebep buydu. Artık yalnızca Auth'tan
+        // GERÇEKTEN yeni/dolu bir değer geldiyse üzerine yazıyoruz; aksi halde (TV/QR girişi
+        // gibi) var olan DB kaydındaki değeri koruyoruz. Hiç kayıt yoksa (gerçekten yeni
+        // kullanıcı) boş string ile başlatılır, forceNickname akışı normal şekilde devreye girer.
+        if (user.displayName) updates.name = user.displayName;
+        else if (!existing) updates.name = '';
+        if (user.photoURL) updates.photoURL = user.photoURL;
+        else if (!existing) updates.photoURL = '';
         if (!existing) {
           updates.approved = isAdmin; // admin otomatik onaylı, diğerleri bekler
           updates.requestedAt = Date.now();
@@ -12918,7 +12934,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Header'daki giriş/çıkış alanını ve gate durumunu günceller
-    function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason) {
+    function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto) {
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
       const gateLoading = document.getElementById('authGateLoading');
@@ -13006,29 +13022,43 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // ekranı gösteriyoruz — sadece gate GERÇEKTEN görünürken (ilk onay anında).
         stopEmailVerifyPolling();
         if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
+        // "Onaylandın, hoşgeldin ..." ekranı: profil foto/nick DB'den (dbName/dbPhoto) ya da
+        // Auth nesnesinden (user.displayName/user.photoURL) — hangisi doluysa ondan kurulur.
+        // İkisi de boşsa (yeni kayıt, henüz nick/foto seçilmemiş) sade "onaylıyor" mesajına düşer.
+        const welcomeName = dbName || user.displayName || '';
+        const welcomePhoto = safePhotoUrl(dbPhoto || user.photoURL);
+        const welcomeHtml = `
+          <i class="fas fa-circle-check" style="color:#00ff88; font-size:22px; margin-bottom:8px; display:block;"></i>
+          Onaylandın!
+          ${(welcomeName || welcomePhoto) ? `
+            <div style="display:flex; flex-direction:column; align-items:center; gap:6px; margin-top:12px;">
+              ${welcomePhoto ? `<img src="${escapeHtml(welcomePhoto)}" alt="" style="width:56px; height:56px; border-radius:50%; object-fit:cover; box-shadow:0 6px 18px rgba(0,255,136,0.25);" onerror="this.style.display='none';">` : ''}
+              <div style="color:var(--text); font-size:14px; font-weight:600;">Hoşgeldin${welcomeName ? ', ' + escapeHtml(welcomeName) : ''}!</div>
+            </div>
+          ` : ''}
+        `;
         if (gate && gate.style.display !== 'none' && !gate.dataset.approving) {
           gate.dataset.approving = '1';
           if (gateSignInBtn) gateSignInBtn.style.display = 'none';
           if (gatePending) {
             gatePending.style.display = 'block';
-            gatePending.innerHTML = `
-              <i class="fas fa-circle-check" style="color:#00ff88; font-size:22px; margin-bottom:8px; display:block;"></i>
-              Ümit, girişinizi onaylıyor...
-            `;
+            gatePending.innerHTML = welcomeHtml;
           }
           setTimeout(() => {
             delete gate.dataset.approving;
             if (gate) gate.style.display = 'none';
             if (content) content.style.display = '';
-          }, 700);
+          }, 1100);
         } else if (gate && gate.dataset.approving === '1') {
-          // QR/kod girişinde showAuthGateApprovingTransition() zaten bu ekranı
-          // gösterip dataset.approving='1' yapmıştı — burada tekrar setTimeout
-          // KURMUYORUZ (aksi halde her renderAuthUI çağrısında sayaç sıfırlanıp
-          // kapanış sonsuza kadar ertelenebilirdi). Sadece mesajın gerçek
-          // approved onayına kadar görünür kalmasını, ekran gerçekten
-          // kapanacaksa da minimum bir süre (700ms) gösterilmiş olmasını
-          // garanti eden tek seferlik zamanlayıcıyı burada kuruyoruz.
+          // QR/kod girişinde showAuthGateApprovingTransition() zaten bir geçiş ekranı
+          // (henüz profil bilgisi bilinmediği için sade "onaylıyor...") göstermişti.
+          // Artık gerçek onay + profil bilgisi elimizde, mesajı "Onaylandın, hoşgeldin..."
+          // olarak güncelliyoruz — ama tekrar setTimeout KURMUYORUZ (aksi halde her
+          // renderAuthUI çağrısında sayaç sıfırlanıp kapanış sonsuza kadar ertelenebilirdi).
+          // Sadece mesajın gerçek approved onayına kadar görünür kalmasını, ekran gerçekten
+          // kapanacaksa da minimum bir süre gösterilmiş olmasını garanti eden tek seferlik
+          // zamanlayıcıyı burada kuruyoruz.
+          if (gatePending) gatePending.innerHTML = welcomeHtml;
           if (!gate.dataset.approvingCloseScheduled) {
             gate.dataset.approvingCloseScheduled = '1';
             setTimeout(() => {
@@ -13036,7 +13066,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               delete gate.dataset.approvingCloseScheduled;
               if (gate) gate.style.display = 'none';
               if (content) content.style.display = '';
-            }, 700);
+            }, 1100);
           }
         } else {
           if (gate) gate.style.display = 'none';
