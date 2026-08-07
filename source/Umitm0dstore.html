@@ -18454,6 +18454,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     });
 
     // ==================== İZLEME EKRANI (geri sayım + player) ====================
+    // TV cihazı sync 'open' komutunu bazen kendi liveCurrentStream verisi
+    // yüklenmeden ÖNCE alabiliyordu; bu yüzden liveOpenWatch() sessizce
+    // çalışmıyor ve TV'de yayın hiç açılmıyordu (arka planda ana ekran ve
+    // üzerindeki tanıtım balonu görünür kalıyordu). Veri gelene kadar
+    // ~10 saniye boyunca 500ms aralıklarla tekrar deniyoruz.
+    let liveWaitOpenAttempts = 0;
+    function liveWaitAndOpenWatch() {
+      if (liveIsWatchOpen) return;
+      if (liveCurrentStream && liveCurrentStream.url && liveCurrentStream.active !== false) {
+        liveWaitOpenAttempts = 0;
+        liveOpenWatch();
+        return;
+      }
+      if (liveWaitOpenAttempts >= 20) { liveWaitOpenAttempts = 0; return; }
+      liveWaitOpenAttempts++;
+      setTimeout(liveWaitAndOpenWatch, 500);
+    }
+
     function liveOpenWatch() {
       if (!liveCurrentStream) return;
       if (liveIsWatchOpen) return; // zaten açık, tekrar kilit sayacını artırma
@@ -18481,7 +18499,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.getElementById('liveWatchTopbar')?.classList.remove('hidden-controls');
       // Canlı yayın tam ekran açıkken tanıtım videosu balonu sağ altta yayının
       // kontrol butonlarıyla üst üste binmesin diye tamamen gizlenir.
-      document.querySelector('.umit-teaser-btn')?.classList.add('hidden');
+      // .hidden sınıfı sadece opacity/transform ile gizliyordu — bazı
+      // TVBox WebView'lerinde bu geç uygulanabildiği/başka bir kural
+      // tarafından ezilebildiği için (kısa süreliğine ekranda kalıp
+      // "video tekrar görünüyormuş" izlenimi veriyordu) inline
+      // display:none!important ile de garantiye alınıyor.
+      const teaserBtn = document.querySelector('.umit-teaser-btn');
+      if (teaserBtn) { teaserBtn.classList.add('hidden'); teaserBtn.style.setProperty('display', 'none', 'important'); }
       // Admin/yayıncıbaşı izleme ekranındayken de linki değiştirip yayını
       // sonlandırabilsin diye "Yönet" dişlisi gösterilir — normal top butonu
       // aktif yayında doğrudan izleme ekranını açtığı için yönet paneline
@@ -18494,6 +18518,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (typeof liveRenderSyncBtn === 'function') liveRenderSyncBtn();
       if (typeof liveRenderTvboxBtn === 'function') liveRenderTvboxBtn();
       if (typeof liveInitChatListener === 'function') liveInitChatListener();
+      // TV/TVBox'ta flex+yüzde yükseklik bazı eski WebView'lerde yanlış
+      // hesaplanıp video ince bir şerit halinde kalabiliyordu — boyutu
+      // piksel cinsinden zorluyoruz (bkz. liveEnforceFullscreenSize).
+      if (typeof liveEnforceFullscreenSize === 'function') {
+        liveEnforceFullscreenSize();
+        setTimeout(liveEnforceFullscreenSize, 300);
+      }
     }
 
     function liveCloseWatch() {
@@ -18528,12 +18559,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       const overlay = document.getElementById('liveWatchOverlay');
       overlay.classList.remove('show');
+      // Piksel cinsinden zorlanan boyutlar varsa (bkz. liveEnforceFullscreenSize)
+      // sıfırla — aksi halde bir sonraki açılışta eski/pencere boyutları
+      // yanlışlıkla kalabilir.
+      { const wrap = document.getElementById('livePlayerWrap');
+        if (wrap) { wrap.style.width = ''; wrap.style.height = ''; } }
       // İzleme ekranı kapandı, yüzen "Canlı Yayın" topunu tekrar göster.
       document.getElementById('liveBallBtnTop')?.classList.remove('live-ball-hidden-while-watching');
       if (liveCountdownIntervalId) { clearInterval(liveCountdownIntervalId); liveCountdownIntervalId = null; }
       stopLiveWaitSound(); // bekleme ekranı kapandı: tik sesi kesin dursun
       liveDestroyPlayer();
-      document.querySelector('.umit-teaser-btn')?.classList.remove('hidden');
+      { const teaserBtn = document.querySelector('.umit-teaser-btn');
+        if (teaserBtn) { teaserBtn.classList.remove('hidden'); teaserBtn.style.removeProperty('display'); } }
       liveLeaveViewerPresence();
       // TVBox modu açık kalmış olabilir — izleme ekranı kapanınca bu
       // cihazın kendi yatay kilidini kaldır (varsa) ve buton durumunu sıfırla.
@@ -19818,6 +19855,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // (liveSyncBtn) açık olması ve TV PIN'li cihazın giriş yapmış + izleme
     // ekranını açmış olması gerekir.
     let liveTvboxActive = false;
+    // TV/TVBox WebView'lerinin bir kısmında (özellikle eski Android System
+    // WebView sürümleri) flex:1 + yüzde (%) yükseklik doğru hesaplanmıyor;
+    // sonuçta video ince bir yatay şerit halinde kalıp ekranı kaplamıyordu.
+    // Bu fonksiyon TV cihazlarında player kutusunun boyutunu doğrudan
+    // window.innerWidth/innerHeight piksel değerleriyle zorluyor.
+    function liveEnforceFullscreenSize() {
+      if (!document.documentElement.classList.contains('tv-device')) return;
+      if (!liveIsWatchOpen || (typeof liveMiniActive !== 'undefined' && liveMiniActive)) return;
+      const wrap = document.getElementById('livePlayerWrap');
+      if (!wrap) return;
+      wrap.style.width = window.innerWidth + 'px';
+      wrap.style.height = window.innerHeight + 'px';
+    }
+    window.addEventListener('resize', liveEnforceFullscreenSize);
+    window.addEventListener('orientationchange', () => setTimeout(liveEnforceFullscreenSize, 300));
     function liveRenderTvboxBtn() {
       const btn = document.getElementById('liveTvboxBtn');
       const icon = document.getElementById('liveTvboxIcon');
@@ -19850,6 +19902,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               liveUpdateFitIcon();
             }
           }
+          // Yatay kilit asenkron uygulanabildiği için boyut zorlamasını
+          // birkaç kez (hemen + kilit oturduktan sonra) tekrarlıyoruz.
+          if (typeof liveEnforceFullscreenSize === 'function') {
+            liveEnforceFullscreenSize();
+            setTimeout(liveEnforceFullscreenSize, 300);
+            setTimeout(liveEnforceFullscreenSize, 900);
+          }
         } else {
           try {
             if (screen.orientation && typeof screen.orientation.unlock === 'function') {
@@ -19858,6 +19917,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           } catch (unlockErr) {
             console.log('[Live] TVBox kilit kaldırılamadı:', unlockErr && unlockErr.message);
           }
+          // Yatay kilit kaldırılınca piksel zorlamasını da bırak, CSS
+          // (flex:1) tekrar devreye girsin.
+          const wrap = document.getElementById('livePlayerWrap');
+          if (wrap) { wrap.style.width = ''; wrap.style.height = ''; }
         }
       } catch (err) {
         console.error('[Live] TVBox komutu uygulanamadı:', err);
@@ -20689,9 +20752,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (isSelfOrigin) return; // bu cihaz zaten açık, tekrar açmaya gerek yok
           // Diğer cihaz (özellikle TV PIN ile giriş yapılmış olan) yayını
           // otomatik açsın: aktif yayın varsa doğrudan izleme ekranına geç.
-          if (liveCurrentStream && liveCurrentStream.url && liveCurrentStream.active !== false) {
-            if (!liveIsWatchOpen) liveOpenWatch();
-          }
+          // NOT: TV cihazı bu komutu bazen kendi 'liveCurrentStream' verisi
+          // henüz yüklenmeden alabiliyordu (uygulama yeni açılmış olabilir);
+          // o durumda burada hiçbir şey yapılmıyor ve TV'de yayın yerine
+          // arka plandaki ana ekran (tanıtım balonuyla birlikte) görünür
+          // kalıyordu. Artık veri gelene kadar kısa aralıklarla tekrar
+          // deneniyor (bkz. liveWaitAndOpenWatch).
+          liveWaitAndOpenWatch();
         } else if (cmd.action === 'close-all') {
           const wasActive = liveSyncActive;
           liveSyncActive = false;
