@@ -7891,15 +7891,25 @@ body.low-perf .alarm-text {
        yeniden-boyutlandırma tutamacıyla parmak çakışması yaşanmıyor.
        NOT: Görünürlük CSS :has() ile DEĞİL, JS'in wrap'e eklediği
        .forum-img-editwrap-active sınıfıyla kontrol edilir — eski Android
-       WebView sürümleri :has()'ı desteklemediği için bu daha güvenilir. */
+       WebView sürümleri :has()'ı desteklemediği için bu daha güvenilir.
+       ÖNEMLİ [v255-fix]: .forum-rte-editable'ın "overflow-y: auto" olması,
+       CSS gereği overflow-x'i de örtük olarak "auto" yapıyor — yani wrap'in
+       DIŞINA taşan (negatif top/right ile konumlanan) her şey editable'ın
+       kendi scroll kutusu tarafından KIRPILIYOR ve hiç görünmüyordu. Bu yüzden
+       araç çubuğu ve tutamaç artık resmin negatif taşan DIŞINA değil,
+       kendi sınırları İÇİNE (pozitif offsetlerle) konumlandırılıyor. */
     .forum-img-toolbar {
-      position: absolute; top: -38px; left: 50%; transform: translateX(-50%);
+      position: absolute; top: 4px; left: 50%; transform: translateX(-50%);
       display: none; align-items: center; gap: 6px;
       background: rgba(20,20,26,0.92); border: 1px solid rgba(255,255,255,0.18);
-      border-radius: 10px; padding: 4px 6px; z-index: 3; white-space: nowrap;
+      border-radius: 10px; padding: 4px 6px; z-index: 5; white-space: nowrap;
       backdrop-filter: blur(4px);
     }
     .forum-img-editwrap-active .forum-img-toolbar { display: flex; }
+    /* Araç çubuğu resmin üstüne bindiğinde içeriği kapatmasın diye, seçiliyken
+       resme küçük bir üst boşluk (padding) ekleniyor — bu boşluk da wrap'in
+       İÇİNDE (pozitif) olduğu için kırpılma sorunu yaşanmaz. */
+    .forum-img-editwrap-active { padding-top: 40px; }
     .forum-img-toolbar button {
       width: 28px; height: 28px; border-radius: 7px; border: none;
       background: transparent; color: #d7d7de; font-size: 13px; cursor: pointer;
@@ -7923,11 +7933,11 @@ body.low-perf .alarm-text {
        büyütüp küçültmek için. Pinch alanıyla hiç çakışmaz çünkü resmin dışında,
        kendi ayrı ve büyük (dokunması kolay) bir dokunma alanı olarak durur. */
     .forum-img-resize-handle {
-      position: absolute; right: -12px; bottom: -6px;
+      position: absolute; right: 4px; bottom: 4px;
       width: 30px; height: 30px; border-radius: 50%;
       background: #00ff88; border: 2px solid #0d0d13;
       display: none; align-items: center; justify-content: center;
-      z-index: 3; touch-action: none; cursor: nwse-resize;
+      z-index: 5; touch-action: none; cursor: nwse-resize;
       box-shadow: 0 1px 4px rgba(0,0,0,0.4);
     }
     .forum-img-editwrap-active .forum-img-resize-handle { display: flex; }
@@ -13156,6 +13166,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // içinde zaten açıkken tekrar başlatmayı engelliyor).
         if (typeof sohbetStartUnreadWatch === 'function') sohbetStartUnreadWatch();
         initRemoteDownloadReceiver();
+        // [v255-fix] Forum konuları dinleyicisi artık kullanıcı Foruma ilk kez
+        // bastığında değil, uygulama açılır açılmaz (Firebase hazır olur olmaz)
+        // arka planda başlatılıyor. Böylece kullanıcı Foruma girdiğinde veri
+        // zaten önbellekte hazır oluyor ve 3-5 saniyelik "konu yok" yanılgısı
+        // (boş ekran flash'ı) ortadan kalkıyor.
+        if (typeof initForumTopicsListener === 'function') initForumTopicsListener();
       } catch (e) {
         console.error('Firebase başlatılamadı:', e);
       }
@@ -25896,12 +25912,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     });
 
     // ---------- Konu listesini canlı dinle ----------
+    // [v255-fix] forumTopicsLoaded: Firebase'den ilk snapshot gelene kadar false.
+    // renderForumTopicsList bu bayrağı kontrol ederek, veri henüz gelmemişken
+    // yanlışlıkla "Bu kategoride henüz konu yok" mesajını göstermek yerine bir
+    // yükleniyor göstergesi gösterir.
+    let forumTopicsLoaded = false;
     function initForumTopicsListener() {
       if (!firebaseReady) return;
+      if (forumTopicsRef) return; // zaten başlatılmış (çift başlatmayı engelle)
       forumTopicsRef = firebaseDB.ref('forumTopics');
       forumTopicsRef.on('value', snap => {
         const val = snap.val() || {};
         forumTopicsCache = Object.entries(val).map(([id, t]) => ({ id, ...t }));
+        forumTopicsLoaded = true;
         renderForumTopicsList();
       });
     }
@@ -26136,9 +26159,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       if (regular.length === 0) {
         container.innerHTML = pinned.length === 0
-          ? (forumSearchQuery
-              ? `<div class="forum-empty"><i class="fas fa-search" style="font-size:26px; display:block; margin-bottom:10px; opacity:0.5;"></i>"${escapeHtml(forumSearchQuery)}" için sonuç bulunamadı.</div>`
-              : `<div class="forum-empty"><i class="fas fa-comment-slash" style="font-size:26px; display:block; margin-bottom:10px; opacity:0.5;"></i>Bu kategoride henüz konu yok.<br>İlk konuyu sen aç!</div>`)
+          ? (!forumTopicsLoaded
+              ? `<div class="forum-empty"><i class="fas fa-spinner fa-spin" style="font-size:26px; display:block; margin-bottom:10px; opacity:0.6;"></i>Konular yükleniyor...</div>`
+              : (forumSearchQuery
+                  ? `<div class="forum-empty"><i class="fas fa-search" style="font-size:26px; display:block; margin-bottom:10px; opacity:0.5;"></i>"${escapeHtml(forumSearchQuery)}" için sonuç bulunamadı.</div>`
+                  : `<div class="forum-empty"><i class="fas fa-comment-slash" style="font-size:26px; display:block; margin-bottom:10px; opacity:0.5;"></i>Bu kategoride henüz konu yok.<br>İlk konuyu sen aç!</div>`))
           : '';
         return;
       }
