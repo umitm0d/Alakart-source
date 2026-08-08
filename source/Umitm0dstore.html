@@ -27437,17 +27437,34 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
 
       // ---- Resmin gövdesi: tek parmak sürükle = konumlandırma, iki parmak = pinch ile büyüt/küçült ----
-      // Aktif pointer'ları img bazında izliyoruz; ikinci parmak eklenince tek-parmak
-      // sürükleme (translate) durur ve pinch (width %) moduna geçilir.
+      // Tüm pointer olayları editable üzerinde TEK bir kalıcı listener seti ile
+      // yönetilir (her pointerdown'da yeni closure eklenmez) — bu sayede iki
+      // parmak farklı anlarda dokunsa/kalksa bile state tutarlı kalır.
       const activePointers = new Map(); // pointerId -> {x, y}
-      let pinchImg = null;
+      let gestureImg = null;   // o an üzerinde jest yapılan resim
+      let mode = null;         // 'drag' | 'pinch' | null
       let pinchStartDist = 0;
       let pinchStartPct = 40;
-      let dragImg = null;
       let dragStartX = 0, dragStartY = 0, dragStartTx = 0, dragStartTy = 0;
 
       function dist(a, b) {
         return Math.hypot(a.x - b.x, a.y - b.y);
+      }
+
+      function startDrag(img) {
+        mode = 'drag';
+        gestureImg = img;
+        const pt = Array.from(activePointers.values())[0];
+        dragStartX = pt.x; dragStartY = pt.y;
+        const t = forumGetImgTranslate(img);
+        dragStartTx = t.x; dragStartTy = t.y;
+      }
+      function startPinch(img) {
+        mode = 'pinch';
+        gestureImg = img;
+        const pts = Array.from(activePointers.values());
+        pinchStartDist = dist(pts[0], pts[1]) || 1;
+        pinchStartPct = forumGetImgWidthPct(img);
       }
 
       editable.addEventListener('pointerdown', (e) => {
@@ -27461,62 +27478,49 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         try { img.setPointerCapture(e.pointerId); } catch (err) {}
 
-        if (activePointers.size === 2) {
-          // İkinci parmak geldi: tek-parmak sürüklemeyi iptal edip pinch moduna geç.
-          dragImg = null;
-          const pts = Array.from(activePointers.values());
-          pinchImg = img;
-          pinchStartDist = dist(pts[0], pts[1]) || 1;
-          pinchStartPct = forumGetImgWidthPct(img);
-        } else if (activePointers.size === 1) {
-          dragImg = img;
-          dragStartX = e.clientX; dragStartY = e.clientY;
-          const t = forumGetImgTranslate(img);
-          dragStartTx = t.x; dragStartTy = t.y;
+        if (activePointers.size === 1) {
+          startDrag(img);
+        } else if (activePointers.size === 2) {
+          startPinch(img);
         }
-
-        function onMove(ev) {
-          if (!activePointers.has(ev.pointerId)) return;
-          activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-
-          if (activePointers.size >= 2 && pinchImg) {
-            const pts = Array.from(activePointers.values());
-            const newDist = dist(pts[0], pts[1]) || 1;
-            const scale = newDist / pinchStartDist;
-            const pct = Math.min(100, Math.max(15, pinchStartPct * scale));
-            pinchImg.style.width = pct.toFixed(1) + '%';
-            pinchImg.style.maxWidth = pct.toFixed(1) + '%';
-          } else if (dragImg) {
-            const dx = ev.clientX - dragStartX;
-            const dy = ev.clientY - dragStartY;
-            forumSetImgTranslate(dragImg, dragStartTx + dx, dragStartTy + dy);
-          }
-        }
-        function onUp(ev) {
-          try { img.releasePointerCapture(ev.pointerId); } catch (err) {}
-          activePointers.delete(ev.pointerId);
-          img.removeEventListener('pointermove', onMove);
-          img.removeEventListener('pointerup', onUp);
-          img.removeEventListener('pointercancel', onUp);
-
-          if (activePointers.size === 0) {
-            pinchImg = null;
-            dragImg = null;
-            editable.dispatchEvent(new Event('input', { bubbles: true }));
-          } else if (activePointers.size === 1) {
-            // Bir parmak kalktı, kalan tek parmakla sürüklemeye devam edilsin.
-            pinchImg = null;
-            dragImg = img;
-            const remaining = Array.from(activePointers.values())[0];
-            dragStartX = remaining.x; dragStartY = remaining.y;
-            const t = forumGetImgTranslate(img);
-            dragStartTx = t.x; dragStartTy = t.y;
-          }
-        }
-        img.addEventListener('pointermove', onMove);
-        img.addEventListener('pointerup', onUp);
-        img.addEventListener('pointercancel', onUp);
+        // 3+ parmak: mevcut jest (pinch) aynen devam eder, yeni pointer sadece izlenir.
       }, { passive: false });
+
+      editable.addEventListener('pointermove', (e) => {
+        if (!activePointers.has(e.pointerId)) return;
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (!gestureImg) return;
+
+        if (mode === 'pinch' && activePointers.size >= 2) {
+          const pts = Array.from(activePointers.values());
+          const newDist = dist(pts[0], pts[1]) || 1;
+          const scale = newDist / pinchStartDist;
+          const pct = Math.min(100, Math.max(15, pinchStartPct * scale));
+          gestureImg.style.width = pct.toFixed(1) + '%';
+          gestureImg.style.maxWidth = pct.toFixed(1) + '%';
+        } else if (mode === 'drag') {
+          const dx = e.clientX - dragStartX;
+          const dy = e.clientY - dragStartY;
+          forumSetImgTranslate(gestureImg, dragStartTx + dx, dragStartTy + dy);
+        }
+      }, { passive: false });
+
+      function endPointer(e) {
+        if (!activePointers.has(e.pointerId)) return;
+        try { e.target.releasePointerCapture?.(e.pointerId); } catch (err) {}
+        activePointers.delete(e.pointerId);
+
+        if (activePointers.size === 0) {
+          if (gestureImg) editable.dispatchEvent(new Event('input', { bubbles: true }));
+          gestureImg = null;
+          mode = null;
+        } else if (activePointers.size === 1 && gestureImg) {
+          // İki parmaktan biri kalktı: pinch'ten kalan tek parmakla sürüklemeye geç.
+          startDrag(gestureImg);
+        }
+      }
+      editable.addEventListener('pointerup', endPointer);
+      editable.addEventListener('pointercancel', endPointer);
 
       // Dış tıklamada seçimi kaldır
       document.addEventListener('click', (e) => {
