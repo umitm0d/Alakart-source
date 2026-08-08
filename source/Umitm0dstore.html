@@ -16033,19 +16033,93 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const wasOpen = modal.style.display === 'flex';
       modal.style.display = 'flex';
       if (!wasOpen) lockBodyScroll(); // aynı modal başka bir profil için tekrar açılırsa kilidi ikinci kez sayma
+
+      // ANINDA GÖRÜNÜM: Firebase'den taze veri gelmesini beklemeden, elimizde zaten olan
+      // önbellek verileriyle (foto/isim/puan) kartı hemen tam olarak çiziyoruz. Önceden
+      // burada sadece isim + "Yükleniyor..." gösterilip TÜM veri (konular, cevaplar, rozetler,
+      // admin bilgisi) gelene kadar boş bekletiliyordu — dokununca "hemen açılmıyor" hissi
+      // buradan kaynaklanıyordu. Artık kart anında dolu görünür, sadece son konular/cevaplar
+      // gibi ağır kısımlar arka planda güncellenir.
+      const cachedPhoto = safePhotoUrl(forumGetLivePhoto(uid, ''));
+      const cachedName = forumGetLiveName(uid, fallbackName || '') || fallbackName || 'Kullanıcı';
+      const cachedPoints = forumGetCachedPoints(uid);
+      const cachedRankBadge = forumRankBadgeHtml(cachedPoints, uid);
+      const cachedAvatarInner = cachedPhoto
+        ? `<img src="${escapeHtml(cachedPhoto)}" alt="" style="width:52px; height:52px; border-radius:50%; object-fit:cover;">`
+        : `<div style="width:52px; height:52px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:20px;"></i></div>`;
+      const canFollowNow = !!(currentUser && currentUser.uid !== uid);
+      const followBtnHtmlNow = canFollowNow
+        ? `<button id="forumUserFollowBtn" data-target-uid="${escapeHtml(uid)}" type="button" style="margin-top:8px; border:1px solid rgba(138,43,226,0.4); background:rgba(138,43,226,0.15); color:#c084fc; border-radius:10px; padding:6px 14px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:6px;"><i class="fas fa-user-plus"></i> Takip Et</button>`
+        : '';
+
       body.innerHTML = `
         <div style="display:flex; align-items:center; gap:12px;">
-          <div style="width:52px; height:52px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:20px;"></i></div>
-          <div style="font-size:14px; font-weight:700; color:var(--text);">${escapeHtml(fallbackName || 'Kullanıcı')}</div>
+          <div class="forumMiniProfileAvatarWrap">${cachedAvatarInner}</div>
+          <div>
+            <div style="font-size:14.5px; font-weight:700; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap;"><span class="forumMiniProfileNameSlot">${escapeHtml(cachedName)}</span> <span class="forumMiniProfileRankSlot">${cachedRankBadge}</span></div>
+            <div class="forumMiniProfileJoinedSlot"></div>
+            ${followBtnHtmlNow}
+          </div>
         </div>
-        <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:16px 0;"><i class="fas fa-spinner fa-spin"></i> Yükleniyor...</div>
+        <div style="display:flex; gap:8px;">
+          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
+            <div class="forumMiniProfilePointsSlot" style="color:#00ff88; font-size:16px; font-weight:800;">${cachedPoints}</div>
+            <div style="color:#8a8a98; font-size:10.5px;">Puan</div>
+          </div>
+          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
+            <div class="forumMiniProfileTopicsCountSlot" style="color:#4fa8ff; font-size:16px; font-weight:800;"><i class="fas fa-spinner fa-spin" style="font-size:12px;"></i></div>
+            <div style="color:#8a8a98; font-size:10.5px;">Son Konu</div>
+          </div>
+          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
+            <div class="forumMiniProfilePostsCountSlot" style="color:#c084fc; font-size:16px; font-weight:800;"><i class="fas fa-spinner fa-spin" style="font-size:12px;"></i></div>
+            <div style="color:#8a8a98; font-size:10.5px;">Son Cevap</div>
+          </div>
+        </div>
+        <div class="forumMiniProfileAdminSlot"></div>
+        <div>
+          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-medal"></i> Rozetler</div>
+          <div class="forumMiniProfileBadgesSlot" style="color:#6a6a78; font-size:11.5px;"><i class="fas fa-spinner fa-spin"></i></div>
+        </div>
+        <div>
+          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-comments"></i> Son konuları</div>
+          <div class="forumMiniProfileTopicsSlot" style="display:flex; flex-direction:column; gap:6px; color:#6a6a78; font-size:11.5px;"><i class="fas fa-spinner fa-spin"></i></div>
+        </div>
+        <div>
+          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-reply"></i> Son cevapları</div>
+          <div class="forumMiniProfilePostsSlot" style="display:flex; flex-direction:column; gap:6px; color:#6a6a78; font-size:11.5px;"><i class="fas fa-spinner fa-spin"></i></div>
+        </div>
       `;
 
-      let indexData = {}, points = 0, pointsData = {}, topics = [], posts = [];
+      // Foto/isim önbellekte yoksa arka planda çek; gelince (hâlâ aynı kullanıcının kartı açıksa) canlı güncelle.
+      forumEnsurePhotoLoaded(uid, () => {
+        if (forumCurrentProfileUid !== uid || modal.style.display !== 'flex') return;
+        const freshPhoto = safePhotoUrl(forumGetLivePhoto(uid, ''));
+        const avatarWrap = body.querySelector('.forumMiniProfileAvatarWrap');
+        if (freshPhoto && avatarWrap) {
+          avatarWrap.innerHTML = `<img src="${escapeHtml(freshPhoto)}" alt="" style="width:52px; height:52px; border-radius:50%; object-fit:cover;">`;
+        }
+      });
+      // Puan önbellekte yoksa arka planda çek; gelince rütbe rozetini ve puan sayısını güncelle.
+      forumEnsurePointsLoaded(uid, () => {
+        if (forumCurrentProfileUid !== uid || modal.style.display !== 'flex') return;
+        const freshPoints = forumGetCachedPoints(uid);
+        const pointsSlot = body.querySelector('.forumMiniProfilePointsSlot');
+        const rankSlot = body.querySelector('.forumMiniProfileRankSlot');
+        if (pointsSlot) pointsSlot.textContent = freshPoints;
+        if (rankSlot) rankSlot.innerHTML = forumRankBadgeHtml(freshPoints, uid);
+      });
+
+      const followBtn = document.getElementById('forumUserFollowBtn');
+      if (followBtn) {
+        updateForumUserFollowBtnUI(uid);
+        followBtn.addEventListener('click', () => toggleFollowUser(uid, cachedName));
+      }
+
+      // ARKA PLANDA: konular, cevaplar, rozetler ve (admin ise) ek bilgiler. Kart zaten
+      // tam görünür durumda olduğu için bu veriler geldiğinde sadece ilgili bölümler güncellenir.
+      let indexData = {}, points = cachedPoints, pointsData = {}, topics = [], posts = [];
       let adminExtraData = null; // sadece admin görsün diye ayrı tutulur — users/{uid} tüm kullanıcılara açık değil
       try {
-        // Tüm okumaları tek seferde paralel başlat (önceden 2 ayrı seri Promise.all'dı, bu da
-        // kartın açılmasını gereksiz yere ~2 round-trip kadar geciktiriyordu).
         const isViewerStaff = !!(currentUser && (currentUser.email === ADMIN_EMAIL || forumIsModeratorUidCached(currentUser.uid)));
         const [indexSnap, pointsSnap, allTopics, allActivity, adminSnap] = await Promise.all([
           firebaseDB.ref('forumUserIndex/' + uid).once('value'),
@@ -16068,33 +16142,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       // Modal açıkken kullanıcı kapatmış/başka bir profile tıklamış olabilir — hâlâ aynı modal açık mı kontrol et
-      if (modal.style.display !== 'flex') return;
+      if (modal.style.display !== 'flex' || forumCurrentProfileUid !== uid) return;
 
-      const displayName = indexData.name || fallbackName || 'Kullanıcı';
+      const displayName = indexData.name || fallbackName || cachedName;
       const rankBadge = forumRankBadgeHtml(points, uid);
-      const photo = safePhotoUrl(forumGetLivePhoto(uid, ''));
-      // Foto cache'te yoksa arka planda çek; gelince (hâlâ aynı kullanıcının kartı açıksa)
-      // avatar'ı canlı güncelle — önceden boş callback verildiği için foto hiç görünmüyordu.
-      forumEnsurePhotoLoaded(uid, () => {
-        if (forumCurrentProfileUid !== uid || modal.style.display !== 'flex') return;
-        const freshPhoto = safePhotoUrl(forumGetLivePhoto(uid, ''));
-        if (!freshPhoto) return;
-        const avatarWrap = body.querySelector('.forumMiniProfileAvatarWrap');
-        if (avatarWrap) {
-          avatarWrap.innerHTML = `<img src="${escapeHtml(freshPhoto)}" alt="" style="width:52px; height:52px; border-radius:50%; object-fit:cover;">`;
-        }
-      });
-      const avatarInner = photo
-        ? `<img src="${escapeHtml(photo)}" alt="" style="width:52px; height:52px; border-radius:50%; object-fit:cover;">`
-        : `<div style="width:52px; height:52px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:20px;"></i></div>`;
-      const avatar = `<div class="forumMiniProfileAvatarWrap">${avatarInner}</div>`;
       const joinedText = indexData.joinedAt
         ? new Date(indexData.joinedAt).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', year: 'numeric' })
         : null;
-      const canFollow = !!(currentUser && currentUser.uid !== uid);
-      const followBtnHtml = canFollow
-        ? `<button id="forumUserFollowBtn" data-target-uid="${escapeHtml(uid)}" type="button" style="margin-top:8px; border:1px solid rgba(138,43,226,0.4); background:rgba(138,43,226,0.15); color:#c084fc; border-radius:10px; padding:6px 14px; font-size:12px; cursor:pointer; display:inline-flex; align-items:center; gap:6px;"><i class="fas fa-user-plus"></i> Takip Et</button>`
-        : '';
 
       // Sadece admin'e özel: üye ID'si ve "nereden keşfettin" bilgisi. Normal kullanıcılar
       // için adminExtraData hiç çekilmediğinden bu blok boş kalır.
@@ -16122,43 +16176,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div style="color:#c8c8d4; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml((p.text || '').slice(0, 80))}</div>
         </div>`).join('') : '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz cevap yazmamış.</div>';
 
-      body.innerHTML = `
-        <div style="display:flex; align-items:center; gap:12px;">
-          ${avatar}
-          <div>
-            <div style="font-size:14.5px; font-weight:700; color:var(--text); display:flex; align-items:center; gap:6px; flex-wrap:wrap;">${escapeHtml(displayName)} ${rankBadge}</div>
-            ${joinedText ? `<div style="font-size:11px; color:#8a8a98; margin-top:2px;"><i class="far fa-calendar"></i> ${joinedText} tarihinde katıldı</div>` : ''}
-            ${followBtnHtml}
-          </div>
-        </div>
-        <div style="display:flex; gap:8px;">
-          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
-            <div style="color:#00ff88; font-size:16px; font-weight:800;">${points}</div>
-            <div style="color:#8a8a98; font-size:10.5px;">Puan</div>
-          </div>
-          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
-            <div style="color:#4fa8ff; font-size:16px; font-weight:800;">${topics.length}</div>
-            <div style="color:#8a8a98; font-size:10.5px;">Son Konu</div>
-          </div>
-          <div style="flex:1; background:rgba(255,255,255,0.04); border-radius:10px; padding:10px; text-align:center;">
-            <div style="color:#c084fc; font-size:16px; font-weight:800;">${posts.length}</div>
-            <div style="color:#8a8a98; font-size:10.5px;">Son Cevap</div>
-          </div>
-        </div>
-        ${adminOnlyBlockHtml}
-        <div>
-          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-medal"></i> Rozetler</div>
-          ${forumBadgesHtml(pointsData, false)}
-        </div>
-        <div>
-          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-comments"></i> Son konuları</div>
-          <div style="display:flex; flex-direction:column; gap:6px;">${topicsHtml}</div>
-        </div>
-        <div>
-          <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-reply"></i> Son cevapları</div>
-          <div style="display:flex; flex-direction:column; gap:6px;">${postsHtml}</div>
-        </div>
-      `;
+      // Kısmi güncelleme: sadece ağır/eksik olan bölümleri değiştir, önceden tüm gövde yeniden
+      // yazılıp anlık görünürlüğü bozacak şekilde baştan render edilmiyordu.
+      const nameEl = body.querySelector('.forumMiniProfileNameSlot');
+      if (nameEl && displayName !== cachedName) nameEl.textContent = displayName;
+      const rankSlot2 = body.querySelector('.forumMiniProfileRankSlot');
+      if (rankSlot2) rankSlot2.innerHTML = rankBadge;
+      const joinedSlot = body.querySelector('.forumMiniProfileJoinedSlot');
+      if (joinedSlot) joinedSlot.innerHTML = joinedText ? `<div style="font-size:11px; color:#8a8a98; margin-top:2px;"><i class="far fa-calendar"></i> ${joinedText} tarihinde katıldı</div>` : '';
+      const pointsSlot2 = body.querySelector('.forumMiniProfilePointsSlot');
+      if (pointsSlot2) pointsSlot2.textContent = points;
+      const topicsCountSlot = body.querySelector('.forumMiniProfileTopicsCountSlot');
+      if (topicsCountSlot) topicsCountSlot.textContent = topics.length;
+      const postsCountSlot = body.querySelector('.forumMiniProfilePostsCountSlot');
+      if (postsCountSlot) postsCountSlot.textContent = posts.length;
+      const adminSlot = body.querySelector('.forumMiniProfileAdminSlot');
+      if (adminSlot) adminSlot.innerHTML = adminOnlyBlockHtml;
+      const badgesSlot = body.querySelector('.forumMiniProfileBadgesSlot');
+      if (badgesSlot) { badgesSlot.style.color = ''; badgesSlot.style.fontSize = ''; badgesSlot.innerHTML = forumBadgesHtml(pointsData, false); }
+      const topicsSlot = body.querySelector('.forumMiniProfileTopicsSlot');
+      if (topicsSlot) { topicsSlot.style.color = ''; topicsSlot.style.fontSize = ''; topicsSlot.innerHTML = topicsHtml; }
+      const postsSlot = body.querySelector('.forumMiniProfilePostsSlot');
+      if (postsSlot) { postsSlot.style.color = ''; postsSlot.style.fontSize = ''; postsSlot.innerHTML = postsHtml; }
 
       body.querySelectorAll('.forumMiniProfileTopicItem, .forumMiniProfilePostItem').forEach(el => {
         el.addEventListener('click', () => {
@@ -16166,11 +16205,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           openForumTopicById(el.dataset.topicId);
         });
       });
-      const followBtn = document.getElementById('forumUserFollowBtn');
-      if (followBtn) {
-        updateForumUserFollowBtnUI(uid);
-        followBtn.addEventListener('click', () => toggleFollowUser(uid, displayName));
-      }
       const copyMemberIdBtn = body.querySelector('.miniProfileCopyMemberIdBtn');
       if (copyMemberIdBtn) {
         copyMemberIdBtn.addEventListener('click', async () => {
