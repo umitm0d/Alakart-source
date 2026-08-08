@@ -16121,16 +16121,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       let adminExtraData = null; // sadece admin görsün diye ayrı tutulur — users/{uid} tüm kullanıcılara açık değil
       try {
         const isViewerStaff = !!(currentUser && (currentUser.email === ADMIN_EMAIL || forumIsModeratorUidCached(currentUser.uid)));
-        const [indexSnap, pointsSnap, allTopics, allActivity, adminSnap] = await Promise.all([
-          firebaseDB.ref('forumUserIndex/' + uid).once('value'),
-          firebaseDB.ref('userPoints/' + uid).once('value'),
-          fetchUserForumTopics(uid),
-          fetchUserActivityComments(uid),
-          isViewerStaff ? firebaseDB.ref('users/' + uid).once('value').catch(adminErr => {
-            console.error('Admin ek bilgisi okunamadı:', adminErr);
-            return null;
-          }) : Promise.resolve(null)
-        ]);
+        // ÖNEMLİ: Bu okumalar (özellikle fetchUserForumTopics/fetchUserActivityComments) bazı
+        // ağ/Firebase durumlarında normalden uzun sürebiliyor ya da hiç sonuçlanmayabiliyordu —
+        // bu da "Son Konu/Son Cevap/Rozetler" alanlarının sonsuza kadar dönen ikonlarla takılı
+        // kalmasına yol açıyordu. withTimeout ile üst sınır koyup süre dolarsa elimizdeki
+        // (boş) varsayılan değerlerle devam ediyoruz, böylece kart asla asılı kalmaz.
+        const [indexSnap, pointsSnap, allTopics, allActivity, adminSnap] = await withTimeout(
+          Promise.all([
+            firebaseDB.ref('forumUserIndex/' + uid).once('value'),
+            firebaseDB.ref('userPoints/' + uid).once('value'),
+            fetchUserForumTopics(uid),
+            fetchUserActivityComments(uid),
+            isViewerStaff ? firebaseDB.ref('users/' + uid).once('value').catch(adminErr => {
+              console.error('Admin ek bilgisi okunamadı:', adminErr);
+              return null;
+            }) : Promise.resolve(null)
+          ]),
+          8000,
+          'Profil verileri zaman aşımına uğradı'
+        );
         indexData = indexSnap.val() || {};
         pointsData = pointsSnap.val() || {};
         points = Number(pointsData.points) || 0;
@@ -16144,6 +16153,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Modal açıkken kullanıcı kapatmış/başka bir profile tıklamış olabilir — hâlâ aynı modal açık mı kontrol et
       if (modal.style.display !== 'flex' || forumCurrentProfileUid !== uid) return;
 
+      // Bu blok (DOM güncelleme) beklenmedik bir hata verirse bile spinner ikonları sonsuza
+      // kadar dönmeye devam etmesin diye try/catch ile sarmalanıyor — hata olsa bile en azından
+      // elimizdeki (varsayılan/boş) değerlerle alanlar doldurulup spinner'lar temizlenir.
+      try {
       const displayName = indexData.name || fallbackName || cachedName;
       const rankBadge = forumRankBadgeHtml(points, uid);
       const joinedText = indexData.joinedAt
@@ -16228,6 +16241,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             setTimeout(() => { copiedMsg.style.display = 'none'; }, 2000);
           }
         });
+      }
+      } catch (renderErr) {
+        // Render sırasında beklenmedik bir hata olsa bile en azından spinner ikonlarını
+        // temizleyip elimizdeki değerlerle alanları doldur — sonsuza kadar dönen ikon kalmasın.
+        console.error('Mini profil render hatası:', renderErr);
+        const fallbackFill = (sel, html) => { const el = body.querySelector(sel); if (el) { el.style.color = ''; el.style.fontSize = ''; el.innerHTML = html; } };
+        fallbackFill('.forumMiniProfileTopicsCountSlot', String(topics.length));
+        fallbackFill('.forumMiniProfilePostsCountSlot', String(posts.length));
+        fallbackFill('.forumMiniProfileBadgesSlot', forumBadgesHtml(pointsData, false));
+        fallbackFill('.forumMiniProfileTopicsSlot', '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz konu açmamış.</div>');
+        fallbackFill('.forumMiniProfilePostsSlot', '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz cevap yazmamış.</div>');
+        const pointsSlotFallback = body.querySelector('.forumMiniProfilePointsSlot');
+        if (pointsSlotFallback) pointsSlotFallback.textContent = points;
       }
     }
 
