@@ -27312,84 +27312,96 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (editable.dataset.imgResizeBound) return;
       editable.dataset.imgResizeBound = '1';
 
-      let mode = null; // 'pinch' | 'drag'
+      // Pointer Events kullanıyoruz (touch değil): contenteditable alanlarda bazı mobil
+      // tarayıcılar touchmove sırasında kendi metin-seçme/scroll davranışını touch-action
+      // CSS'ine rağmen önceliklendirip preventDefault'u yok sayabiliyor. Pointer Events +
+      // setPointerCapture bu native jestlerle çakışmadan güvenilir çalışır.
       let activeImg = null;
+      // pointerId -> {x, y} son bilinen konumlar (pinch için 2 pointer izlenir)
+      const pts = new Map();
+      let mode = null; // 'pinch' | 'drag'
       let startDist = 0, startPct = 100;
       let startX = 0, startY = 0, startTx = 0, startTy = 0;
 
-      function dist(t0, t1) { return Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY); }
+      function dist(p0, p1) { return Math.hypot(p1.x - p0.x, p1.y - p0.y); }
 
-      // Tek dokunuş: resmi seç (kaldır butonuna denk gelmiyorsa)
-      editable.addEventListener('click', (e) => {
-        const img = e.target.closest('img');
-        if (img && editable.contains(img)) {
-          if (forumImgSelected && forumImgSelected !== img) forumDeselectImage();
-          forumImgSelected = img;
-          img.classList.add('forum-img-selected');
-        } else if (!e.target.closest('.forum-img-remove-btn')) {
-          forumDeselectImage();
-        }
-      });
-
-      editable.addEventListener('touchstart', (e) => {
-        const img = e.target.closest('img');
-        if (!img || !editable.contains(img)) return;
+      function selectImg(img) {
         if (forumImgSelected !== img) {
           forumDeselectImage();
           forumImgSelected = img;
           img.classList.add('forum-img-selected');
         }
+      }
+
+      editable.addEventListener('pointerdown', (e) => {
+        const img = e.target.closest('img');
+        if (!img || !editable.contains(img)) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        selectImg(img);
         activeImg = img;
-        if (e.touches.length === 2) {
+        pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        try { img.setPointerCapture(e.pointerId); } catch (err) {}
+
+        if (pts.size === 2) {
           e.preventDefault();
+          const [p0, p1] = [...pts.values()];
           mode = 'pinch';
-          startDist = dist(e.touches[0], e.touches[1]);
+          startDist = dist(p0, p1);
           startPct = forumGetImgWidthPct(img);
-        } else if (e.touches.length === 1) {
+        } else if (pts.size === 1) {
+          e.preventDefault();
           mode = 'drag';
-          startX = e.touches[0].clientX; startY = e.touches[0].clientY;
+          startX = e.clientX; startY = e.clientY;
           const t = forumGetImgTranslate(img);
           startTx = t.x; startTy = t.y;
         }
       }, { passive: false });
 
-      editable.addEventListener('touchmove', (e) => {
-        if (!activeImg) return;
-        // İkinci parmak eklendiğinde (drag modundan pinch'e geçiş) referans noktalarını
-        // burada sıfırlıyoruz; aksi halde mode 'drag'de takılı kalıp pinch hiç çalışmıyordu.
-        if (e.touches.length === 2 && mode !== 'pinch') {
+      editable.addEventListener('pointermove', (e) => {
+        if (!activeImg || !pts.has(e.pointerId)) return;
+        pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+        if (pts.size === 2) {
           e.preventDefault();
-          mode = 'pinch';
-          startDist = dist(e.touches[0], e.touches[1]);
-          startPct = forumGetImgWidthPct(activeImg);
-          return;
-        }
-        if (e.touches.length === 1 && mode === 'pinch') {
-          // Bir parmak kalktı: sürüklemeye geri dön, yeni referans noktası al
-          mode = 'drag';
-          startX = e.touches[0].clientX; startY = e.touches[0].clientY;
-          const t = forumGetImgTranslate(activeImg);
-          startTx = t.x; startTy = t.y;
-          return;
-        }
-        if (mode === 'pinch' && e.touches.length === 2) {
-          e.preventDefault();
-          const newDist = dist(e.touches[0], e.touches[1]);
+          const [p0, p1] = [...pts.values()];
+          if (mode !== 'pinch') {
+            // İkinci parmak az önce eklendi: yeni referans mesafesi/yüzdesi al
+            mode = 'pinch';
+            startDist = dist(p0, p1);
+            startPct = forumGetImgWidthPct(activeImg);
+            return;
+          }
+          const newDist = dist(p0, p1);
           const ratio = newDist / (startDist || newDist);
           const pct = Math.min(100, Math.max(15, startPct * ratio));
           activeImg.style.width = pct.toFixed(1) + '%';
           activeImg.style.maxWidth = pct.toFixed(1) + '%';
-        } else if (mode === 'drag' && e.touches.length === 1) {
+        } else if (pts.size === 1 && mode === 'drag') {
           e.preventDefault();
-          const dx = e.touches[0].clientX - startX;
-          const dy = e.touches[0].clientY - startY;
+          const dx = e.clientX - startX;
+          const dy = e.clientY - startY;
           forumSetImgTranslate(activeImg, startTx + dx, startTy + dy);
         }
       }, { passive: false });
 
-      editable.addEventListener('touchend', (e) => {
-        if (e.touches.length === 0) { mode = null; activeImg = null; }
-      });
+      function releasePointer(e) {
+        if (!pts.has(e.pointerId)) return;
+        pts.delete(e.pointerId);
+        try { activeImg && activeImg.releasePointerCapture(e.pointerId); } catch (err) {}
+        if (pts.size === 1 && activeImg) {
+          // Bir parmak hâlâ basılı: sürüklemeye geri dön, yeni referans noktası al
+          const [p0] = [...pts.values()];
+          mode = 'drag';
+          startX = p0.x; startY = p0.y;
+          const t = forumGetImgTranslate(activeImg);
+          startTx = t.x; startTy = t.y;
+        } else if (pts.size === 0) {
+          mode = null;
+          activeImg = null;
+        }
+      }
+      editable.addEventListener('pointerup', releasePointer);
+      editable.addEventListener('pointercancel', releasePointer);
 
       // Dış tıklamada seçimi kaldır
       document.addEventListener('click', (e) => {
