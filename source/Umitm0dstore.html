@@ -7913,17 +7913,20 @@ body.low-perf .alarm-text {
       -webkit-user-select: none; user-select: none;
     }
     .forum-img-editwrap {
-      /* [v255-fix3] Önceki "display:block; width:fit-content; margin:auto"
-         kombinasyonu, resim boyutu her değiştiğinde kutuyu yeniden ortalıyordu
-         — bu da sürükleyerek boyutlandırma sırasında tutamacın parmağın
-         önünden kaçmasına (özellikle BÜYÜTME yönünde) sebep oluyordu.
-         inline-block ile kutu her zaman TAM resmin boyutu kadar olur ve
-         sabit noktada kalır, tutamaç da hep resmin gerçek sağ-alt köşesinde durur. */
-      position: relative; display: inline-block; max-width: 100%;
+      /* [fix-v4] inline-block + img width:% kombinasyonu bazı WebView motorlarında
+         editwrap'ın gerçek genişliğini içeriğe göre YANLIŞ/tutarsız hesaplamasına yol
+         açıyordu (döngüsel genişlik hesabı: img %'si editwrap'a, editwrap'ın shrink-to-fit
+         genişliği de img'e bağlı) — bu da üstteki araç çubuğunun ekranın ortası yerine
+         rastgele bir yatay noktada görünmesine sebep oluyordu. Çözüm: editwrap artık
+         SABİT ve GÜVENİLİR şekilde editable alanın TAM genişliğini kaplayan bir blok
+         (display:block; width:100%). Araç çubuğu bu sabit genişliğin ortasına göre
+         konumlanır ve artık resmin kendi genişliğinden/boyutundan tamamen bağımsızdır.
+         Resmin kendisi ise bu sabit genişlikli kutunun içinde margin:auto ile ortalanır. */
+      position: relative; display: block; width: 100%;
       /* Resim eklenir eklenmez üstte Sil/Ortala için kalıcı boşluk ayrılıyor. */
       padding-top: 40px;
     }
-    .forum-img-editwrap img { margin: 6px 0; display: block; }
+    .forum-img-editwrap img { margin: 6px auto; display: block; }
     /* Resmin üstünde HER ZAMAN görünen mini araç çubuğu (boyut +/-, konum okları,
        ortala, sil). NOT: Önceden sadece .forum-img-editwrap-active sınıfı eklendiğinde
        (yani resim "seçildiğinde") görünüyordu — ama mobil WebView'da tap-to-select
@@ -27812,6 +27815,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       editable.addEventListener('pointerup', endPointer);
       editable.addEventListener('pointercancel', endPointer);
+
+      // [fix] Bazı Android WebView sürümlerinde PointerEvent çoklu dokunmayı (multi-touch)
+      // güvenilir şekilde iletmiyor — bu da iki parmakla pinch'in "hiç büyütmüyor" gibi
+      // görünmesine sebep oluyordu. Yedek/garanti katman olarak native TouchEvent'leri de
+      // ayrıca dinliyoruz; ikisi aynı anda tetiklenirse sonuç aynı olduğu için çakışma
+      // yaratmaz, sadece PointerEvent'in çalışmadığı cihazlarda pinch'i garantiye alır.
+      let touchPinchStartDist = 0, touchPinchStartPct = 40, touchPinchImg = null;
+      editable.addEventListener('touchstart', (e) => {
+        if (e.target.closest('.forum-img-toolbar')) return;
+        const img = e.target.closest('img');
+        if (!img || !editable.contains(img)) return;
+        if (e.touches.length === 2) {
+          e.preventDefault();
+          touchPinchImg = img;
+          const t0 = e.touches[0], t1 = e.touches[1];
+          touchPinchStartDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY) || 1;
+          touchPinchStartPct = forumGetImgWidthPct(img);
+        }
+      }, { passive: false });
+      editable.addEventListener('touchmove', (e) => {
+        if (!touchPinchImg || e.touches.length !== 2) return;
+        e.preventDefault();
+        const t0 = e.touches[0], t1 = e.touches[1];
+        const newDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY) || 1;
+        const scale = newDist / touchPinchStartDist;
+        const pct = Math.min(100, Math.max(15, touchPinchStartPct * scale));
+        touchPinchImg.style.width = pct.toFixed(1) + '%';
+        touchPinchImg.style.maxWidth = pct.toFixed(1) + '%';
+      }, { passive: false });
+      editable.addEventListener('touchend', (e) => {
+        if (!touchPinchImg) return;
+        if (e.touches.length < 2) {
+          if (e.touches.length === 0) {
+            editable.dispatchEvent(new Event('input', { bubbles: true }));
+            touchPinchImg = null;
+          }
+        }
+      });
+      editable.addEventListener('touchcancel', () => { touchPinchImg = null; });
 
       // Dış tıklamada seçimi kaldır
       document.addEventListener('click', (e) => {
