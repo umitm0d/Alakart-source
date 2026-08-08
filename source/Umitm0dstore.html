@@ -20538,11 +20538,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ---------- Puan / Rütbe sistemi ----------
     // Beğeni ver: 5p, Yorum yaz: 10p, Konu aç: 20p, Konusu 30+ beğeni alan: +50p (tek seferlik), 100+ beğeni alan: +100p (tek seferlik)
     const FORUM_RANKS = [
-      { min: 0,    max: 199,      name: 'Üye',         cls: 'rank-uye',     frame: 0 },
-      { min: 200,  max: 399,      name: 'Müdavim',     cls: 'rank-mudavim', frame: 2 },
-      { min: 400,  max: 500,      name: 'Aile Bireyi', cls: 'rank-aile',    frame: 3 },
-      { min: 501,  max: 999,      name: 'Elit',        cls: 'rank-elit',    frame: 4 },
-      { min: 1000, max: Infinity, name: 'Efsane',       cls: 'rank-efsane',  frame: 5 }
+      { min: 0,     max: 1999,     name: 'Üye',         cls: 'rank-uye',     frame: 0 },
+      { min: 2000,  max: 3999,     name: 'Müdavim',     cls: 'rank-mudavim', frame: 2 },
+      { min: 4000,  max: 5000,     name: 'Aile Bireyi', cls: 'rank-aile',    frame: 3 },
+      { min: 5001,  max: 9999,     name: 'Elit',        cls: 'rank-elit',    frame: 4 },
+      { min: 10000, max: Infinity, name: 'Efsane',       cls: 'rank-efsane',  frame: 5 }
     ];
     // ---------- Forum: Rozetler (achievement) ----------
     // Ekstra bir Firebase yazma/onay akışı gerektirmez: mevcut userPoints/{uid}
@@ -25005,6 +25005,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Bir konu/cevap silindiğinde, o içerikten kazanılan puanı geri alır (forumAwardPoints'in tersi).
+    async function forumRevokePoints(uid, field, amount) {
+      if (!uid || !firebaseReady) return;
+      const ref = firebaseDB.ref('userPoints/' + uid);
+      try {
+        await ref.transaction(current => {
+          const c = current || { likesGiven: 0, postsWritten: 0, topicsOpened: 0, bonus30Count: 0, bonus100Count: 0, points: 0 };
+          c[field] = Math.max(0, (Number(c[field]) || 0) - (amount || 1));
+          c.points = (Number(c.likesGiven) || 0) * 5 + (Number(c.postsWritten) || 0) * 10 + (Number(c.topicsOpened) || 0) * 20 + (Number(c.bonus30Count) || 0) * 50 + (Number(c.bonus100Count) || 0) * 100;
+          return c;
+        });
+        delete forumUserPointsCache[uid];
+        if (currentUser && uid === currentUser.uid) renderForumMyRankBar();
+      } catch (e) {
+        console.error('Puan geri alınamadı:', e);
+      }
+    }
+
     // Banlanan/atılan (kicked) kullanıcının puanını ve dolayısıyla rütbesini sıfırlar.
     // Rütbe ayrı bir alan olarak saklanmıyor, forumGetRank(points) ile puandan anlık
     // hesaplanıyor — bu yüzden sadece userPoints/{uid} sıfırlamak rütbeyi de otomatik
@@ -28896,6 +28914,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!forumCanDeleteTopic()) { showToast('Konu silme yetkin yok', 'error'); return; }
       if (!(await customConfirm({ title: 'Konuyu sil', message: 'Bu konuyu ve tüm cevaplarını kalıcı olarak silmek istediğine emin misin?', danger: true, confirmText: 'Sil' }))) return;
       try {
+        // Silmeden önce konu ve cevap sahiplerinin bu içerikten kazandığı puanları geri al
+        try {
+          const [topicSnap, postsSnap] = await Promise.all([
+            firebaseDB.ref('forumTopics/' + topicId).once('value'),
+            firebaseDB.ref('forumPosts/' + topicId).once('value')
+          ]);
+          const topicData = topicSnap.val();
+          if (topicData && topicData.uid) {
+            await forumRevokePoints(topicData.uid, 'topicsOpened', 1);
+            if (topicData.bonus30Given) await forumRevokePoints(topicData.uid, 'bonus30Count', 1);
+            if (topicData.bonus100Given) await forumRevokePoints(topicData.uid, 'bonus100Count', 1);
+          }
+          const postsData = postsSnap.val() || {};
+          for (const pid in postsData) {
+            const p = postsData[pid];
+            if (p && p.uid) await forumRevokePoints(p.uid, 'postsWritten', 1);
+          }
+        } catch (pointsErr) {
+          console.error('Konu silinirken puan geri alma başarısız:', pointsErr);
+        }
         await firebaseDB.ref('forumTopics/' + topicId).remove();
         await firebaseDB.ref('forumPosts/' + topicId).remove();
         showToast('Konu silindi', 'success');
@@ -29052,6 +29090,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!forumCanDeletePost(post)) { showToast('Bu cevabı silme yetkin yok', 'error'); return; }
       if (!(await customConfirm({ title: 'Cevabı sil', message: 'Bu cevabı silmek istediğine emin misin?', danger: true, confirmText: 'Sil' }))) return;
       try {
+        if (post.uid) await forumRevokePoints(post.uid, 'postsWritten', 1);
         await firebaseDB.ref('forumPosts/' + currentForumTopicId + '/' + post.id).remove();
         forumInvalidateReplyCount(currentForumTopicId);
         try {
