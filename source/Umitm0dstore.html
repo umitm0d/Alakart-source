@@ -20282,7 +20282,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     function renderApps(apps) {
       const appsGrid = document.getElementById('appsGrid');
-      
+
+      // TV/D-pad odak koruması: yeniden çizim SIRASINDA odak appsGrid içindeyse
+      // (ör. bir kartta veya kart içindeki bir butondaydı), innerHTML replace
+      // bu düğümleri tamamen yok edip tarayıcının odağı sessizce document.body'e
+      // düşürmesine sebep oluyordu. Böyle olunca bir sonraki ok tuşu basımında
+      // odak "kayıp" sayılıp d-pad kodu viewport'taki İLK göze zıplıyor — kullanıcıya
+      // "odak kendi kendine geziniyor/kayboluyor" gibi görünen davranış budur.
+      // Burada hangi karta odaklanıldığını (data-app-id) ve o kartın içindeki
+      // hangi role sahip elemana (indir/favori/vt/kart) odaklanıldığını not edip
+      // render sonrası aynı karta (yoksa en yakın karta) odağı geri veriyoruz.
+      const prevActive = document.activeElement;
+      let restoreAppId = null, restoreRole = null;
+      if (prevActive && appsGrid.contains(prevActive)) {
+        const prevCard = prevActive.closest('.app-card');
+        if (prevCard) {
+          restoreAppId = prevCard.getAttribute('data-app-id');
+          if (prevActive.classList.contains('download-btn')) restoreRole = 'download';
+          else if (prevActive.classList.contains('favorite-btn-inline')) restoreRole = 'favorite';
+          else if (prevActive.classList.contains('vt-check-btn')) restoreRole = 'vt';
+          else restoreRole = 'card';
+        }
+      }
+      function restoreGridFocus() {
+        if (!restoreAppId) return;
+        const card = appsGrid.querySelector('.app-card[data-app-id="' + restoreAppId + '"]');
+        let target = null;
+        if (card) {
+          if (restoreRole === 'download') target = card.querySelector('.download-btn');
+          else if (restoreRole === 'favorite') target = card.querySelector('.favorite-btn-inline');
+          else if (restoreRole === 'vt') target = card.querySelector('.vt-check-btn');
+          else target = card;
+        }
+        // Aynı kart artık listede yoksa (filtre sonucu elendi vb.) sayfa
+        // ızgarasında rastgele bir yere atlamak yerine ilk karta odaklan —
+        // en azından kullanıcının o an baktığı bölgeye yakın kalır.
+        if (!target) target = appsGrid.querySelector('.app-card');
+        if (target) target.focus({ preventScroll: true });
+      }
+
       if (apps.length === 0) {
         appsGrid.innerHTML = `
           <div class="empty-state">
@@ -20375,6 +20413,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       
       // Event listener'ları ekle
       attachEventListeners();
+      // Odağı, yeniden çizimden önce hangi karttaydıysa oraya (veya en yakınına) geri ver.
+      restoreGridFocus();
     }
     
     function attachEventListeners() {
@@ -28356,7 +28396,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Konu değişimi/taslak geri yükleme gibi durumlarda contenteditable
       // dışarıdan güncellendiğinde proxy'nin de güncel kalması için basit
       // bir MutationObserver — sadece TV'de anlamlı iş yapar.
-      new MutationObserver(() => { if (isTv()) syncEditableToProxy(); }).observe(editable, { childList: true, characterData: true, subtree: true });
+      // NOT: syncEditableToProxy() zaten "activeElement === proxy ise dokunma"
+      // koruması içeriyor, ama bazı Android TV WebView'lerinde input event'i
+      // ile MutationObserver callback'i (microtask kuyruğu) arasındaki sıra
+      // garanti değil; kullanıcı proxy'de yazarken bu gözlemci tetiklenirse
+      // proxy.value bir an için değişip imleç/odak "zıplıyormuş" gibi
+      // hissettiriyordu. Ekstra güvence olarak, gözlemci tetiklendiğinde odak
+      // proxy'deyse hiç işlem yapmadan çık — proxy zaten kaynak of truth.
+      new MutationObserver(() => {
+        if (!isTv()) return;
+        if (document.activeElement === proxy) return;
+        syncEditableToProxy();
+      }).observe(editable, { childList: true, characterData: true, subtree: true });
     }
     forumInitTvReplyProxy('forumReplyText', 'forumReplyTextTvProxy');
     forumInitTvReplyProxy('forumNewTopicBody', 'forumNewTopicBodyTvProxy');
@@ -30555,6 +30606,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return pageGridCache;
       }
 
+      // Odak KAYBININ kendisini (ör. bir liste/kart yeniden çizilirken odaklı
+      // elemanın DOM'dan sessizce kaldırılması) burada YAKALAMIYORUZ — asıl
+      // düzeltme her render noktasında odağı geri vermek (bkz. renderApps).
+      // Ama tüm re-render noktalarını tek tek garantiye almak yerine, EK bir
+      // güvenlik ağı olarak son odaklanılan elemanın viewport konumunu
+      // hafızada tutuyoruz. Odak "kayboluyorsa" (activeElement === body),
+      // sayfanın en üstündeki ilk göze rastgele zıplamak yerine bu son
+      // konuma en yakın satıra dönüyoruz — kullanıcı gezindiği yerden kopmaz.
+      let lastFocusRect = null;
+      document.addEventListener('focusin', (e) => {
+        if (e.target && e.target !== document.body) {
+          try { lastFocusRect = e.target.getBoundingClientRect(); } catch (err) {}
+        }
+      }, true);
+
       document.addEventListener('keydown', (e) => {
         if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
         if (!document.documentElement.classList.contains('tv-device')) return;
@@ -30580,10 +30646,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         let ri = -1, ci = -1;
         grid.forEach((row, r) => row.items.forEach((it, c) => { if (it.el === active) { ri = r; ci = c; } }));
         if (ri === -1) {
-          let startRow = grid.findIndex(row => row.items.some(it => {
-            const r = it.el.getBoundingClientRect();
-            return r.top >= 0 && r.top < window.innerHeight;
-          }));
+          // Odak "kayıp" görünüyor (muhtemelen odaklı olduğu eleman az önce
+          // bir liste/kart yeniden çizimiyle DOM'dan kaldırıldı). Son bilinen
+          // konuma (lastFocusRect) en yakın satırı bul; yoksa eskisi gibi
+          // viewport'taki ilk görünen satıra düş.
+          let startRow = -1;
+          if (lastFocusRect) {
+            let bestDist = Infinity;
+            grid.forEach((row, r) => {
+              row.items.forEach(it => {
+                const rr = it.el.getBoundingClientRect();
+                const dist = Math.abs(rr.top - lastFocusRect.top) + Math.abs(rr.left - lastFocusRect.left);
+                if (dist < bestDist) { bestDist = dist; startRow = r; }
+              });
+            });
+          }
+          if (startRow === -1) {
+            startRow = grid.findIndex(row => row.items.some(it => {
+              const r = it.el.getBoundingClientRect();
+              return r.top >= 0 && r.top < window.innerHeight;
+            }));
+          }
           if (startRow === -1) startRow = 0;
           const it = grid[startRow].items[0];
           it.el.focus();
