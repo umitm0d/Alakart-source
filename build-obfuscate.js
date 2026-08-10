@@ -36,6 +36,10 @@ const outPath = process.argv[3] || 'dist/index.html';
 // M3U Studio'nun ayrı kaynak dosyası her zaman ana kaynakla aynı klasörde
 // (source/) bekleniyor.
 const studioSrcPath = path.join(path.dirname(srcPath), 'm3u-studio.html');
+// TV İzle (canlı yayın oynatıcı) de aynı yöntemle ayrı bir kaynak dosyası
+// (source/tv-izle.html) olarak tutulur ve __TV_IZLE_B64__ placeholder'ının
+// yerine gömülür.
+const tvSrcPath = path.join(path.dirname(srcPath), 'tv-izle.html');
 
 if (!fs.existsSync(srcPath)) {
   console.error(`HATA: kaynak dosya bulunamadı: ${srcPath}`);
@@ -134,6 +138,22 @@ if (html.includes('__M3U_STUDIO_B64__')) {
   console.log(`--- M3U Studio tamamlandı: ${(studioB64.length / 1024).toFixed(1)} KB (base64) ---\n`);
 } else {
   console.warn('UYARI: __M3U_STUDIO_B64__ placeholder\'ı kaynak dosyada bulunamadı, M3U Studio enjeksiyonu atlandı.');
+}
+
+// ---- TV İzle'yi ayrıca işle, obfuscate et, base64'e çevir ----
+if (html.includes('__TV_IZLE_B64__')) {
+  if (!fs.existsSync(tvSrcPath)) {
+    console.error(`HATA: __TV_IZLE_B64__ placeholder'ı var ama ${tvSrcPath} bulunamadı.`);
+    process.exit(1);
+  }
+  let tvHtml = fs.readFileSync(tvSrcPath, 'utf8');
+  console.log(`\n--- TV İzle (${tvSrcPath}) işleniyor ---`);
+  tvHtml = processHtmlDocument(tvHtml, 'tv-izle');
+  const tvB64 = Buffer.from(tvHtml, 'utf8').toString('base64');
+  html = html.replace('__TV_IZLE_B64__', tvB64);
+  console.log(`--- TV İzle tamamlandı: ${(tvB64.length / 1024).toFixed(1)} KB (base64) ---\n`);
+} else {
+  console.warn('UYARI: __TV_IZLE_B64__ placeholder\'ı kaynak dosyada bulunamadı, TV İzle enjeksiyonu atlandı.');
 }
 
 // ---- Ana dosyayı işle ----
