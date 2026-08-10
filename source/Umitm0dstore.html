@@ -8855,7 +8855,8 @@ body.low-perf .alarm-text {
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-auth-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-messaging-compat.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"
+      onerror="this.dataset.failed='1'; var s=document.createElement('script'); s.src='https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js'; document.head.appendChild(s);"></script>
     <!-- Firebase Storage kaldırıldı (Blaze planı gerektiriyordu) — profil resmi artık Cloudinary üzerinden yükleniyor -->
 </head>
 <body>
@@ -18031,13 +18032,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!canvas || !wrap) return;
       stopTvQrPolling();
       wrap.style.display = 'flex';
-      if (!deviceSyncEnabled() || typeof QRCode === 'undefined') {
-        // Worker adresi tanımlı değil veya QRCode kütüphanesi yüklenemedi — kutuyu
-        // gizlemek yerine ne olduğunu göster, aksi halde ekran sebepsiz boşluk açıp
-        // kapanıyormuş gibi görünür.
+      // QRCode kütüphanesi cdnjs'ten yükleniyor; TVBox'ın yavaş/kısıtlı ağında
+      // script daha yüklenmeden buraya gelinebiliyor (index.html'deki onerror
+      // fallback'i jsdelivr'a geçmeyi dener ama o da zaman alır). Kütüphane
+      // henüz tanımsızsa deviceSyncEnabled şartı yeterliyse birkaç kez kısa
+      // aralıklarla tekrar deniyoruz, hemen pes edip "kullanılamıyor" demek
+      // yerine — TVBox'ta bu, kullanıcının hep boş kutuyla karşılaşmasına
+      // sebep olan ana nedendi.
+      if (!deviceSyncEnabled()) {
         canvas.innerHTML = '<i class="fas fa-qrcode" style="color:#5a5a68; font-size:28px;"></i>';
         if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> QR girişi şu an kullanılamıyor';
         return;
+      }
+      if (typeof QRCode === 'undefined') {
+        canvas.innerHTML = '<i class="fas fa-spinner fa-spin" style="color:#0a0a0f; font-size:20px;"></i>';
+        if (statusEl) statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Kütüphane yükleniyor...';
+        let waited = 0;
+        while (typeof QRCode === 'undefined' && waited < 8000) {
+          await new Promise(r => setTimeout(r, 250));
+          waited += 250;
+        }
+        if (typeof QRCode === 'undefined') {
+          if (typeof pushDebugLog === 'function') pushDebugLog('warn', 'QRCode kütüphanesi ' + waited + 'ms sonra hâlâ yüklenemedi (TV QR girişi)');
+          canvas.innerHTML = '<i class="fas fa-qrcode" style="color:#5a5a68; font-size:28px;"></i>';
+          if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> QR kütüphanesi yüklenemedi, aşağıdan gir';
+          return;
+        }
       }
       canvas.innerHTML = '<i class="fas fa-spinner fa-spin" style="color:#0a0a0f; font-size:20px;"></i>';
       if (statusEl) statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Kod oluşturuluyor...';
@@ -18069,8 +18089,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // algılayamamasına yol açıyor. Artık gerçek kutu boyutu ölçülüp QR o
         // boyutta (üst sınır 260px) üretiliyor, ayrıca hata düzeltme seviyesi
         // yüksek tutuluyor ki uzaktan/açılı okumalarda da çözülebilsin.
+        // NOT: wrap.style.display='flex' yapıldıktan hemen sonra ölçüm yapmak
+        // TVBox'ta çoğu zaman 0/eski genişlik döndürüyordu çünkü tarayıcı henüz
+        // reflow yapmamış oluyordu — bu da QRCode'un 0x0 canvas üretmesine ve
+        // ekranda "boş beyaz kutu" görünmesine sebep oluyordu. İki
+        // requestAnimationFrame ile bir reflow turu bekleniyor.
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
         const isTv = document.documentElement.classList.contains('tv-device');
-        const boxSize = Math.max(152, Math.min(260, Math.round(canvas.getBoundingClientRect().width) || 152));
+        let boxSize = Math.round(canvas.getBoundingClientRect().width) || 0;
+        if (boxSize < 100) boxSize = isTv ? 180 : 152; // ölçüm hâlâ güvenilmezse sabit güvenli değere düş
+        boxSize = Math.max(140, Math.min(260, boxSize));
         new QRCode(canvas, {
           text: qrUrl,
           width: boxSize,
@@ -18088,6 +18116,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           el.style.height = '100%';
           el.style.imageRendering = 'pixelated';
         });
+        // Gerçekten bir şey çizildi mi kontrol et — TVBox'ın bazı eski WebView
+        // sürümlerinde canvas 2D context'i sessizce başarısız olabiliyor ve
+        // qrcodejs hata fırlatmadan boş bir canvas bırakabiliyor. Bu durumda
+        // kullanıcıya "boş kutu" yerine en azından bir uyarı gösteriyoruz.
+        setTimeout(() => {
+          const drawn = canvas.querySelector('canvas, img');
+          const looksEmpty = !drawn || (drawn.tagName === 'CANVAS' && drawn.width === 0);
+          if (looksEmpty) {
+            if (typeof pushDebugLog === 'function') pushDebugLog('warn', 'QR canvas boş üretildi (TV QR girişi), boxSize=' + boxSize);
+            canvas.innerHTML = '<i class="fas fa-qrcode" style="color:#5a5a68; font-size:28px;"></i>';
+            if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> QR çizilemedi, aşağıdan gir';
+          }
+        }, 300);
         if (statusEl) statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Bekleniyor...';
         const expiresAt = data.expiresAt || (Date.now() + 5 * 60 * 1000);
         tvQrPollInterval = setInterval(async () => {
