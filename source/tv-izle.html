@@ -937,11 +937,17 @@ function renderSaved(){
   pls.forEach((p,i)=>{
     const d=document.createElement('div');
     d.className='pl-row'+(actPl===i?' sel':'');
+    // TVBox kumanda desteği: bu satır da diğer onclick'li kartlar gibi
+    // tabindex/role/keydown alıyor ki d-pad ile odaklanıp Enter/OK ile
+    // seçilebilsin (bkz. kanal listesi ve kategori kartlarındaki aynı desen).
+    d.tabIndex=0;
+    d.setAttribute('role','button');
     d.innerHTML=`<div class="pl-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L4 9v2h2v9h4v-6h4v6h4v-9h2V9l-8-7zm0 2.7L17.5 9H6.5L12 4.7z"/></svg></div>
       <div class="pl-info"><div class="pl-nm">${e(p.name||'Liste '+(i+1))}</div><div class="pl-ur">${e(p.url)}</div></div>
       <div class="pl-cnt">${p.channels?.length||''}</div>
       <button class="btn-x" onclick="delPl(event,${i})"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>`;
     d.onclick=ev=>{if(ev.target.classList.contains('btn-x'))return;actPl=i;renderSaved();updLaunch();};
+    d.onkeydown=ev=>{if((ev.key==='Enter'||ev.key===' ')&&!ev.target.closest('.btn-x')){ev.preventDefault();actPl=i;renderSaved();updLaunch();}};
     el.appendChild(d);
   });
 }
@@ -1434,6 +1440,20 @@ function startClock(){const f=()=>{document.getElementById('sbclk').textContent=
 document.addEventListener('keydown',ev=>{
   if(document.getElementById('app').style.display==='none')return;
   if(['INPUT','TEXTAREA'].includes(document.activeElement.tagName))return;
+  // TVBox D-pad: aşağıdaki kanal önceki/sonraki + kategori kısayolları,
+  // odak hiçbir UI elemanı (buton/link/kart) üzerinde DEĞİLKEN (yani
+  // document.activeElement body/app gibi "boş" bir şeyken) klasik TV
+  // kumandası davranışı olarak çalışır — izlerken direkt kanal değiştirme.
+  // Kullanıcı Tab/ok tuşuyla bir butona (ör. ayarlar, EPG, kanal listesi
+  // kartı) odaklanmışsa, ok tuşları artık kanal değiştirmez; sayfanın en
+  // altındaki genel d-pad ızgara betiği o durumu devralıp elemanlar arası
+  // gezinmeyi sağlar. Böylece TV İzle'nin kendi menü/panel butonları da
+  // kumandayla erişilebilir olur.
+  const activeIsFocusable = document.activeElement && document.activeElement !== document.body &&
+    document.activeElement !== document.getElementById('app') &&
+    document.documentElement.classList.contains('tv-device') &&
+    ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key);
+  if (activeIsFocusable) return;
   switch(ev.key){
     case'ArrowUp':ev.preventDefault();prevCh();break;
     case'ArrowDown':ev.preventDefault();nextCh();break;
@@ -1702,7 +1722,97 @@ window.addEventListener('message',function(ev){
   if(!d||d.source!=='umitmod-store')return;
   if(d.type==='stream-pause')umitTvStopStream();
   else if(d.type==='stream-resume')umitTvResumeStream();
+  else if(d.type==='tvstate')umitTvApplyTvState(d.isTv);
 });
+
+/* ==================== TVBox D-Pad Genel Navigasyon ====================
+   TV İzle de (M3U Studio gibi) ayrı bir <iframe srcdoc> document'i olarak
+   çalışır. Kanal önceki/sonraki + kategori kısayolları yukarıda zaten
+   vardı (bkz. KEYBOARD bölümü), ama TOOLBAR/PANEL BUTONLARI (ayarlar, EPG
+   aç/kapa, durdur, yenile vb.) arasında ok tuşuyla gezinme hiç yoktu —
+   sadece fare/dokunmatikle erişilebiliyordu. Mağazadaki genel d-pad grid
+   sistemiyle aynı satır/sütun mantığını burada da uyguluyoruz; yukarıdaki
+   kanal kısayolları ile çakışmaması için SADECE odak zaten bir
+   buton/link/input üzerindeyken devreye girer (bkz. KEYBOARD bölümündeki
+   activeIsFocusable kontrolü). */
+function umitTvApplyTvState(isTv){
+  document.documentElement.classList.toggle('tv-device', !!isTv);
+}
+try { window.parent.postMessage({ source: 'umitmod-tv', type: 'tvstate-request' }, '*'); } catch (e) {}
+
+(function () {
+  const FOCUSABLE_SEL = 'button:not([disabled]), a[href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
+
+  function isElementVisible(el) {
+    if (!el) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+    if (style.position !== 'fixed' && style.position !== 'sticky' && el.offsetParent === null && el !== document.body) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    return true;
+  }
+
+  function getFocusables() {
+    return Array.prototype.slice.call(document.querySelectorAll(FOCUSABLE_SEL)).filter(isElementVisible);
+  }
+
+  function buildGrid(items) {
+    const rows = [];
+    items.forEach(el => {
+      const r = el.getBoundingClientRect();
+      let row = rows.find(rw => r.top < rw.bottom && r.bottom > rw.top);
+      if (!row) { row = { top: r.top, bottom: r.bottom, items: [] }; rows.push(row); }
+      else { row.top = Math.min(row.top, r.top); row.bottom = Math.max(row.bottom, r.bottom); }
+      row.items.push({ el, x: r.left });
+    });
+    rows.sort((a, b) => a.top - b.top);
+    rows.forEach(row => row.items.sort((a, b) => a.x - b.x));
+    return rows;
+  }
+
+  let gridCache = null, gridCacheAt = 0;
+  function getGrid() {
+    const now = performance.now();
+    if (gridCache && (now - gridCacheAt) < 120) return gridCache;
+    gridCache = buildGrid(getFocusables());
+    gridCacheAt = now;
+    return gridCache;
+  }
+  new MutationObserver(() => { gridCache = null; }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+
+  document.addEventListener('keydown', function (e) {
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    if (!document.documentElement.classList.contains('tv-device')) return;
+
+    const active = document.activeElement;
+    // Odak hiçbir UI elemanında değilse (body/app) bu betik karışmaz —
+    // o durumu yukarıdaki kanal değiştirme kısayolları yönetir.
+    if (!active || active === document.body || active === document.getElementById('app')) return;
+
+    const isTyping = active.tagName === 'TEXTAREA' ||
+      (active.tagName === 'INPUT' && !['button', 'checkbox', 'radio', 'range', 'color', 'file', 'submit'].includes(active.type)) ||
+      active.isContentEditable;
+    if (isTyping && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
+
+    const grid = getGrid();
+    if (!grid.length) return;
+
+    let ri = -1, ci = -1;
+    grid.forEach((row, r) => row.items.forEach((it, c) => { if (it.el === active) { ri = r; ci = c; } }));
+    if (ri === -1) return;
+
+    let target = null;
+    if (e.key === 'ArrowRight' && ci < grid[ri].items.length - 1) target = grid[ri].items[ci + 1].el;
+    else if (e.key === 'ArrowLeft' && ci > 0) target = grid[ri].items[ci - 1].el;
+    else if (e.key === 'ArrowDown' && ri < grid.length - 1) target = grid[ri + 1].items[Math.min(ci, grid[ri + 1].items.length - 1)].el;
+    else if (e.key === 'ArrowUp' && ri > 0) target = grid[ri - 1].items[Math.min(ci, grid[ri - 1].items.length - 1)].el;
+    if (!target) return;
+    target.focus();
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    e.preventDefault();
+  });
+})();
 
 // Standalone fallback: parent yoksa (bağımsız açılışsa) kendi oto/manuel temasını yönet
 (function standaloneThemeFallback(){

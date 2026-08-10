@@ -1553,6 +1553,128 @@ window.addEventListener('message', function(ev) {
 });
 // İlk yüklemede parent'tan tema iste (parent hazırsa hemen cevap verir).
 try { window.parent.postMessage({ source: 'umitmod-studio', type: 'theme-request' }, '*'); } catch (e) {}
+
+/* ==================== TVBox D-Pad Genel Navigasyon ====================
+   Bu dosya (M3U Studio) ana mağaza sayfasına izole bir <iframe srcdoc>
+   içinde yükleniyor — ayrı bir document olduğu için mağazadaki genel
+   d-pad grid navigasyon sistemi buraya hiç ulaşamıyor. Daha önce sadece
+   tek tek elemanlara Enter/Space ile tıklama desteği vardı (onkeydown),
+   ok tuşlarıyla elemanlar arası GEZİNME (yukarı/aşağı/sağ/sol) hiç
+   yoktu — bu yüzden TVBox'ta kumandayla kategori kartları, butonlar vb.
+   arasında gezinilemiyordu. Mağazadaki sistemle aynı satır/sütun ızgara
+   mantığını burada da (basitleştirilmiş biçimde) uyguluyoruz. Parent,
+   iframe yüklendiğinde ve isteğe bağlı olarak 'tvstate' postMessage'ı ile
+   tv-device durumunu bildirir; biz de kendi <html>'imize aynı sınıfı
+   ekleyip bu betiği aktif ederiz. */
+(function () {
+  function applyTvState(isTv) {
+    document.documentElement.classList.toggle('tv-device', !!isTv);
+  }
+  window.addEventListener('message', function (ev) {
+    const d = ev.data;
+    if (!d || d.source !== 'umitmod-store' || d.type !== 'tvstate') return;
+    applyTvState(d.isTv);
+  });
+  try { window.parent.postMessage({ source: 'umitmod-studio', type: 'tvstate-request' }, '*'); } catch (e) {}
+
+  const FOCUSABLE_SEL = 'button:not([disabled]), a[href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
+
+  function isElementVisible(el) {
+    if (!el) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+    if (style.position !== 'fixed' && style.position !== 'sticky' && el.offsetParent === null && el !== document.body) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    return true;
+  }
+
+  function getFocusables() {
+    return Array.prototype.slice.call(document.querySelectorAll(FOCUSABLE_SEL)).filter(isElementVisible);
+  }
+
+  function buildGrid(items) {
+    const rows = [];
+    items.forEach(el => {
+      const r = el.getBoundingClientRect();
+      let row = rows.find(rw => r.top < rw.bottom && r.bottom > rw.top);
+      if (!row) { row = { top: r.top, bottom: r.bottom, items: [] }; rows.push(row); }
+      else { row.top = Math.min(row.top, r.top); row.bottom = Math.max(row.bottom, r.bottom); }
+      row.items.push({ el, x: r.left });
+    });
+    rows.sort((a, b) => a.top - b.top);
+    rows.forEach(row => row.items.sort((a, b) => a.x - b.x));
+    return rows;
+  }
+
+  let gridCache = null, gridCacheAt = 0;
+  function getGrid() {
+    const now = performance.now();
+    if (gridCache && (now - gridCacheAt) < 120) return gridCache;
+    gridCache = buildGrid(getFocusables());
+    gridCacheAt = now;
+    return gridCache;
+  }
+  document.addEventListener('DOMContentLoaded', () => {
+    new MutationObserver(() => { gridCache = null; }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    if (!document.documentElement.classList.contains('tv-device')) return;
+
+    const active = document.activeElement;
+    const isTyping = active && (
+      active.tagName === 'TEXTAREA' ||
+      (active.tagName === 'INPUT' && !['button', 'checkbox', 'radio', 'range', 'color', 'file', 'submit'].includes(active.type)) ||
+      active.isContentEditable
+    );
+    if (isTyping && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
+
+    const grid = getGrid();
+    if (!grid.length) return;
+
+    let ri = -1, ci = -1;
+    grid.forEach((row, r) => row.items.forEach((it, c) => { if (it.el === active) { ri = r; ci = c; } }));
+    if (ri === -1) {
+      let startRow = grid.findIndex(row => row.items.some(it => {
+        const r = it.el.getBoundingClientRect();
+        return r.top >= 0 && r.top < window.innerHeight;
+      }));
+      if (startRow === -1) startRow = 0;
+      const it = grid[startRow].items[0];
+      it.el.focus();
+      it.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      e.preventDefault();
+      return;
+    }
+
+    let target = null;
+    if (e.key === 'ArrowRight' && ci < grid[ri].items.length - 1) target = grid[ri].items[ci + 1].el;
+    else if (e.key === 'ArrowLeft' && ci > 0) target = grid[ri].items[ci - 1].el;
+    else if (e.key === 'ArrowDown' && ri < grid.length - 1) target = grid[ri + 1].items[Math.min(ci, grid[ri + 1].items.length - 1)].el;
+    else if (e.key === 'ArrowUp' && ri > 0) target = grid[ri - 1].items[Math.min(ci, grid[ri - 1].items.length - 1)].el;
+    if (!target) return;
+    target.focus();
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    e.preventDefault();
+  });
+
+  // İlk odak: TV durumu geldiğinde (ya da sayfa zaten tv-device ile
+  // başladıysa) görünür ilk elemana odaklan, kumanda kullanıcısı elini
+  // kaldırır kaldırmaz nerede olduğunu görsün.
+  function focusFirstIfTv() {
+    if (!document.documentElement.classList.contains('tv-device')) return;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const grid = getGrid();
+    if (grid.length && grid[0].items.length) grid[0].items[0].el.focus();
+  }
+  window.addEventListener('message', function (ev) {
+    const d = ev.data;
+    if (!d || d.source !== 'umitmod-store' || d.type !== 'tvstate' || !d.isTv) return;
+    setTimeout(focusFirstIfTv, 80);
+  });
+})();
 </script>
 </body>
 </html>
