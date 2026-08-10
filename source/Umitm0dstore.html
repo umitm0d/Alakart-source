@@ -9017,6 +9017,7 @@ body.low-perf .alarm-text {
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-auth-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-messaging-compat.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"
       onerror="this.dataset.failed='1'; var s=document.createElement('script'); s.src='https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js'; document.head.appendChild(s);"></script>
     <!-- Firebase Storage kaldırıldı (Blaze planı gerektiriyordu) — profil resmi artık Cloudinary üzerinden yükleniyor -->
@@ -19217,7 +19218,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!code) {
         const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // karışabilecek karakterler (0,O,1,I) çıkarıldı
         code = '';
-        for (let i = 0; i < 5; i++) code += chars[Math.floor(Math.random() * chars.length)];
+        // 8 karakter: güvenlik amacıyla 5'ten yükseltildi (33^5 ≈ 39M yerine 33^8 ≈ 1.4 trilyon
+        // olasılık — rastgele kod deneyerek başka bir cihazı hedeflemeyi pratik olarak imkansız kılar)
+        for (let i = 0; i < 8; i++) code += chars[Math.floor(Math.random() * chars.length)];
         localStorage.setItem('umitmodDeviceCode', code);
       }
       return code;
@@ -19232,11 +19235,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!data || !data.url) { snap.ref.remove().catch(() => {}); return; }
         // 24 saatten eski / bariz bozuk kayıtları sessizce yut
         if (data.ts && Date.now() - data.ts > 24 * 60 * 60 * 1000) { snap.ref.remove().catch(() => {}); return; }
+        snap.ref.remove().catch(() => {});
+        // GÜVENLİK: artık otomatik indirip kurmuyoruz — kod alanı büyütülmüş olsa da
+        // gelen her push'u sorgusuz kurmak riskli. Kullanıcıya onay soruyoruz.
+        const safeName = escapeHtml(data.name || 'Mod');
+        const proceed = window.confirm(`📥 "${safeName}" başka bir cihazdan gönderildi.\n\nİndirip kurmak istiyor musun?`);
+        const statusEl = document.getElementById('deviceCodeStatus');
+        if (!proceed) {
+          if (statusEl) statusEl.innerHTML = '<span style="color:#ff6b6b;">Gönderim reddedildi: ' + safeName + '</span>';
+          return;
+        }
         showToast(`📥 ${data.name || 'Mod'} telefonundan gönderildi, indiriliyor...`, 'downloading');
         downloadAndInstallAPK(data.url, data.name || 'Mod', data.appId);
-        snap.ref.remove().catch(() => {});
-        const statusEl = document.getElementById('deviceCodeStatus');
-        if (statusEl) statusEl.innerHTML = '<i class="fas fa-check-circle" style="color:#00ff88;"></i> Az önce alındı: ' + escapeHtml(data.name || '');
+        if (statusEl) statusEl.innerHTML = '<i class="fas fa-check-circle" style="color:#00ff88;"></i> Az önce alındı: ' + safeName;
       }, (err) => {
         console.error('remoteDownloads dinleme hatası:', err);
         const statusEl = document.getElementById('deviceCodeStatus');
@@ -27924,17 +27935,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
       return safe.join('; ');
     }
+    // Önce DOMPurify (güncel tutulan, test edilmiş kütüphane) ham HTML'i temel
+    // seviyede temizler: script/event-handler/mutation-XSS gibi bilinen tüm
+    // saldırı vektörlerine karşı savunma bu katmanda. DOMPurify herhangi bir
+    // sebeple yüklenemezse (CDN engellenmişse vb.) hiç HTML üretmeyip düz
+    // metne düşüyoruz — el yazması bir DOM temizleyiciye geri dönmek yerine
+    // güvenli tarafta hata vermeyi tercih ediyoruz.
+    function forumBasicPurify(dirtyHtml) {
+      if (typeof DOMPurify === 'undefined') {
+        const d = document.createElement('div');
+        d.textContent = dirtyHtml || '';
+        return d.innerHTML;
+      }
+      return DOMPurify.sanitize(dirtyHtml || '', {
+        ALLOWED_TAGS: Array.from(FORUM_RTE_ALLOWED_TAGS).map(t => t.toLowerCase()),
+        ALLOWED_ATTR: ['src', 'href', 'style', 'size', 'color', 'open', 'class'],
+        ALLOW_DATA_ATTR: false
+      });
+    }
     function forumSanitizeHtml(dirtyHtml) {
       const wrapper = document.createElement('div');
-      wrapper.innerHTML = dirtyHtml || '';
+      wrapper.innerHTML = forumBasicPurify(dirtyHtml);
 
-      // ÖNEMLİ (güvenlik): node.childNodes üzerinde ALINMIŞ BİR SNAPSHOT'I (`[...node.childNodes]`)
-      // gezmek yerine canlı listeyi geziyoruz. Sebebi: izin verilmeyen bir etiket "unwrap" edilirken
-      // (içindeki çocuklar node'a taşınıp kendisi silinirken) o taşınan çocuklar YENİ eklenmiş
-      // sayılıyor — bir snapshot üzerinde ilerleyen döngü bunları bir daha HİÇ görmüyor ve
-      // temizlenmeden çıktıya sızıyorlardı (ör. <bilinmeyen-etiket><img src=x onerror=...></bilinmeyen-etiket>
-      // ile onerror hiç temizlenmiyordu). Canlı listede index ile ilerleyip, unwrap sonrası index'i
-      // İLERLETMEDEN devam ederek taşınan çocukların da bu fonksiyondan geçmesini garantiliyoruz.
+      // 2. katman — proje-özel whitelist: DOMPurify hangi img/iframe *kaynaklarına*
+      // (host bazlı) ve hangi inline stil *özelliklerine* izin verildiğini bilmez,
+      // bunu burada uyguluyoruz. Bu noktada gelen HTML zaten DOMPurify'dan geçmiş
+      // olduğundan (script/on* temizlenmiş) burada sadece proje kurallarını uyguluyoruz.
       function clean(node) {
         let i = 0;
         while (i < node.childNodes.length) {
@@ -27967,7 +27993,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             [...child.attributes].forEach(attr => { if (attr.name.toLowerCase() !== 'src') child.removeAttribute(attr.name); });
             child.setAttribute('allowfullscreen', '');
             child.setAttribute('referrerpolicy', 'no-referrer');
-            child.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
+            // GÜVENLİK: allow-scripts + allow-same-origin birlikte verilirse, iframe içeriği
+            // sandbox kısıtlamasını fiilen etkisizleştirebilir (bilinen bypass deseni).
+            // YouTube/Vimeo embed'leri allow-same-origin olmadan da çalışır.
+            child.setAttribute('sandbox', 'allow-scripts allow-presentation allow-popups');
             i++; continue;
           }
           // Öznitelikleri temizle
