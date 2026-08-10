@@ -1,9 +1,13 @@
- <!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
 <script>
-/* Tema FOUC-önleyici: sayfa çizilmeden önce kayıtlı/oto tercihi uygula */
+/* Tema FOUC-önleyici: sayfa çizilmeden önce kayıtlı/oto tercihi uygula.
+   Bu sadece STANDALONE açılış (parent yok) veya parent'ın henüz mesaj
+   göndermediği ilk an için geçerlidir — ÜmitMod Store içinde iframe
+   olarak açıldığında parent'tan gelen postMessage bunun üzerine yazar
+   (bkz. dosya sonundaki tema senkronizasyon scripti). */
 (function(){
   try{
     var THEME_KEY='umitmodTheme', AUTO_KEY='umitmodThemeAuto';
@@ -16,6 +20,12 @@
       theme=localStorage.getItem(THEME_KEY)||'dark';
     }
     if(theme==='light')document.documentElement.setAttribute('data-theme','light');
+  }catch(e){}
+  // İframe içindeysek parent'tan güncel temayı hemen iste (m3u-studio ile aynı desen)
+  try{
+    if(window.parent && window.parent!==window){
+      window.parent.postMessage({source:'umitmod-tv',type:'theme-request'},'*');
+    }
   }catch(e){}
 })();
 </script>
@@ -162,19 +172,6 @@ body{
 .tbbtn{background:var(--bg3);border:1px solid var(--bord);border-radius:9px;padding:7px 10px;color:var(--text2);cursor:pointer;display:flex;align-items:center;gap:5px;font-size:.75rem;font-weight:600;transition:all .2s;white-space:nowrap;}
 .tbbtn:hover{border-color:var(--bord2);color:var(--text);}
 .tbbtn.on{border-color:var(--acc);color:var(--acc);}
-
-.theme-combo{
-  display:flex;align-items:center;gap:6px;
-  background:var(--bg3);border:1px solid var(--bord);border-radius:9px;
-  padding:5px 8px;flex-shrink:0;cursor:pointer;transition:all .2s;
-}
-.theme-combo:hover{border-color:var(--bord2);}
-.theme-combo-main{display:flex;align-items:center;gap:5px;color:var(--text2);font-size:.75rem;font-weight:600;transition:opacity .2s;}
-.theme-combo-main svg{width:14px;height:14px;flex-shrink:0;}
-.theme-combo-main.dim{opacity:.45;pointer-events:none;}
-.theme-combo-div{width:1px;align-self:stretch;background:var(--bord);}
-.theme-combo-auto{display:flex;align-items:center;gap:4px;color:var(--text2);font-size:.68rem;font-weight:700;cursor:pointer;letter-spacing:.3px;}
-.theme-combo-auto input{margin:0;accent-color:var(--acc2);cursor:pointer;width:12px;height:12px;}
 
 #body{
   flex:1;display:flex;overflow:hidden;
@@ -552,8 +549,6 @@ body{
   .vol-sl{width:56px;}
   .tbbtn.hm{display:none;}
   .ch-badge{font-size:1rem;}
-  .theme-combo-main span{display:none;}
-  .theme-combo{padding:5px 6px;}
   .mcatbtn{
     flex-shrink:0;border-radius:18px;padding:5px 11px;
     background:var(--bg3);border:1px solid var(--bord);
@@ -685,20 +680,9 @@ body{
       <button class="tbbtn" onclick="doFullscreen()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
       </button>
-      <div class="theme-combo" id="themeCombo" title="Gündüz / Karanlık Tema (tik: 07:00-19:00 otomatik)">
-        <div class="theme-combo-main" id="themeMain">
-          <span id="themeIco" style="width:14px;height:14px;display:inline-flex">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 109 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 01-4.4 2.26 5.403 5.403 0 01-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
-          </span>
-          <span id="themeLbl">Karanlık</span>
-        </div>
-        <div class="theme-combo-div"></div>
-        <label class="theme-combo-auto" for="themeAutoChk">
-          <input type="checkbox" id="themeAutoChk"><span>Oto</span>
-        </label>
-      </div>
     </div>
   </div>
+
 
   <div id="body">
 
@@ -893,8 +877,27 @@ let favs=new Set(), curFit='contain';
 const vid=document.getElementById('vid');
 const PLKEY='umittv_pls', TVKEY='umittv_tv', FAVKEY='umittv_favs';
 
-// KENDİ PROXY'N
-const MY_PROXY = 'https://proxy.umitmodpremiumtr.workers.dev/?stream=';
+// ── PROXY / DIRECT-DOMAIN TANIMLARI (UmiDoTiVi ile birebir) ──
+const STREAM_PROXY  = 'https://proxy.umitmodpremiumtr.workers.dev/?stream=';
+const STREAM_PROXY2 = 'https://turk.sadecenjoy.workers.dev/proxy?url=';
+// Bu domainler kendi proxy/worker altyapısını barındırır → asla ek proxy'den geçirme
+const DIRECT_DOMAINS = [
+  'trycloudflare.com','ngrok.io','ngrok-free.app','localhost',
+  '127.0.0.1','192.168.','10.0.','172.16.',
+  'workers.dev',            // Cloudflare Workers (kabloxx.umittv.workers.dev dahil) → direkt
+  'deno.net','deno.dev'     // Deno Deploy worker'lar → direkt
+];
+// Referer/Origin korumalı bilinen domainler → doğrudan proxy ile aç
+const REFERER_PROTECTED_DOMAINS = [
+  'kanal7-live','securestream','protected-stream','cdntr.net','dosya.tv','ekostream'
+];
+// Yüksek çözünürlüklü / CORS izinli CDN'ler → her zaman direkt
+const HIGH_RES_DIRECT_DOMAINS = [
+  'daioncdn.net','medya.trt.com.tr','trt.com.tr','trtworld.com','cdn.trt',
+  'akamaihd.net','akamaized.net','fastly.net','cloudfront.net','cdn77.com',
+  'cdngslb.com','cdn.hanzomedia','be-in.tv','edem.tv','ottdmz.com',
+  'flussonic.com','antmedia.io','wowza','nimble'
+];
 
 /* ══ STORAGE ══ */
 function savePls(){ try{localStorage.setItem(PLKEY,JSON.stringify(pls.map(p=>({name:p.name,url:p.url,epg:p.epg||''}))))}catch(e){} }
@@ -967,19 +970,31 @@ async function launch(){
   setTimeout(()=>{hideLoad();showApp();if(channels.length)playIdx(0);},350);
 }
 
-/* ══ M3U FETCH (KENDİ PROXY İLE) ══ */
+/* ══ M3U FETCH — kendi worker'ı olan linkler (workers.dev, deno.net vb.)
+   önce DOĞRUDAN denenir; diğerleri önce proxy, olmazsa doğrudan. ══ */
 async function fetchM3U(url){
-  const proxyUrl = MY_PROXY + encodeURIComponent(url);
-  try {
-    setLdMsg('Liste proxy üzerinden yükleniyor...');
-    const r = await fetch(proxyUrl);
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    const text = await r.text();
-    console.log('Liste yüklendi');
-    return parseM3U(text);
-  } catch(e) {
-    throw new Error('Liste yüklenemedi: ' + e.message);
+  const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
+  const attempts = isDirect
+    ? [{label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})}, {label:'proxy üzerinden', fn:()=>fetch(STREAM_PROXY+encodeURIComponent(url))}]
+    : [{label:'proxy üzerinden', fn:()=>fetch(STREAM_PROXY+encodeURIComponent(url))}, {label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})}];
+
+  let lastErr=null;
+  for(const a of attempts){
+    try{
+      setLdMsg('Liste '+a.label+' yükleniyor...');
+      const r = await a.fn();
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      const text = await r.text();
+      const chs = parseM3U(text);
+      if(!chs.length) throw new Error('Kanal bulunamadı (boş/geçersiz M3U)');
+      console.log('Liste yüklendi ('+a.label+')');
+      return chs;
+    }catch(err){
+      lastErr=err;
+      console.warn('Liste '+a.label+' başarısız:', err.message);
+    }
   }
+  throw new Error('Liste yüklenemedi: '+(lastErr?lastErr.message:'bilinmeyen hata'));
 }
 
 function parseM3U(txt){
@@ -1004,12 +1019,18 @@ function parseM3U(txt){
 
 /* ══ EPG ══ */
 async function fetchEPG(url){
-  try{
-    const proxyUrl = MY_PROXY + encodeURIComponent(url);
-    const r = await fetch(proxyUrl);
-    if(!r.ok) return {};
-    return parseXMLTV(await r.text());
-  }catch{return{};}
+  const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
+  const attempts = isDirect
+    ? [()=>fetch(url,{cache:'no-store'}), ()=>fetch(STREAM_PROXY+encodeURIComponent(url))]
+    : [()=>fetch(STREAM_PROXY+encodeURIComponent(url)), ()=>fetch(url,{cache:'no-store'})];
+  for(const fn of attempts){
+    try{
+      const r = await fn();
+      if(!r.ok) continue;
+      return parseXMLTV(await r.text());
+    }catch{}
+  }
+  return {};
 }
 
 function parseXMLTV(xml){
@@ -1102,60 +1123,107 @@ function renderCh(){
   });
 }
 
-/* ══ PLAYBACK (KENDİ PROXY İLE) ══ */
-function streamLoad(url){
+/* ══ PLAYBACK — UmiDoTiVi ile birebir aynı akış açma mantığı ══
+   Kaynak: umidotivi9-1-1x.html (startHls + resumeChannel). Cloudflare
+   Workers / Deno gibi kendi proxy'sini barındıran linkler (kabloxx vb.)
+   DOĞRUDAN açılır — hiçbir zaman ek proxy'den geçirilmez. Referer korumalı
+   bilinen domainler ise proxy ile açılır. Diğerleri önce doğrudan denenir,
+   HLS hata verirse proxy zincirine (STREAM_PROXY → STREAM_PROXY2 → native) düşer. */
+
+function streamLoad(rawUrl){
   if(hls){hls.destroy();hls=null;}
-  vid.src='';
+  vid.pause();
+  vid.removeAttribute('src');
+  vid.load();
   vid.dataset.fit=curFit;
-  if(url==='DEMO_NONE'){showSpin(false);setStatus('Demo kanal','err');return;}
+  if(rawUrl==='DEMO_NONE'){showSpin(false);setStatus('Demo kanal','err');return;}
 
-  // TÜM URL'LERİ PROXY'DEN GEÇİR
-  let finalUrl = MY_PROXY + encodeURIComponent(url);
-  console.log('Stream proxy:', finalUrl.substring(0, 100) + '...');
+  const needsDirect = DIRECT_DOMAINS.some(d=>rawUrl.includes(d));
+  const needsStreamProxy = !needsDirect && REFERER_PROTECTED_DOMAINS.some(d=>rawUrl.includes(d));
+  const isHighResDirect = !needsDirect && HIGH_RES_DIRECT_DOMAINS.some(d=>rawUrl.includes(d));
 
-  const tryHLS=()=>{
-    if(typeof Hls!=='undefined'&&Hls.isSupported()){
-      hls=new Hls({
-        enableWorker:false,
-        lowLatencyMode:false,
-        maxBufferLength:30,
-        maxMaxBufferLength:60,
-        xhrSetup: function(xhr, url) {
-          xhr.setRequestHeader('User-Agent', 'Mozilla/5.0');
-        }
-      });
-      hls.loadSource(finalUrl);
-      hls.attachMedia(vid);
-      hls.on(Hls.Events.MANIFEST_PARSED,()=>{
-        vid.play().catch(()=>{});
-        setFit(curFit);
-        setStatus((channels[curIdx]?.name||'')+' ▶ CANLI','ok');
-      });
-      hls.on(Hls.Events.ERROR,(_,d)=>{
-        if(d.fatal){
-          console.error('HLS hatası:', d);
-          setStatus('Akış hatası','err');
-          showSpin(false);
-          tryDirectPlay(finalUrl);
-        }
-      });
-    }else if(vid.canPlayType('application/vnd.apple.mpegurl')){
-      vid.src=finalUrl;
-      vid.play().catch(()=>{});
-    }else{
-      vid.src=finalUrl;
-      vid.play().catch(()=>{});
+  function startHls(streamUrl){
+    if(typeof Hls==='undefined'||!Hls.isSupported()){
+      vid.src=streamUrl; vid.load();
+      vid.play().catch(e=>console.warn('Native play hatası:',e));
+      return;
     }
-  };
-
-  function tryDirectPlay(streamUrl) {
-    vid.src = streamUrl;
-    vid.play().catch(e => {
-      console.error('Direkt oynatma hatası:', e);
+    if(hls){hls.destroy();hls=null;}
+    hls=new Hls({
+      enableWorker:true,
+      lowLatencyMode:false,
+      liveSyncDurationCount:3,
+      liveMaxLatencyDurationCount:Infinity,
+      backBufferLength:0,
+      maxBufferLength:12,
+      maxMaxBufferLength:24,
+      fragLoadingMaxRetry:6,
+      fragLoadingRetryDelay:200,
+      manifestLoadingMaxRetry:4,
+      levelLoadingMaxRetry:4,
+      startLevel:-1,
+      xhrSetup:function(xhr){
+        xhr.withCredentials=false;
+        try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}
+      }
     });
+
+    let fallbackDone=false, mediaErrorCount=0;
+
+    hls.on(Hls.Events.MANIFEST_PARSED,()=>{
+      vid.play().catch(()=>{});
+      setFit(curFit);
+      setStatus((channels[curIdx]?.name||'')+' ▶ CANLI','ok');
+    });
+
+    hls.on(Hls.Events.ERROR,(_,d)=>{
+      if(!d.fatal)return;
+
+      if(d.type===Hls.ErrorTypes.MEDIA_ERROR){
+        mediaErrorCount++;
+        if(mediaErrorCount===1){try{hls.recoverMediaError();}catch(e){}return;}
+        if(mediaErrorCount===2){try{hls.swapAudioCodec();hls.recoverMediaError();}catch(e){}return;}
+        if(mediaErrorCount===3){
+          try{hls.detachMedia();setTimeout(()=>{try{hls.attachMedia(vid);hls.recoverMediaError();}catch(e){}},200);}catch(e){}
+          return;
+        }
+      }
+
+      if(fallbackDone)return;
+      fallbackDone=true;
+      console.error('HLS hatası:',d);
+      hls.destroy();hls=null;
+
+      if(needsStreamProxy && !streamUrl.includes('proxy.umitmodpremiumtr') && !streamUrl.includes('turk.sadecenjoy')){
+        setStatus('Yedek bağlantı deneniyor...','buf');
+        startHls(STREAM_PROXY2+encodeURIComponent(rawUrl));
+      }else if(rawUrl.startsWith('http:')&&!streamUrl.includes('proxy')){
+        setStatus('Proxy üzerinden bağlanıyor...','buf');
+        startHls(STREAM_PROXY+encodeURIComponent(rawUrl));
+      }else if(!streamUrl.includes(STREAM_PROXY)&&!needsDirect){
+        setStatus('Proxy üzerinden bağlanıyor...','buf');
+        startHls(STREAM_PROXY+encodeURIComponent(rawUrl));
+      }else{
+        setStatus('Akış hatası','err');
+        showSpin(false);
+        vid.src=rawUrl;vid.load();vid.play().catch(()=>{});
+      }
+    });
+
+    hls.attachMedia(vid);
+    hls.loadSource(streamUrl);
   }
 
-  setTimeout(tryHLS,500);
+  // ── Karar: hangi URL ile başlanacak ──
+  if(needsStreamProxy){
+    startHls(STREAM_PROXY+encodeURIComponent(rawUrl));      // Referer korumalı → direkt proxy
+  }else if(needsDirect||isHighResDirect){
+    startHls(rawUrl);                                        // Kendi proxy'si var / CORS izinli CDN → direkt
+  }else if(rawUrl.startsWith('http:')){
+    startHls(STREAM_PROXY+encodeURIComponent(rawUrl));       // Mixed content → proxy zorunlu
+  }else{
+    startHls(rawUrl);                                        // Normal HLS → önce direkt dene
+  }
 
   vid.onwaiting=()=>{showSpin(true);setStatus('Tamponlanıyor...','buf');};
   vid.onloadedmetadata=()=>{setFit(curFit);};
@@ -1173,6 +1241,7 @@ function streamLoad(url){
     setStatus('Yüklenemedi','err');
   };
 }
+
 
 function setPPIcon(paused){
   document.getElementById('pp-ico').setAttribute('d',paused
@@ -1546,63 +1615,37 @@ function getDemoCh(){return[
 /* ══ INIT ══ */
 loadPls();
 
-/* ══ GÜNDÜZ / GECE TEMA ══ */
-const THEME_KEY='umitmodTheme', THEME_AUTO_KEY='umitmodThemeAuto';
-const SVG_SUN='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 7a5 5 0 100 10 5 5 0 000-10zm0-5a1 1 0 011 1v2a1 1 0 01-2 0V3a1 1 0 011-1zm0 17a1 1 0 011 1v2a1 1 0 01-2 0v-2a1 1 0 011-1zM4.22 4.22a1 1 0 011.42 0l1.41 1.41a1 1 0 11-1.41 1.42L4.22 5.64a1 1 0 010-1.42zm12.73 12.73a1 1 0 011.41 0l1.42 1.41a1 1 0 01-1.42 1.42l-1.41-1.42a1 1 0 010-1.41zM1 12a1 1 0 011-1h2a1 1 0 010 2H2a1 1 0 01-1-1zm17 0a1 1 0 011-1h2a1 1 0 010 2h-2a1 1 0 01-1-1zM4.22 19.78a1 1 0 010-1.41l1.41-1.42a1 1 0 111.42 1.42l-1.42 1.41a1 1 0 01-1.41 0zM16.95 4.22a1 1 0 010 1.42l-1.41 1.41a1 1 0 11-1.42-1.41l1.42-1.42a1 1 0 011.41 0z"/></svg>';
-const SVG_MOON='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a9 9 0 109 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 01-4.4 2.26 5.403 5.403 0 01-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>';
-let umitAutoThemeTimer=null;
-function umitApplyThemeUI(theme){
-  const ico=document.getElementById('themeIco');
-  const lbl=document.getElementById('themeLbl');
-  if(theme==='light'){
-    if(ico)ico.innerHTML=SVG_SUN.replace('<svg ','<svg width="14" height="14" ');
-    if(lbl)lbl.textContent='Gündüz';
-  }else{
-    if(ico)ico.innerHTML=SVG_MOON.replace('<svg ','<svg width="14" height="14" ');
-    if(lbl)lbl.textContent='Karanlık';
-  }
-}
-function umitSetTheme(theme){
+/* ══ TEMA SENKRONİZASYONU (ÜmitMod Store ile — m3u-studio.html ile birebir aynı desen) ══
+   TV İzle artık Store'un içinde bir iframe/panel (m3u-studio gibi) olarak
+   çalıştığından kendi gündüz/gece toggle'ı YOK. Ana sayfa (Store), kendi
+   data-theme durumunu her değiştiğinde ve bu sayfa ilk yüklendiğinde
+   postMessage ile buraya iletir; biz de aynı attribute'ü uygularız.
+   Store'suz (standalone) açılırsa kayıtlı/oto tercihe göre kendi başına çalışır. */
+function umitTvApplyTheme(theme){
   if(theme==='light')document.documentElement.setAttribute('data-theme','light');
   else document.documentElement.removeAttribute('data-theme');
-  try{localStorage.setItem(THEME_KEY,theme);}catch(e){}
-  umitApplyThemeUI(theme);
 }
-function umitAutoThemeCompute(){const h=new Date().getHours();return(h>=7&&h<19)?'light':'dark';}
-function umitAutoThemeTick(){umitSetTheme(umitAutoThemeCompute());}
-function umitAutoThemeStart(){umitAutoThemeTick();if(umitAutoThemeTimer)clearInterval(umitAutoThemeTimer);umitAutoThemeTimer=setInterval(umitAutoThemeTick,60*1000);}
-function umitAutoThemeStop(){if(umitAutoThemeTimer){clearInterval(umitAutoThemeTimer);umitAutoThemeTimer=null;}}
-function umitApplyAutoThemeUI(enabled){
-  const chk=document.getElementById('themeAutoChk');
-  if(chk)chk.checked=!!enabled;
-  const main=document.getElementById('themeMain');
-  if(main)main.classList.toggle('dim',!!enabled);
-}
-(function initTheme(){
-  umitApplyThemeUI(document.documentElement.getAttribute('data-theme')==='light'?'light':'dark');
-  let autoOn=false;
-  try{autoOn=localStorage.getItem(THEME_AUTO_KEY)==='1';}catch(e){}
-  umitApplyAutoThemeUI(autoOn);
-  if(autoOn)umitAutoThemeStart();
-  const combo=document.getElementById('themeCombo');
-  if(combo){
-    combo.addEventListener('click',ev=>{
-      if(ev.target.closest('.theme-combo-auto'))return;
-      const chk=document.getElementById('themeAutoChk');
-      if(chk&&chk.checked)return;
-      const isLight=document.documentElement.getAttribute('data-theme')==='light';
-      umitSetTheme(isLight?'dark':'light');
-    });
-  }
-  const autoChk=document.getElementById('themeAutoChk');
-  if(autoChk){
-    autoChk.addEventListener('click',ev=>ev.stopPropagation());
-    autoChk.addEventListener('change',()=>{
-      const on=autoChk.checked;
-      try{localStorage.setItem(THEME_AUTO_KEY,on?'1':'0');}catch(e){}
-      umitApplyAutoThemeUI(on);
-      if(on)umitAutoThemeStart();else umitAutoThemeStop();
-    });
+window.addEventListener('message',function(ev){
+  const d=ev.data;
+  if(!d||d.source!=='umitmod-store'||d.type!=='theme')return;
+  umitTvApplyTheme(d.theme==='light'?'light':'dark');
+});
+
+// Standalone fallback: parent yoksa (bağımsız açılışsa) kendi oto/manuel temasını yönet
+(function standaloneThemeFallback(){
+  const hasParent=(function(){try{return window.parent&&window.parent!==window;}catch(e){return false;}})();
+  if(hasParent)return; // Store içindeyiz — tema tamamen postMessage ile geliyor
+  const THEME_KEY='umitmodTheme', AUTO_KEY='umitmodThemeAuto';
+  function compute(){const h=new Date().getHours();return(h>=7&&h<19)?'light':'dark';}
+  let auto=false;
+  try{auto=localStorage.getItem(AUTO_KEY)==='1';}catch(e){}
+  if(auto){
+    umitTvApplyTheme(compute());
+    setInterval(()=>umitTvApplyTheme(compute()),60*1000);
+  }else{
+    let t='dark';
+    try{t=localStorage.getItem(THEME_KEY)||'dark';}catch(e){}
+    umitTvApplyTheme(t);
   }
 })();
 </script>
