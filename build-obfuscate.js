@@ -106,6 +106,17 @@ function processHtmlDocument(html, label) {
   let scriptIndex = 0;
   html = html.replace(/(<script(?![^>]*\bsrc=)[^>]*>)([\s\S]*?)(<\/script>)/gi, (match, open, code, close) => {
     scriptIndex++;
+    // type="text/plain" (veya application/json vb. JS olmayan) script tag'leri
+    // JavaScript değil, veri taşıyıcısıdır (örn. tvSourceB64/studioSourceB64
+    // placeholder'ları). Bunları obfuscator'a vermek hem anlamsız hem de
+    // parse hatasına/veri bozulmasına yol açabilir — dokunmadan bırak.
+    const typeMatch = open.match(/\btype\s*=\s*["']([^"']*)["']/i);
+    const scriptType = typeMatch ? typeMatch[1].toLowerCase() : '';
+    const isJs = !scriptType || scriptType === 'text/javascript' || scriptType === 'application/javascript' || scriptType === 'module';
+    if (!isJs) {
+      console.log(`[${label}] Script #${scriptIndex}: type="${scriptType}" JS değil, obfuscate atlanıyor`);
+      return match;
+    }
     const trimmed = code.trim();
     if (!trimmed) return match; // boş script tag'ine dokunma
 
