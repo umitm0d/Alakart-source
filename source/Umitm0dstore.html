@@ -14056,8 +14056,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Kullanıcının approved ve banned alanlarını canlı dinler, herhangi biri değişince ekranı günceller
     let userStatusRef = null;
-    function watchUserStatus(user) {
+    function watchUserStatus(user, retryCount) {
       if (!firebaseReady || !user) return;
+      retryCount = retryCount || 0;
       if (userStatusRef) userStatusRef.off();
       userStatusRef = firebaseDB.ref('users/' + user.uid);
       userStatusRef.on('value', snap => {
@@ -14109,6 +14110,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // hem konsola (teşhis için) hem de doğrudan gate'in üzerine (kullanıcı
         // görsün diye) yazıyoruz.
         console.error('[watchUserStatus] users/' + user.uid + ' okunamadı:', err && err.code, err && err.message);
+        // Google popup girişi sırasında (ör. hesap seçim ekranındayken geri tuşuna
+        // basılması gibi) onAuthStateChanged bazen auth SDK'nın client tarafında
+        // "user var" dediği ama server tarafındaki (RTDB kurallarının kontrol ettiği)
+        // auth context'in henüz tam propagate olmadığı çok kısa bir ara duruma denk
+        // gelebiliyor. Bu durumda ilk okuma PERMISSION_DENIED ile başarısız olur ama
+        // birkaç yüz ms sonra token gerçekten propagate olduğunda tekrar denendiğinde
+        // başarılı olur. Bu yüzden hemen hata göstermek yerine, sınırlı sayıda (3),
+        // artan gecikmeli bir retry yapıyoruz. Gerçekten kalıcı bir izin sorunuysa
+        // (ör. kurallar değişti, custom token bozuk) retry'lar da başarısız olur ve
+        // aşağıdaki mevcut hata ekranı yine gösterilir — kullanıcı sonsuza kadar
+        // sessizce takılı kalmaz.
+        if (err && err.code === 'PERMISSION_DENIED' && retryCount < 3) {
+          const delay = 400 * (retryCount + 1); // 400ms, 800ms, 1200ms
+          setTimeout(() => {
+            // Bu arada kullanıcı zaten çıkış yaptıysa veya farklı bir hesaba geçtiyse
+            // eski uid için retry yapmayalım.
+            if (currentUser && currentUser.uid === user.uid) {
+              watchUserStatus(user, retryCount + 1);
+            }
+          }, delay);
+          return;
+        }
         const gate = document.getElementById('authGate');
         const gatePending = document.getElementById('authGatePending');
         if (gate && gate.style.display !== 'none') {
@@ -14977,8 +15000,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    async function loadAdminPanel() {
+    async function loadAdminPanel(retryCount) {
       if (!firebaseReady) return;
+      retryCount = retryCount || 0;
       const list = document.getElementById('adminPanelList');
       if (!list) return;
       try {
@@ -15112,6 +15136,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
       } catch (e) {
         console.error('Admin paneli yüklenemedi:', e);
+        // watchUserStatus'taki aynı sebepten (bkz. o fonksiyondaki açıklama): Google
+        // popup girişinden hemen sonra auth token'ın server tarafında (RTDB kuralları)
+        // henüz tam propagate olmadığı kısa bir ara durumda bu okuma PERMISSION_DENIED
+        // ile başarısız olabiliyor. Kalıcı bir izin sorunundan ayırt etmek için sınırlı
+        // sayıda (3) kısa retry yapıyoruz; hâlâ admin ekranındaysak ve currentUser hâlâ
+        // adminse tekrar deneriz, değilse (sekme değişti, çıkış yapıldı vb.) sessizce vazgeçeriz.
+        if (e && e.code === 'PERMISSION_DENIED' && retryCount < 3 && currentUser && currentUser.email === ADMIN_EMAIL) {
+          setTimeout(() => loadAdminPanel(retryCount + 1), 400 * (retryCount + 1));
+          return;
+        }
         list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi.</div>';
       }
     }
