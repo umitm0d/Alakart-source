@@ -6233,6 +6233,43 @@ body.low-perf .alarm-text {
       outline: 3px solid #ffb020 !important;
       outline-offset: 2px;
     }
+    /* ==================== TV GENEL ODAK GÖRÜNÜRLÜĞÜ ====================
+       Yukarıdaki [tabindex] kuralı sadece tabindex atanmış elemanları
+       kapsıyordu; ama uygulamanın geneli (butonlar, linkler, input'lar,
+       forum kartları vb.) çok çeşitli elemanlar. TV'de kumandayla odaklanan
+       HERHANGİ bir eleman (buton, link, input, select, textarea,
+       contenteditable, tabindex'li herhangi bir şey) her zaman net,
+       yüksek kontrastlı bir dış çizgiyle işaretlenmeli — aksi halde
+       kullanıcı kumandayla "nerede" olduğunu göremiyor. */
+    html.tv-device button:focus-visible,
+    html.tv-device button:focus,
+    html.tv-device a:focus-visible,
+    html.tv-device a:focus,
+    html.tv-device input:focus-visible,
+    html.tv-device input:focus,
+    html.tv-device select:focus-visible,
+    html.tv-device select:focus,
+    html.tv-device textarea:focus-visible,
+    html.tv-device textarea:focus,
+    html.tv-device [contenteditable="true"]:focus-visible,
+    html.tv-device [contenteditable="true"]:focus,
+    html.tv-device [role="button"]:focus-visible,
+    html.tv-device [role="button"]:focus {
+      outline: 3px solid #ffb020 !important;
+      outline-offset: 2px;
+      position: relative;
+      z-index: 2;
+    }
+    /* Odaklanan öğe zaten kendi arka planı/gölgesi olan bir kart/buton ise
+       outline'ın köşeleri yuvarlak görünsün diye elemanın kendi
+       border-radius'unu miras alan bir dış hat efekti — outline zaten
+       elemanın kendi radius'unu izler (tarayıcı varsayılanı), ekstra
+       kural gerekmez, ama çok küçük ikon-butonlarda outline'ın
+       görünürlüğünü artırmak için hafif bir gölge de ekliyoruz. */
+    html.tv-device button:focus-visible,
+    html.tv-device [role="button"]:focus-visible {
+      box-shadow: 0 0 0 6px rgba(255,176,32,0.18) !important;
+    }
     
     /* Performans Modu Sorgu Modal */
     .perf-modal {
@@ -30012,6 +30049,118 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         else return;
         e.preventDefault();
       });
+
+      /* ---- 2b) TV'de MODAL YOKKEN de d-pad ile gezinme: ana sayfa, forum,
+         canlı yayın, sohbet vb. tüm normal ekranlar için genel navigasyon.
+         Izgara mantığı modallerle aynı (satır/sütun bazlı), ama alan
+         document.body'nin GÖRÜNÜR öğeleri (modal/overlay'lerin dışındakiler). ---- */
+      function isElementVisible(el) {
+        if (!el || !(el.offsetParent !== null || el === document.body)) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return false;
+        const style = getComputedStyle(el);
+        if (style.visibility === 'hidden' || style.display === 'none' || parseFloat(style.opacity || '1') === 0) return false;
+        return true;
+      }
+
+      function getPageFocusables() {
+        // Görünür herhangi bir modal/overlay varsa (üstte zaten ayrı ele
+        // alınıyor) sayfa geneli gezinmeye karışma — çakışmayı önle.
+        if (getActiveModal()) return [];
+        const all = Array.prototype.slice.call(document.querySelectorAll(FOCUSABLE_SEL));
+        return all.filter(el => isElementVisible(el));
+      }
+
+      let pageGridCache = null;
+      let pageGridCacheAt = 0;
+      function getPageGrid() {
+        const now = performance.now();
+        // Sayfa DOM'u sık değişebilir (yeni forum kartları, bildirimler vb.);
+        // her ok tuşunda yeniden hesapla ama art arda çok hızlı tuşlamalarda
+        // (repeat) 120ms içinde tekrar taramayı önlemek için hafif önbellek.
+        if (pageGridCache && (now - pageGridCacheAt) < 120) return pageGridCache;
+        const items = getPageFocusables();
+        pageGridCache = buildDpadGrid(items);
+        pageGridCacheAt = now;
+        return pageGridCache;
+      }
+
+      document.addEventListener('keydown', (e) => {
+        if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+        if (!document.documentElement.classList.contains('tv-device')) return;
+        if (getActiveModal()) return; // modal açıkken üstteki 2) numaralı blok devrede
+
+        const active = document.activeElement;
+        const isTyping = active && (
+          active.tagName === 'TEXTAREA' ||
+          (active.tagName === 'INPUT' && !['button', 'checkbox', 'radio', 'range', 'color', 'file', 'submit'].includes(active.type)) ||
+          active.isContentEditable
+        );
+        if (isTyping && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
+
+        const grid = getPageGrid();
+        if (!grid.length) return;
+
+        // Şu anki odak sayfa ızgarasında yoksa (ör. body'de veya hiçbir
+        // yerde), viewport içinde görünen en üstteki satırdaki ilk öğeye
+        // odaklan — scroll ile aşağı kaymış sayfalarda görünmeyen bir
+        // öğeye zıplamak kafa karıştırıcı olur.
+        let ri = -1, ci = -1;
+        grid.forEach((row, r) => row.items.forEach((it, c) => { if (it.el === active) { ri = r; ci = c; } }));
+        if (ri === -1) {
+          let startRow = grid.findIndex(row => row.items.some(it => {
+            const r = it.el.getBoundingClientRect();
+            return r.top >= 0 && r.top < window.innerHeight;
+          }));
+          if (startRow === -1) startRow = 0;
+          const it = grid[startRow].items[0];
+          it.el.focus();
+          it.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          e.preventDefault();
+          return;
+        }
+
+        let target = null;
+        if (e.key === 'ArrowRight' && ci < grid[ri].items.length - 1) target = grid[ri].items[ci + 1].el;
+        else if (e.key === 'ArrowLeft' && ci > 0) target = grid[ri].items[ci - 1].el;
+        else if (e.key === 'ArrowDown' && ri < grid.length - 1) target = grid[ri + 1].items[Math.min(ci, grid[ri + 1].items.length - 1)].el;
+        else if (e.key === 'ArrowUp' && ri > 0) target = grid[ri - 1].items[Math.min(ci, grid[ri - 1].items.length - 1)].el;
+        if (!target) return;
+        target.focus();
+        target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        e.preventDefault();
+      });
+
+      /* ---- 2c) Dinamik içerik (forum kartları, uygulama listeleri, sohbet
+         mesajları vb.) sıkça onclick'li ama tabindex'siz DIV/SPAN olarak
+         ekleniyor — bunlar klavye/d-pad ile hiç odaklanamaz. TV modunda,
+         sayfaya eklenen her yeni onclick'li elemana otomatik tabindex="0" +
+         role="button" veriyoruz ki genel d-pad ızgarasına dahil olsunlar.
+         Statik olarak zaten tabindex/button/a olanlara dokunulmaz. */
+      function autoTabIndex(root) {
+        if (!document.documentElement.classList.contains('tv-device')) return;
+        if (root.nodeType !== 1) return;
+        const candidates = root.querySelectorAll ? root.querySelectorAll('[onclick]:not([tabindex]):not(button):not(a):not(input):not(select):not(textarea)') : [];
+        candidates.forEach(el => {
+          el.setAttribute('tabindex', '0');
+          if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
+        });
+        if (root.hasAttribute && root.hasAttribute('onclick') && !root.hasAttribute('tabindex') &&
+            !['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(root.tagName)) {
+          root.setAttribute('tabindex', '0');
+          if (!root.hasAttribute('role')) root.setAttribute('role', 'button');
+        }
+      }
+      autoTabIndex(document.body);
+      const bodyObserver = new MutationObserver((mutations) => {
+        if (!document.documentElement.classList.contains('tv-device')) return;
+        for (const m of mutations) {
+          m.addedNodes.forEach(node => autoTabIndex(node));
+        }
+        // Yeni içerik eklendiğinde ızgara önbelleğini geçersiz kıl.
+        pageGridCache = null;
+      });
+      bodyObserver.observe(document.body, { childList: true, subtree: true });
 
       // Bir modal açıldığında (show class'ı ya da display değişince) ilk
       // odaklanabilir icon/butona otomatik odaklan.
