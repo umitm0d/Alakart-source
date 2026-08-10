@@ -9036,6 +9036,11 @@ body.low-perf .alarm-text {
         </div>
       </a>
     </div>
+    <!-- TV/TVBox tespiti teşhisi: kumandayla erişilebilir tek satır link.
+         Basınca cihazın ekran/dokunmatik/UA bilgisini debugLogs'a (type:'device')
+         gönderir — admin panel > Debug sekmesinde görünür. Giriş öncesi de
+         çalışır (Firebase auth gerekmez, sadece DB yazımı). -->
+    <button type="button" id="authGateDeviceDiagBtn" style="background:none; border:none; color:#5a5a68; font-size:10.5px; text-decoration:underline; cursor:pointer; padding:6px; margin-top:-8px;">Cihaz tanılama bilgisi gönder</button>
   </div>
   <script>
     // ==== TV Box'ta login ekranının arkasında anasayfa görünmesin ====
@@ -9044,6 +9049,25 @@ body.low-perf .alarm-text {
     // Bu yüzden #authGate'in tam ekranı kapladığından JS ile de emin oluyoruz:
     // gerçek piksel genişlik/yükseklik window.innerWidth/innerHeight'tan okunup
     // doğrudan inline style'a yazılıyor (CSS birim hatalarından etkilenmez).
+    // TV/TVBox tanılama: login ekranı açılır açılmaz cihazın tv-device olarak
+    // algılanıp algılanmadığını bir defalığına debugLogs'a gönderir (throttle
+    // sistemi zaten aynı mesajın spam olmasını engeller). Ayrıca kullanıcı
+    // manuel de "Cihaz tanılama bilgisi gönder" linkine basabilir.
+    (function () {
+      function sendDeviceDiag(manual) {
+        try {
+          if (typeof pushDebugLog !== 'function') { setTimeout(() => sendDeviceDiag(manual), 500); return; }
+          pushDebugLog('device', (manual ? 'Manuel cihaz tanılama' : 'Otomatik açılış tanılaması') + ' — TV tespiti: ' + (document.documentElement.classList.contains('tv-device') ? 'TV' : 'TV DEĞİL'));
+        } catch (e) {}
+      }
+      document.getElementById('authGateDeviceDiagBtn')?.addEventListener('click', () => {
+        sendDeviceDiag(true);
+        const btn = document.getElementById('authGateDeviceDiagBtn');
+        if (btn) { const orig = btn.textContent; btn.textContent = 'Gönderildi ✓'; setTimeout(() => { btn.textContent = orig; }, 2500); }
+      });
+      // Sayfa yüklendikten kısa süre sonra otomatik bir kayıt at (throttle sayesinde spam olmaz).
+      setTimeout(() => sendDeviceDiag(false), 3000);
+    })();
     (function () {
       const gate = document.getElementById('authGate');
       if (!gate) return;
@@ -13213,6 +13237,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return false;
     }
 
+    // TV/TVBox tespiti teşhisi için anlık cihaz bilgisi. Her debug log kaydına
+    // otomatik eklenir; ayrıca kullanıcı "Cihaz Bilgimi Gönder" butonuna basınca
+    // tek başına da (type: 'device') gönderilebilir — TVBox'ta konsola erişim
+    // olmadığı için en pratik teşhis yolu budur.
+    function getDebugDeviceSnapshot() {
+      try {
+        return {
+          screenW: screen.width,
+          screenH: screen.height,
+          isTvDeviceClass: document.documentElement.classList.contains('tv-device'),
+          hasTouchStart: ('ontouchstart' in window),
+          maxTouchPoints: navigator.maxTouchPoints || 0,
+          isOkhttp: /okhttp/i.test(navigator.userAgent || ''),
+          coarsePointer: (typeof matchMedia === 'function') ? matchMedia('(hover: none) and (pointer: coarse)').matches : null,
+          liveIsTv: (typeof liveIsTvDevice === 'function') ? liveIsTvDevice() : null
+        };
+      } catch (e) { return null; }
+    }
+
     function pushDebugLog(type, message, stack) {
       try {
         message = String(message == null ? '' : message).slice(0, 800);
@@ -13226,7 +13269,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           url: location.href,
           userAgent: navigator.userAgent,
           userEmail: (typeof currentUser !== 'undefined' && currentUser && currentUser.email) || null,
-          ts: Date.now()
+          ts: Date.now(),
+          // TV/TVBox teşhisi için: ekran boyutu + tv-device class'ı aktif mi +
+          // dokunmatik/pointer bilgisi. Hiremco Matrix Pro gibi cihazların TV
+          // olarak yakalanıp yakalanmadığını admin panelinden görmek için.
+          device: getDebugDeviceSnapshot()
         };
         if (firebaseReady && firebaseDB) {
           writeDebugLogEntry(entry);
@@ -15080,19 +15127,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (adminActiveTab !== 'debug') return;
       const list = document.getElementById('adminPanelList');
       if (!list) return;
-      const typeLabels = { error: 'Hata', exception: 'Kırılma', promise: 'Promise', warn: 'Uyarı' };
-      const typeColors = { error: '#ff6b6b', exception: '#ff6b6b', promise: '#ffa640', warn: '#ffb020' };
+      const typeLabels = { error: 'Hata', exception: 'Kırılma', promise: 'Promise', warn: 'Uyarı', device: 'Cihaz' };
+      const typeColors = { error: '#ff6b6b', exception: '#ff6b6b', promise: '#ffa640', warn: '#ffb020', device: '#5a8aff' };
       const filtered = adminDebugFilterType === 'all'
         ? adminDebugLogsCache
         : adminDebugFilterType === 'error'
-          ? adminDebugLogsCache.filter(l => l.type !== 'warn')
-          : adminDebugLogsCache.filter(l => l.type === 'warn');
+          ? adminDebugLogsCache.filter(l => l.type !== 'warn' && l.type !== 'device')
+          : adminDebugFilterType === 'warn'
+            ? adminDebugLogsCache.filter(l => l.type === 'warn')
+            : adminDebugLogsCache.filter(l => l.type === 'device');
 
       const filterBar = `
-        <div style="display:flex; gap:6px; margin-bottom:4px;">
+        <div style="display:flex; gap:6px; margin-bottom:4px; flex-wrap:wrap;">
           <button class="adminDebugFilterBtn" data-filter="all" style="flex:1; background:${adminDebugFilterType === 'all' ? 'rgba(0,255,136,0.15)' : 'rgba(255,255,255,0.05)'}; border:none; color:${adminDebugFilterType === 'all' ? '#00ff88' : '#9a9aa8'}; border-radius:8px; padding:7px; font-size:11.5px; cursor:pointer;">Tümü (${adminDebugLogsCache.length})</button>
           <button class="adminDebugFilterBtn" data-filter="error" style="flex:1; background:${adminDebugFilterType === 'error' ? 'rgba(255,80,80,0.15)' : 'rgba(255,255,255,0.05)'}; border:none; color:${adminDebugFilterType === 'error' ? '#ff6b6b' : '#9a9aa8'}; border-radius:8px; padding:7px; font-size:11.5px; cursor:pointer;">Hatalar</button>
           <button class="adminDebugFilterBtn" data-filter="warn" style="flex:1; background:${adminDebugFilterType === 'warn' ? 'rgba(255,176,32,0.15)' : 'rgba(255,255,255,0.05)'}; border:none; color:${adminDebugFilterType === 'warn' ? '#ffb020' : '#9a9aa8'}; border-radius:8px; padding:7px; font-size:11.5px; cursor:pointer;">Uyarılar</button>
+          <button class="adminDebugFilterBtn" data-filter="device" style="flex:1; background:${adminDebugFilterType === 'device' ? 'rgba(90,138,255,0.15)' : 'rgba(255,255,255,0.05)'}; border:none; color:${adminDebugFilterType === 'device' ? '#5a8aff' : '#9a9aa8'}; border-radius:8px; padding:7px; font-size:11.5px; cursor:pointer;">Cihaz</button>
           <button id="adminDebugClearBtn" title="Tüm logları sil" style="background:rgba(255,80,80,0.1); border:none; color:#ff6b6b; border-radius:8px; padding:7px 10px; font-size:11.5px; cursor:pointer;"><i class="fas fa-trash"></i></button>
         </div>`;
 
@@ -15116,11 +15166,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             </div>
             <div class="admin-debug-msg">${escapeHtml(l.message || '')}</div>
             <div class="admin-debug-meta">${l.userEmail ? escapeHtml(l.userEmail) + ' · ' : ''}${escapeHtml(path)}</div>
-            <div style="display:flex; align-items:center; gap:10px;">
+            ${l.device ? `
+            <div class="admin-debug-device" style="margin-top:6px; padding:8px; background:rgba(255,255,255,0.03); border-radius:6px; font-size:10.5px; color:#9a9aa8; line-height:1.7;">
+              <b style="color:${l.device.isTvDeviceClass ? '#00ff88' : '#ff6b6b'};">${l.device.isTvDeviceClass ? '✓ TV olarak algılandı' : '✗ TV olarak algılanmadı'}</b><br>
+              Ekran: ${l.device.screenW}×${l.device.screenH} · Touch: ${l.device.hasTouchStart ? 'var' : 'yok'} (${l.device.maxTouchPoints}pt) · Coarse pointer: ${l.device.coarsePointer === null ? '?' : (l.device.coarsePointer ? 'evet' : 'hayır')}<br>
+              okhttp: ${l.device.isOkhttp ? 'evet' : 'hayır'} · Live player TV: ${l.device.liveIsTv === null ? '?' : (l.device.liveIsTv ? 'evet' : 'hayır')}
+            </div>` : ''}
+            <div style="display:flex; align-items:center; gap:10px; margin-top:6px;">
               ${l.stack ? `<button class="adminDebugStackToggle" data-id="${safeId}" style="background:none; border:none; color:#5a8aff; font-size:11px; cursor:pointer; padding:0;">Stack trace göster</button>` : ''}
+              ${l.userAgent ? `<button class="adminDebugUaToggle" data-id="${safeId}" style="background:none; border:none; color:#5a8aff; font-size:11px; cursor:pointer; padding:0;">User-Agent göster</button>` : ''}
               <button class="adminDebugDeleteBtn" data-id="${safeId}" style="background:none; border:none; color:#6a6a78; font-size:11px; cursor:pointer; padding:0; margin-left:auto;"><i class="fas fa-times"></i> Sil</button>
             </div>
             ${l.stack ? `<div class="admin-debug-stack" id="stack-${safeId}">${escapeHtml(l.stack)}</div>` : ''}
+            ${l.userAgent ? `<div class="admin-debug-stack" id="ua-${safeId}">${escapeHtml(l.userAgent)}</div>` : ''}
           </div>`;
       }).join('') + '</div>';
 
@@ -15149,6 +15207,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (!el) return;
           const showing = el.classList.toggle('show');
           btn.textContent = showing ? 'Stack trace gizle' : 'Stack trace göster';
+        });
+      });
+      list.querySelectorAll('.adminDebugUaToggle').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const el = document.getElementById('ua-' + btn.dataset.id);
+          if (!el) return;
+          const showing = el.classList.toggle('show');
+          btn.textContent = showing ? 'User-Agent gizle' : 'User-Agent göster';
         });
       });
       list.querySelectorAll('.adminDebugDeleteBtn').forEach(btn => {
