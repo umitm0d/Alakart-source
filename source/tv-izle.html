@@ -301,37 +301,9 @@ body{
 
 .ov-bot{display:flex;flex-direction:column;gap:8px;}
 .prog-wrap{display:flex;flex-direction:column;gap:3px;}
-.prog-bar{width:100%;height:3px;background:rgba(255,255,255,.18);border-radius:3px;cursor:pointer;position:relative;transition:height .15s;}
-.prog-fill{height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:3px;transition:width .5s linear;position:relative;overflow:visible;}
+.prog-bar{width:100%;height:3px;background:rgba(255,255,255,.18);border-radius:3px;overflow:hidden;cursor:pointer;}
+.prog-fill{height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:3px;transition:width .5s linear;}
 .prog-times{display:flex;justify-content:space-between;font-size:.65rem;color:rgba(255,255,255,.45);}
-/* VOD/Dizi oynatımında zaman çubuğu daha kalın ve sürüklenebilir bir "seekbar"
-   olarak kullanılıyor; dokunma hedefini büyütmek için gerçek yükseklik CSS'te,
-   dokunma alanı ise .prog-bar-hit ile (görünmez, çubuğun üstünü/altını da
-   kapsayan) genişletiliyor. */
-.prog-bar.seekable{height:6px;cursor:pointer;}
-.prog-bar.seekable:active,.prog-bar.seekable.dragging{height:9px;}
-.prog-fill.seekable{transition:none;}
-.prog-fill-knob{
-  position:absolute;top:50%;right:-6px;width:12px;height:12px;border-radius:50%;
-  background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.5);transform:translateY(-50%) scale(0);
-  transition:transform .15s;pointer-events:none;
-}
-.prog-bar.seekable:hover .prog-fill-knob,.prog-bar.seekable.dragging .prog-fill-knob{transform:translateY(-50%) scale(1);}
-.prog-bar-hit{
-  position:absolute;left:0;right:0;top:-12px;bottom:-12px; /* dokunma alanını dikeyde genişletir */
-}
-/* Sarma sırasında ortada beliren "+10sn / -25sn / 01:24" göstergesi. */
-#seek-toast{
-  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
-  background:rgba(7,10,16,.85);backdrop-filter:blur(10px);border:1px solid var(--bord2);
-  border-radius:var(--r);padding:12px 22px;display:none;align-items:center;gap:10px;
-  z-index:80;box-shadow:var(--sh);pointer-events:none;
-}
-#seek-toast.show{display:flex;}
-#seek-toast svg{width:20px;height:20px;flex-shrink:0;color:var(--acc);}
-.seek-toast-txt{display:flex;flex-direction:column;gap:2px;align-items:flex-start;}
-.seek-toast-delta{font-size:1.05rem;font-weight:800;color:#fff;font-family:'JetBrains Mono',monospace;}
-.seek-toast-abs{font-size:.7rem;color:var(--text2);font-family:'JetBrains Mono',monospace;}
 .ctrl-row{display:flex;align-items:center;gap:10px;}
 
 .icbtn{
@@ -1001,14 +973,6 @@ select:focus-visible, textarea:focus-visible,
           <div class="dbl-lbl" id="dbl-lbl">Tam Ekran</div>
         </div>
 
-        <div id="seek-toast">
-          <svg id="seek-toast-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
-          <div class="seek-toast-txt">
-            <div class="seek-toast-delta" id="seek-toast-delta"></div>
-            <div class="seek-toast-abs" id="seek-toast-abs"></div>
-          </div>
-        </div>
-
         <div id="ch-transition">
           <div class="ct-card">
             <div class="ct-top">
@@ -1089,10 +1053,7 @@ select:focus-visible, textarea:focus-visible,
 
           <div class="ov-bot">
             <div class="prog-wrap">
-              <div class="prog-bar" id="progbar">
-                <div class="prog-fill" id="progfill" style="width:0%"><div class="prog-fill-knob"></div></div>
-                <div class="prog-bar-hit" id="progbarhit"></div>
-              </div>
+              <div class="prog-bar"><div class="prog-fill" id="progfill" style="width:0%"></div></div>
               <div class="prog-times"><span id="progs"></span><span id="proge"></span></div>
             </div>
             <div class="ctrl-row">
@@ -2292,8 +2253,6 @@ function loadVodStream(url){
   vid.onplay=()=>{setPPIcon(false);};
   vid.onpause=()=>setPPIcon(true);
   vid.onerror=()=>{showSpin(false);setStatus('Yüklenemedi','err');};
-  vid.ontimeupdate=updVodProg;
-  vid.ondurationchange=updVodProg;
 }
 
 /* Kayıtlı ilerleme varsa video oynamaya başlamadan bir "Devam Et" çubuğu
@@ -2510,43 +2469,12 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
     document.getElementById('gh-mute-lbl').textContent=muted?'Ses Kapalı':'Ses Açık';
   }
 
-  /* ══ VOD/Dizi'de yatay sürükleme = ileri/geri sarma ══
-     Ekran genişliğinin tamamını sürüklemek videoyu baştan sona sarar
-     (SEEK_FULL_SWIPE_SEC saniye) — kısa swipe küçük, uzun swipe büyük
-     sarma yapar. Video zamanı sürükleme bitene kadar DEĞİŞTİRİLMEZ;
-     sadece önizleme (toast + progress bar dolgusu) güncellenir, parmak
-     kalkınca gerçek vid.currentTime tek seferde uygulanır — bu hem daha
-     akıcıdır hem de HLS'te sürekli seek çağırmanın tetiklediği
-     tamponlama/kasmayı önler. */
-  const SEEK_FULL_SWIPE_SEC=180; // ekranın tam genişliği ≈ 3 dakika sarma
-  let seekPreviewTime=0, seeking=false;
-
-  function isVodPlaying(){
-    return mediaMode!=='live' && !!curPlayItem && isFinite(vid.duration) && vid.duration>0;
-  }
-  function showSeekToast(deltaSec,newTime){
-    const el=document.getElementById('seek-toast');
-    const ico=document.getElementById('seek-toast-ico');
-    const deltaEl=document.getElementById('seek-toast-delta');
-    const absEl=document.getElementById('seek-toast-abs');
-    const fwd=deltaSec>=0;
-    ico.innerHTML=fwd
-      ?'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 5V1L7 6l5 5V7a6 6 0 11-6 6H4a8 8 0 108-8z"/></svg>'
-      :'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 5V1l5 5-5 5V7a6 6 0 106 6h2a8 8 0 11-8-8z"/></svg>';
-    deltaEl.textContent=(fwd?'+':'−')+fmtDur(Math.abs(deltaSec));
-    absEl.textContent=fmtDur(newTime)+' / '+fmtDur(vid.duration);
-    el.classList.add('show');
-  }
-  function hideSeekToast(){document.getElementById('seek-toast').classList.remove('show');}
-
   pw.addEventListener('touchstart',ev=>{
     if(ev.touches.length!==1)return;
     tx=sx=ev.touches[0].clientX;
     ty=sy=ev.touches[0].clientY;
     touching=true;moved=false;
     startedInCorner=isFs()&&sx<CORNER&&sy<CORNER;
-    seeking=false;
-    if(isVodPlaying())seekPreviewTime=vid.currentTime;
   },{passive:true});
 
   pw.addEventListener('touchmove',ev=>{
@@ -2557,37 +2485,18 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
     if(!moved&&(adx>8||ady>8))moved=true;
     if(!moved)return;
 
-    // VOD/Dizi izlenirken: yatay sürükleme kanal değiştirme yerine
-    // ileri/geri sarma önizlemesi yapar (video zamanı henüz değişmez,
-    // sadece toast + progress bar önizlemesi — parmak kalkınca uygulanır).
-    if(isVodPlaying() && adx>ady*1.2){
-      hideAll();
-      seeking=true;
-      const deltaSec=(dx/W())*SEEK_FULL_SWIPE_SEC;
-      let newTime=Math.max(0,Math.min(vid.duration,vid.currentTime+deltaSec));
-      seekPreviewTime=newTime;
-      showSeekToast(newTime-vid.currentTime,newTime);
-      const fill=document.getElementById('progfill');
-      const bar=document.getElementById('progbar');
-      bar.classList.add('seekable','dragging');
-      fill.classList.add('seekable');
-      fill.style.width=Math.min(100,(newTime/vid.duration)*100)+'%';
-      ev.preventDefault();
-      return;
-    }
-
     if(isFs()){
       hideAll();
       if(startedInCorner){
         // sol üst köşede sürtme = ses göstergesi (bırakınca toggle olur)
         showHint('gh-mute',true);
         muteHintUpdate();
-      } else if(adx>ady*1.4 && dx>0 && mediaMode==='live'){
-        // sağa sürtme = kanal listesi ipucu (sadece canlı yayında)
+      } else if(adx>ady*1.4 && dx>0){
+        // sağa sürtme = kanal listesi ipucu
         showHint('gh-center',true);
         document.getElementById('gh-cen-ico').innerHTML='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v2H4V6zm0 5h16v2H4v-2zm0 5h16v2H4v-2z"/></svg>';
         document.getElementById('gh-cen-lbl').textContent='Kanal Listesi';
-      } else if(ady>adx*1.2 && mediaMode==='live'){
+      } else if(ady>adx*1.2){
         showHint('gh-center',true);
         const dir=dy<0?1:-1; // yukarı = sonraki, aşağı = önceki
         document.getElementById('gh-cen-ico').innerHTML=dir>0
@@ -2600,7 +2509,6 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
     }
 
     if(adx>ady*1.4){
-      if(mediaMode!=='live'){ev.preventDefault();return;} // VOD'da yatay = sadece sarma (yukarıda ele alındı)
       hideAll();
       const dir=dx>0?1:-1;
       showHint('gh-center',true);
@@ -2636,26 +2544,13 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
     const dy=ev.changedTouches[0].clientY-ty;
     const adx=Math.abs(dx),ady=Math.abs(dy);
 
-    if(seeking){
-      seeking=false;
-      hideAll();
-      hideSeekToast();
-      document.getElementById('progbar').classList.remove('dragging');
-      if(isFinite(vid.duration)&&vid.duration>0){
-        vid.currentTime=seekPreviewTime;
-        showControls();
-      }
-      setTimeout(hideAll,300);
-      return;
-    }
-
     if(isFs()&&moved){
       hideAll();
       if(startedInCorner&&adx<CORNER&&ady<CORNER){
         toggleMute();
-      } else if(adx>ady*1.4 && adx>40 && dx>0 && mediaMode==='live'){
+      } else if(adx>ady*1.4 && adx>40 && dx>0){
         openFsChlist();
-      } else if(ady>adx*1.2 && ady>40 && mediaMode==='live'){
+      } else if(ady>adx*1.2 && ady>40){
         if(dy<0)nextCh(); else prevCh();
       }
       setTimeout(hideAll,300);
@@ -2680,7 +2575,7 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
           showControls();
         },320);
       }
-    } else if(adx>ady*1.4&&adx>40&&mediaMode==='live'){
+    } else if(adx>ady*1.4&&adx>40){
       if(dx>0)nextCh(); else prevCh();
     }
     setTimeout(hideAll,500);
@@ -2718,106 +2613,14 @@ function renderEPG(){
   });
 }
 
-/* ══ PROGRESS ══
-   Canlı yayında bu çubuk EPG (yayın akışı) ilerlemesini gösterir — tıklanamaz.
-   VOD/Dizi'de ise gerçek video zaman çubuğuna dönüşür: tıklanabilir/
-   sürüklenebilir "seekbar" olur, video oynadıkça otomatik güncellenir. */
+/* ══ PROGRESS ══ */
 function updProg(){
-  if(mediaMode!=='live')return; // VOD/dizide vid.ontimeupdate devralır
-  const bar=document.getElementById('progbar');
-  bar.classList.remove('seekable');
-  document.getElementById('progfill').classList.remove('seekable');
   if(!channels[curIdx])return;
   const now=epgNow(channels[curIdx].tvg_id);
   if(!now||!now.start||!now.stop){document.getElementById('progfill').style.width='0%';return;}
   const pct=Math.min(100,((Date.now()-+now.start)/(+now.stop-+now.start))*100);
   document.getElementById('progfill').style.width=pct+'%';
 }
-
-function fmtDur(s){
-  if(!isFinite(s)||s<0)s=0;
-  s=Math.floor(s);
-  const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), sec=s%60;
-  return h>0
-    ? `${h}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`
-    : `${m}:${String(sec).padStart(2,'0')}`;
-}
-
-/* VOD/Dizi zaman çubuğunu vid.currentTime/duration ile senkron tutar. */
-function updVodProg(){
-  if(mediaMode==='live')return;
-  const bar=document.getElementById('progbar');
-  const fill=document.getElementById('progfill');
-  bar.classList.add('seekable');
-  fill.classList.add('seekable');
-  const dur=vid.duration;
-  if(!isFinite(dur)||dur<=0){fill.style.width='0%';return;}
-  if(vodSeekState.dragging)return; // sürüklerken video zamanı geçici olarak yanlış olabilir, çubuğu ezme
-  const pct=Math.min(100,(vid.currentTime/dur)*100);
-  fill.style.width=pct+'%';
-  document.getElementById('progs').textContent=fmtDur(vid.currentTime);
-  document.getElementById('proge').textContent=fmtDur(dur);
-}
-
-/* ══ VOD/DİZİ SEEKBAR: tıklama + sürükleme ile sarma ══ */
-let vodSeekState={dragging:false,pointerId:null};
-(function initVodSeekbar(){
-  const bar=document.getElementById('progbar');
-  const hit=document.getElementById('progbarhit');
-  const fill=document.getElementById('progfill');
-
-  function pctFromEvent(clientX){
-    const r=bar.getBoundingClientRect();
-    return Math.max(0,Math.min(1,(clientX-r.left)/r.width));
-  }
-  function applyPreview(pct){
-    fill.style.width=(pct*100)+'%';
-    const dur=vid.duration;
-    if(isFinite(dur)&&dur>0){
-      document.getElementById('progs').textContent=fmtDur(pct*dur);
-    }
-  }
-  function commitSeek(pct){
-    const dur=vid.duration;
-    if(!isFinite(dur)||dur<=0)return;
-    vid.currentTime=pct*dur;
-  }
-  function onDown(ev){
-    if(mediaMode==='live')return;
-    if(!isFinite(vid.duration)||vid.duration<=0)return;
-    vodSeekState.dragging=true;
-    bar.classList.add('dragging');
-    const clientX=ev.touches?ev.touches[0].clientX:ev.clientX;
-    applyPreview(pctFromEvent(clientX));
-    ev.preventDefault();
-  }
-  function onMove(ev){
-    if(!vodSeekState.dragging)return;
-    const clientX=ev.touches?ev.touches[0].clientX:ev.clientX;
-    applyPreview(pctFromEvent(clientX));
-    ev.preventDefault();
-  }
-  function onUp(ev){
-    if(!vodSeekState.dragging)return;
-    vodSeekState.dragging=false;
-    bar.classList.remove('dragging');
-    const clientX=ev.changedTouches?ev.changedTouches[0].clientX:ev.clientX;
-    const pct=pctFromEvent(clientX);
-    commitSeek(pct);
-    showControls();
-  }
-  hit.addEventListener('mousedown',onDown);
-  window.addEventListener('mousemove',onMove);
-  window.addEventListener('mouseup',onUp);
-  hit.addEventListener('touchstart',onDown,{passive:false});
-  hit.addEventListener('touchmove',onMove,{passive:false});
-  hit.addEventListener('touchend',onUp,{passive:true});
-  // Basit tıklama (sürüklemeden) da doğrudan o noktaya sarsın.
-  hit.addEventListener('click',(ev)=>{
-    if(mediaMode==='live'||!isFinite(vid.duration)||vid.duration<=0)return;
-    commitSeek(pctFromEvent(ev.clientX));
-  });
-})();
 
 /* ══ STATUS ══ */
 function setStatus(msg,type){
