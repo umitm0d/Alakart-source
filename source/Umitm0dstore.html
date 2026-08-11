@@ -14356,8 +14356,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // kullanıcıya ayrı, kendi dokunuşuyla tetiklenen bir "Yönlendirme ile Dene" seçeneği
     // gösteriyoruz. Redirect'in kendi taze bir kullanıcı jestiyle (fresh user gesture)
     // başlatılması, popup denemesinin bıraktığı bozuk iç durumdan etkilenmiyor.
+    // Gömülü (in-app) WebView tespiti: Fermata Auto, Instagram, Facebook, TikTok,
+    // Telegram gibi uygulama-içi tarayıcılarda çalışan sayfalar için Google,
+    // OAuth'u zaten reddediyor ("disallowed_useragent") ve signInWithRedirect
+    // bu ortamlarda sessionStorage'ı sayfalar arası paylaşamadığından
+    // "missing initial state" hatasıyla beyaz ekrana düşüyor. Bu yüzden bu
+    // ortamları önceden tespit edip kullanıcıyı harici tarayıcıya yönlendiriyoruz.
+    function isEmbeddedWebViewForAuth() {
+      try {
+        const ua = navigator.userAgent || '';
+        // Bilinen in-app tarayıcı imzaları (Instagram, FB, Messenger, TikTok, Telegram, LinkedIn, Twitter/X, Snapchat, WeChat, Line)
+        if (/FBAN|FBAV|Instagram|Messenger|TikTok|musical_ly|Telegram|LinkedInApp|Twitter|Snapchat|MicroMessenger|Line\//i.test(ua)) return true;
+        // Genel Android WebView imzası: "; wv)" içeren UA'lar sistem tarayıcısı
+        // değil, bir uygulama içine gömülü WebView'dır (Fermata Auto gibi
+        // özel/az bilinen uygulamalar dahil — marka adını bilmesek de yakalar).
+        if (/Android/i.test(ua) && /; ?wv\)/i.test(ua)) return true;
+        // iOS: Safari DIŞINDAKİ tüm WKWebView tabanlı uygulama tarayıcıları
+        // "Safari" kelimesini UA'dan çıkarır (CriOS/FxiOS gibi gerçek üçüncü
+        // parti tarayıcılar hariç tutulmalı, onlar sistem düzeyinde çalışır).
+        if (/iPhone|iPad|iPod/i.test(ua) && !/Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS/i.test(ua)) return true;
+      } catch (e) {}
+      return false;
+    }
+
     async function signInWithGoogle() {
       if (!firebaseAuth) { console.warn('Auth hazır değil'); return; }
+      if (isEmbeddedWebViewForAuth()) {
+        showOpenInBrowserOption();
+        return;
+      }
       const provider = new firebase.auth.GoogleAuthProvider();
       try {
         await firebaseAuth.signInWithPopup(provider);
@@ -14374,7 +14401,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Gömülü uygulama tarayıcısında Google girişi denenemez; kullanıcıya
+    // sayfa linkini kopyalayıp harici tarayıcıda (Chrome/Safari) açmasını
+    // söylüyoruz. Bu, hem Google'ın kendi kısıtlaması hem de sessionStorage'ın
+    // bu ortamlarda redirect sonrası kaybolması yüzünden zorunlu.
+    function showOpenInBrowserOption() {
+      const gateError = document.getElementById('authGateError');
+      if (!gateError) return;
+      const url = location.href.split('#')[0];
+      gateError.style.display = 'block';
+      gateError.innerHTML = 'Google ile giriş, bu uygulamanın içindeki tarayıcıda çalışmıyor.<br>' +
+        '<span style="color:#7a7a88; font-size:11.5px;">Lütfen sayfayı Chrome veya Safari gibi normal bir tarayıcıda aç.</span>' +
+        '<button id="authGateCopyLinkBtn" style="margin-top:8px; display:block; width:100%; background:rgba(0,255,136,0.12); border:1px solid rgba(0,255,136,0.35); color:#00ff88; border-radius:10px; padding:10px; font-size:13px; font-weight:600; cursor:pointer;">Bağlantıyı Kopyala</button>';
+      document.getElementById('authGateCopyLinkBtn')?.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(url);
+          showToast && showToast('Bağlantı kopyalandı, tarayıcıya yapıştırıp aç.', 'success');
+        } catch (e) {
+          alert('Bağlantı: ' + url);
+        }
+      });
+    }
+
     // Popup engellendiğinde kullanıcıya gösterilen, tek dokunuşla redirect başlatan yedek buton.
+    // Not: Gömülü WebView'larda buraya hiç gelinmez (signInWithGoogle en başta ayıklıyor),
+    // sadece normal tarayıcılarda popup engellenirse (ör. bazı gizlilik eklentileri) çalışır.
     function showRedirectFallbackOption() {
       const gateError = document.getElementById('authGateError');
       if (!gateError) return;
