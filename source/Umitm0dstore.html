@@ -26666,6 +26666,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } else if (e.key === 'ArrowRight' && this.selectionStart === this.value.length && this.selectionEnd === this.value.length) {
         e.preventDefault();
         document.getElementById('sohbetSendBtn')?.focus();
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        // ÖNEMLİ: Yukarı/Aşağı ok tuşlarını burada TAMAMEN yutuyoruz
+        // (stopPropagation) — aksi halde bu event document'e kadar
+        // bubble edip genel sayfa d-pad koduna ulaşıyor, o da input
+        // boşken/herhangi bir anda odağı sessizce gönder butonuna
+        // kaydırıyordu. Odak input'tan koptuğu an bazı Android TV
+        // WebView'lerinde sanal klavye kapanıyor; kullanıcı geri dönmeye
+        // çalıştıkça (sol ok) aynı döngü tekrarlanıp "sonsuz döngüde
+        // klavye açılıp kapanma" hissi yaratıyordu. Mesaj kutusu tek
+        // satırlı olduğu için Yukarı/Aşağı'nın burada zaten bir işlevi
+        // yok — sadece dışarı sızmasını engelliyoruz.
+        e.stopPropagation();
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        // Sınır dışı kalan sol/sağ ok tuşlarını da (yukarıdaki iki dal
+        // eşleşmediyse, yani imleç sınırda değilse) genel d-pad koduna
+        // sızdırmıyoruz — bu input'ta sol/sağ her zaman imleç hareketi
+        // ya da yukarıdaki sınır atlaması anlamına gelir, sayfa
+        // ızgarasının bunu ayrıca yorumlamasına gerek yok.
+        e.stopPropagation();
       }
     });
     // Emoji/Gönder butonlarından D-pad ile geri metin kutusuna dönüş
@@ -28408,6 +28427,41 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (document.activeElement === proxy) return;
         syncEditableToProxy();
       }).observe(editable, { childList: true, characterData: true, subtree: true });
+
+      // TVBox D-pad: proxy TEXTAREA olduğu için genel sayfa d-pad kodu bu
+      // kutudayken TÜM ok tuşlarını (Yukarı/Aşağı/Sol/Sağ) hep input'a
+      // bırakıyordu — çok satırlı yazıda satır içi imleç hareketi için bu
+      // doğru, ama kullanıcı yazmayı bitirip Gönder butonuna geçmek
+      // istediğinde (özellikle tek satırlık kısa cevaplarda) hiçbir ok
+      // tuşuyla dışarı çıkamıyordu. Aşağıdaki mantık, imleç metnin EN SON
+      // satırının SONUNDAYKEN Aşağı ok'a, imleç İLK satırın BAŞINDAYKEN
+      // Yukarı ok'a basılırsa event'i dışarı (genel d-pad koduna) sızdırır;
+      // diğer tüm durumlarda (satır ortası, çok satırlı metinde ara
+      // satırlar) tuşu kutunun kendi satır-değiştirme davranışına bırakmak
+      // için stopPropagation ile içeride tutar.
+      proxy.addEventListener('keydown', function(e) {
+        if (!isTv()) return;
+        if (!['ArrowUp', 'ArrowDown'].includes(e.key)) return;
+        const val = proxy.value;
+        const pos = proxy.selectionStart;
+        const beforeCursor = val.slice(0, pos);
+        const afterCursor = val.slice(pos);
+        const isFirstLine = !beforeCursor.includes('\n');
+        const isLastLine = !afterCursor.includes('\n');
+        if (e.key === 'ArrowUp' && isFirstLine) {
+          // İlk satırın başında/ortasında yukarı: dışarı çık, genel d-pad
+          // koduna bırak (ör. RTE araç çubuğuna veya bir üstteki öğeye gider).
+          return;
+        }
+        if (e.key === 'ArrowDown' && isLastLine) {
+          // Son satırda aşağı: dışarı çık, genel d-pad kodu Gönder
+          // butonuna (veya bir sonraki öğeye) geçebilsin.
+          return;
+        }
+        // Ara satırdayız / çok satırlı metinde satır değiştirme gerekiyor —
+        // tuşu tamamen kutunun kendi davranışına bırak, dışarı sızdırma.
+        e.stopPropagation();
+      });
     }
     forumInitTvReplyProxy('forumReplyText', 'forumReplyTextTvProxy');
     forumInitTvReplyProxy('forumNewTopicBody', 'forumNewTopicBodyTvProxy');
@@ -30512,11 +30566,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         const active = document.activeElement;
         // Çok satırlı yazma alanları (TEXTAREA, contenteditable): tüm ok
-        // tuşları satır içi imleç hareketi için input'a bırakılır.
+        // tuşları satır içi imleç hareketi için input'a bırakılır. Proxy
+        // textarea'lar (forum-tv-proxy-input) için aynı istisna geçerli —
+        // bkz. aşağıdaki ana d-pad bloğundaki açıklama.
+        const isTvProxyTextarea = active && active.tagName === 'TEXTAREA' &&
+          active.classList.contains('forum-tv-proxy-input');
         const isMultilineTyping = active && (
-          active.tagName === 'TEXTAREA' || active.isContentEditable
+          (active.tagName === 'TEXTAREA' && !isTvProxyTextarea) || active.isContentEditable
         );
         if (isMultilineTyping) return;
+        if (isTvProxyTextarea && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
         // Tek satırlı input'larda (ör. modal içi arama kutuları) sadece
         // Sol/Sağ ok tuşları imleç hareketi için serbest bırakılır —
         // Yukarı/Aşağı, modal ızgarasında gezinmeye devam etmeli, aksi
@@ -30630,13 +30689,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (getActiveModal()) return; // modal açıkken üstteki 2) numaralı blok devrede
 
         const active = document.activeElement;
-        // Çok satırlı yazma alanları (TEXTAREA, contenteditable — forum
-        // proxy'leri dahil): yukarı/aşağı ok tuşları satır içi imleç
-        // hareketi için kullanılıyor, bu yüzden TÜM ok tuşlarını bırakıyoruz.
+        // Çok satırlı yazma alanları (TEXTAREA, contenteditable): tüm ok
+        // tuşları satır içi imleç hareketi için input'a bırakılır. İSTİSNA:
+        // forum-tv-proxy-input class'lı proxy textarea'lar (forumInitTvReplyProxy)
+        // kendi keydown handler'ında imleç satır SINIRINDA olduğunda
+        // (ilk satır başı + Yukarı / son satır sonu + Aşağı) stopPropagation
+        // ÇAĞIRMADAN bilerek "return" yapıp event'i BURAYA sızdırıyor —
+        // böylece kullanıcı yazmayı bitirince Gönder butonuna (veya bir
+        // sonraki öğeye) geçebiliyor. Bu yüzden proxy'lerde sadece Sol/Sağ'ı
+        // (imleçle ilgisiz, satır sınırı kavramı yok) tam bırakıyoruz;
+        // Yukarı/Aşağı proxy'nin kendi mantığına göre buraya ulaşmışsa
+        // zaten dışarı çıkması gerektiği anlamına gelir, aşağı akışa devam
+        // ediyoruz.
+        const isTvProxyTextarea = active && active.tagName === 'TEXTAREA' &&
+          active.classList.contains('forum-tv-proxy-input');
         const isMultilineTyping = active && (
-          active.tagName === 'TEXTAREA' || active.isContentEditable
+          (active.tagName === 'TEXTAREA' && !isTvProxyTextarea) || active.isContentEditable
         );
         if (isMultilineTyping) return;
+        if (isTvProxyTextarea && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
         // Tek satırlı metin input'ları (arama kutuları vb.): sadece
         // Sol/Sağ ok tuşları imleci hareket ettirmek için input'a bırakılır.
         // Yukarı/Aşağı ok tuşlarının tek satırda imleçle hiçbir ilgisi yok —
