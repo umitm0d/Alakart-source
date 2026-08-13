@@ -16758,10 +16758,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Bir kullanıcının tüm yorumlarını toplar: forum cevapları + uygulama yorumları
+    // ÖNCEDEN: forumPosts ve comments düğümlerinin TAMAMI indirilip (her ek dosya, her cevap
+    // dahil) sonra JS tarafında filtreleniyordu. Veritabanı büyüdükçe bu, profil her açıldığında
+    // ağır ve yavaş bir network isteğine dönüşüyordu (bazen 8sn timeout'u bile aşıyordu, bu da
+    // "Son Konu/Son Cevap" alanlarının uzun süre spinner'da takılı kalmasına yol açıyordu).
+    // "Son konuları/cevapları" zaten en fazla 5 kayıt gösterdiği için, en son eklenen konu/post
+    // kayıtlarıyla sınırlı bir tarama yeterli — limitToLast ile indirilen veri miktarını büyük
+    // ölçüde azaltıyoruz. Not: forumPosts anahtarları push() ile oluşturulduğundan (Firebase'in
+    // zaman sıralı benzersiz id'leri) doğal sıralama zaten kronolojik.
+    const FORUM_ACTIVITY_SCAN_LIMIT = 300;
     async function fetchUserActivityComments(uid) {
       const results = [];
       try {
-        const postsSnap = await firebaseDB.ref('forumPosts').once('value');
+        const postsSnap = await firebaseDB.ref('forumPosts').limitToLast(FORUM_ACTIVITY_SCAN_LIMIT).once('value');
         const postsVal = postsSnap.val() || {};
         Object.entries(postsVal).forEach(([topicId, posts]) => {
           Object.entries(posts || {}).forEach(([postId, p]) => {
@@ -16782,7 +16791,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         console.error('Forum cevapları alınamadı:', e);
       }
       try {
-        const commentsSnap = await firebaseDB.ref('comments').once('value');
+        const commentsSnap = await firebaseDB.ref('comments').limitToLast(FORUM_ACTIVITY_SCAN_LIMIT).once('value');
         const commentsVal = commentsSnap.val() || {};
         Object.entries(commentsVal).forEach(([appId, comments]) => {
           Object.entries(comments || {}).forEach(([commentId, c]) => {
@@ -16922,7 +16931,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               return null;
             }) : Promise.resolve(null)
           ]),
-          8000,
+          5000,
           'Profil verileri zaman aşımına uğradı'
         );
         indexData = indexSnap.val() || {};
@@ -25956,16 +25965,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // ---- Gerçek cevap sayısı ----
-    // topic.replyCount alanı geçmişte bazı durumlarda gerçek cevap sayısıyla senkron kalmayabiliyor
-    // (ör. eski konular / manuel silmeler). Bu yüzden listede gösterilen sayıyı, forumPosts/{topicId}
-    // altındaki gerçek kayıt sayısından hesaplıyoruz — böylece her zaman doğru olan bu sayı görünür.
+    // ÖNCEDEN: topic.replyCount alanına güvenilmiyordu (eski konular/manuel silmelerde senkron
+    // kalmayabileceği düşünülüyordu), bu yüzden listede N konu için N ayrı Firebase isteğiyle
+    // forumPosts/{topicId} altındaki TÜM cevap verisi (metin, ekler, reaksiyonlar dahil) indirilip
+    // sayılıyordu. Bu, konu listesi her açıldığında ağır ve yavaş bir network patlamasına yol
+    // açıyordu. replyCount alanı artık konu oluşturma/cevap ekleme/silme akışlarının hepsinde
+    // doğru tutuluyor (bkz. forumPosts yazma noktaları), bu yüzden bu alan sayı olarak mevcutsa
+    // ona güveniyoruz ve ekstra istek atmıyoruz. Sadece alan hiç yoksa (çok eski/bozuk kayıt)
+    // tek seferlik gerçek sayıma düşüyoruz.
     let forumReplyCountCache = {};
     const forumReplyCountFetching = new Set();
     function forumGetCachedReplyCount(topicId, fallback) {
       return forumReplyCountCache[topicId] !== undefined ? forumReplyCountCache[topicId] : fallback;
     }
-    function forumEnsureReplyCountLoaded(topicId, onLoaded) {
+    function forumEnsureReplyCountLoaded(topicId, onLoaded, replyCountFieldPresent) {
       if (!topicId || !firebaseReady) return;
+      if (replyCountFieldPresent) return; // replyCount alanı zaten sayı olarak mevcut, buna güven — istek atma
       if (forumReplyCountCache[topicId] !== undefined) return;
       if (forumReplyCountFetching.has(topicId)) return;
       forumReplyCountFetching.add(topicId);
@@ -27450,7 +27465,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       forumEnsurePointsLoaded(t.uid, forumScheduleTopicsListRerender);
       forumEnsureAdminUidLoaded(t.uid, forumScheduleTopicsListRerender);
       const replyCount = forumGetCachedReplyCount(t.id, Number(t.replyCount || 0));
-      forumEnsureReplyCountLoaded(t.id, forumScheduleTopicsListRerender);
+      forumEnsureReplyCountLoaded(t.id, forumScheduleTopicsListRerender, typeof t.replyCount === 'number');
       const frameCls = forumRankFrameClass(pts, t.uid);
       const avatar = photo
         ? `<img class="forum-topic-avatar ${frameCls}" src="${escapeHtml(photo)}" alt="">`
