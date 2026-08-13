@@ -22640,6 +22640,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveLinkSwitchInFlight = true;
       liveStreamLinkIdx = idx;
       liveShowChannelBanner(idx);
+      // Kullanıcının bu cihazda ELLE yaptığı bir kanal/link değişimiyse
+      // (kaydırma ya da kumanda ok tuşu) ve senkronizasyon açıksa, aynı
+      // hesaba bağlı diğer cihazlara (TV dahil) bu değişimi ilet. 'sync-remote'
+      // (diğer cihazdan gelen komutun burada uygulanması), 'freeze' (otomatik
+      // donma kurtarma) ve 'queued' (kuyruktaki geçiş) durumlarında TEKRAR
+      // yayınlamıyoruz — aksi halde cihazlar arasında sonsuz yankı oluşurdu.
+      if (reason === 'manual-swipe' || reason === 'manual-key') {
+        if (typeof liveBroadcastLinkSync === 'function') liveBroadcastLinkSync(idx);
+      }
       const nextUrl = liveStreamLinkList[idx];
       liveDestroyPlayer();
       liveCurrentPlayingUrl = null;
@@ -24075,7 +24084,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let liveChannelSwipeStartY = null;
     let liveChannelSwipeStartX = null;
     let liveChannelSwipeHandled = false;
-    const LIVE_CHANNEL_SWIPE_THRESHOLD = 25; // px
+    // Daha hassas/anlık kanal değişimi için eşik düşürüldü (25px -> 12px) ve
+    // aşağıdaki oran kontrolü gevşetildi — artık kısa/hızlı bir sürtme bile
+    // anında sıradaki/önceki linke geçiş tetikler.
+    const LIVE_CHANNEL_SWIPE_THRESHOLD = 12; // px
 
     function liveSetupChannelSwipe() {
       const wrap = document.getElementById('livePlayerWrap');
@@ -24107,7 +24119,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const deltaX = t.clientX - liveChannelSwipeStartX;
         // Dikey hareket, yatay hareketten belirgin şekilde büyük olmalı ki
         // yanlışlıkla köşeye kayan bir dokunuş tetiklemesin.
-        if (Math.abs(deltaY) > LIVE_CHANNEL_SWIPE_THRESHOLD && Math.abs(deltaY) > Math.abs(deltaX) * 1.1) {
+        if (Math.abs(deltaY) > LIVE_CHANNEL_SWIPE_THRESHOLD && Math.abs(deltaY) > Math.abs(deltaX) * 0.8) {
           liveChannelSwipeHandled = true;
           const isDown = deltaY > 0; // aşağı kaydır = sonraki, yukarı kaydır = önceki
           const nextIdx = isDown ? liveStreamLinkIdx + 1 : liveStreamLinkIdx - 1;
@@ -25294,6 +25306,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return liveSyncDeviceIdCache;
     }
 
+    // Bu cihazda kullanıcı elle kanal/link değiştirdiğinde (kaydırma/kumanda),
+    // senkronizasyon açıksa aynı hesaba bağlı diğer cihazlara (TV dahil) hangi
+    // linke geçildiğini bildirir. 'open'/'close-all'/'tvbox' ile aynı sync
+    // düğümüne yazılır, sadece ek bir 'linkIdx' alanı olarak — böylece TEK bir
+    // Firebase dinleyicisi (liveInitSyncListener) hepsini birden yakalar.
+    async function liveBroadcastLinkSync(idx) {
+      if (!liveSyncActive) return; // senkronizasyon kapalıysa diğer cihazlara karışma
+      if (!currentUser || !currentUser.uid || typeof firebaseReady === 'undefined' || !firebaseReady || !firebaseDB) return;
+      try {
+        const myDeviceId = await liveGetSyncDeviceId();
+        await firebaseDB.ref('liveStream/sync/' + currentUser.uid).update({
+          linkIdx: idx,
+          linkIdxTs: Date.now(),
+          originDeviceId: myDeviceId
+        });
+      } catch (err) {
+        console.log('[Live] Kanal senkronizasyonu gönderilemedi:', err && err.message);
+      }
+    }
+
     function liveRenderSyncBtn() {
       const btn = document.getElementById('liveSyncBtn');
       if (!btn) return;
@@ -25357,6 +25389,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // (TV PIN'li olan dahil) uygular.
         if (cmd.tvbox && cmd.tvbox.originDeviceId !== myDeviceId) {
           if (typeof liveApplyTvboxCommand === 'function') await liveApplyTvboxCommand(!!cmd.tvbox.active);
+        }
+
+        // Başka bir cihazda (telefonda) elle kanal/link değiştirildiyse, bu
+        // cihaz (TV dahil) da aynı linke geçsin. Kendi yazdığımız komutu
+        // (isSelfOrigin) yok sayıyoruz — aksi halde kendi kendine geçiş
+        // tetiklerdik. İzleme ekranı açık değilse veya aynı indekste zaten
+        // duruyorsak da hiçbir şey yapmıyoruz.
+        if (typeof cmd.linkIdx === 'number' && cmd.originDeviceId !== myDeviceId) {
+          if (liveIsWatchOpen && liveStreamLinkList.length > cmd.linkIdx && liveStreamLinkIdx !== cmd.linkIdx) {
+            liveSwitchToLinkIndex(cmd.linkIdx, 'sync-remote');
+          }
         }
       }, err => {
         console.log('[Live] Senkronizasyon dinlenemedi:', err.message);
