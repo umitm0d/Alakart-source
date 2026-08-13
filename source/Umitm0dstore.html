@@ -9655,6 +9655,7 @@ body.low-perf .alarm-text {
         <button class="admin-tab-btn" id="adminTabMarquee" data-admin-tab="marquee"><i class="fas fa-scroll"></i> Kayan Yazı</button>
         <button class="admin-tab-btn" id="adminTabTeaser" data-admin-tab="teaser"><i class="fas fa-video"></i> Video Tanıtım</button>
         <button class="admin-tab-btn" id="adminTabDebug" data-admin-tab="debug"><i class="fas fa-bug"></i> Debug<span id="adminDebugTabBadge" class="admin-tab-badge" style="display:none;">0</span></button>
+        <button class="admin-tab-btn" id="adminTabRemoteKeys" data-admin-tab="remotekeys"><i class="fas fa-satellite-dish"></i> TV Tuşu</button>
       </div>
       <div id="adminPanelList" style="display:flex; flex-direction:column; gap:10px;">
         <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>
@@ -15304,6 +15305,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const isOpen = panel.style.display === 'flex';
       if (isOpen) {
         panel.style.display = 'none';
+        stopAdminRemoteKeyCapture();
         return;
       }
       panel.style.display = 'flex';
@@ -15316,7 +15318,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           ? '<i class="fas fa-user-shield" style="color:#00ff88;"></i> Admin Paneli'
           : '<i class="fas fa-flag" style="color:#4fa8ff;"></i> Rapor Paneli';
       }
-      ['adminTabApprovals', 'adminTabBroadcast', 'adminTabMaintenance', 'adminTabMarquee', 'adminTabTeaser', 'adminTabDebug'].forEach(id => {
+      ['adminTabApprovals', 'adminTabBroadcast', 'adminTabMaintenance', 'adminTabMarquee', 'adminTabTeaser', 'adminTabDebug', 'adminTabRemoteKeys'].forEach(id => {
         const btn = document.getElementById(id);
         if (btn) btn.style.display = staffIsAdmin ? '' : 'none';
       });
@@ -15327,6 +15329,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('adminPanelClose')?.addEventListener('click', () => {
       const panel = document.getElementById('adminPanel');
       if (panel) panel.style.display = 'none';
+      stopAdminRemoteKeyCapture();
     });
 
     // Admin panelindeki üç sekme (Onaylar / Raporlar / Duyuru) arasında geçiş yapar.
@@ -15339,6 +15342,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
       if (adminReportsRef) { adminReportsRef.off(); adminReportsRef = null; }
       if (adminDebugLogsRef) { adminDebugLogsRef.off(); adminDebugLogsRef = null; }
+      // Bu sekmeden çıkılınca tuş yakalama dinleyicisini kapat — açık kalırsa
+      // panel başka sekmedeyken bile site genelindeki ok tuşu/geri tuşu gibi
+      // kısayolları yutmaya devam eder.
+      if (tab !== 'remotekeys') stopAdminRemoteKeyCapture();
       if (tab === 'approvals') loadAdminPanel();
       else if (tab === 'reports') loadAdminReportsTab();
       else if (tab === 'broadcast') renderAdminBroadcastTab();
@@ -15346,6 +15353,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       else if (tab === 'marquee') renderAdminMarqueeTab();
       else if (tab === 'teaser') renderAdminTeaserTab();
       else if (tab === 'debug') loadAdminDebugTab();
+      else if (tab === 'remotekeys') { renderAdminRemoteKeysTab(); startAdminRemoteKeyCapture(); }
     }
     document.getElementById('adminTabApprovals')?.addEventListener('click', () => setAdminTab('approvals'));
     document.getElementById('adminTabReports')?.addEventListener('click', () => setAdminTab('reports'));
@@ -15354,6 +15362,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('adminTabMarquee')?.addEventListener('click', () => setAdminTab('marquee'));
     document.getElementById('adminTabTeaser')?.addEventListener('click', () => setAdminTab('teaser'));
     document.getElementById('adminTabDebug')?.addEventListener('click', () => setAdminTab('debug'));
+    document.getElementById('adminTabRemoteKeys')?.addEventListener('click', () => setAdminTab('remotekeys'));
 
     // "Toplam üye" sayacı (system/userCount) sadece YENİ kayıtlarda +1 yapılarak tutuluyor —
     // bu kod eklenmeden ÖNCE kayıt olmuş kullanıcılar hiç sayılmadı, bu yüzden gerçek üye
@@ -15803,6 +15812,107 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } else {
         badge.style.display = 'none';
       }
+    }
+
+    // ==================== TV TUŞU YAKALAMA SEKMESİ (ADMIN) ====================
+    // Farklı TVBox/kumanda modellerinin gönderdiği keyCode değerleri birbirinden
+    // farklı olabiliyor (ör. "Geri" bazı kumandalarda keyCode 4, bazılarında 8
+    // veya farklı bir 'key' string'i üretebiliyor). Bu sekme, panel açıkken basılan
+    // her tuşu (key/keyCode/code/which) yakalayıp listeler; admin kumandayı elinde
+    // test edip bilinmeyen tuşların gerçek kodunu buradan öğrenebilir.
+    let adminRemoteKeyLog = [];
+    let adminRemoteKeyCaptureFn = null;
+
+    function startAdminRemoteKeyCapture() {
+      if (adminRemoteKeyCaptureFn) return;
+      adminRemoteKeyCaptureFn = function(e) {
+        if (adminActiveTab !== 'remotekeys') return;
+        // Yakalama sekmesi açıkken tuşun site genelinde başka bir kısayolu
+        // (geri, ok tuşu ile gezinme vb.) tetiklemesini engelle — sadece
+        // burada görünsün.
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        adminRemoteKeyLog.unshift({
+          key: e.key || '?',
+          keyCode: (e.keyCode ?? e.which ?? '?'),
+          which: (e.which ?? '?'),
+          code: e.code || '',
+          time: new Date().toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        });
+        if (adminRemoteKeyLog.length > 40) adminRemoteKeyLog.length = 40;
+        renderAdminRemoteKeysTab();
+      };
+      document.addEventListener('keydown', adminRemoteKeyCaptureFn, true);
+    }
+
+    function stopAdminRemoteKeyCapture() {
+      if (!adminRemoteKeyCaptureFn) return;
+      document.removeEventListener('keydown', adminRemoteKeyCaptureFn, true);
+      adminRemoteKeyCaptureFn = null;
+    }
+
+    function renderAdminRemoteKeysTab() {
+      if (adminActiveTab !== 'remotekeys') return;
+      const list = document.getElementById('adminPanelList');
+      if (!list) return;
+
+      const last = adminRemoteKeyLog[0];
+      const lastCard = last ? `
+        <div style="background:rgba(0,255,136,0.08); border:1px solid rgba(0,255,136,0.3); border-radius:12px; padding:14px; text-align:center; margin-bottom:10px;">
+          <div style="font-size:10.5px; color:#9a9aa8; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:6px;">Son yakalanan tuş</div>
+          <div style="font-size:22px; font-weight:800; color:#00ff88; margin-bottom:6px; word-break:break-word;">${escapeHtml(String(last.key))}</div>
+          <div style="font-size:11.5px; color:#c8c8d4; display:flex; justify-content:center; gap:14px; flex-wrap:wrap;">
+            <span>keyCode: <b>${escapeHtml(String(last.keyCode))}</b></span>
+            <span>code: <b>${escapeHtml(last.code || '—')}</b></span>
+            <span>which: <b>${escapeHtml(String(last.which))}</b></span>
+          </div>
+        </div>` : `
+        <div style="background:rgba(255,255,255,0.03); border:1px dashed rgba(255,255,255,0.15); border-radius:12px; padding:18px; text-align:center; color:#9a9aa8; font-size:12.5px; margin-bottom:10px;">
+          <i class="fas fa-satellite-dish" style="font-size:20px; display:block; margin-bottom:8px; color:#5a8aff;"></i>
+          Kumandada veya klavyede bir tuşa bas, burada görünecek.
+        </div>`;
+
+      const rows = adminRemoteKeyLog.map(k => `
+        <div style="display:flex; align-items:center; gap:10px; background:rgba(255,255,255,0.03); border-radius:8px; padding:7px 10px; font-size:11.5px; color:#c8c8d4; flex-wrap:wrap;">
+          <span style="font-weight:700; color:var(--text); min-width:60px;">${escapeHtml(String(k.key))}</span>
+          <span style="color:#9a9aa8;">code: ${escapeHtml(String(k.keyCode))}</span>
+          <span style="color:#9a9aa8;">${escapeHtml(k.code || '—')}</span>
+          <span style="color:#6a6a78; margin-left:auto; white-space:nowrap;">${escapeHtml(k.time)}</span>
+        </div>`).join('');
+
+      list.innerHTML = `
+        <div style="color:#9a9aa8; font-size:12px; margin-bottom:10px; line-height:1.6;">
+          <i class="fas fa-info-circle"></i> Bu sekme açıkken kumanda/klavyede basılan her tuş burada yakalanır ve normal işlevini tetiklemez. Bilinmeyen kumanda tuşlarının keyCode'unu bulmak için kullan.
+        </div>
+        ${lastCard}
+        <div style="display:flex; gap:8px; margin-bottom:10px;">
+          <button id="adminRemoteKeysCopyBtn" style="flex:1; background:rgba(90,138,255,0.12); border:none; color:#5a8aff; border-radius:8px; padding:8px; font-size:11.5px; cursor:pointer;"><i class="fas fa-copy"></i> Listeyi Kopyala</button>
+          <button id="adminRemoteKeysClearBtn" style="flex:1; background:rgba(255,80,80,0.1); border:none; color:#ff6b6b; border-radius:8px; padding:8px; font-size:11.5px; cursor:pointer;"><i class="fas fa-trash"></i> Temizle</button>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:6px; max-height:340px; overflow-y:auto;">
+          ${rows || '<div style="color:#6a6a78; font-size:11.5px; text-align:center; padding:10px 0;">Henüz kayıt yok.</div>'}
+        </div>`;
+
+      bindAdminRemoteKeysTabEvents();
+    }
+
+    function bindAdminRemoteKeysTabEvents() {
+      document.getElementById('adminRemoteKeysClearBtn')?.addEventListener('click', () => {
+        adminRemoteKeyLog = [];
+        renderAdminRemoteKeysTab();
+      });
+      document.getElementById('adminRemoteKeysCopyBtn')?.addEventListener('click', async () => {
+        const text = adminRemoteKeyLog
+          .map(k => `${k.time}  key=${k.key}  keyCode=${k.keyCode}  code=${k.code || '-'}  which=${k.which}`)
+          .join('\n');
+        try {
+          await navigator.clipboard.writeText(text || 'Kayıt yok');
+          showToast('Kopyalandı', 'success');
+        } catch (e) {
+          console.log('Panoya kopyalanamadı:', e.message);
+          showToast('Kopyalanamadı', 'error');
+        }
+      });
     }
 
     // ==================== TOPLU DUYURU GÖNDERME (ADMIN) ====================
