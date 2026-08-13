@@ -15005,16 +15005,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         `;
         if (gate && gate.style.display !== 'none' && !gate.dataset.approving) {
           gate.dataset.approving = '1';
-          if (gateSignInBtn) gateSignInBtn.style.display = 'none';
-          if (gatePending) {
-            gatePending.style.display = 'block';
-            gatePending.innerHTML = welcomeHtml;
-          }
-          setTimeout(() => {
+          // HIZLI TEKRAR GİRİŞ: "Onaylandın, hoşgeldin..." geçiş ekranı + 1.1sn bekleme
+          // eskiden HER açılışta (kullanıcı zaten günlerdir onaylıysa bile) gösteriliyordu.
+          // Bu, "onaylandıktan sonra tekrar girişte hızlı onay" isteğiyle çelişiyordu —
+          // zaten bu cihazda daha önce onaylanmış görülen bir kullanıcı için geçiş ekranını
+          // atlayıp içeriği ANINDA açıyoruz; welcome ekranı sadece gerçek İLK onayda (bu
+          // cihazda daha önce hiç görülmemişse) gösterilir.
+          let umitAlreadySeenWelcome = false;
+          try { umitAlreadySeenWelcome = localStorage.getItem('umitWelcomeSeen_' + user.uid) === '1'; } catch (e) {}
+          if (umitAlreadySeenWelcome) {
             delete gate.dataset.approving;
-            if (gate) { gate.style.display = 'none'; gate.classList.add('authGateClosed'); }
+            gate.style.display = 'none'; gate.classList.add('authGateClosed');
             if (content) content.style.display = '';
-          }, 1100);
+          } else {
+            if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+            if (gatePending) {
+              gatePending.style.display = 'block';
+              gatePending.innerHTML = welcomeHtml;
+            }
+            try { localStorage.setItem('umitWelcomeSeen_' + user.uid, '1'); } catch (e) {}
+            setTimeout(() => {
+              delete gate.dataset.approving;
+              if (gate) { gate.style.display = 'none'; gate.classList.add('authGateClosed'); }
+              if (content) content.style.display = '';
+            }, 1100);
+          }
         } else if (gate && gate.dataset.approving === '1') {
           // QR/kod girişinde showAuthGateApprovingTransition() zaten bir geçiş ekranı
           // (henüz profil bilgisi bilinmediği için sade "onaylıyor...") göstermişti.
@@ -16745,7 +16760,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (forumTopicsCache && forumTopicsCache.length) {
           return forumTopicsCache.filter(t => t.uid === uid).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
         }
-        const snap = await firebaseDB.ref('forumTopics').once('value');
+        // Cache boşsa (forum sekmesi bu oturumda hiç açılmamışsa): eskiden TÜM forumTopics
+        // düğümü sınırsız çekiliyordu — veritabanı büyüdükçe bu, profil kartındaki "Son Konu"
+        // alanının uzun süre (bazen 5sn timeout'a kadar) spinner'da takılı kalmasına yol
+        // açıyordu. fetchUserActivityComments'teki aynı optimizasyona paralel olarak burada da
+        // limitToLast ile sınırlıyoruz — "son konuları" zaten en fazla 5 kayıt gösteriyor.
+        const snap = await firebaseDB.ref('forumTopics').orderByChild('createdAt').limitToLast(FORUM_ACTIVITY_SCAN_LIMIT).once('value');
         const val = snap.val() || {};
         return Object.entries(val)
           .map(([id, t]) => ({ id, ...t }))
@@ -16931,7 +16951,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               return null;
             }) : Promise.resolve(null)
           ]),
-          5000,
+          3000,
           'Profil verileri zaman aşımına uğradı'
         );
         indexData = indexSnap.val() || {};
