@@ -16938,16 +16938,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // kayıtlarıyla sınırlı bir tarama yeterli — limitToLast ile indirilen veri miktarını büyük
     // ölçüde azaltıyoruz. Not: forumPosts anahtarları push() ile oluşturulduğundan (Firebase'in
     // zaman sıralı benzersiz id'leri) doğal sıralama zaten kronolojik.
-    const FORUM_ACTIVITY_SCAN_LIMIT = 300;
+    const FORUM_ACTIVITY_SCAN_LIMIT = 2000;
+    // "Son cevapları" boş/yanlış görünme hatasının kaynağı: limitToLast burada KONU sayısını
+    // sınırlıyordu (300 konu), konu İÇİNDEKİ post sayısını değil. Kullanıcı, en son açılan 300
+    // konu arasında olmayan (eski/pasif) bir konuya cevap yazmışsa o cevap hiç taranmıyor ve
+    // kart "Henüz cevap yazmamış" gösteriyordu — puan/son-konu doğru geldiği için hata fark
+    // edilmiyordu. forumPosts taramasından limit tamamen kaldırıldı (kullanıcının hangi eski
+    // konuya cevap yazmış olabileceği bilinemediği için kısmi limit her zaman risk taşır);
+    // güvenlik ağı olarak kullanıcının kendi açtığı konular ayrıca da taranıyor.
     async function fetchUserActivityComments(uid) {
       const results = [];
+      const seenPostKeys = new Set();
       try {
-        const postsSnap = await firebaseDB.ref('forumPosts').limitToLast(FORUM_ACTIVITY_SCAN_LIMIT).once('value');
+        const postsSnap = await firebaseDB.ref('forumPosts').once('value');
         const postsVal = postsSnap.val() || {};
         Object.entries(postsVal).forEach(([topicId, posts]) => {
           Object.entries(posts || {}).forEach(([postId, p]) => {
             if (p && p.uid === uid) {
               const topic = forumTopicsCache.find(t => t.id === topicId);
+              seenPostKeys.add(topicId + '/' + postId);
               results.push({
                 type: 'forum',
                 id: postId,
@@ -16961,6 +16970,36 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
       } catch (e) {
         console.error('Forum cevapları alınamadı:', e);
+      }
+      // Güvenlik ağı: forumPosts taraması zaman aşımına uğrar/başarısız olursa (bkz. çağrı
+      // noktasındaki withTimeout), en azından kullanıcının kendi açtığı konulardaki cevapları
+      // ayrıca çekip kaybolmalarını önlüyoruz.
+      try {
+        if (results.length === 0 && forumTopicsCache && forumTopicsCache.length) {
+          const ownTopicIds = forumTopicsCache.filter(t => t.uid === uid).map(t => t.id);
+          const extraSnaps = await Promise.all(ownTopicIds.map(topicId =>
+            firebaseDB.ref('forumPosts/' + topicId).once('value').then(s => ({ topicId, val: s.val() })).catch(() => null)
+          ));
+          extraSnaps.forEach(entry => {
+            if (!entry || !entry.val) return;
+            const topic = forumTopicsCache.find(t => t.id === entry.topicId);
+            Object.entries(entry.val).forEach(([postId, p]) => {
+              if (p && p.uid === uid && !seenPostKeys.has(entry.topicId + '/' + postId)) {
+                seenPostKeys.add(entry.topicId + '/' + postId);
+                results.push({
+                  type: 'forum',
+                  id: postId,
+                  topicId: entry.topicId,
+                  topicTitle: (topic && topic.title) || 'Forum konusu',
+                  text: forumHtmlToPlainText(p.text || ''),
+                  ts: p.ts || 0
+                });
+              }
+            });
+          });
+        }
+      } catch (e) {
+        console.error('Ek konu taraması (güvenlik ağı) başarısız:', e);
       }
       try {
         const commentsSnap = await firebaseDB.ref('comments').limitToLast(FORUM_ACTIVITY_SCAN_LIMIT).once('value');
@@ -17105,7 +17144,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           withTimeout(firebaseDB.ref('forumUserIndex/' + uid).once('value'), 4000, 'forumUserIndex zaman aşımı'),
           withTimeout(firebaseDB.ref('userPoints/' + uid).once('value'), 4000, 'userPoints zaman aşımı'),
           withTimeout(fetchUserForumTopics(uid), 4000, 'Konular zaman aşımı'),
-          withTimeout(fetchUserActivityComments(uid), 4000, 'Cevaplar zaman aşımı'),
+          withTimeout(fetchUserActivityComments(uid), 9000, 'Cevaplar zaman aşımı'),
           isViewerStaff ? withTimeout(firebaseDB.ref('users/' + uid).once('value'), 4000, 'Admin bilgisi zaman aşımı').catch(adminErr => {
             console.error('Admin ek bilgisi okunamadı:', adminErr);
             return null;
