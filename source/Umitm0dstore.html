@@ -26482,11 +26482,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         const likesSnap = await topicRef.child('likes').once('value');
         const likesVal = likesSnap.val() || {};
-        const countRef = topicRef.child('likeCount');
-        const txResult = await countRef.transaction(cur => Math.max(0, Number(cur || 0) + (newLiked ? 1 : -1)));
-        const likeCount = (txResult && txResult.committed && txResult.snapshot)
-          ? Number(txResult.snapshot.val() || 0)
-          : Object.values(likesVal).filter(Boolean).length;
+        const likeCount = Object.values(likesVal).filter(Boolean).length;
+        // NOT: likeCount'u transaction ile ±1 adımlamak yerine doğrudan gerçek
+        // beğeni sayısına eşitliyoruz. Rule'un "!data.exists() ? <=1 : ±1" kısıtı
+        // transaction'ın client-side ilk tahmininde (cur=null/stale cache) sunucudaki
+        // gerçek değerle çakışırsa transaction sürekli abort/retry olup
+        // "committed:false" ile bitebiliyordu — özellikle önceden hiç
+        // dinlenmemiş/az görüntülenen konularda (yeni üyelerin ilk beğenisi gibi)
+        // client cache'i boş olduğundan bu hep yaşanıyordu. .set() ile yazınca
+        // rule'un ±1 koşulu sağlanıyor çünkü likesVal zaten güncel okunmuş oluyor.
+        try {
+          await topicRef.child('likeCount').set(likeCount);
+        } catch (e) {
+          console.error('likeCount yazılamadı (beğeni yine de kaydedildi):', e);
+        }
 
         if (newLiked) {
           const awardRef = firebaseDB.ref('forumLikeAwards/' + uid + '/' + topicId);
@@ -31212,11 +31221,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         const likesSnap = await postRef.child('likes').once('value');
         const likesVal = likesSnap.val() || {};
-        const countRef = postRef.child('likeCount');
-        const txResult = await countRef.transaction(cur => Math.max(0, Number(cur || 0) + (newLiked ? 1 : -1)));
-        const likeCount = (txResult && txResult.committed && txResult.snapshot)
-          ? Number(txResult.snapshot.val() || 0)
-          : Object.values(likesVal).filter(Boolean).length;
+        const likeCount = Object.values(likesVal).filter(Boolean).length;
+        // Bkz. toggleForumTopicLike: transaction yerine gerçek sayıyı doğrudan set ediyoruz,
+        // aksi halde rule'un ±1 kısıtı stale transaction cache'inde abort/retry tükenmesine
+        // yol açıp "Beğeni işlenemedi" hatası veriyordu.
+        try {
+          await postRef.child('likeCount').set(likeCount);
+        } catch (e) {
+          console.error('likeCount yazılamadı (beğeni yine de kaydedildi):', e);
+        }
 
         if (newLiked) {
           const awardKey = 'post_' + postId;
