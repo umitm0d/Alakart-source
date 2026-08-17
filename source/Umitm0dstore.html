@@ -17126,31 +17126,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       let adminExtraData = null; // sadece admin görsün diye ayrı tutulur — users/{uid} tüm kullanıcılara açık değil
       try {
         const isViewerStaff = !!(currentUser && (currentUser.email === ADMIN_EMAIL || forumIsModeratorUidCached(currentUser.uid)));
-        // ÖNEMLİ: Bu okumalar (özellikle fetchUserForumTopics/fetchUserActivityComments) bazı
-        // ağ/Firebase durumlarında normalden uzun sürebiliyor ya da hiç sonuçlanmayabiliyordu —
-        // bu da "Son Konu/Son Cevap/Rozetler" alanlarının sonsuza kadar dönen ikonlarla takılı
-        // kalmasına yol açıyordu. withTimeout ile üst sınır koyup süre dolarsa elimizdeki
-        // (boş) varsayılan değerlerle devam ediyoruz, böylece kart asla asılı kalmaz.
-        // DÜZELTME: ÖNCEDEN Promise.all kullanılıyordu — bu, BEŞ sorgudan SADECE BİRİ (genelde
-        // en ağır olan fetchUserActivityComments: forumPosts + comments düğümlerini 300 kayıt
-        // sınırıyla tarıyor, ek dosya verileri dahil) 3sn içinde bitmezse TÜMÜNÜ reddediyordu.
-        // Sonuç: hızlıca gelebilecek "konular" verisi bile sessizce kayboluyor, kullanıcı
-        // gerçekten konu/cevap yazmış olsa da kartta "Henüz konu açmamış" görünüyordu — puan
-        // alanı ayrı bir kaynaktan (cachedPoints) geldiği için doğru kalıyor, bu da "puan doğru
-        // ama konu/cevap sıfır" görünümüne yol açıyordu. Promise.allSettled ile her sorgu
-        // BAĞIMSIZ değerlendiriliyor: yavaş/başarısız olan sadece kendi alanını boş bırakır,
-        // diğerleri (özellikle konular) yine de gösterilir.
+        // ÖNEMLİ: fetchUserActivityComments ("Son cevapları") diğer 4 sorgudan çok daha ağır —
+        // forumPosts düğümünü limitsiz tarıyor (bkz. o fonksiyondaki not). Hepsi TEK bir
+        // Promise.allSettled'da beklenirse, isim/puan/konular gibi HIZLI gelebilecek veriler
+        // bile en yavaş sorgu (cevaplar) bitene kadar ekranda görünmüyordu — kart gereksiz yere
+        // uzun süre spinner'da kalıyordu. Çözüm: cevapları AYRI bir promise olarak başlatıp
+        // beklemeden devam ediyoruz; diğer 4 sorgu bitince kart hemen (çoğunlukla) dolu render
+        // edilir, cevaplar geldiğinde ise sadece "Son Cevap" alanı ayrıca güncellenir.
+        const activityPromise = withTimeout(fetchUserActivityComments(uid), 9000, 'Cevaplar zaman aşımı');
         const settled = await Promise.allSettled([
           withTimeout(firebaseDB.ref('forumUserIndex/' + uid).once('value'), 4000, 'forumUserIndex zaman aşımı'),
           withTimeout(firebaseDB.ref('userPoints/' + uid).once('value'), 4000, 'userPoints zaman aşımı'),
           withTimeout(fetchUserForumTopics(uid), 4000, 'Konular zaman aşımı'),
-          withTimeout(fetchUserActivityComments(uid), 9000, 'Cevaplar zaman aşımı'),
           isViewerStaff ? withTimeout(firebaseDB.ref('users/' + uid).once('value'), 4000, 'Admin bilgisi zaman aşımı').catch(adminErr => {
             console.error('Admin ek bilgisi okunamadı:', adminErr);
             return null;
           }) : Promise.resolve(null)
         ]);
-        const [indexRes, pointsRes, topicsRes, activityRes, adminRes] = settled;
+        const [indexRes, pointsRes, topicsRes, adminRes] = settled;
         if (indexRes.status === 'fulfilled') indexData = indexRes.value.val() || {};
         else console.error('forumUserIndex okunamadı:', indexRes.reason);
         if (pointsRes.status === 'fulfilled') {
@@ -17161,9 +17154,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         if (topicsRes.status === 'fulfilled') topics = (topicsRes.value || []).slice(0, 5);
         else console.error('Kullanıcının konuları alınamadı:', topicsRes.reason);
-        if (activityRes.status === 'fulfilled') posts = (activityRes.value || []).filter(a => a.type === 'forum').slice(0, 5);
-        else console.error('Kullanıcının cevapları alınamadı:', activityRes.reason);
         if (adminRes.status === 'fulfilled' && adminRes.value) adminExtraData = adminRes.value.val() || {};
+
+        // Cevaplar (en ağır sorgu) gelince — kart hâlâ aynı kullanıcı için açıksa — sadece
+        // ilgili alanları ayrıca güncelle. Kart zaten (yukarıdaki 4 veriyle) render edilmiş olur.
+        activityPromise.then(activityResult => {
+          if (forumCurrentProfileUid !== uid || modal.style.display !== 'flex') return;
+          const freshPosts = (activityResult || []).filter(a => a.type === 'forum').slice(0, 5);
+          const postsCountSlot2 = body.querySelector('.forumMiniProfilePostsCountSlot');
+          if (postsCountSlot2) postsCountSlot2.textContent = freshPosts.length;
+          const postsHtml2 = freshPosts.length ? freshPosts.map(p => `
+            <div class="forumMiniProfilePostItem" data-topic-id="${escapeHtml(p.topicId)}" style="background:rgba(255,255,255,0.04); border-radius:10px; padding:8px 10px; cursor:pointer;">
+              <div style="color:#8a8a98; font-size:10.5px; margin-bottom:3px;"><i class="fas fa-reply" style="color:#4fa8ff;"></i> ${escapeHtml(p.topicTitle || '')}</div>
+              <div style="color:#c8c8d4; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml((p.text || '').slice(0, 80))}</div>
+            </div>`).join('') : '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz cevap yazmamış.</div>';
+          const postsSlot2 = body.querySelector('.forumMiniProfilePostsSlot');
+          if (postsSlot2) {
+            postsSlot2.style.color = ''; postsSlot2.style.fontSize = ''; postsSlot2.innerHTML = postsHtml2;
+            postsSlot2.querySelectorAll('.forumMiniProfilePostItem').forEach(el => {
+              el.addEventListener('click', () => {
+                closeForumUserMiniProfileModal();
+                openForumTopicById(el.dataset.topicId);
+              });
+            });
+          }
+        }).catch(activityErr => {
+          console.error('Kullanıcının cevapları alınamadı:', activityErr);
+          if (forumCurrentProfileUid !== uid || modal.style.display !== 'flex') return;
+          const postsCountSlot2 = body.querySelector('.forumMiniProfilePostsCountSlot');
+          if (postsCountSlot2) postsCountSlot2.textContent = '0';
+          const postsSlot2 = body.querySelector('.forumMiniProfilePostsSlot');
+          if (postsSlot2) { postsSlot2.style.color = ''; postsSlot2.style.fontSize = ''; postsSlot2.innerHTML = '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz cevap yazmamış.</div>'; }
+        });
       } catch (e) {
         console.error('Kullanıcı mini profili yüklenemedi:', e);
       }
@@ -17201,12 +17223,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div style="color:var(--text); font-size:12px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><i class="fas fa-comments" style="color:#8a2be2; margin-right:5px;"></i>${escapeHtml(t.title || '')}</div>
         </div>`).join('') : '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz konu açmamış.</div>';
 
-      const postsHtml = posts.length ? posts.map(p => `
-        <div class="forumMiniProfilePostItem" data-topic-id="${escapeHtml(p.topicId)}" style="background:rgba(255,255,255,0.04); border-radius:10px; padding:8px 10px; cursor:pointer;">
-          <div style="color:#8a8a98; font-size:10.5px; margin-bottom:3px;"><i class="fas fa-reply" style="color:#4fa8ff;"></i> ${escapeHtml(p.topicTitle || '')}</div>
-          <div style="color:#c8c8d4; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml((p.text || '').slice(0, 80))}</div>
-        </div>`).join('') : '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz cevap yazmamış.</div>';
-
       // Kısmi güncelleme: sadece ağır/eksik olan bölümleri değiştir, önceden tüm gövde yeniden
       // yazılıp anlık görünürlüğü bozacak şekilde baştan render edilmiyordu.
       const nameEl = body.querySelector('.forumMiniProfileNameSlot');
@@ -17219,18 +17235,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (pointsSlot2) pointsSlot2.textContent = points;
       const topicsCountSlot = body.querySelector('.forumMiniProfileTopicsCountSlot');
       if (topicsCountSlot) topicsCountSlot.textContent = topics.length;
-      const postsCountSlot = body.querySelector('.forumMiniProfilePostsCountSlot');
-      if (postsCountSlot) postsCountSlot.textContent = posts.length;
+      // "Son Cevap" sayısı/listesi burada YAZILMIYOR — o veri hâlâ arka planda ayrı çalışan
+      // activityPromise'dan geliyor (bkz. yukarısı) ve spinner'ı kendi then/catch'inde
+      // dolduruyor. Burada dokunulursa spinner önce "0"a döner, sonra tekrar dolar — gereksiz
+      // görsel titreşim yaratır.
       const adminSlot = body.querySelector('.forumMiniProfileAdminSlot');
       if (adminSlot) adminSlot.innerHTML = adminOnlyBlockHtml;
       const badgesSlot = body.querySelector('.forumMiniProfileBadgesSlot');
       if (badgesSlot) { badgesSlot.style.color = ''; badgesSlot.style.fontSize = ''; badgesSlot.innerHTML = forumBadgesHtml(pointsData, false); }
       const topicsSlot = body.querySelector('.forumMiniProfileTopicsSlot');
       if (topicsSlot) { topicsSlot.style.color = ''; topicsSlot.style.fontSize = ''; topicsSlot.innerHTML = topicsHtml; }
-      const postsSlot = body.querySelector('.forumMiniProfilePostsSlot');
-      if (postsSlot) { postsSlot.style.color = ''; postsSlot.style.fontSize = ''; postsSlot.innerHTML = postsHtml; }
 
-      body.querySelectorAll('.forumMiniProfileTopicItem, .forumMiniProfilePostItem').forEach(el => {
+      body.querySelectorAll('.forumMiniProfileTopicItem').forEach(el => {
         el.addEventListener('click', () => {
           closeForumUserMiniProfileModal();
           openForumTopicById(el.dataset.topicId);
