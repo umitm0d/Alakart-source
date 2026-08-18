@@ -14071,7 +14071,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Keşif sorgusu artık AUTH ÖNCESİ (sayfa açılır açılmaz) soruluyor ve cevabı
     // pendingDiscoveryInfo değişkeninde bekliyor; burada tekrar sormuyoruz.
     async function activateVerifiedUser(user) {
-      const isNew = await isBrandNewUser(user);
+      // PERFORMANS: Önceden isBrandNewUser → saveUserProfile → requestedAt oku →
+      // mergeNotifStateFromFirebase → enforceDeviceLimit hep SIRAYLA (await await await...)
+      // çalışıyordu. Her adım ayrı bir ağ round-trip'i (RTDB okuma/yazma veya Worker'a
+      // fetch) olduğundan, toplam bekleme süresi hepsinin TOPLAMI kadar oluyordu — mobil
+      // bağlantıda bu, "çık-gir yapınca uygulama çok uzun sürüyor" şikâyetine yol açıyordu.
+      // Aralarında gerçek bir veri bağımlılığı yok (hepsi aynı user.uid üzerinde bağımsız
+      // okuma/yazma), bu yüzden aşağıda paralel çalıştırıyoruz — toplam süre artık en yavaş
+      // tekil adım kadar oluyor, TOPLAMLARI kadar değil.
+      const existingSnap = await firebaseDB.ref('users/' + user.uid).once('value').catch(() => null);
+      const existing = existingSnap ? existingSnap.val() : null;
+      const isNew = !existing;
       // Normal akışta keşif sorusu sayfa açılır açılmaz (oturum yokken) sorulup pendingDiscoveryInfo'da
       // bekliyor olur. Ama kullanıcının tarayıcısında zaten AKTİF bir Firebase Auth oturumu varsa
       // (ör. admin users/{uid} kaydını sildi ama kullanıcı çıkış yapmadı), onAuthStateChanged
@@ -14086,25 +14096,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           discoveryInfo = pendingDiscoveryInfo;
         }
       }
-      await saveUserProfile(user, discoveryInfo);
-      // Bildirim geçmişini kayıt anına kadar geri sarmamak için kullanıcının katılım
-      // zamanını yükle (yeni üye ise saveUserProfile bu alanı az önce yazdı).
-      try {
-        const joinedSnap = await firebaseDB.ref('users/' + user.uid + '/requestedAt').once('value');
-        currentUserJoinedAt = joinedSnap.val() || 0;
-      } catch (e) {
-        currentUserJoinedAt = 0;
-      }
-      // Okunmuş/silinmiş bildirim durumunu Firebase'deki kayıtla birleştir — bu
-      // cihazda hiç okunmamış görünen ama başka bir cihazda zaten okunmuş/silinmiş
-      // bildirimler tekrar "yeni" sayılmasın (bkz. mergeNotifStateFromFirebase).
-      await mergeNotifStateFromFirebase(user);
+      // saveUserProfile'a az önce okuduğumuz 'existing' kaydını veriyoruz ki fonksiyon
+      // aynı users/{uid} yolunu TEKRAR okumasın (eskiden burada ikinci bir round-trip vardı).
+      const profilePromise = saveUserProfile(user, discoveryInfo, existing);
+      // requestedAt'i, saveUserProfile'ın onu yazmasını beklemeden, zaten elimizdeki
+      // 'existing' kayıttan (varsa) hemen okuyoruz — yeni kullanıcıda henüz yazılmamış
+      // olacağı için o durumda profilePromise'ı bekleyip taze değeri okuyoruz.
+      const joinedAtPromise = (async () => {
+        if (existing && existing.requestedAt) return existing.requestedAt;
+        try {
+          await profilePromise; // yeni kullanıcıda requestedAt az önce buradan yazıldı
+          const joinedSnap = await firebaseDB.ref('users/' + user.uid + '/requestedAt').once('value');
+          return joinedSnap.val() || 0;
+        } catch (e) {
+          return 0;
+        }
+      })();
+      // Bildirim geçmişi birleştirme ve cihaz limiti kontrolü de profil kaydından
+      // bağımsız — üçünü birlikte başlatıp hepsinin bitmesini paralel bekliyoruz.
+      const notifPromise = mergeNotifStateFromFirebase(user).catch(e => console.error('Bildirim durumu Firebase ile birleştirilemedi:', e));
+      const devicePromise = enforceDeviceLimit(user);
+      const [, joinedAt, , deviceOk] = await Promise.all([profilePromise, joinedAtPromise, notifPromise, devicePromise]);
+      currentUserJoinedAt = joinedAt || 0;
       // Kullanıldıktan sonra temizle: aynı sekmede farklı bir hesapla tekrar kayıt olunursa
       // (çıkış yapıp başka Google hesabıyla girişte) eski cevap yanlışlıkla tekrar kullanılmasın.
       try { sessionStorage.removeItem('umitmodPendingDiscoveryInfo'); } catch (e) {}
       // Cihaz senkronizasyonu: limit doluysa cihaz yönetim ekranı gösterilir ve
       // uygulamanın geri kalanı (admin paneli, takip listeleri, presence vb.) başlatılmaz.
-      const deviceOk = await enforceDeviceLimit(user);
       if (!deviceOk) {
         // ÖNEMLİ: TV'de QR/kod ile giriş, custom token doğrulanır doğrulanmaz
         // (bkz. showAuthGateApprovingTransition) marka temalı "Ümit, girişinizi
@@ -14710,12 +14728,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // İlk girişte approved: false ile oluşturulur, admin dışındaki hesaplar onay bekler
     // discoveryInfo: sadece YENİ kullanıcı ilk kez kaydolurken doldurulur — kullanıcının
     // uygulamayı nereden keşfettiği bilgisi ({ source, detail }). Admin onay panelinde gösterilir.
-    async function saveUserProfile(user, discoveryInfo) {
+    async function saveUserProfile(user, discoveryInfo, preloadedExisting) {
       if (!firebaseReady || !user) return;
       try {
         const ref = firebaseDB.ref('users/' + user.uid);
-        const snap = await ref.once('value');
-        const existing = snap.val();
+        // preloadedExisting geçildiyse (activateVerifiedUser bu veriyi zaten okudu),
+        // burada AYNI yolu tekrar okumuyoruz — gereksiz ikinci round-trip'i önlüyor.
+        const existing = preloadedExisting !== undefined ? preloadedExisting : (await ref.once('value')).val();
         const isAdmin = user.email === ADMIN_EMAIL;
         const updates = {
           email: user.email || '',
