@@ -26398,17 +26398,46 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let forumReplyCountCache = {};
     const forumReplyCountFetching = new Set();
     function forumGetCachedReplyCount(topicId, fallback) {
-      return forumReplyCountCache[topicId] !== undefined ? forumReplyCountCache[topicId] : fallback;
+      const val = forumReplyCountCache[topicId] !== undefined ? forumReplyCountCache[topicId] : fallback;
+      // ServerValue.increment(-1) ile nadir bir yarış durumunda sayaç teorik olarak
+      // negatife düşebilir; kullanıcıya asla negatif "cevap" sayısı gösterilmesin.
+      return Math.max(0, Number(val) || 0);
     }
+    // replyCountFieldPresent artık isteği TAMAMEN atlamak için değil, sadece ekranda hangi
+    // değerin (kayıtlı olan mı, yoksa henüz gelmemiş gerçek sayım mı) gösterileceğine karar
+    // vermek için kullanılıyor. Alan sayı olarak mevcutsa önce onu gösteriyoruz (anlık, istek
+    // beklemeden) ama YİNE DE arka planda gerçek sayımı yapıp DB'deki değerle karşılaştırıyoruz;
+    // ikisi farklıysa (yarış durumu ya da eski/bozuk kayıt yüzünden replyCount gerçek sayıdan
+    // düşük kalmışsa — "cevap var ama 0 gözüküyor" hatasının kök nedeni) hem ekranı hem DB'yi
+    // sessizce doğru değere düzeltiyoruz. Aynı konu için bu düzeltme bir oturumda bir kez
+    // yapılır (forumReplyCountReconciled ile işaretlenir), her render'da tekrar istek atılmaz.
+    const forumReplyCountReconciled = new Set();
     function forumEnsureReplyCountLoaded(topicId, onLoaded, replyCountFieldPresent) {
       if (!topicId || !firebaseReady) return;
-      if (replyCountFieldPresent) return; // replyCount alanı zaten sayı olarak mevcut, buna güven — istek atma
       if (forumReplyCountCache[topicId] !== undefined) return;
       if (forumReplyCountFetching.has(topicId)) return;
+      if (replyCountFieldPresent && forumReplyCountReconciled.has(topicId)) return;
       forumReplyCountFetching.add(topicId);
       firebaseDB.ref('forumPosts/' + topicId).once('value').then(snap => {
-        forumReplyCountCache[topicId] = snap.numChildren();
+        const realCount = snap.numChildren();
         forumReplyCountFetching.delete(topicId);
+        forumReplyCountReconciled.add(topicId);
+        if (replyCountFieldPresent) {
+          // Kayıtlı değer zaten doğruysa DB'ye gereksiz yazma yapmıyoruz.
+          firebaseDB.ref('forumTopics/' + topicId + '/replyCount').once('value').then(fieldSnap => {
+            const stored = Number(fieldSnap.val() || 0);
+            if (stored !== realCount) {
+              // Ekranı önce (DB yazma sonucunu beklemeden) doğru değere geçiriyoruz —
+              // yazma izni olmayan bir kullanıcıda bile en azından bu oturumda doğru
+              // sayı görünsün diye. DB düzeltmesi ayrıca (varsa izinle) deneniyor.
+              forumReplyCountCache[topicId] = realCount;
+              if (onLoaded) onLoaded();
+              firebaseDB.ref('forumTopics/' + topicId + '/replyCount').set(realCount).catch(() => {});
+            }
+          }).catch(() => {});
+          return;
+        }
+        forumReplyCountCache[topicId] = realCount;
         if (onLoaded) onLoaded();
       }).catch(() => { forumReplyCountFetching.delete(topicId); });
     }
@@ -31407,14 +31436,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (post.uid) await forumRevokePoints(post.uid, 'postsWritten', 1);
         await firebaseDB.ref('forumPosts/' + currentForumTopicId + '/' + post.id).remove();
         forumInvalidateReplyCount(currentForumTopicId);
+        // Atomik increment kullanıyoruz (bkz. cevap ekleme akışındaki aynı düzeltme) —
+        // read-then-write yerine sunucu tarafında -1 uygulanıyor, yarış durumu oluşmuyor.
+        // Not: ServerValue.increment ile sayaç teorik olarak negatife düşebilir (ör. iki
+        // silme aynı anda olursa), Math.max ile aşağıda -değilse zaten görüntüde 0'a
+        // sabitleniyor (bkz. Number(t.replyCount || 0) render noktaları), gerçek DB
+        // değeri negatif kalsa bile kullanıcıya hep >=0 gösteriliyor.
         try {
-          const topicSnap = await firebaseDB.ref('forumTopics/' + currentForumTopicId).once('value');
-          const topic = topicSnap.val();
-          if (topic) {
-            await firebaseDB.ref('forumTopics/' + currentForumTopicId).update({
-              replyCount: Math.max(0, Number(topic.replyCount || 0) - 1)
-            });
-          }
+          await firebaseDB.ref('forumTopics/' + currentForumTopicId).update({
+            replyCount: firebase.database.ServerValue.increment(-1)
+          });
         } catch (secondaryErr) {
           console.error('Cevap silindi fakat konu sayaç güncellemesi başarısız:', secondaryErr);
         }
@@ -31518,13 +31549,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // mesaj zaten gönderildiği için kullanıcıya "gönderilemedi" hatası GÖSTERİLMEZ.
         try {
           forumAwardPoints(currentUser.uid, 'postsWritten');
+          // ÖNEMLİ: Eskiden burada topic.replyCount ÖNCE okunup sonra +1 ile update() yazılıyordu
+          // ("read-then-write"). İki kullanıcı neredeyse aynı anda cevap yazınca ikisi de aynı eski
+          // değeri okuyup üzerine yazabiliyor, bu yüzden birden fazla cevap eklendiği hâlde sayaç
+          // sadece 1 artıyor (ya da hiç artmıyor) — tam olarak "cevap var ama 0 gözüküyor" hatası.
+          // firebase.database.ServerValue.increment(1), sunucu tarafında ATOMİK olarak artırıldığı
+          // için bu yarış durumunu tamamen ortadan kaldırıyor.
+          await firebaseDB.ref('forumTopics/' + currentForumTopicId).update({
+            lastActivityAt: now,
+            replyCount: firebase.database.ServerValue.increment(1)
+          });
           const topicSnap = await firebaseDB.ref('forumTopics/' + currentForumTopicId).once('value');
           const topic = topicSnap.val();
           if (topic) {
-            await firebaseDB.ref('forumTopics/' + currentForumTopicId).update({
-              lastActivityAt: now,
-              replyCount: Number(topic.replyCount || 0) + 1
-            });
             await pushForumNotification('reply', currentForumTopicId, topic.title || '');
             notifyMentionsInText(text, currentForumTopicId, topic.title || '');
           }
