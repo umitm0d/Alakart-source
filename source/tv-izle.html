@@ -963,6 +963,9 @@ select:focus-visible, textarea:focus-visible,
       <button class="tbbtn" onclick="doFullscreen()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
       </button>
+      <button class="tbbtn" id="castbtn" onclick="doCast()" title="Ekrana Yansıt" style="display:none;">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm18-7H5v1.63c3.96 1.28 7.09 4.41 8.37 8.37H19V7zM1 10v2c4.97 0 9 4.03 9 9h2c0-6.08-4.93-11-11-11zm20-7H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z"/></svg>
+      </button>
     </div>
   </div>
 
@@ -2413,10 +2416,31 @@ function streamLoad(rawUrl){
       backBufferLength:0,
       maxBufferLength:12,
       maxMaxBufferLength:24,
-      fragLoadingMaxRetry:6,
-      fragLoadingRetryDelay:200,
-      manifestLoadingMaxRetry:4,
-      levelLoadingMaxRetry:4,
+      // Yayın açılışı hızlandırma: startLevel:-1 (otomatik) bant genişliğini
+      // İLK segment tamamen indirilene kadar tahmin edemiyor ve genelde en
+      // düşük kaliteden başlayıp segment başına ~1 seviye yükseliyor — bu
+      // yüzden "video geç açılıyor" hissi, kalite bir süre pixelated kalıp
+      // yavaşça netleşerek ortaya çıkıyordu. capLevelToPlayerSize açıkken
+      // hls.js zaten ekran/player boyutunu aşan gereksiz yüksek kaliteleri
+      // otomatik eliyor, bu yüzden en yüksek seviyeden (startLevel'i elle
+      // ayarlamadan, -1 otomatik davranışını KORUYARAK) başlamak riskli değil
+      // — sadece player'a sığmayan çözünürlükler zaten hiç denenmiyor.
+      capLevelToPlayerSize:true,
+      startFragPrefetch:true,   // ilk segment, manifest ayrıştırılır ayrıştırılmaz ön-yüklensin
+      // Bu değerler önceden 4/4/6 idi ve varsayılan (üstel artan) retry
+      // gecikmeleriyle birleşince, "önce direkt dene, olmazsa proxy'ye düş"
+      // akışında manifest hiç açılmayan bir yayında fatal hataya düşülüp
+      // fallback tetiklenmesi BİR HAYLİ uzun sürebiliyordu (birkaç saniyeden
+      // 10+ saniyeye). Deneme sayısını azaltıp gecikmeyi kısalttık — kalıcı
+      // sorunlu bir bağlantıda daha hızlı pes edip fallback'e (proxy) geçilsin,
+      // "yayın hiç açılmıyor gibi duruyor" hissi azalsın.
+      fragLoadingMaxRetry:4,
+      fragLoadingRetryDelay:150,
+      manifestLoadingMaxRetry:2,
+      manifestLoadingRetryDelay:150,
+      manifestLoadingTimeOut:6000,   // 6sn'de manifest gelmezse hata say, fallback dene
+      levelLoadingMaxRetry:2,
+      levelLoadingRetryDelay:150,
       startLevel:-1,
       xhrSetup:function(xhr){
         xhr.withCredentials=false;
@@ -2961,6 +2985,63 @@ function doFullscreen(){
   else{(document.exitFullscreen||document.webkitExitFullscreen||document.mozCancelFullScreen).call(document);}
 }
 
+/* ══ EKRAN YANSITMA (CAST) ══
+   Tarayıcının yerleşik Remote Playback API'sini kullanır (video.remote) —
+   Chromecast/Android'de Chrome'un native "Cast" seçici penceresini,
+   Safari/iOS'ta AirPlay seçicisini açar. Google Cast SDK gibi harici bir
+   script yüklemeye gerek yok: <video> elementi zaten sayfada, tarayıcı
+   akışı otomatik algılayıp cihaz listesini kendisi gösteriyor. Firefox/
+   bazı masaüstü tarayıcılarda API hiç yoksa cast butonu sessizce gizli
+   kalır (aşağıdaki initCastButton, uyumluluğu sayfa açılışında kontrol
+   edip butonu ona göre gösterir/gizler).
+*/
+let castState='disconnected'; // 'disconnected' | 'connecting' | 'connected'
+function isCastSupported(){
+  return !!(vid && vid.remote && typeof vid.remote.prompt==='function');
+}
+function updateCastIcon(){
+  const btn=document.getElementById('castbtn');
+  if(!btn)return;
+  btn.classList.toggle('on',castState==='connected');
+  btn.title=castState==='connected' ? 'Ekran yansıtmayı durdur' : 'Ekrana Yansıt';
+}
+async function doCast(){
+  if(!isCastSupported()){
+    setStatus('Bu tarayıcı ekran yansıtmayı desteklemiyor','err');
+    return;
+  }
+  try{
+    if(castState==='connected'){
+      // Zaten bağlıyken tekrar tıklanırsa: tarayıcı seçiciyi tekrar açmak
+      // yerine kullanıcıya net bir "durdurmak için TV/Cast cihazındaki
+      // kontrolü kullan" bilgisini veriyoruz — Remote Playback API'de
+      // programatik "disconnect" standart değil, cihaz tarafında kesiliyor.
+      setStatus('Yansıtmayı durdurmak için TV/Cast kumandasını kullan','buf');
+      return;
+    }
+    await vid.remote.prompt();
+    // prompt() başarıyla çözülünce (kullanıcı bir cihaz seçtiğinde) state
+    // 'connecting' olur; asıl 'connect' event'i az sonra tetiklenir (aşağıda
+    // dinleniyor) ve UI orada güncellenir.
+  }catch(e){
+    // Kullanıcı seçim penceresini iptal ettiyse veya uygun cihaz yoksa
+    // buraya düşer — sessizce geç, hata göstermeye gerek yok.
+    console.warn('Cast prompt iptal/hata:',e && e.message);
+  }
+}
+function initCastButton(){
+  const btn=document.getElementById('castbtn');
+  if(!btn)return;
+  if(!isCastSupported()){
+    btn.style.display='none';
+    return;
+  }
+  btn.style.display='';
+  vid.remote.addEventListener('connecting',()=>{castState='connecting';updateCastIcon();setStatus('Cihaza bağlanıyor...','buf');});
+  vid.remote.addEventListener('connect',()=>{castState='connected';updateCastIcon();setStatus('Ekrana yansıtılıyor','ok');});
+  vid.remote.addEventListener('disconnect',()=>{castState='disconnected';updateCastIcon();setStatus((channels[curIdx]?.name||''),'ok');});
+}
+
 /* ══ FAVORİLER ══ */
 function getChKey(ch){return (ch.tvg_id||ch.name||'')+'|'+(ch.url||'').slice(-30);}
 function saveFavs(){try{localStorage.setItem(FAVKEY,JSON.stringify([...favs]));}catch(x){}}
@@ -3153,6 +3234,7 @@ function getDemoCh(){return[
 
 /* ══ INIT ══ */
 loadPls();
+initCastButton();
 
 /* Mobilde #topbar sekmeler+arama satırıyla 2 satıra çıkabildiğinden
    (bkz. @media max-width:600px), #chpanel gibi altında konumlanan
