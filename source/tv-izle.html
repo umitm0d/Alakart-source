@@ -897,6 +897,28 @@ select:focus-visible, textarea:focus-visible,
         </button>
       </div>
     </div>
+
+    <!-- ══ TEK YAYIN AÇ ══
+         Liste eklemekten bağımsız, ayrı bir kart: buraya tek bir yayın
+         linki (m3u8/.ts, worker/proxy linki fark etmez) yapıştırılıp "Aç"a
+         basılınca hiçbir liste kaydedilmeden, doğrudan enterSinglePlayMode
+         üzerinden o TEK yayın oynatılır. -->
+    <div class="scard">
+      <div class="stitle">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+        TEK YAYIN AÇ
+      </div>
+      <div style="display:flex;flex-direction:column;gap:9px;">
+        <div>
+          <div class="ilbl" style="margin-bottom:5px">Yayın Linki</div>
+          <input class="inp" id="single-play-ur" type="url" placeholder="https://sunucu.com/yayin.m3u8 veya .ts linki" onkeydown="if(event.key==='Enter'){event.preventDefault();openSinglePlayFromInput();}">
+        </div>
+        <button class="btn-add" onclick="openSinglePlayFromInput()">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" style="vertical-align:-2px;margin-right:4px"><path d="M8 5v14l11-7z"/></svg>Aç
+        </button>
+      </div>
+    </div>
+
     <button class="btn-launch" id="btn-launch" onclick="launch()" disabled>
       <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="vertical-align:-2px;margin-right:6px"><path d="M8 5v14l11-7z"/></svg>BAŞLAT
     </button>
@@ -2397,6 +2419,43 @@ function streamLoad(rawUrl){
   vid.dataset.fit=curFit;
   if(rawUrl==='DEMO_NONE'){showSpin(false);setStatus('Demo kanal','err');return;}
 
+  // Tekli .ts yayınları (m3u8 manifest DEĞİL, doğrudan MPEG-TS akışı):
+  // HLS.js bir .m3u8/.ts manifest listesi bekler, çıplak bir .ts akışını
+  // "manifest parse hatası" ile reddeder ve ekran siyah kalır. Bu yüzden
+  // .ts uzantılı linkleri HLS.js'e hiç sokmadan doğrudan <video> ile
+  // (tarayıcının native MSE/Media Source demux'ı üzerinden) açıyoruz.
+  const isRawTs=/\.ts($|\?)/i.test(rawUrl);
+  if(isRawTs){
+    setStatus('Bağlanıyor...','buf');
+    const directTsUrl = rawUrl.startsWith('http:')
+      ? STREAM_PROXY+encodeURIComponent(rawUrl)  // mixed content → proxy zorunlu
+      : rawUrl;
+    vid.src=directTsUrl;
+    vid.load();
+    vid.play().catch(e=>console.warn('Native .ts play hatası:',e));
+    vid.onwaiting=()=>{showSpin(true);setStatus('Tamponlanıyor...','buf');};
+    vid.onloadedmetadata=()=>{setFit(curFit);};
+    vid.oncanplay=()=>{showSpin(false);setStatus((channels[curIdx]?.name||''),'ok');hideControls();setFit(curFit);};
+    vid.onplay=()=>{setPPIcon(false);hideControls();};
+    vid.onpause=()=>setPPIcon(true);
+    vid.ontimeupdate=null;
+    vid.onerror=()=>{
+      console.error('Video hatası (.ts)',vid.error);
+      // Doğrudan native oynatma da başarısızsa (ör. codec native demux
+      // desteklemiyor) son çare proxy üzerinden tekrar dene.
+      if(!directTsUrl.includes(STREAM_PROXY)){
+        setStatus('Proxy üzerinden bağlanıyor...','buf');
+        vid.src=STREAM_PROXY+encodeURIComponent(rawUrl);
+        vid.load();
+        vid.play().catch(()=>{});
+      }else{
+        showSpin(false);
+        setStatus('Yüklenemedi','err');
+      }
+    };
+    return;
+  }
+
   const needsDirect = DIRECT_DOMAINS.some(d=>rawUrl.includes(d));
   const needsStreamProxy = !needsDirect && REFERER_PROTECTED_DOMAINS.some(d=>rawUrl.includes(d));
   const isHighResDirect = !needsDirect && HIGH_RES_DIRECT_DOMAINS.some(d=>rawUrl.includes(d));
@@ -3232,9 +3291,73 @@ function getDemoCh(){return[
   {num:10,name:'CNN Int.',url:'https://cnn-cnninternational.hls.adaptive.level3.net/hls/live/2037257/CNN-International-MediaHub/CNN_INTHD-1/chunklist.m3u8',group:'YABANCI HABER',logo:'',tvg_id:'cnni'},
 ];}
 
+/* ══ TEK YAYIN MODU ══
+   URL'ye ?play=<yayın_linki> (veya #play=<yayın_linki>) eklenirse, liste/
+   playlist seçim ekranı (#setup) hiç gösterilmeden, kaydedilmiş listelere
+   dokunmadan doğrudan o TEK linki oynatan sade bir player açılır. Sidebar,
+   kanal paneli, EPG, Filmler/Diziler sekmeleri gizlenir — sadece video ve
+   temel kontroller (tam ekran, ses, cast) kalır.
+   Örnek: https://.../tv-izle.html?play=https://worker.dev/play/abc123
+   Kullanıcının linki elle encode etmesine GEREK YOK — hem düz/kodlanmamış
+   hem de encodeURIComponent ile kodlanmış link kabul edilir:
+   - Önce "play=" sonrası ham (raw) query string alınır — eğer linkin
+     kendi içinde de ?param&param2 varsa, bunlar ayrı URL parametresi
+     sanılıp kesilmesin diye "play="dan SONRAKİ HER ŞEY tek parça kabul
+     edilir (linkten sonra bizim başka bir parametremiz zaten olmuyor).
+   - O ham parça '%' içeriyorsa (yani encode edilmiş görünüyorsa)
+     decodeURIComponent ile çözülür; çözme başarısız/anlamsız olursa
+     (zaten düz bir link varsa) olduğu gibi kullanılır. */
+function getSinglePlayUrl(){
+  const raw = location.search.replace(/^\?/,'') || (location.hash||'').replace(/^#/,'');
+  const m = raw.match(/(?:^|&)play=(.+)$/); // play= sonrası HER ŞEYİ al (linkin kendi & ve ?'leri dahil)
+  if(!m) return null;
+  let val = m[1];
+  try{
+    const decoded = decodeURIComponent(val);
+    // Decode sonucu anlamlı bir URL gibi duruyorsa (http ile başlıyorsa)
+    // onu kullan; aksi halde kullanıcı zaten düz link yazmıştır, dokunma.
+    if(/^https?:\/\//i.test(decoded)) val = decoded;
+  }catch(e){ /* '%' geçen ama encode olmayan bir link olabilir — olduğu gibi bırak */ }
+  return val || null;
+}
+function enterSinglePlayMode(url){
+  document.getElementById('setup').style.display='none';
+  document.getElementById('app').style.display='flex';
+  // Liste/kategori/arama ile ilgili her şeyi gizle — sadece player kalsın.
+  document.getElementById('sidebar').style.display='none';
+  document.getElementById('chpanel').style.display='none';
+  document.getElementById('vodview').style.display='none';
+  document.getElementById('mmtabs').style.display='none';
+  document.getElementById('live-search-wrap').style.display='none';
+  const srcEl=document.getElementById('srcnm'); if(srcEl) srcEl.parentElement.style.display='none';
+  document.getElementById('main').style.display='';
+  document.getElementById('ovnm').textContent='Yayın';
+  document.getElementById('chbadge').textContent='';
+  document.getElementById('ovpr').textContent='';
+  channels=[{num:1,name:'Yayın',url,group:'TEK YAYIN',logo:'',tvg_id:''}];
+  curIdx=0; prevIdx=-1;
+  showSpin(true);
+  setStatus('Bağlanıyor...','buf');
+  showApp();
+  streamLoad(url);
+}
+/* Setup ekranındaki "TEK YAYIN AÇ" kartından çağrılır — input'taki linki
+   okuyup doğrudan tek-yayın moduna girer; herhangi bir liste kaydetmez. */
+function openSinglePlayFromInput(){
+  const inp=document.getElementById('single-play-ur');
+  const url=(inp?.value||'').trim();
+  if(!url){toast('Yayın linki giriniz!','warn');return;}
+  if(!/^https?:\/\//i.test(url)){toast('Geçerli bir link giriniz (http/https)','warn');return;}
+  enterSinglePlayMode(url);
+}
+
 /* ══ INIT ══ */
 loadPls();
 initCastButton();
+(function initSinglePlayIfRequested(){
+  const u=getSinglePlayUrl();
+  if(u) enterSinglePlayMode(u);
+})();
 
 /* Mobilde #topbar sekmeler+arama satırıyla 2 satıra çıkabildiğinden
    (bkz. @media max-width:600px), #chpanel gibi altında konumlanan
