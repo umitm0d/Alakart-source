@@ -5,6 +5,15 @@ const CONFIG = {
   CACHE_NAME: 'umitmod-notifications-v2'
 };
 
+// Tüm cache adları burada, dosyanın en başında toplanıyor — hem kod boyunca
+// nerede kullanılırlarsa kullanılsınlar (JS'te const'lar hoisted OLMADIĞI için
+// tanımdan önce kullanmak hataya yol açar, ama tüm script top-level olarak
+// event handler'lar tetiklenmeden önce baştan sona çalıştığı için burada sorun
+// yok) hem de activate handler'ındaki "eski cache'leri temizle" listesiyle
+// tutarlı kalmaları kolaylaşsın diye tek yerde.
+const STATIC_CACHE = 'umitmod-static-v2';       // CDN font/ikon kütüphaneleri
+const PAGE_CACHE = 'umitmod-pages-v1';          // uygulamanın kendi HTML sayfaları (app shell)
+
 // === Firebase Cloud Messaging (forum push bildirimleri için) ===
 // data-only mesaj gönderiliyor (bkz. forum-push-worker.js), böylece bildirim
 // gösterimini ve app badge'ini tamamen burada kontrol ediyoruz.
@@ -122,7 +131,19 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   console.log('[SW] Service Worker aktif edildi');
   event.waitUntil(
-    self.clients.claim().then(() => {
+    Promise.all([
+      self.clients.claim(),
+      // Bilinen (güncel) cache adları dışında kalan HER ŞEYİ sil — bir önceki
+      // SW sürümünden kalan bayat cache'ler (ör. eski PAGE_CACHE/STATIC_CACHE
+      // isimleri değiştirildiğinde) hem disk alanı hem de kullanıcının hiç
+      // görmemesi gereken eski bir HTML kopyasının bir gün yanlışlıkla
+      // kullanılması riskini taşımasın diye.
+      caches.keys().then(keys => Promise.all(
+        keys
+          .filter(key => ![PAGE_CACHE, STATIC_CACHE, APP_VERSIONS_CACHE].includes(key))
+          .map(key => { console.log('[SW] Eski cache siliniyor:', key); return caches.delete(key); })
+      ))
+    ]).then(() => {
       console.log('[SW] Tüm sayfalar kontrol altında');
       startBackgroundCheck();
     })
@@ -327,12 +348,58 @@ self.addEventListener('message', event => {
 // stratejisiyle önbellekle. data: URL üzerinden kayıtlı SW'lerde fetch
 // interception bazı tarayıcılarda çalışmayabilir — bu durumda bu blok
 // sessizce devre dışı kalır, siteyi bozmaz, sadece hızlanma olmaz.
-const STATIC_CACHE = 'umitmod-static-v2';
 const STATIC_HOSTS = ['cdnjs.cloudflare.com', 'fonts.googleapis.com', 'fonts.gstatic.com'];
+
+// ÖNEMLİ — PWA açılış hızı: Bu SW'nin fetch handler'ı önceden SADECE yukarıdaki
+// 3 CDN host'unu cache'liyordu; uygulamanın KENDİ ana HTML dosyasını (1.6MB+,
+// obfuscate edilmiş tek dosya) hiç önbelleğe almıyordu. Sonucu: PWA her açılışta
+// bu koca dosyayı sıfırdan ağdan indiriyordu — zayıf mobil bağlantıda "PWA'yı
+// açtığımda 45 saniye splash ekranında kalıyor" şikâyetinin asıl kaynağı buydu.
+// Aşağıdaki blok, sayfa navigasyonlarını (adres çubuğuna yazma, PWA ikonuna
+// dokunma, ana ekrandan açma) "stale-while-revalidate" stratejisiyle karşılıyor:
+//   1) Cache'te bir kopya varsa ANINDA onu döndürüyoruz (kullanıcı beklemez),
+//   2) Aynı anda arka planda ağdan taze kopyayı çekip cache'i güncelliyoruz,
+//      böylece BİR SONRAKİ açılış her zaman en güncel sürümü gösterir.
+//   3) Cache boşsa (ilk hiç açılış) normal şekilde ağı bekler ve sonucu cache'ler.
+// Sabit bir dosya adı (ör. "index.html") varsaymıyoruz — o an gerçekten talep
+// edilen URL'i (event.request.url) anahtar olarak kullanıyoruz, bu yüzden deploy
+// script'i dosyayı nasıl adlandırırsa adlandırsın (index.html, UmitStoreForum.html
+// vb.) doğru çalışır.
 
 self.addEventListener('fetch', event => {
   try {
     const url = new URL(event.request.url);
+
+    // 1) Sayfa navigasyonları (HTML doküman istekleri) — stale-while-revalidate.
+    // event.request.mode 'navigate' olur adres çubuğu/PWA açılışı gibi gerçek
+    // sayfa geçişlerinde; <script>/<img> gibi alt-kaynak isteklerinde olmaz,
+    // bu yüzden bu blok sadece "sayfayı aç" anını hedefler.
+    const isNavigation = event.request.mode === 'navigate'
+      || (event.request.method === 'GET' && event.request.headers.get('accept') && event.request.headers.get('accept').includes('text/html'));
+    if (event.request.method === 'GET' && isNavigation && url.origin === self.location.origin) {
+      event.respondWith(
+        caches.open(PAGE_CACHE).then(async cache => {
+          const cached = await cache.match(event.request);
+          const networkFetch = fetch(event.request).then(response => {
+            if (response && response.ok) cache.put(event.request, response.clone());
+            return response;
+          }).catch(() => null);
+          if (cached) {
+            // Cache'ten anında dön, ağ isteğini arka planda tamamlanmaya bırak
+            // (yanıtı beklemiyoruz — event.waitUntil ile SW kapanmadan bitmesini
+            // garantiliyoruz).
+            event.waitUntil(networkFetch);
+            return cached;
+          }
+          // Hiç cache yoksa (gerçek ilk açılış) ağı beklemek zorundayız.
+          const fresh = await networkFetch;
+          return fresh || new Response('Çevrimdışısınız ve önbellek boş.', { status: 503 });
+        }).catch(() => fetch(event.request))
+      );
+      return;
+    }
+
+    // 2) Bilinen statik CDN'ler — cache-first (mevcut davranış, değişmedi).
     if (event.request.method !== 'GET' || !STATIC_HOSTS.includes(url.hostname)) {
       return; // sadece bilinen statik CDN'leri önbellekle, geri kalanına dokunma
     }
