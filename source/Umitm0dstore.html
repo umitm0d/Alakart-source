@@ -26717,6 +26717,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // şeyi değiştirmiyordu çünkü asıl sebep izin/onay durumuydu.
     async function checkForumLikeEligibility() {
       if (!currentUser || !firebaseReady) return false;
+      // ÖNEMLİ: RTDB kuralları .write anında SUNUCUDAKİ ID token'ının auth
+      // claim'lerini kullanır — SDK'nın bellekte tuttuğu token süresi dolmuş
+      // veya (özellikle TVBox/WebView/Samsung Browser gibi arka planda
+      // yenileme worker'ının kısıtlı çalıştığı ortamlarda) sessizce bayatlamış
+      // olabilir. onAuthStateChanged tetiklenmediği için currentUser JS
+      // değişkeni ve dolayısıyla bu fonksiyonun "approved/banned" okuması hâlâ
+      // doğru görünür, ama az sonra atılacak likes/{uid} .set() çağrısı sunucuda
+      // eski/geçersiz token ile değerlendirilip PERMISSION_DENIED dönebilir —
+      // DB'deki approved/banned alanları tamamen doğru olsa bile. Beğeni
+      // denemesinden hemen önce token'ı zorla (force) yenileyerek bu senaryoyu
+      // büyük ölçüde önlüyoruz.
+      try {
+        await currentUser.getIdToken(true);
+      } catch (e) {
+        console.error('ID token yenilenemedi:', e);
+      }
       try {
         const snap = await firebaseDB.ref('users/' + currentUser.uid).once('value');
         const val = snap.val() || {};
@@ -26738,6 +26754,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // likes/{uid} yazımı PERMISSION_DENIED ile başarısız olursa (bkz. yukarıdaki
+    // token bayatlama açıklaması), token'ı zorla yenileyip TEK SEFERE mahsus
+    // tekrar dener. Böylece checkForumLikeEligibility'nin "approved" görmesine
+    // rağmen asıl set() çağrısının reddedildiği durumlarda kullanıcı ikinci kez
+    // butona basmak zorunda kalmaz.
+    async function forumWriteLikeWithRetry(likeRef, value) {
+      try {
+        await likeRef.set(value);
+      } catch (e) {
+        const isPermDenied = e && (e.code === 'PERMISSION_DENIED' || /permission_denied/i.test(String(e.message || '')));
+        if (!isPermDenied || !currentUser) throw e;
+        console.warn('likes yazımı PERMISSION_DENIED, token yenilenip tekrar deneniyor:', e);
+        await currentUser.getIdToken(true).catch(() => {});
+        await likeRef.set(value);
+      }
+    }
+
     // Konu beğenme / beğeniyi geri çekme (puan sadece ilk beğenide bir kereye mahsus verilir)
     async function toggleForumTopicLike(topicId) {
       if (!currentUser) { showToast('Beğenmek için giriş yapmalısın', 'error'); return; }
@@ -26752,7 +26785,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // (linklerin tekrar kilitlenmesini engellemek için bilinçli bir kısıtlama).
         if (likeSnap.val()) { showToast('Beğeniyi geri alamazsın', 'info'); return; }
         const newLiked = true;
-        await likeRef.set(newLiked);
+        await forumWriteLikeWithRetry(likeRef, newLiked);
         forumMarkActivity();
 
         const likesSnap = await topicRef.child('likes').once('value');
@@ -31568,7 +31601,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // (linklerin tekrar kilitlenmesini engellemek için bilinçli bir kısıtlama).
         if (likeSnap.val()) { showToast('Beğeniyi geri alamazsın', 'info'); return; }
         const newLiked = true;
-        await likeRef.set(newLiked);
+        await forumWriteLikeWithRetry(likeRef, newLiked);
         forumMarkActivity();
 
         const likesSnap = await postRef.child('likes').once('value');
