@@ -31,6 +31,13 @@
 </script>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.light.min.js"></script>
 <script>window.HlsLoaded=typeof Hls!=="undefined";</script>
+<!-- Google Cast Web Sender SDK — PWA/standalone modda Remote Playback API'nin
+     (video.remote.prompt) izin sorunlarına takılmadan, Chromecast cihazlarını
+     doğrudan bulup akışı native olarak gönderebilmek için. Script yüklenip
+     hazır olunca window.__onGCastApiAvailable otomatik çağrılır (aşağıda
+     initGCast() içinde tanımlı). Script engellenir/yüklenemezse (ağ/adblock)
+     cast butonu eski Remote Playback API'ye sessizce geri döner. -->
+<script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
 <script>
 if('serviceWorker' in navigator){
   navigator.serviceWorker.getRegistrations().then(regs=>{regs.forEach(r=>r.unregister());});
@@ -2325,6 +2332,7 @@ function loadVodStream(url){
   vid._hlsDuration=0; // hls.js bazı VOD akışlarında vid.duration'ı Infinity/NaN
                        // döndürebilir (EXT-X-PLAYLIST-TYPE:VOD eksikse); bu durumda
                        // level detaylarından hesaplanan gerçek süre burada saklanır.
+  if(typeof gcastSession!=='undefined' && gcastSession) loadCurrentIntoCastSession();
   const isM3u8=/\.m3u8($|\?)/i.test(url);
   if(isM3u8 && typeof Hls!=='undefined' && Hls.isSupported()){
     hls=new Hls({enableWorker:true,maxBufferLength:30,backBufferLength:30});
@@ -2418,6 +2426,11 @@ function streamLoad(rawUrl){
   vid.load();
   vid.dataset.fit=curFit;
   if(rawUrl==='DEMO_NONE'){showSpin(false);setStatus('Demo kanal','err');return;}
+  // Aktif bir Cast oturumu varken kanal değiştirilirse (nextCh/prevCh/jumpNum/
+  // liste tıklaması), TV'de eski kanalda kalmasın diye yeni linki de oraya
+  // gönderiyoruz — yerel <video> her zamanki gibi paralel oynatılmaya devam
+  // eder (sender ekranı önizleme gibi kalır, gerçek görüntü Cast cihazında).
+  if(typeof gcastSession!=='undefined' && gcastSession) loadCurrentIntoCastSession();
 
   // Tekli .ts yayınları (m3u8 manifest DEĞİL, doğrudan MPEG-TS akışı):
   // HLS.js bir .m3u8/.ts manifest listesi bekler, çıplak bir .ts akışını
@@ -3045,62 +3058,145 @@ function doFullscreen(){
 }
 
 /* ══ EKRAN YANSITMA (CAST) ══
-   Tarayıcının yerleşik Remote Playback API'sini kullanır (video.remote) —
-   Chromecast/Android'de Chrome'un native "Cast" seçici penceresini,
-   Safari/iOS'ta AirPlay seçicisini açar. Google Cast SDK gibi harici bir
-   script yüklemeye gerek yok: <video> elementi zaten sayfada, tarayıcı
-   akışı otomatik algılayıp cihaz listesini kendisi gösteriyor. Firefox/
-   bazı masaüstü tarayıcılarda API hiç yoksa cast butonu sessizce gizli
-   kalır (aşağıdaki initCastButton, uyumluluğu sayfa açılışında kontrol
-   edip butonu ona göre gösterir/gizler).
+   İKİ KATMANLI: önce Google Cast Web Sender SDK (chrome.cast/cast.framework)
+   denenir — bu, PWA/standalone modda bile sistemin Cast bileşenine doğrudan
+   bağlanır ve Remote Playback API'nin (video.remote) PWA izin sorunlarına
+   takılmaz. SDK yüklenemezse veya hiç Chromecast cihazı yoksa, tarayıcının
+   yerleşik Remote Playback API'sine (Safari/iOS'ta AirPlay seçicisi dahil)
+   sessizce geri düşülür — eski davranış (initCastButton/RP kısmı) korunur.
 */
 let castState='disconnected'; // 'disconnected' | 'connecting' | 'connected'
+let gcastReady=false;      // Cast SDK yüklenip initialize edildi mi
+let gcastAvailable=false;  // SDK yüklendi VE en az bir Cast cihazı algılandı
+let gcastSession=null;     // Aktif chrome.cast oturumu (varsa)
+
+/* SDK script'i yüklendiğinde tarayıcı bu global fonksiyonu otomatik çağırır
+   (bkz. <head>'deki cast_sender.js). isLoaded=false ise SDK bu cihazda/
+   tarayıcıda kullanılamıyor demektir — sessizce Remote Playback'e düşülür. */
+window['__onGCastApiAvailable']=function(isLoaded){
+  if(!isLoaded) return;
+  try{
+    cast.framework.CastContext.getInstance().setOptions({
+      receiverApplicationId: chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
+      autoJoinPolicy: chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED
+    });
+    gcastReady=true;
+    const ctx=cast.framework.CastContext.getInstance();
+    // CastState: NO_DEVICES_AVAILABLE | NOT_CONNECTED | CONNECTING | CONNECTED
+    const applyState=(st)=>{
+      gcastAvailable = st && st!=='NO_DEVICES_AVAILABLE';
+      updateCastIcon();
+    };
+    applyState(ctx.getCastState());
+    ctx.addEventListener(cast.framework.CastContextEventType.CAST_STATE_CHANGED,
+      (ev)=>applyState(ev.castState));
+    ctx.addEventListener(cast.framework.CastContextEventType.SESSION_STATE_CHANGED,
+      (ev)=>{
+        const S=cast.framework.SessionState;
+        if(ev.sessionState===S.SESSION_STARTED||ev.sessionState===S.SESSION_RESUMED){
+          gcastSession=ctx.getCurrentSession();
+          castState='connected'; updateCastIcon();
+          setStatus('Ekrana yansıtılıyor','ok');
+          loadCurrentIntoCastSession(); // bağlanır bağlanmaz şu an oynayanı gönder
+        }else if(ev.sessionState===S.SESSION_ENDED){
+          gcastSession=null;
+          castState='disconnected'; updateCastIcon();
+          setStatus((channels[curIdx]?.name||''),'ok');
+        }
+      });
+    updateCastIcon();
+  }catch(e){ console.warn('Cast SDK init hatası:',e); }
+};
+
+/* Akış URL'sinden Cast receiver'ın anlayacağı MIME/içerik tipini tahmin eder. */
+function guessCastContentType(url){
+  if(/\.m3u8($|\?)/i.test(url)) return 'application/x-mpegurl';
+  if(/\.ts($|\?)/i.test(url)) return 'video/mp2t';
+  if(/\.mpd($|\?)/i.test(url)) return 'application/dash+xml';
+  if(/\.mp4($|\?)/i.test(url)) return 'video/mp4';
+  return 'application/x-mpegurl'; // IPTV linklerinin büyük çoğunluğu HLS
+}
+/* Aktif Cast oturumuna, o an oynatılmakta olan kanalın/yayının URL'sini
+   yükler. Hem doCast() içinden (yeni bağlanınca) hem kanal değiştiğinde
+   (streamLoad tarafından, oturum zaten açıksa) çağrılabilir. */
+function loadCurrentIntoCastSession(){
+  if(!gcastSession) return;
+  const ch=channels[curIdx];
+  const url=curPlayItem?curPlayItem.url:(ch&&ch.url);
+  if(!url||url==='DEMO_NONE') return;
+  const contentType=guessCastContentType(url);
+  const mediaInfo=new chrome.cast.media.MediaInfo(url,contentType);
+  if(contentType==='application/x-mpegurl'){
+    mediaInfo.hlsSegmentFormat=chrome.cast.media.HlsSegmentFormat.TS;
+  }
+  mediaInfo.metadata=new chrome.cast.media.GenericMediaMetadata();
+  mediaInfo.metadata.title=curPlayItem?curPlayItem.name:(ch&&ch.name)||'ÜmitTV';
+  mediaInfo.streamType=curPlayItem?chrome.cast.media.StreamType.BUFFERED:chrome.cast.media.StreamType.LIVE;
+  const req=new chrome.cast.media.LoadRequest(mediaInfo);
+  gcastSession.loadMedia(req).then(
+    ()=>setStatus('Ekrana yansıtılıyor','ok'),
+    (err)=>{ console.warn('Cast loadMedia hatası:',err); setStatus('Cihaza yayın gönderilemedi','err'); }
+  );
+}
 function isCastSupported(){
-  return !!(vid && vid.remote && typeof vid.remote.prompt==='function');
+  return gcastReady || !!(vid && vid.remote && typeof vid.remote.prompt==='function');
 }
 function updateCastIcon(){
   const btn=document.getElementById('castbtn');
   if(!btn)return;
+  if(gcastReady) btn.style.display=''; // SDK hazırsa buton her zaman görünür kalsın (cihaz aramaya başlayabilir)
   btn.classList.toggle('on',castState==='connected');
   btn.title=castState==='connected' ? 'Ekran yansıtmayı durdur' : 'Ekrana Yansıt';
 }
 async function doCast(){
+  // ── 1. Öncelik: Google Cast SDK (PWA'da da güvenilir çalışır) ──
+  if(gcastReady){
+    try{
+      const ctx=cast.framework.CastContext.getInstance();
+      if(castState==='connected'){
+        // Zaten bağlıyken tekrar tıklanırsa oturumu sonlandır (native Cast
+        // SDK'da bunu programatik yapmak standart ve güvenilir).
+        const s=ctx.getCurrentSession();
+        if(s) s.endSession(true);
+        return;
+      }
+      setStatus('Cihaz aranıyor...','buf');
+      await ctx.requestSession();
+      // requestSession() çözülünce SESSION_STARTED event'i yukarıda yakalanıp
+      // loadCurrentIntoCastSession() otomatik tetiklenecek.
+    }catch(e){
+      // 'cancel' → kullanıcı seçim penceresini kendi kapattı, sessizce geç.
+      if(e!=='cancel' && e?.code!=='cancel'){
+        console.warn('Cast SDK oturum hatası:',e);
+        setStatus('Ekrana yansıtma başlatılamadı','err');
+      }else{
+        setStatus((channels[curIdx]?.name||''),'ok');
+      }
+    }
+    return;
+  }
+  // ── 2. Geri düşüş: tarayıcı Remote Playback API (video.remote) ──
   if(!isCastSupported()){
     setStatus('Bu tarayıcı ekran yansıtmayı desteklemiyor','err');
     return;
   }
   try{
     if(castState==='connected'){
-      // Zaten bağlıyken tekrar tıklanırsa: tarayıcı seçiciyi tekrar açmak
-      // yerine kullanıcıya net bir "durdurmak için TV/Cast cihazındaki
-      // kontrolü kullan" bilgisini veriyoruz — Remote Playback API'de
-      // programatik "disconnect" standart değil, cihaz tarafında kesiliyor.
       setStatus('Yansıtmayı durdurmak için TV/Cast kumandasını kullan','buf');
       return;
     }
     setStatus('Cihaz aranıyor...','buf');
     await vid.remote.prompt();
-    // prompt() başarıyla çözülünce (kullanıcı bir cihaz seçtiğinde) state
-    // 'connecting' olur; asıl 'connect' event'i az sonra tetiklenir (aşağıda
-    // dinleniyor) ve UI orada güncellenir.
   }catch(e){
     const name = e && e.name;
     console.warn('Cast prompt iptal/hata:',name, e && e.message);
     if(name==='NotFoundError'){
-      // Yakında/uyumlu cast cihazı bulunamadı — prompt hiç açılmaz, tarayıcı
-      // direkt bu hatayla reddeder. Kullanıcıya göründüğü haliyle: "buton
-      // tıklanıyor ama hiçbir şey olmuyor".
       setStatus('Yakında yansıtılabilir cihaz bulunamadı','err');
     }else if(name==='InvalidStateError'||name==='NotSupportedError'){
-      // Bazı Chromium/Brave sürümlerinde HLS.js'in MediaSource (MSE) ile
-      // beslediği <video> "remote playable" sayılmıyor; prompt() bu yüzden
-      // sessizce reddediliyor — ekranda hiçbir pencere açılmadan biter.
       setStatus('Bu yayın türü ekrana yansıtmayı desteklemiyor','err');
     }else if(name==='NotAllowedError'){
-      setStatus('Yansıtma izni reddedildi','err');
+      setStatus('PWA cast izni engellendi — Chrome ⋮ menüsünden "Yayınla..." kullanın','err');
     }else{
-      // Kullanıcı seçim penceresini kendi iptal ettiyse (AbortError) bu
-      // normaldir, ayrıca hata göstermeye gerek yok.
       if(name!=='AbortError') setStatus('Ekrana yansıtma başlatılamadı','err');
       else setStatus((channels[curIdx]?.name||''),'ok');
     }
@@ -3109,14 +3205,19 @@ async function doCast(){
 function initCastButton(){
   const btn=document.getElementById('castbtn');
   if(!btn)return;
+  // SDK henüz callback'ini çağırmamış olabilir (script async yükleniyor);
+  // birkaç saniye içinde gelirse updateCastIcon zaten butonu açacak. Şimdilik
+  // Remote Playback API varsa görünür yap, o da yoksa (ve SDK gelmezse) gizle.
   if(!isCastSupported()){
     btn.style.display='none';
-    return;
+  }else{
+    btn.style.display='';
   }
-  btn.style.display='';
-  vid.remote.addEventListener('connecting',()=>{castState='connecting';updateCastIcon();setStatus('Cihaza bağlanıyor...','buf');});
-  vid.remote.addEventListener('connect',()=>{castState='connected';updateCastIcon();setStatus('Ekrana yansıtılıyor','ok');});
-  vid.remote.addEventListener('disconnect',()=>{castState='disconnected';updateCastIcon();setStatus((channels[curIdx]?.name||''),'ok');});
+  if(vid && vid.remote){
+    vid.remote.addEventListener('connecting',()=>{ if(!gcastReady||castState!=='connected'){castState='connecting';updateCastIcon();setStatus('Cihaza bağlanıyor...','buf');} });
+    vid.remote.addEventListener('connect',()=>{ if(!gcastSession){castState='connected';updateCastIcon();setStatus('Ekrana yansıtılıyor','ok');} });
+    vid.remote.addEventListener('disconnect',()=>{ if(!gcastSession){castState='disconnected';updateCastIcon();setStatus((channels[curIdx]?.name||''),'ok');} });
+  }
 }
 
 /* ══ FAVORİLER ══ */
