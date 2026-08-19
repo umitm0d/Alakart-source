@@ -11946,7 +11946,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let mentionFeedRef = null;
     // Konu beğeni bildirimleri (Firebase 'topicLikeFeed/{uid}' düğümünden canlı gelir) — sadece konu sahibine özel
     let topicLikeNotifications = [];
+    // Konu sahibine özel: kendi konusuna gelen cevap bildirimleri (Firebase 'topicReplyFeed/{uid}' düğümünden canlı gelir)
+    let topicReplyNotifications = [];
     let topicLikeFeedRef = null;
+    let topicReplyFeedRef = null;
     // Konu/post yazarken "@isim" ile eşleştirme yapabilmek için kullanıcı adı -> uid haritası (tek seferlik yüklenir, cache'lenir)
     let forumUserNameMap = null;
     let forumUserNameMapPromise = null;
@@ -12135,7 +12138,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           new: true,
           topicId: l.topicId
         }));
-      return [...appItems, ...commentItems, ...ratingItems, ...forumItems, ...mentionItems, ...topicLikeItems, ...broadcastItems, ...liveStreamItems].filter(item => !isNotifDismissed(item.id));
+      // topicReplyFeed/{uid}: sadece giriş yapan kullanıcının kendi konularına gelen cevaplar
+      const topicReplyItems = topicReplyNotifications
+        .filter(r => !currentUser || r.uid !== currentUser.uid)
+        .filter(r => r.ts >= currentUserJoinedAt)
+        .map(r => ({
+          id: 'tr_' + r.id,
+          type: 'topicReply',
+          name: `${r.userName} konuna cevap yazdı`,
+          description: `${r.topicTitle} — görüntülemek için tıkla`,
+          timestamp: r.ts,
+          new: true,
+          topicId: r.topicId
+        }));
+      return [...appItems, ...commentItems, ...ratingItems, ...forumItems, ...mentionItems, ...topicLikeItems, ...topicReplyItems, ...broadcastItems, ...liveStreamItems].filter(item => !isNotifDismissed(item.id));
     }
 
     // Şu an listede görünen tüm bildirimleri okundu olarak işaretler
@@ -12396,6 +12412,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Bir konuya cevap yazıldığında SADECE konu sahibine özel bildirim yazar
+    // (topicLikeFeed/{uid} ile aynı desen: kişiye özel düğüm, herkese açık
+    // feed değil). Kendi konusuna kendisi cevap yazdığında çağıran taraf
+    // (forumReplySendBtn click handler) targetUid !== currentUser.uid kontrolünü yapar.
+    async function pushTopicReplyNotification(targetUid, topicId, topicTitle) {
+      if (!firebaseReady || !currentUser || !targetUid) return;
+      try {
+        const ref = await firebaseDB.ref('topicReplyFeed/' + targetUid).push({
+          topicId: String(topicId),
+          topicTitle: String(topicTitle).slice(0, 120),
+          uid: currentUser.uid,
+          userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
+          ts: Date.now()
+        });
+        // NOT: topicLikeFeed gibi kullanıcıya özel bir düğüm (topicReplyFeed/{uid}).
+        // Uygulama kapalıyken gerçek push gönderilebilmesi için Worker'ın da bu
+        // yolu okuyacak şekilde güncellenmesi gerekir (mentionFeed/topicLikeFeed
+        // Worker case'i aynı desenle kopyalanabilir).
+        triggerPush('topicReplyFeed', targetUid + '/' + ref.key);
+      } catch (e) {
+        console.error('Konu cevap bildirimi gönderilemedi:', e);
+      }
+    }
+
     // Bir konu/cevap gövdesindeki tüm @bahsetmeleri bulup ilgili kullanıcılara bildirim yazar.
     // En iyi çaba mantığıyla çalışır: post zaten gönderilmiştir, bahsetme başarısız olsa da kullanıcıya hata gösterilmez.
     async function notifyMentionsInText(html, topicId, topicTitle) {
@@ -12489,6 +12529,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         topicLikeFeedRef = null;
       }
       topicLikeNotifications = [];
+    }
+
+    // topicReplyFeed/{uid} düğümünü canlı dinlemeye başlar — sadece giriş yapan kullanıcının kendi konularına gelen cevaplar
+    function initTopicReplyNotifications() {
+      if (!firebaseReady || !currentUser || topicReplyFeedRef) return;
+      let firstSnapshot = true;
+      topicReplyFeedRef = firebaseDB.ref('topicReplyFeed/' + currentUser.uid).limitToLast(50);
+      topicReplyFeedRef.on('value', snap => {
+        const val = snap.val() || {};
+        const previousIds = new Set(topicReplyNotifications.map(r => r.id));
+        const updated = Object.entries(val)
+          .map(([id, r]) => ({ id, ...r }))
+          .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+        if (!firstSnapshot) {
+          const freshOnes = updated.filter(r => !previousIds.has(r.id));
+          freshOnes.forEach(r => {
+            if (!notifForumEnabled) return;
+            const title = `💬 ${r.userName} konuna cevap yazdı`;
+            const body = `${r.topicTitle} — görüntülemek için tıkla`;
+            showBrowserNotification(title, body, null, 'tr_' + r.id, () => {
+              closeNotificationPanel();
+              openForumTopicById(r.topicId);
+            });
+          });
+        }
+        firstSnapshot = false;
+        topicReplyNotifications = updated;
+        updateNotificationUI();
+      });
+    }
+
+    function stopTopicReplyNotifications() {
+      if (topicReplyFeedRef) {
+        topicReplyFeedRef.off();
+        topicReplyFeedRef = null;
+      }
+      topicReplyNotifications = [];
     }
 
     // forumFeed düğümünü canlı dinlemeye başlar — herkese açık: yeni konu / yeni cevap bildirimleri
@@ -12676,6 +12754,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       stopForumNotifications();
       stopMentionNotifications();
       stopTopicLikeNotifications();
+      stopTopicReplyNotifications();
     }
     
     // IndexedDB'den okunan bildirimleri yükle
@@ -12812,6 +12891,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (typeof initMentionNotifications === 'function') initMentionNotifications();
             if (typeof stopTopicLikeNotifications === 'function') stopTopicLikeNotifications();
             if (typeof initTopicLikeNotifications === 'function') initTopicLikeNotifications();
+            if (typeof stopTopicReplyNotifications === 'function') stopTopicReplyNotifications();
+            if (typeof initTopicReplyNotifications === 'function') initTopicReplyNotifications();
             if (typeof stopForumNotifications === 'function') stopForumNotifications();
             if (typeof initForumNotifications === 'function') initForumNotifications();
           } catch (e) { console.error('Bildirim dinleyicileri yenilenemedi:', e); }
@@ -13943,6 +14024,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (typeof initMentionNotifications === 'function') initMentionNotifications();
           if (typeof stopTopicLikeNotifications === 'function') stopTopicLikeNotifications();
           if (typeof initTopicLikeNotifications === 'function') initTopicLikeNotifications();
+          if (typeof stopTopicReplyNotifications === 'function') stopTopicReplyNotifications();
+          if (typeof initTopicReplyNotifications === 'function') initTopicReplyNotifications();
           if (typeof stopForumNotifications === 'function') stopForumNotifications();
           if (typeof initForumNotifications === 'function') initForumNotifications();
           console.warn('[connRefresh] Bağlantı yeniden kuruldu, bildirim dinleyicileri tazelendi.');
@@ -14432,6 +14515,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           initForumNotifications();
           initMentionNotifications();
           initTopicLikeNotifications();
+          initTopicReplyNotifications();
           initBroadcastNotifications();
           watchFollowedTopics(user);
           watchMyFollowing(user);
@@ -14522,6 +14606,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             initForumNotifications();
             initMentionNotifications();
             initTopicLikeNotifications();
+            initTopicReplyNotifications();
             initBroadcastNotifications();
             watchFollowedTopics(user);
             enterAppRespectingCapacity(user);
@@ -31577,6 +31662,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (topic) {
             await pushForumNotification('reply', currentForumTopicId, topic.title || '');
             notifyMentionsInText(text, currentForumTopicId, topic.title || '');
+            // Konu sahibine özel bildirim: kendi konusuna kendisi cevap yazdıysa gönderilmez
+            if (topic.uid && topic.uid !== currentUser.uid) {
+              pushTopicReplyNotification(topic.uid, currentForumTopicId, topic.title || '').catch(() => {});
+            }
           }
         } catch (secondaryErr) {
           console.error('Cevap gönderildi fakat ikincil güncelleme başarısız:', secondaryErr);
