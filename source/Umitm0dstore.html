@@ -9822,6 +9822,7 @@ body.low-perf .alarm-text {
         <button class="adminUsersFilterBtn" data-filter="banned" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#9a9aa8; border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer;">Banlı</button>
         <button class="adminUsersFilterBtn" data-filter="pending" style="background:none; border:1px solid rgba(255,176,32,0.35); color:#ffb020; border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer;">Bekliyor</button>
         <button class="adminUsersFilterBtn" data-filter="kicked" style="background:none; border:1px solid rgba(255,255,255,0.15); color:#9a9aa8; border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer;">Atılmış</button>
+        <button class="adminUsersFilterBtn" data-filter="deleted" style="background:none; border:1px solid rgba(176,176,255,0.35); color:#b0b0ff; border-radius:8px; padding:6px 12px; font-size:12px; cursor:pointer;"><i class="fas fa-ghost"></i> Silinen</button>
       </div>
       <div id="adminUsersPanelList" style="display:flex; flex-direction:column; gap:8px; overflow-y:auto; flex:1; min-height:0; -webkit-overflow-scrolling:touch; overscroll-behavior:contain;">
         <div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>
@@ -18528,7 +18529,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     let adminUsersRefreshTimer = null;
-    let adminUsersFilter = 'all'; // 'all' | 'online' | 'offline' | 'banned' | 'pending' | 'kicked'
+    let adminUsersFilter = 'all'; // 'all' | 'online' | 'offline' | 'banned' | 'pending' | 'kicked' | 'deleted'
     let adminUsersSearchTerm = '';
     let adminUsersSelectMode = false;
     let adminUsersSelectedUids = new Set();
@@ -18666,6 +18667,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           b.style.borderColor = active ? 'rgba(79,168,255,0.4)' : 'rgba(255,255,255,0.15)';
           b.style.color = active ? '#4fa8ff' : '#9a9aa8';
         });
+        // "Silinen" sekmesinde toplu seçim anlamsız (kullanıcılar zaten yok,
+        // aksiyon butonu da yok) — seçim modu açıksa kapat.
+        if (adminUsersFilter === 'deleted' && adminUsersSelectMode) {
+          adminUsersSelectMode = false;
+          adminUsersSelectedUids.clear();
+          updateAdminUsersBulkBar();
+        }
         loadAdminUsersPresence();
       });
     });
@@ -18674,6 +18682,50 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!firebaseReady) return;
       const list = document.getElementById('adminUsersPanelList');
       if (!list) return;
+      // "Silinen" sekmesi tamamen ayrı bir veri kaynağından besleniyor:
+      // users/{uid} değil, ghostUsers/{emailKey} — çünkü bu kullanıcılar
+      // haftalık pasif üye temizliğiyle (bkz. Worker'daki
+      // runInactiveMemberCleanup) zaten users düğümünden silinmiş durumda.
+      // Aksiyon butonu yok (kaldır/yasakla vb. anlamsız, kullanıcı zaten yok);
+      // sadece kimin ne zaman ve neden silindiğini gösteren salt-okunur liste.
+      if (adminUsersFilter === 'deleted') {
+        list.innerHTML = '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>';
+        try {
+          const ghostSnap = await firebaseDB.ref('ghostUsers').once('value');
+          const ghosts = ghostSnap.val() || {};
+          let ghostEntries = Object.entries(ghosts).map(([emailKey, g]) => ({ emailKey, ...g }))
+            .sort((a, b) => (b.removedAt || 0) - (a.removedAt || 0));
+          if (adminUsersSearchTerm) {
+            ghostEntries = ghostEntries.filter(g => {
+              const haystack = ((g.name || '') + ' ' + (g.email || '')).toLocaleLowerCase('tr-TR');
+              return haystack.includes(adminUsersSearchTerm);
+            });
+          }
+          if (ghostEntries.length === 0) {
+            list.innerHTML = `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">${adminUsersSearchTerm ? 'Aramayla eşleşen silinen üye yok.' : 'Henüz silinen (inaktiflik nedeniyle) üye yok.'}</div>`;
+            return;
+          }
+          const reasonLabels = { inaktiflik: 'Haftalık pasif üye temizliği' };
+          list.innerHTML = ghostEntries.map((g, idx) => {
+            const removedDate = g.removedAt ? new Date(g.removedAt).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'Bilinmiyor';
+            const reasonLabel = reasonLabels[g.reason] || escapeHtml(g.reason || 'Belirtilmemiş');
+            return `
+              <div style="background:rgba(176,176,255,0.05); border:1px solid rgba(176,176,255,0.15); border-radius:12px; padding:12px;">
+                <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
+                  <span style="color:#6a6a78; font-size:12px; min-width:18px;">${idx + 1}.</span>
+                  <i class="fas fa-ghost" style="color:#b0b0ff; font-size:13px;"></i>
+                  <span style="color:var(--text); font-size:13.5px; font-weight:700;">${escapeHtml(g.name || 'İsimsiz')}</span>
+                </div>
+                <div style="color:#9a9aa8; font-size:11.5px; margin-left:26px;">${escapeHtml(g.email || '')}</div>
+                <div style="color:#6a6a78; font-size:11px; margin-left:26px; margin-top:3px;"><i class="fas fa-clock"></i> ${removedDate} · <span style="color:#b0b0ff;">${reasonLabel}</span></div>
+              </div>`;
+          }).join('');
+        } catch (e) {
+          console.error('Silinen üye listesi yüklenemedi:', e);
+          list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi. (ghostUsers okunamadı — Firebase kurallarını kontrol et)</div>';
+        }
+        return;
+      }
       try {
         // 'users' ve 'lastSeen' ayrı okunuyor: biri (ör. izin/kural sorunu ile) başarısız olursa
         // diğeri yine de gösterilsin diye tek bir Promise.all yerine bağımsız try/catch kullanılıyor.
