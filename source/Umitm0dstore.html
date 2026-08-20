@@ -27264,6 +27264,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.querySelectorAll('main, .search-container, .stats-section, .categories-nav, .filter-section, .hero, #siteFooter').forEach(el => { el.style.display = ''; });
       const pag2 = document.getElementById('paginationContainer');
       if (pag2) pag2.style.display = '';
+      // Açık kalmış yorum dinleyicilerini kapat — ekrandan çıkınca arka planda
+      // gereksiz canlı bağlantı kalmasın.
+      Object.values(m3uCommentsRefs).forEach(ref => { try { ref.off(); } catch (e) {} });
+      m3uCommentsRefs = {};
     }
     document.getElementById('m3uListNavBadge')?.addEventListener('click', () => {
       const isOpen = document.getElementById('m3uListView').style.display !== 'none';
@@ -27351,9 +27355,127 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               <button class="forum-like-btn m3u-report-btn" data-id="${escapeHtml(item.id)}" ${alreadyReported ? 'disabled' : ''} style="${alreadyReported ? 'opacity:0.55; cursor:default;' : ''}">
                 <i class="fas fa-triangle-exclamation"></i> ${alreadyReported ? 'Bildirildi' : 'Bozuk'}${reportCount > 0 ? ` (${reportCount})` : ''}
               </button>
+              <button class="forum-like-btn m3u-comments-toggle-btn" data-id="${escapeHtml(item.id)}" data-owner-uid="${escapeHtml(item.uid || '')}" data-owner-name="${safeName.replace(/"/g, '&quot;')}">
+                <i class="fas fa-comment"></i> <span class="m3u-comments-count-label">Yorumlar</span>
+              </button>
             </div>
+            <div class="m3u-comments-section" id="m3uComments_${escapeHtml(item.id)}" style="display:none; margin-top:11px; padding-top:11px; border-top:1px solid rgba(255,255,255,0.06);"></div>
           </div>`;
       }).join('');
+    }
+
+    // ---- Yorumlar: aç/kapa, canlı dinleme, listeleme ----
+    // Basitlik için her M3U kartının yorum bölümü ilk açıldığında dinlenmeye
+    // başlanır (lazy) ve açık kaldığı sürece canlı güncellenir; kart kapanınca
+    // dinleyici durdurulmaz (aynı ekranda birden fazla kart açılabildiği için
+    // kapatma/açma sırasında veri kaybı olmasın diye basit tutuyoruz — sekme
+    // kapanınca (closeM3uList) tüm dinleyiciler topluca temizlenir).
+    let m3uCommentsRefs = {}; // { [m3uId]: firebaseRef }
+    let m3uCommentsCache = {}; // { [m3uId]: [{id, ...}] }
+    let m3uCommentVotesCache = {}; // { [m3uId+':'+commentId]: 'like'|'dislike'|undefined }
+
+    function toggleM3uComments(m3uId, ownerUid, ownerName) {
+      const section = document.getElementById('m3uComments_' + m3uId);
+      if (!section) return;
+      const isOpen = section.style.display !== 'none';
+      if (isOpen) {
+        section.style.display = 'none';
+        return;
+      }
+      section.style.display = 'block';
+      if (!m3uCommentsRefs[m3uId]) {
+        section.innerHTML = '<div style="color:#9a9aa8; font-size:12px; text-align:center; padding:10px 0;"><i class="fas fa-spinner fa-spin"></i> Yorumlar yükleniyor...</div>';
+        const ref = firebaseDB.ref('m3uComments/' + m3uId).orderByChild('ts');
+        m3uCommentsRefs[m3uId] = ref;
+        ref.on('value', snap => {
+          const val = snap.val() || {};
+          m3uCommentsCache[m3uId] = Object.entries(val).map(([id, v]) => ({ id, ...v })).sort((a, b) => (a.ts || 0) - (b.ts || 0));
+          renderM3uComments(m3uId, ownerUid, ownerName);
+        }, err => {
+          console.error('M3U yorumları okunamadı:', err);
+          section.innerHTML = '<div style="color:#ff6b6b; font-size:12px; text-align:center; padding:10px 0;">Yorumlar yüklenemedi.</div>';
+        });
+      } else {
+        renderM3uComments(m3uId, ownerUid, ownerName);
+      }
+    }
+
+    function renderM3uComments(m3uId, ownerUid, ownerName) {
+      const section = document.getElementById('m3uComments_' + m3uId);
+      if (!section) return;
+      const comments = m3uCommentsCache[m3uId] || [];
+
+      // Ekranda görünen yorumlar için kendi oyumu (varsa) çek — henüz
+      // kontrol edilmemiş olanlar için, tek seferde paralel.
+      if (currentUser) {
+        const toCheck = comments.filter(c => m3uCommentVotesCache[m3uId + ':' + c.id] === undefined);
+        if (toCheck.length > 0) {
+          Promise.all(toCheck.map(c =>
+            firebaseDB.ref('m3uCommentVotes/' + m3uId + '/' + c.id + '/' + currentUser.uid).once('value')
+              .then(s => { m3uCommentVotesCache[m3uId + ':' + c.id] = s.val() || null; })
+              .catch(() => {})
+          )).then(() => renderM3uComments(m3uId, ownerUid, ownerName));
+        }
+      }
+
+      const listHtml = comments.length === 0
+        ? '<div style="color:#9a9aa8; font-size:12px; padding:6px 0 10px;">Henüz yorum yok. İlk yorumu sen yaz!</div>'
+        : comments.map(c => {
+            const safeText = escapeHtml(c.text || '');
+            const cName = escapeHtml(forumGetLiveName(c.uid, c.userName || 'Kullanıcı'));
+            forumEnsurePhotoLoaded(c.uid, () => { if (section.style.display !== 'none') renderM3uComments(m3uId, ownerUid, ownerName); });
+            const cPhoto = safePhotoUrl(forumGetLivePhoto(c.uid, ''));
+            const cAvatar = cPhoto
+              ? `<img src="${escapeHtml(cPhoto)}" alt="" style="width:26px; height:26px; border-radius:50%; object-fit:cover; flex-shrink:0;">`
+              : `<div style="width:26px; height:26px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center; flex-shrink:0;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:10px;"></i></div>`;
+            const cDate = new Date(c.ts || 0).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+            const ownerBadge = c.isOwnerReply ? '<span style="background:rgba(56,189,248,0.18); color:#38bdf8; font-size:9.5px; font-weight:800; padding:2px 6px; border-radius:6px; margin-left:5px; vertical-align:1px;"><i class="fas fa-link"></i> Link Sahibi</span>' : '';
+            const quoteHtml = c.quoteUserName
+              ? `<div style="background:rgba(255,255,255,0.04); border-left:2px solid #38bdf8; border-radius:4px; padding:5px 8px; margin-bottom:5px; font-size:11px; color:#9a9aa8;"><b style="color:#7dd3fc;">${escapeHtml(c.quoteUserName)}</b>: ${escapeHtml(c.quoteText || '')}</div>`
+              : '';
+            const myVote = m3uCommentVotesCache[m3uId + ':' + c.id];
+            const likeCount = Number(c.likeCount || 0);
+            const dislikeCount = Number(c.dislikeCount || 0);
+            return `
+              <div class="m3u-comment-item" data-comment-id="${escapeHtml(c.id)}" style="display:flex; gap:8px; padding:8px 0; border-bottom:1px solid rgba(255,255,255,0.04);">
+                ${cAvatar}
+                <div style="min-width:0; flex:1;">
+                  <div style="font-size:12px; color:var(--text); font-weight:700;">${cName}${ownerBadge} <span style="color:#666; font-weight:400; font-size:10.5px;">· ${cDate}</span></div>
+                  ${quoteHtml}
+                  <div style="font-size:12.5px; color:var(--text-secondary); line-height:1.4; word-break:break-word;">${safeText}</div>
+                  <div style="display:flex; align-items:center; gap:10px; margin-top:5px;">
+                    <button class="m3u-comment-vote-btn" data-m3u-id="${escapeHtml(m3uId)}" data-comment-id="${escapeHtml(c.id)}" data-vote="like" style="background:none; border:none; padding:0; cursor:pointer; font-size:11.5px; color:${myVote === 'like' ? '#00ff88' : '#9a9aa8'};">
+                      <i class="fas fa-thumbs-up"></i> ${likeCount}
+                    </button>
+                    <button class="m3u-comment-vote-btn" data-m3u-id="${escapeHtml(m3uId)}" data-comment-id="${escapeHtml(c.id)}" data-vote="dislike" style="background:none; border:none; padding:0; cursor:pointer; font-size:11.5px; color:${myVote === 'dislike' ? '#ff6b6b' : '#9a9aa8'};">
+                      <i class="fas fa-thumbs-down"></i> ${dislikeCount}
+                    </button>
+                    <button class="m3u-comment-quote-btn" data-comment-id="${escapeHtml(c.id)}" data-user-name="${cName.replace(/"/g, '&quot;')}" data-text="${safeText.replace(/"/g, '&quot;').slice(0, 300)}" style="background:none; border:none; padding:0; cursor:pointer; font-size:11.5px; color:#9a9aa8;">
+                      <i class="fas fa-reply"></i> Alıntıla
+                    </button>
+                  </div>
+                </div>
+              </div>`;
+          }).join('');
+
+      const isOwner = !!(currentUser && ownerUid && currentUser.uid === ownerUid);
+      const inputHtml = currentUser ? `
+        <div class="m3u-comment-quote-preview" id="m3uQuotePreview_${escapeHtml(m3uId)}" style="display:none; align-items:center; justify-content:space-between; gap:8px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.25); border-radius:8px; padding:6px 9px; margin-bottom:7px; font-size:11px; color:#9a9aa8;">
+          <div style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><i class="fas fa-reply"></i> <b class="m3u-comment-quote-preview-name" style="color:#7dd3fc;"></b>: <span class="m3u-comment-quote-preview-text"></span></div>
+          <button class="m3u-comment-quote-clear-btn" style="background:none; border:none; color:#9a9aa8; cursor:pointer; flex-shrink:0;"><i class="fas fa-times"></i></button>
+        </div>
+        <div style="display:flex; gap:7px; align-items:flex-end;">
+          <textarea class="m3u-comment-input" data-m3u-id="${escapeHtml(m3uId)}" maxlength="1000" rows="1" placeholder="${isOwner ? 'Yorum yaz (Link Sahibi rozetiyle görünür)...' : 'Yorum yaz...'}" style="flex:1; resize:none; background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1); border-radius:10px; padding:8px 10px; color:var(--text); font-size:12.5px; font-family:inherit; max-height:80px;"></textarea>
+          <button class="m3u-comment-submit-btn" data-m3u-id="${escapeHtml(m3uId)}" data-owner-uid="${escapeHtml(ownerUid || '')}" data-owner-name="${(ownerName || '').replace(/"/g, '&quot;')}" style="background:#38bdf8; border:none; color:#04121a; border-radius:10px; padding:8px 13px; font-size:12.5px; font-weight:700; cursor:pointer; flex-shrink:0;">
+            <i class="fas fa-paper-plane"></i>
+          </button>
+        </div>` : `<div style="font-size:11.5px; color:#9a9aa8;">Yorum yazmak için giriş yapmalısın.</div>`;
+
+      section.innerHTML = `<div class="m3u-comments-list">${listHtml}</div>${inputHtml}`;
+
+      // Kart üstündeki "Yorumlar" butonundaki sayıyı da güncelle.
+      const toggleBtn = document.querySelector(`.m3u-comments-toggle-btn[data-id="${CSS.escape(m3uId)}"] .m3u-comments-count-label`);
+      if (toggleBtn) toggleBtn.textContent = comments.length > 0 ? `Yorumlar (${comments.length})` : 'Yorumlar';
     }
 
     // ---- Kopyalama ----
@@ -27385,8 +27507,132 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const copyBtn = e.target.closest('.m3u-copy-btn');
       if (copyBtn) { copyM3uUrl(copyBtn.dataset.url); return; }
       const reportBtn = e.target.closest('.m3u-report-btn');
-      if (reportBtn && !reportBtn.disabled) { reportM3uLink(reportBtn.dataset.id); }
+      if (reportBtn && !reportBtn.disabled) { reportM3uLink(reportBtn.dataset.id); return; }
+      const commentsToggleBtn = e.target.closest('.m3u-comments-toggle-btn');
+      if (commentsToggleBtn) { toggleM3uComments(commentsToggleBtn.dataset.id, commentsToggleBtn.dataset.ownerUid, commentsToggleBtn.dataset.ownerName); return; }
+      const voteBtn = e.target.closest('.m3u-comment-vote-btn');
+      if (voteBtn) { voteM3uComment(voteBtn.dataset.m3uId, voteBtn.dataset.commentId, voteBtn.dataset.vote); return; }
+      const quoteBtn = e.target.closest('.m3u-comment-quote-btn');
+      if (quoteBtn) {
+        const section = quoteBtn.closest('.m3u-comments-section');
+        if (section) startM3uCommentQuote(section.id.replace('m3uComments_', ''), quoteBtn.dataset.userName, quoteBtn.dataset.text);
+        return;
+      }
+      const quoteClearBtn = e.target.closest('.m3u-comment-quote-clear-btn');
+      if (quoteClearBtn) {
+        const section = quoteClearBtn.closest('.m3u-comments-section');
+        if (section) clearM3uCommentQuote(section.id.replace('m3uComments_', ''));
+        return;
+      }
+      const submitBtn = e.target.closest('.m3u-comment-submit-btn');
+      if (submitBtn) { submitM3uComment(submitBtn.dataset.m3uId, submitBtn.dataset.ownerUid, submitBtn.dataset.ownerName); return; }
     });
+    // Yorum kutusunda Enter ile gönder (Shift+Enter yeni satır bırakır).
+    document.getElementById('m3uListItems')?.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.shiftKey) return;
+      const textarea = e.target.closest('.m3u-comment-input');
+      if (!textarea) return;
+      e.preventDefault();
+      const m3uId = textarea.dataset.m3uId;
+      const submitBtn = document.querySelector(`.m3u-comment-submit-btn[data-m3u-id="${CSS.escape(m3uId)}"]`);
+      if (submitBtn) submitM3uComment(submitBtn.dataset.m3uId, submitBtn.dataset.ownerUid, submitBtn.dataset.ownerName);
+    });
+
+    // ---- Yorum alıntılama (link sahibi dahil herkes alıntılayabilir) ----
+    let m3uPendingQuotes = {}; // { [m3uId]: {userName, text} }
+    function startM3uCommentQuote(m3uId, userName, text) {
+      m3uPendingQuotes[m3uId] = { userName, text: (text || '').length > 150 ? text.slice(0, 150) + '…' : text };
+      const preview = document.getElementById('m3uQuotePreview_' + m3uId);
+      if (!preview) return;
+      preview.querySelector('.m3u-comment-quote-preview-name').textContent = userName;
+      preview.querySelector('.m3u-comment-quote-preview-text').textContent = m3uPendingQuotes[m3uId].text;
+      preview.style.display = 'flex';
+      const textarea = document.querySelector(`.m3u-comment-input[data-m3u-id="${CSS.escape(m3uId)}"]`);
+      if (textarea) textarea.focus();
+    }
+    function clearM3uCommentQuote(m3uId) {
+      delete m3uPendingQuotes[m3uId];
+      const preview = document.getElementById('m3uQuotePreview_' + m3uId);
+      if (preview) preview.style.display = 'none';
+    }
+
+    // ---- Yorum gönderme ----
+    let lastM3uCommentSubmitAt = 0;
+    async function submitM3uComment(m3uId, ownerUid, ownerName) {
+      if (!currentUser) { showToast('Yorum yazmak için giriş yapmalısın', 'error'); return; }
+      const textarea = document.querySelector(`.m3u-comment-input[data-m3u-id="${CSS.escape(m3uId)}"]`);
+      const text = (textarea?.value || '').trim();
+      if (!text) return;
+      const now = Date.now();
+      if (now - lastM3uCommentSubmitAt < 4000) {
+        showToast('Az önce yorum yaptın, biraz bekle.', 'info');
+        return;
+      }
+      const isOwnerReply = !!(ownerUid && currentUser.uid === ownerUid);
+      const quote = m3uPendingQuotes[m3uId];
+      const submitBtn = document.querySelector(`.m3u-comment-submit-btn[data-m3u-id="${CSS.escape(m3uId)}"]`);
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const commentData = {
+          uid: currentUser.uid,
+          userName: currentUser.displayName || currentUser.email || 'Kullanıcı',
+          text: text.slice(0, 1000),
+          ts: now
+        };
+        if (isOwnerReply) commentData.isOwnerReply = true;
+        if (quote) {
+          commentData.quoteUserName = quote.userName.slice(0, 40);
+          commentData.quoteText = quote.text.slice(0, 300);
+        }
+        const newRef = firebaseDB.ref('m3uComments/' + m3uId).push();
+        await newRef.set(commentData);
+        lastM3uCommentSubmitAt = now;
+        if (textarea) textarea.value = '';
+        clearM3uCommentQuote(m3uId);
+        // Link sahibine bildirim (kendi yorumuysa kendine gitmesin — Worker zaten hariç tutuyor).
+        triggerPush('m3uCommentFeed', m3uId + '/' + newRef.key);
+        showToast('Yorum eklendi', 'success');
+      } catch (e) {
+        console.error('Yorum gönderilemedi:', e);
+        showToast('Yorum gönderilemedi, tekrar dene.', 'error');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    }
+
+    // ---- Like/Dislike: geçiş serbest (like<->dislike), aynı yöne tekrar basmak geri alır ----
+    async function voteM3uComment(m3uId, commentId, vote) {
+      if (!currentUser) { showToast('Oy vermek için giriş yapmalısın', 'error'); return; }
+      const key = m3uId + ':' + commentId;
+      const prevVote = m3uCommentVotesCache[key] || null;
+      const newVote = prevVote === vote ? null : vote; // aynı yöne tekrar basınca oy geri alınır
+      try {
+        const voteRef = firebaseDB.ref('m3uCommentVotes/' + m3uId + '/' + commentId + '/' + currentUser.uid);
+        if (newVote) await voteRef.set(newVote); else await voteRef.remove();
+        m3uCommentVotesCache[key] = newVote;
+
+        // Sayaçları gerçek veriden yeniden hesaplayıp yaz (transaction yerine —
+        // bkz. toggleForumTopicLike'daki aynı gerekçe: stale transaction cache
+        // sorunlarından kaçınmak için doğrudan gerçek sayıyı set ediyoruz).
+        const allVotesSnap = await firebaseDB.ref('m3uCommentVotes/' + m3uId + '/' + commentId).once('value');
+        const allVotes = allVotesSnap.val() || {};
+        const likeCount = Object.values(allVotes).filter(v => v === 'like').length;
+        const dislikeCount = Object.values(allVotes).filter(v => v === 'dislike').length;
+        const commentRef = firebaseDB.ref('m3uComments/' + m3uId + '/' + commentId);
+        await Promise.all([
+          commentRef.child('likeCount').set(likeCount).catch(() => {}),
+          commentRef.child('dislikeCount').set(dislikeCount).catch(() => {})
+        ]);
+
+        // Yeni bir like/dislike verildiyse (geri alma değilse) yorum sahibine bildirim.
+        if (newVote) {
+          triggerPush('m3uCommentVoteFeed', m3uId + '/' + commentId + '/' + currentUser.uid + '/' + newVote);
+        }
+      } catch (e) {
+        console.error('Oy işlenemedi:', e);
+        showToast('Oy işlenemedi, tekrar dene.', 'error');
+      }
+    }
 
     // ---- Bozuk link bildirimi: kişi başı 1 kez (bkz. rules m3uReports) ----
     let m3uReportedCache = {};
