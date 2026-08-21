@@ -14134,6 +14134,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ==================== FIREBASE AUTH (Google ile Giriş + Onay Sistemi) ====================
     let firebaseAuth = null;
     let currentUser = null;
+    // [v259-fix] initRemoteDownloadReceiver ve initForumTopicsListener, initFirebase()
+    // içinde initAuth()'tan hemen sonra çağrılıyordu — ama Firebase Auth'un GERÇEK
+    // durumu (giriş yapılmış mı, yoksa hiç mi) asenkron olarak onAuthStateChanged ile
+    // gelir. Bu yüzden bu iki dinleyici, auth henüz netleşmeden (kural "auth != null"
+    // istediği için) bir kerelik PERMISSION_DENIED alıp debug log'a düşüyordu —
+    // remoteDownloads'ta bu hata sonrası hiç tekrar denenmiyordu (dinleyici kalıcı
+    // olarak kurulamamış kalıyordu). authReadyPromise, onAuthStateChanged'in İLK
+    // tetiklenişini (giriş yapılmış ya da yapılmamış, fark etmez — sadece "artık
+    // kesin biliyoruz" anını) bekletir; iki fonksiyon da gerçek isteği atmadan önce
+    // bunu awaitliyor.
+    let authReadyResolve = null;
+    const authReadyPromise = new Promise(resolve => { authReadyResolve = resolve; });
     // Kullanıcının kayıt olma zamanı (users/{uid}/requestedAt) — yeni üyelere kayıttan
     // ÖNCE oluşmuş bildirimlerin (yorum/puan/forum/canlı yayın vb.) gösterilmemesi için
     // getAllNotificationItems() içinde timestamp karşılaştırmasında kullanılır.
@@ -14158,6 +14170,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         handleGoogleRedirectResult();
         firebaseAuth.onAuthStateChanged(async user => {
           currentUser = user;
+          if (authReadyResolve) { authReadyResolve(); authReadyResolve = null; }
           // Canlı yayın "Yönet" dişlisi ve yüzen top butonları currentUser'a
           // (admin/broadcaster olup olmama) bağlı olduğu için, auth durumu
           // her değiştiğinde (giriş/çıkış) bunları da senkronize et.
@@ -14981,10 +14994,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         // "users" düğümünün tamamı admin'e özel olduğu için (yukarıdaki not), @bahsetme eşleştirmesi
         // ve forumdaki kullanıcı mini profil kartı (katılım tarihi) gibi herkese açık olması gereken
-        // ihtiyaçlar için ayrı, güvenli bir alt küme tutuyoruz: forumUserIndex/{uid} — sadece isim ve
-        // katılım tarihi, e-posta gibi özel hiçbir alan içermez. Herkes okuyabilir, sadece sahibi yazabilir.
+        // ihtiyaçlar için ayrı, güvenli bir alt küme tutuyoruz: forumUserIndex/{uid} — sadece isim,
+        // fotoğraf ve katılım tarihi, e-posta gibi özel hiçbir alan içermez. Herkes okuyabilir, sadece sahibi yazabilir.
+        // [v259-fix] photoURL de buraya yazılıyor artık — önceden sadece users/{uid}'de tutuluyordu
+        // ve users herkese açık okunamadığı için (admin-only) M3U liste/forum gibi ekranlarda başka
+        // üyelerin avatarı hiç yüklenemiyordu (sessiz PERMISSION_DENIED), sadece admin hesabında görünüyordu.
         try {
           const indexUpdates = { name: updates.name };
+          // updates.photoURL sadece Auth'tan gerçek bir değer geldiğinde set edilir (yukarıdaki
+          // nota bakınız: TV/QR girişinde boş gelip mevcut fotoğrafı SİLMESİN diye tanımsız
+          // bırakılabiliyor) — o durumda forumUserIndex'teki mevcut fotoğrafı da EZMEMEK için
+          // burada da sadece updates.photoURL tanımlıysa yazıyoruz.
+          if (updates.photoURL !== undefined) indexUpdates.photoURL = updates.photoURL || '';
           if (!existing) indexUpdates.joinedAt = updates.requestedAt || Date.now();
           // memberId'yi de herkese açık forumUserIndex'e yazıyoruz ki "ID ile profil ara"
           // özelliği admin olmayan kullanıcılar için de çalışsın (users/{uid} özel kalmaya devam eder).
@@ -20331,8 +20352,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return code;
     }
 
-    function initRemoteDownloadReceiver() {
+    async function initRemoteDownloadReceiver() {
       if (!firebaseReady || !firebaseDB) return;
+      await authReadyPromise; // auth netleşmeden (auth != null gerektiren kural yüzünden) isteği atma
+      if (!currentUser) return; // misafir/giriş yapmamış: bu özellik zaten anlamsız, sessizce çık
       const myCode = getMyDeviceCode();
       const startedAt = Date.now();
       firebaseDB.ref('remoteDownloads/' + myCode).on('child_added', (snap) => {
@@ -26814,7 +26837,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (forumUserPhotoCache[uid] !== undefined && forumUserNameCache[uid] !== undefined) return;
       if (forumUserPhotoFetching.has(uid)) return;
       forumUserPhotoFetching.add(uid);
-      firebaseDB.ref('users/' + uid).once('value').then(snap => {
+      // [v259-fix] ÖNCEDEN users/{uid} okunuyordu — ama 'users' düğümü RTDB kuralında
+      // sadece admin veya kaydın sahibi tarafından okunabilir. Bu yüzden bir üye başka
+      // bir üyenin fotoğrafını/ismini hiçbir zaman göremiyordu (sessiz PERMISSION_DENIED,
+      // .catch ile yutuluyordu) — sadece admin hesabında doğru görünüyordu. Artık herkese
+      // açık okunabilen forumUserIndex/{uid}'den okunuyor (bkz. saveUserProfile'daki not).
+      firebaseDB.ref('forumUserIndex/' + uid).once('value').then(snap => {
         const val = snap.val() || {};
         forumUserPhotoCache[uid] = val.photoURL || '';
         forumUserNameCache[uid] = val.name || '';
@@ -27522,7 +27550,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 <i class="fas fa-triangle-exclamation"></i> ${alreadyReported ? 'Bildirildi' : 'Bozuk'}${reportCount > 0 ? ` (${reportCount})` : ''}
               </button>
               <button class="forum-like-btn m3u-comments-toggle-btn" data-id="${escapeHtml(item.id)}" data-owner-uid="${escapeHtml(item.uid || '')}" data-owner-name="${safeName.replace(/"/g, '&quot;')}">
-                <i class="fas fa-comment"></i> <span class="m3u-comments-count-label">Yorumlar</span>
+                <i class="fas fa-comment"></i> <span class="m3u-comments-count-label">${Number(item.commentCount || 0) > 0 ? `Yorumlar (${Number(item.commentCount)})` : 'Yorumlar'}</span>
               </button>
             </div>
             <div class="m3u-comments-section" id="m3uComments_${escapeHtml(item.id)}" style="display:none; margin-top:11px; padding-top:11px; border-top:1px solid rgba(255,255,255,0.06);"></div>
@@ -27642,6 +27670,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Kart üstündeki "Yorumlar" butonundaki sayıyı da güncelle.
       const toggleBtn = document.querySelector(`.m3u-comments-toggle-btn[data-id="${CSS.escape(m3uId)}"] .m3u-comments-count-label`);
       if (toggleBtn) toggleBtn.textContent = comments.length > 0 ? `Yorumlar (${comments.length})` : 'Yorumlar';
+      // Gerçek sayı ile m3uLists/{id}/commentCount arasında sapma varsa (eski kayıtlar,
+      // senkron kayması vb.) sessizce düzelt — bir sonraki liste render'ında doğru
+      // sayı ekstra istek olmadan gösterilsin diye.
+      const listItem = m3uListCache.find(x => x.id === m3uId);
+      if (listItem && Number(listItem.commentCount || 0) !== comments.length) {
+        listItem.commentCount = comments.length;
+        firebaseDB.ref('m3uLists/' + m3uId + '/commentCount').set(comments.length).catch(() => {});
+      }
     }
 
     // ---- Kopyalama ----
@@ -27755,6 +27791,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         lastM3uCommentSubmitAt = now;
         if (textarea) textarea.value = '';
         clearM3uCommentQuote(m3uId);
+        // [v259-fix] "Yorumlar" butonundaki sayı önceden sadece bölüm açılıp yorumlar
+        // gerçekten çekildikten sonra güncelleniyordu — kart ilk göründüğünde (hiç
+        // açılmadan) hep sabit "Yorumlar" yazıyordu. m3uLists/{id}/commentCount alanını
+        // burada artırıp renderM3uList'te doğrudan gösteriyoruz, ekstra istek olmadan.
+        firebaseDB.ref('m3uLists/' + m3uId + '/commentCount').transaction(cur => (cur || 0) + 1).catch(() => {});
         // Link sahibine bildirim (kendi yorumuysa kendine gitmesin — Worker zaten hariç tutuyor).
         triggerPush('m3uCommentFeed', m3uId + '/' + newRef.key);
         showToast('Yorum eklendi', 'success');
@@ -28937,6 +28978,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         forumTopicsLoaded = true;
         renderForumTopicsList();
       }
+      // Cache varsa ekran hemen dolar (yukarıda); ama gerçek Firebase isteğini
+      // (kural "auth != null" istediği için) auth netleşmeden atmıyoruz — bkz.
+      // authReadyPromise tanımının yanındaki not.
+      await authReadyPromise;
+      if (!currentUser) { forumTopicsRef = null; return; } // misafir: kural zaten okumaya izin vermez, sessizce çık
       const onListenerError = err => {
         console.error('[initForumTopicsListener] forumTopics okunamadı:', err && err.code, err && err.message);
         forumTopicsRef = null; // tekrar denenebilsin diye kilidi bırak
