@@ -12020,8 +12020,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let topicLikeNotifications = [];
     // Konu sahibine özel: kendi konusuna gelen cevap bildirimleri (Firebase 'topicReplyFeed/{uid}' düğümünden canlı gelir)
     let topicReplyNotifications = [];
+    // Cevap sahibine özel: kendi cevabına gelen beğeni bildirimleri (Firebase 'postLikeFeed/{uid}' düğümünden canlı gelir)
+    let postLikeNotifications = [];
     let topicLikeFeedRef = null;
     let topicReplyFeedRef = null;
+    let postLikeFeedRef = null;
     // Konu/post yazarken "@isim" ile eşleştirme yapabilmek için kullanıcı adı -> uid haritası (tek seferlik yüklenir, cache'lenir)
     let forumUserNameMap = null;
     let forumUserNameMapPromise = null;
@@ -12223,7 +12226,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           new: true,
           topicId: r.topicId
         }));
-      return [...appItems, ...commentItems, ...ratingItems, ...forumItems, ...mentionItems, ...topicLikeItems, ...topicReplyItems, ...broadcastItems, ...liveStreamItems].filter(item => !isNotifDismissed(item.id));
+      // postLikeFeed/{uid}: sadece giriş yapan kullanıcının kendi cevaplarına gelen beğeniler
+      const postLikeItems = postLikeNotifications
+        .filter(l => !currentUser || l.uid !== currentUser.uid)
+        .filter(l => l.ts >= currentUserJoinedAt)
+        .map(l => ({
+          id: 'pl_' + l.id,
+          type: 'postLike',
+          name: `${l.userName} cevabını beğendi`,
+          description: `${l.topicTitle} — görüntülemek için tıkla`,
+          timestamp: l.ts,
+          new: true,
+          topicId: l.topicId
+        }));
+      return [...appItems, ...commentItems, ...ratingItems, ...forumItems, ...mentionItems, ...topicLikeItems, ...topicReplyItems, ...postLikeItems, ...broadcastItems, ...liveStreamItems].filter(item => !isNotifDismissed(item.id));
     }
 
     // Şu an listede görünen tüm bildirimleri okundu olarak işaretler
@@ -12508,6 +12524,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Bir forum CEVABI (post) beğenildiğinde SADECE cevap sahibine özel bildirim yazar
+    // (topicLikeFeed ile aynı desen: kişiye özel düğüm postLikeFeed/{uid}).
+    // Kendi cevabını kendi beğenmesi durumu çağıran tarafta (toggleForumPostLike)
+    // targetUid !== currentUser.uid kontrolüyle eleniyor.
+    async function pushPostLikeNotification(targetUid, topicId, topicTitle) {
+      if (!firebaseReady || !currentUser || !targetUid) return;
+      try {
+        const ref = await firebaseDB.ref('postLikeFeed/' + targetUid).push({
+          topicId: String(topicId),
+          topicTitle: String(topicTitle).slice(0, 120),
+          uid: currentUser.uid,
+          userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
+          ts: Date.now()
+        });
+        triggerPush('postLikeFeed', targetUid + '/' + ref.key);
+      } catch (e) {
+        console.error('Cevap beğeni bildirimi gönderilemedi:', e);
+      }
+    }
+
     // Bir konu/cevap gövdesindeki tüm @bahsetmeleri bulup ilgili kullanıcılara bildirim yazar.
     // En iyi çaba mantığıyla çalışır: post zaten gönderilmiştir, bahsetme başarısız olsa da kullanıcıya hata gösterilmez.
     async function notifyMentionsInText(html, topicId, topicTitle) {
@@ -12639,6 +12675,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         topicReplyFeedRef = null;
       }
       topicReplyNotifications = [];
+    }
+
+    // postLikeFeed/{uid} düğümünü canlı dinlemeye başlar — sadece giriş yapan kullanıcının kendi cevaplarına gelen beğeniler
+    function initPostLikeNotifications() {
+      if (!firebaseReady || !currentUser || postLikeFeedRef) return;
+      let firstSnapshot = true;
+      postLikeFeedRef = firebaseDB.ref('postLikeFeed/' + currentUser.uid).limitToLast(50);
+      postLikeFeedRef.on('value', snap => {
+        const val = snap.val() || {};
+        const previousIds = new Set(postLikeNotifications.map(l => l.id));
+        const updated = Object.entries(val)
+          .map(([id, l]) => ({ id, ...l }))
+          .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+        if (!firstSnapshot) {
+          const freshOnes = updated.filter(l => !previousIds.has(l.id));
+          freshOnes.forEach(l => {
+            if (!notifForumEnabled) return;
+            const title = `❤️ ${l.userName} cevabını beğendi`;
+            const body = `${l.topicTitle} — görüntülemek için tıkla`;
+            showBrowserNotification(title, body, null, 'pl_' + l.id, () => {
+              closeNotificationPanel();
+              openForumTopicById(l.topicId);
+            });
+          });
+        }
+        firstSnapshot = false;
+        postLikeNotifications = updated;
+        updateNotificationUI();
+      });
+    }
+
+    function stopPostLikeNotifications() {
+      if (postLikeFeedRef) {
+        postLikeFeedRef.off();
+        postLikeFeedRef = null;
+      }
+      postLikeNotifications = [];
     }
 
     // forumFeed düğümünü canlı dinlemeye başlar — herkese açık: yeni konu / yeni cevap bildirimleri
@@ -12827,6 +12901,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       stopMentionNotifications();
       stopTopicLikeNotifications();
       stopTopicReplyNotifications();
+      stopPostLikeNotifications();
     }
     
     // IndexedDB'den okunan bildirimleri yükle
@@ -12965,6 +13040,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (typeof initTopicLikeNotifications === 'function') initTopicLikeNotifications();
             if (typeof stopTopicReplyNotifications === 'function') stopTopicReplyNotifications();
             if (typeof initTopicReplyNotifications === 'function') initTopicReplyNotifications();
+            if (typeof stopPostLikeNotifications === 'function') stopPostLikeNotifications();
+            if (typeof initPostLikeNotifications === 'function') initPostLikeNotifications();
             if (typeof stopForumNotifications === 'function') stopForumNotifications();
             if (typeof initForumNotifications === 'function') initForumNotifications();
           } catch (e) { console.error('Bildirim dinleyicileri yenilenemedi:', e); }
@@ -14104,6 +14181,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (typeof initTopicLikeNotifications === 'function') initTopicLikeNotifications();
           if (typeof stopTopicReplyNotifications === 'function') stopTopicReplyNotifications();
           if (typeof initTopicReplyNotifications === 'function') initTopicReplyNotifications();
+          if (typeof stopPostLikeNotifications === 'function') stopPostLikeNotifications();
+          if (typeof initPostLikeNotifications === 'function') initPostLikeNotifications();
           if (typeof stopForumNotifications === 'function') stopForumNotifications();
           if (typeof initForumNotifications === 'function') initForumNotifications();
           console.warn('[connRefresh] Bağlantı yeniden kuruldu, bildirim dinleyicileri tazelendi.');
@@ -14607,6 +14686,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           initMentionNotifications();
           initTopicLikeNotifications();
           initTopicReplyNotifications();
+          initPostLikeNotifications();
           initBroadcastNotifications();
           watchFollowedTopics(user);
           watchMyFollowing(user);
@@ -14698,6 +14778,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             initMentionNotifications();
             initTopicLikeNotifications();
             initTopicReplyNotifications();
+            initPostLikeNotifications();
             initBroadcastNotifications();
             watchFollowedTopics(user);
             enterAppRespectingCapacity(user);
@@ -32650,6 +32731,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (!awardSnap.val()) {
             await awardRef.set(true);
             await forumAwardPoints(uid, 'likesGiven');
+          }
+        }
+
+        // Cevap sahibine beğeni bildirimi: sadece YENİ beğenide, kendi cevabını
+        // kendisi beğendiğinde gönderilmez (topicLike ile aynı desen).
+        if (newLiked) {
+          const ownerSnap = await postRef.child('uid').once('value');
+          const ownerUid = ownerSnap.val();
+          if (ownerUid && ownerUid !== uid) {
+            const titleSnap = await firebaseDB.ref('forumTopics/' + currentForumTopicId + '/title').once('value');
+            const topicTitle = titleSnap.val() || 'Konu';
+            pushPostLikeNotification(ownerUid, currentForumTopicId, topicTitle).catch(() => {});
           }
         }
       } catch (e) {
