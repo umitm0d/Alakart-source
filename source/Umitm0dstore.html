@@ -17240,21 +17240,100 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // edilmiyordu. forumPosts taramasından limit tamamen kaldırıldı (kullanıcının hangi eski
     // konuya cevap yazmış olabileceği bilinemediği için kısmi limit her zaman risk taşır);
     // güvenlik ağı olarak kullanıcının kendi açtığı konular ayrıca da taranıyor.
-    async function fetchUserActivityComments(uid) {
-      const results = [];
-      const seenPostKeys = new Set();
+    // [v256-cache] Bu fonksiyon önceden HER çağrıda tüm forumPosts düğümünü (her konudaki
+    // her cevap + varsa 7MB'a kadar ek dosya verisi dahil) baştan indiriyordu. Aynı kullanıcının
+    // profili birden çok kez açıldığında bant genişliği katlanarak tüketiliyordu (Firebase
+    // "Downloads" kotasının aşılmasının ana nedenlerinden biri buydu). Şimdi: sonuçları
+    // (ek dosya verisi HARİÇ, sadece text/ts/topicId gibi küçük alanlarla) localStorage'a
+    // kullanıcı bazlı cache'liyoruz ve bir sonraki çağrıda SADECE cache'ten sonra
+    // güncellenmiş/yeni açılmış konuları (forumTopicsCache.lastActivityAt > son tarama zamanı)
+    // tekrar indiriyoruz; geri kalan sonuçlar cache'ten okunuyor.
+    // [v257-idb] localStorage yerine IndexedDB kullanıyoruz: localStorage tarayıcı başına
+    // toplam ~5-10MB ile sınırlıdır ve senkron çalıştığı için büyük veride ana thread'i
+    // kilitleyebilir. IndexedDB pratikte yüz MB'larca (genelde disk alanının bir yüzdesi
+    // kadar) veri tutabilir ve tamamen asenkrondur. Basit bir key-value sarmalayıcı:
+    const UMIT_IDB_NAME = 'umitCacheDB';
+    const UMIT_IDB_STORE = 'kv';
+    let umitIdbPromise = null;
+    function umitIdbOpen() {
+      if (umitIdbPromise) return umitIdbPromise;
+      umitIdbPromise = new Promise((resolve, reject) => {
+        if (!('indexedDB' in window)) { reject(new Error('IndexedDB desteklenmiyor')); return; }
+        const req = indexedDB.open(UMIT_IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          if (!req.result.objectStoreNames.contains(UMIT_IDB_STORE)) {
+            req.result.createObjectStore(UMIT_IDB_STORE);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      return umitIdbPromise;
+    }
+    async function umitIdbGet(key) {
       try {
-        const postsSnap = await firebaseDB.ref('forumPosts').once('value');
-        const postsVal = postsSnap.val() || {};
-        Object.entries(postsVal).forEach(([topicId, posts]) => {
-          Object.entries(posts || {}).forEach(([postId, p]) => {
-            if (p && p.uid === uid) {
-              const topic = forumTopicsCache.find(t => t.id === topicId);
-              seenPostKeys.add(topicId + '/' + postId);
+        const db = await umitIdbOpen();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(UMIT_IDB_STORE, 'readonly');
+          const req = tx.objectStore(UMIT_IDB_STORE).get(key);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      } catch (e) {
+        // IndexedDB yoksa/erişilemezse (gizli sekme, kota, vb.) sessizce boş dön —
+        // fonksiyonlar bu durumda sıfırdan tam tarama yapmaya geri döner.
+        return undefined;
+      }
+    }
+    async function umitIdbSet(key, value) {
+      try {
+        const db = await umitIdbOpen();
+        return await new Promise((resolve, reject) => {
+          const tx = db.transaction(UMIT_IDB_STORE, 'readwrite');
+          tx.objectStore(UMIT_IDB_STORE).put(value, key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function forumActivityCacheKey(uid) { return 'umitActivityCache_' + uid; }
+    async function loadForumActivityCache(uid) {
+      const parsed = await umitIdbGet(forumActivityCacheKey(uid));
+      if (!parsed) return { lastScanTs: 0, results: [] };
+      return { lastScanTs: parsed.lastScanTs || 0, results: Array.isArray(parsed.results) ? parsed.results : [] };
+    }
+    async function saveForumActivityCache(uid, lastScanTs, results) {
+      // Ek dosya verisi zaten hiç bu sonuç nesnelerine dahil edilmiyor (sadece
+      // text/ts/topicId/topicTitle taşınıyor), bu yüzden IndexedDB'de de küçük kalır —
+      // ama artık kapasite localStorage gibi birkaç MB ile sınırlı değil.
+      await umitIdbSet(forumActivityCacheKey(uid), { lastScanTs, results });
+    }
+    async function fetchUserActivityComments(uid) {
+      const cache = await loadForumActivityCache(uid);
+      const results = cache.results.filter(r => r.type === 'forum');
+      const seenPostKeys = new Set(results.map(r => r.topicId + '/' + r.id));
+      const scanStartTs = Date.now();
+      try {
+        // Sadece son taramadan SONRA aktivitesi güncellenmiş konuları belirle (yeni konular
+        // dahil, çünkü yeni bir konunun lastActivityAt'i de oluşturulma anına eşittir).
+        const topicsToRescan = (forumTopicsCache || []).filter(t => (t.lastActivityAt || 0) > cache.lastScanTs);
+        const scanSnaps = await Promise.all(topicsToRescan.map(t =>
+          firebaseDB.ref('forumPosts/' + t.id).once('value').then(s => ({ topicId: t.id, val: s.val() })).catch(() => null)
+        ));
+        scanSnaps.forEach(entry => {
+          if (!entry || !entry.val) return;
+          const topic = forumTopicsCache.find(t => t.id === entry.topicId);
+          Object.entries(entry.val).forEach(([postId, p]) => {
+            const key = entry.topicId + '/' + postId;
+            if (p && p.uid === uid && !seenPostKeys.has(key)) {
+              seenPostKeys.add(key);
               results.push({
                 type: 'forum',
                 id: postId,
-                topicId,
+                topicId: entry.topicId,
                 topicTitle: (topic && topic.title) || 'Forum konusu',
                 text: forumHtmlToPlainText(p.text || ''),
                 ts: p.ts || 0
@@ -17316,6 +17395,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } catch (e) {
         console.error('Uygulama yorumları alınamadı:', e);
       }
+      await saveForumActivityCache(uid, scanStartTs, results);
       return results.sort((a, b) => (b.ts || 0) - (a.ts || 0));
     }
 
@@ -28751,28 +28831,62 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     });
 
     // ---------- Konu listesini canlı dinle ----------
-    // [v255-fix] forumTopicsLoaded: Firebase'den ilk snapshot gelene kadar false.
-    // renderForumTopicsList bu bayrağı kontrol ederek, veri henüz gelmemişken
-    // yanlışlıkla "Bu kategoride henüz konu yok" mesajını göstermek yerine bir
-    // yükleniyor göstergesi gösterir.
+    // [v258-idb-cache] ÖNEMLİ DEĞİŞİKLİK: Bu dinleyici önceden forumTopics düğümünün
+    // TAMAMINI (her konudaki body/attachment/poll gibi ağır alanlar dahil) her sayfa
+    // açılışında ve HER değişiklikte (tek bir konudaki tek bir beğeni bile olsa) yeniden
+    // indiriyordu — Firebase "Downloads" kotasının aşılmasının ana nedeni buydu ve
+    // uygulama her açılışta konular gelene kadar boş/spinner ile bekliyordu.
+    // Yeni davranış:
+    //  1) Önceki oturumdan IndexedDB'ye kaydedilmiş konu listesi varsa, hiç ağ isteği
+    //     beklemeden HEMEN ekrana çiziliyor (uygulama anında açılır).
+    //  2) Ardından Firebase'den SADECE son senkronizasyondan sonra değişmiş/yeni açılmış
+    //     konular (orderByChild('lastActivityAt').startAt(...)) child_added/child_changed
+    //     ile indirilip cache'e ekleniyor — değişmemiş eski konular bir daha hiç
+    //     indirilmiyor.
+    //  3) Silinen konuları yakalamak için ayrıca tüm ağaç üzerinde child_removed
+    //     dinleniyor; bu olay türü var olan veriyi indirmez, sadece ileride bir silme
+    //     olduğunda tetiklenir (bant genişliği açısından bedavaya yakın).
+    //  4) Cihazda hiç cache yoksa (ilk kurulum/ilk giriş), kaçınılmaz olarak bir kereliğine
+    //     tam liste çekiliyor — sonraki her açılışta artık sadece fark indirilecek.
     let forumTopicsLoaded = false;
-    function initForumTopicsListener() {
+    const FORUM_TOPICS_CACHE_KEY = 'umitForumTopicsCache';
+    let forumTopicsSyncTs = 0;
+    let forumTopicsCacheDirty = false;
+    let forumTopicsCacheSaveTimer = null;
+    function scheduleForumTopicsCacheSave() {
+      forumTopicsCacheDirty = true;
+      clearTimeout(forumTopicsCacheSaveTimer);
+      // Değişiklikler art arda gelebileceğinden (ör. çoklu child_added) her birinde ayrı
+      // ayrı IndexedDB yazmak yerine kısa bir debounce ile tek seferde kaydediyoruz.
+      forumTopicsCacheSaveTimer = setTimeout(() => {
+        if (!forumTopicsCacheDirty) return;
+        forumTopicsCacheDirty = false;
+        const topicsById = {};
+        forumTopicsCache.forEach(t => { topicsById[t.id] = t; });
+        umitIdbSet(FORUM_TOPICS_CACHE_KEY, { lastSyncTs: forumTopicsSyncTs, topicsById });
+      }, 800);
+    }
+    function mergeForumTopicIntoCache(id, data) {
+      const topic = { id, ...data };
+      const idx = forumTopicsCache.findIndex(t => t.id === id);
+      if (idx >= 0) forumTopicsCache[idx] = topic; else forumTopicsCache.push(topic);
+      if ((topic.lastActivityAt || 0) > forumTopicsSyncTs) forumTopicsSyncTs = topic.lastActivityAt;
+      if ((topic.createdAt || 0) > forumTopicsSyncTs) forumTopicsSyncTs = topic.createdAt;
+      scheduleForumTopicsCacheSave();
+    }
+    async function initForumTopicsListener() {
       if (!firebaseReady) return;
       if (forumTopicsRef) return; // zaten başlatılmış (çift başlatmayı engelle)
       forumTopicsRef = firebaseDB.ref('forumTopics');
-      forumTopicsRef.on('value', snap => {
-        const val = snap.val() || {};
-        forumTopicsCache = Object.entries(val).map(([id, t]) => ({ id, ...t }));
+      const cached = await umitIdbGet(FORUM_TOPICS_CACHE_KEY);
+      const hasCache = cached && cached.topicsById && Object.keys(cached.topicsById).length > 0;
+      if (hasCache) {
+        forumTopicsSyncTs = cached.lastSyncTs || 0;
+        forumTopicsCache = Object.values(cached.topicsById);
         forumTopicsLoaded = true;
         renderForumTopicsList();
-      }, err => {
-        // ÖNEMLİ: Bu hata callback'i önceden HİÇ yoktu. forumTopics okuması RTDB
-        // kuralları tarafından reddedilirse (PERMISSION_DENIED — ör. auth
-        // token'ındaki email/email_verified claim'i henüz propagate olmamışsa)
-        // callback sessizce hiç çağrılmıyordu: kullanıcı "Konular yükleniyor..."
-        // ekranında SONSUZA KADAR takılı kalıyordu, hiçbir hata görmüyordu.
-        // Aynı kalıp watchUserStatus'ta zaten fark edilip düzeltilmişti — burada
-        // da hem konsola (teşhis) hem kullanıcıya (toast + boş durum) yazıyoruz.
+      }
+      const onListenerError = err => {
         console.error('[initForumTopicsListener] forumTopics okunamadı:', err && err.code, err && err.message);
         forumTopicsRef = null; // tekrar denenebilsin diye kilidi bırak
         showToast('Forum konuları yüklenemedi: ' + (err && err.message || 'izin hatası'), 'error');
@@ -28780,6 +28894,50 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (listEl && !forumTopicsLoaded) {
           listEl.innerHTML = `<div class="forum-empty"><i class="fas fa-triangle-exclamation"></i> Konular yüklenemedi (izin hatası). Lütfen çıkış yapıp tekrar giriş yapmayı deneyin.</div>`;
         }
+      };
+      if (!hasCache) {
+        // İlk kez açılıyor (bu cihazda hiç cache yok): kaçınılmaz olarak bir kereliğine
+        // tüm konuları çekmemiz gerekiyor. Bundan sonraki her açılışta artık sadece
+        // değişen/yeni konular indirilecek.
+        forumTopicsRef.once('value', snap => {
+          const val = snap.val() || {};
+          forumTopicsCache = Object.entries(val).map(([id, t]) => ({ id, ...t }));
+          forumTopicsCache.forEach(t => {
+            if ((t.lastActivityAt || 0) > forumTopicsSyncTs) forumTopicsSyncTs = t.lastActivityAt;
+            if ((t.createdAt || 0) > forumTopicsSyncTs) forumTopicsSyncTs = t.createdAt;
+          });
+          forumTopicsLoaded = true;
+          scheduleForumTopicsCacheSave();
+          renderForumTopicsList();
+          attachForumTopicsDeltaListeners();
+        }, onListenerError);
+      } else {
+        attachForumTopicsDeltaListeners();
+      }
+      // Silinen konular: mevcut veriyi hiç indirmeden sadece gelecekteki silme
+      // olaylarını dinler (bant genişliği maliyeti yok denecek kadar azdır).
+      forumTopicsRef.on('child_removed', snap => {
+        const before = forumTopicsCache.length;
+        forumTopicsCache = forumTopicsCache.filter(t => t.id !== snap.key);
+        if (forumTopicsCache.length !== before) {
+          scheduleForumTopicsCacheSave();
+          renderForumTopicsList();
+        }
+      });
+    }
+    function attachForumTopicsDeltaListeners() {
+      // Sadece son senkronizasyon noktasından SONRA aktivitesi güncellenmiş veya yeni
+      // açılmış konuları hedefleyen sorgu — değişmemiş eski konular bir daha hiç
+      // indirilmez.
+      const deltaQuery = forumTopicsRef.orderByChild('lastActivityAt').startAt(forumTopicsSyncTs + 1);
+      deltaQuery.on('child_added', snap => {
+        mergeForumTopicIntoCache(snap.key, snap.val());
+        forumTopicsLoaded = true;
+        renderForumTopicsList();
+      });
+      deltaQuery.on('child_changed', snap => {
+        mergeForumTopicIntoCache(snap.key, snap.val());
+        renderForumTopicsList();
       });
     }
 
@@ -29257,9 +29415,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     async function toggleForumTopicPin(t) {
       if (!forumIsStaff() || !t) return;
       const newVal = !t.pinned;
+      const nowTs = Date.now();
       try {
-        await firebaseDB.ref('forumTopics/' + t.id + '/pinned').set(newVal);
+        // pinned tek başına güncellenirse lastActivityAt değişmediği için bu konu,
+        // IndexedDB tabanlı delta senkronizasyonunun (orderByChild('lastActivityAt'))
+        // taradığı aralığın dışında kalıp diğer cihazlara/oturumlara hiç yansımayabilirdi.
+        // Bu yüzden pinned ile birlikte lastActivityAt'i de tek bir çoklu-yol
+        // update() ile güncelliyoruz.
+        await firebaseDB.ref('forumTopics/' + t.id).update({ pinned: newVal, lastActivityAt: nowTs });
         t.pinned = newVal;
+        t.lastActivityAt = nowTs;
         renderForumTopicHeader(t);
         showToast(newVal ? 'Konu sabitlendi' : 'Sabitleme kaldırıldı', 'success');
       } catch (e) {
@@ -29273,9 +29438,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     async function toggleForumTopicLock(t) {
       if (!forumIsStaff() || !t) return;
       const newVal = !t.locked;
+      const nowTs = Date.now();
       try {
-        await firebaseDB.ref('forumTopics/' + t.id + '/locked').set(newVal);
+        // Aynı gerekçeyle (bkz. toggleForumTopicPin) locked değişikliğini de
+        // lastActivityAt güncellemesiyle birlikte yazıyoruz, aksi halde delta
+        // senkronizasyonu bu değişikliği hiç görmeyebilir.
+        await firebaseDB.ref('forumTopics/' + t.id).update({ locked: newVal, lastActivityAt: nowTs });
         t.locked = newVal;
+        t.lastActivityAt = nowTs;
         renderForumTopicHeader(t);
         const replyBox = document.getElementById('forumReplyBox');
         if (replyBox) replyBox.style.display = newVal ? 'none' : 'block';
