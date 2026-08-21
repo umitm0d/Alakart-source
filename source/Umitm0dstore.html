@@ -17251,57 +17251,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // [v257-idb] localStorage yerine IndexedDB kullanıyoruz: localStorage tarayıcı başına
     // toplam ~5-10MB ile sınırlıdır ve senkron çalıştığı için büyük veride ana thread'i
     // kilitleyebilir. IndexedDB pratikte yüz MB'larca (genelde disk alanının bir yüzdesi
-    // kadar) veri tutabilir ve tamamen asenkrondur. Basit bir key-value sarmalayıcı:
-    const UMIT_IDB_NAME = 'umitCacheDB';
-    const UMIT_IDB_STORE = 'kv';
-    let umitIdbPromise = null;
-    function umitIdbOpen() {
-      if (umitIdbPromise) return umitIdbPromise;
-      umitIdbPromise = new Promise((resolve, reject) => {
-        if (!('indexedDB' in window)) { reject(new Error('IndexedDB desteklenmiyor')); return; }
-        const req = indexedDB.open(UMIT_IDB_NAME, 1);
-        req.onupgradeneeded = () => {
-          if (!req.result.objectStoreNames.contains(UMIT_IDB_STORE)) {
-            req.result.createObjectStore(UMIT_IDB_STORE);
-          }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-      return umitIdbPromise;
-    }
-    async function umitIdbGet(key) {
-      try {
-        const db = await umitIdbOpen();
-        return await new Promise((resolve, reject) => {
-          const tx = db.transaction(UMIT_IDB_STORE, 'readonly');
-          const req = tx.objectStore(UMIT_IDB_STORE).get(key);
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error);
-        });
-      } catch (e) {
-        // IndexedDB yoksa/erişilemezse (gizli sekme, kota, vb.) sessizce boş dön —
-        // fonksiyonlar bu durumda sıfırdan tam tarama yapmaya geri döner.
-        return undefined;
-      }
-    }
-    async function umitIdbSet(key, value) {
-      try {
-        const db = await umitIdbOpen();
-        return await new Promise((resolve, reject) => {
-          const tx = db.transaction(UMIT_IDB_STORE, 'readwrite');
-          tx.objectStore(UMIT_IDB_STORE).put(value, key);
-          tx.oncomplete = () => resolve(true);
-          tx.onerror = () => reject(tx.error);
-        });
-      } catch (e) {
-        return false;
-      }
-    }
-
+    // kadar) veri tutabilir ve tamamen asenkrondur.
+    // [v258] Ayrı bir 'umitCacheDB' veritabanı yerine dosyada zaten var olan
+    // openDB()/dbGet()/dbSet() (DB_NAME='UmitModStore', STORE_NAME='settings')
+    // altyapısını kullanıyoruz — gereksiz ikinci IndexedDB bağlantısı kaldırıldı.
     function forumActivityCacheKey(uid) { return 'umitActivityCache_' + uid; }
     async function loadForumActivityCache(uid) {
-      const parsed = await umitIdbGet(forumActivityCacheKey(uid));
+      const parsed = await dbGet(forumActivityCacheKey(uid), null);
       if (!parsed) return { lastScanTs: 0, results: [] };
       return { lastScanTs: parsed.lastScanTs || 0, results: Array.isArray(parsed.results) ? parsed.results : [] };
     }
@@ -17309,7 +17265,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Ek dosya verisi zaten hiç bu sonuç nesnelerine dahil edilmiyor (sadece
       // text/ts/topicId/topicTitle taşınıyor), bu yüzden IndexedDB'de de küçük kalır —
       // ama artık kapasite localStorage gibi birkaç MB ile sınırlı değil.
-      await umitIdbSet(forumActivityCacheKey(uid), { lastScanTs, results });
+      await dbSet(forumActivityCacheKey(uid), { lastScanTs, results });
     }
     async function fetchUserActivityComments(uid) {
       const cache = await loadForumActivityCache(uid);
@@ -19535,21 +19491,54 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    // Tüm uygulamaların puan özetini tek seferde çeker (harita: {appId: {avg, count}})
-    // Kart listesinde tek tek sorgu atmamak için toplu çekim.
+    // [v258-migration] ratingSummaries düğümü hiç yoksa (ilk sürüm geçişi), eski ham
+    // 'ratings' düğümünden bir kerelik hesaplayıp ratingSummaries'i dolduruyoruz.
+    // Sonraki açılışlarda ratingSummaries dolu olacağından bu dal bir daha çalışmaz —
+    // yani sadece geçiş anında (bir kez) eski davranışa (tam 'ratings' okuma) döner,
+    // ondan sonra kalıcı olarak hafif kalır. Var olan puanlar sıfırlanmaz.
+    async function migrateRatingSummariesIfNeeded() {
+      // Yalnızca admin migration'ı tetiklesin — herkes aynı anda tetiklerse (ilk geçiş
+      // anında) gereksiz eşzamanlı 'ratings' tam okumasına yol açar. Admin-olmayanlar
+      // için migration eksikse ratingSummaries boş döner (ratingSummaries dolana kadar
+      // "0 oy" görünür, veri kaybı yok) — admin siteye ilk girdiğinde otomatik tamamlanır.
+      if (!currentUser || currentUser.email !== ADMIN_EMAIL) return;
+      try {
+        const summarySnap = await firebaseDB.ref('ratingSummaries').once('value');
+        if (summarySnap.exists()) return; // zaten migrate edilmiş
+        const ratingsSnap = await firebaseDB.ref('ratings').once('value');
+        const allRatings = ratingsSnap.val() || {};
+        if (Object.keys(allRatings).length === 0) return; // hiç oy yok, yapacak bir şey yok
+        const updates = {};
+        for (const appId in allRatings) {
+          const stars = Object.values(allRatings[appId]).map(r => r.stars).filter(Boolean);
+          const count = stars.length;
+          const sum = stars.reduce((a, b) => a + b, 0);
+          if (count > 0) {
+            updates['ratingSummaries/' + appId] = { sum, count, avg: sum / count };
+          }
+        }
+        if (Object.keys(updates).length > 0) {
+          await firebaseDB.ref().update(updates);
+        }
+      } catch (e) {
+        // Migration başarısız olursa sessizce geç — bir sonraki açılışta tekrar denenir
+        // (ratingSummaries hâlâ boş olacağı için exists() false döner).
+        console.warn('Puan özeti geçişi yapılamadı (tekrar denenecek):', e && e.message);
+      }
+    }
+
+    // Tüm uygulamaların puan özetini tek seferde çeker (harita: {appId: {avg, count}}).
+    // [v258] Artık ham 'ratings' düğümünü (her uygulamanın tüm bireysel oylarını) değil,
+    // önceden hesaplanmış küçük 'ratingSummaries' düğümünü çekiyor — bkz. updateRatingSummaryDelta.
     async function fetchAllRatingSummaries() {
       if (!firebaseReady) return {};
       try {
-        const snap = await firebaseDB.ref('ratings').once('value');
+        await migrateRatingSummariesIfNeeded();
+        const snap = await firebaseDB.ref('ratingSummaries').once('value');
         const all = snap.val() || {};
         const summaries = {};
         for (const appId in all) {
-          const stars = Object.values(all[appId]).map(r => r.stars).filter(Boolean);
-          const count = stars.length;
-          summaries[appId] = {
-            avg: count > 0 ? stars.reduce((a, b) => a + b, 0) / count : 0,
-            count
-          };
+          summaries[appId] = { avg: all[appId].avg || 0, count: all[appId].count || 0 };
         }
         return summaries;
       } catch (e) {
@@ -19567,12 +19556,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Bir uygulamaya puan ekler (1-5). Kullanıcı başına bir puan — cihaz id ile sınırlı basit koruma.
+    // [v258] Her oydan sonra ratings/{appId}/{deviceId} altına ham oyu yazmanın yanında,
+    // ratingSummaries/{appId} altına KÜÇÜK bir {avg,count} özeti de bir transaction ile
+    // güncelliyoruz. Böylece açılışta tüm 'ratings' düğümünü (her uygulamanın TÜM ham
+    // oy kayıtlarını) indirmek yerine sadece bu küçük özet düğümü çekiliyor — asıl
+    // bant genişliği tüketicisiydi.
     async function submitRating(appId, stars) {
       if (!firebaseReady) return null;
       try {
         const deviceId = await getDeviceId();
         const ref = firebaseDB.ref(`ratings/${appId}/${deviceId}`);
+        const prevSnap = await ref.once('value');
+        const prevStars = prevSnap.val() ? prevSnap.val().stars : null;
         await ref.set({ stars, ts: Date.now() });
+        await updateRatingSummaryDelta(appId, prevStars, stars);
         pushRatingNotification(appId, stars); // herkese "puan verildi" bildirimi gönder
         return await fetchAppRatingSummary(appId);
       } catch (e) {
@@ -19581,16 +19578,36 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    // Bir uygulamanın tüm puanlarının ortalamasını ve sayısını döner
+    // ratingSummaries/{appId} = {avg, count, sum} özetini bir transaction ile günceller.
+    // 'sum' ortalamayı yeniden hesaplayabilmek için saklanıyor (avg'den geri türetilemez).
+    async function updateRatingSummaryDelta(appId, prevStars, newStars) {
+      try {
+        await firebaseDB.ref('ratingSummaries/' + appId).transaction(cur => {
+          const c = cur || { sum: 0, count: 0, avg: 0 };
+          if (prevStars == null) {
+            // Yeni oy
+            c.sum += newStars;
+            c.count += 1;
+          } else {
+            // Mevcut oy güncelleniyor
+            c.sum += (newStars - prevStars);
+          }
+          c.avg = c.count > 0 ? c.sum / c.count : 0;
+          return c;
+        });
+      } catch (e) {
+        console.error('Puan özeti güncellenemedi:', e);
+      }
+    }
+
+    // Bir uygulamanın puan özetini döner — artık ham oyları değil, önceden hesaplanmış
+    // küçük ratingSummaries/{appId} düğümünü okur.
     async function fetchAppRatingSummary(appId) {
       if (!firebaseReady) return { avg: 0, count: 0 };
       try {
-        const snap = await firebaseDB.ref('ratings/' + appId).once('value');
-        const val = snap.val() || {};
-        const stars = Object.values(val).map(r => r.stars).filter(Boolean);
-        const count = stars.length;
-        const avg = count > 0 ? stars.reduce((a, b) => a + b, 0) / count : 0;
-        return { avg, count };
+        const snap = await firebaseDB.ref('ratingSummaries/' + appId).once('value');
+        const val = snap.val() || { avg: 0, count: 0 };
+        return { avg: val.avg || 0, count: val.count || 0 };
       } catch (e) {
         console.error('Puan özeti alınamadı:', e);
         return { avg: 0, count: 0 };
@@ -28863,7 +28880,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         forumTopicsCacheDirty = false;
         const topicsById = {};
         forumTopicsCache.forEach(t => { topicsById[t.id] = t; });
-        umitIdbSet(FORUM_TOPICS_CACHE_KEY, { lastSyncTs: forumTopicsSyncTs, topicsById });
+        dbSet(FORUM_TOPICS_CACHE_KEY, { lastSyncTs: forumTopicsSyncTs, topicsById });
       }, 800);
     }
     function mergeForumTopicIntoCache(id, data) {
@@ -28878,7 +28895,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!firebaseReady) return;
       if (forumTopicsRef) return; // zaten başlatılmış (çift başlatmayı engelle)
       forumTopicsRef = firebaseDB.ref('forumTopics');
-      const cached = await umitIdbGet(FORUM_TOPICS_CACHE_KEY);
+      const cached = await dbGet(FORUM_TOPICS_CACHE_KEY, null);
       const hasCache = cached && cached.topicsById && Object.keys(cached.topicsById).length > 0;
       if (hasCache) {
         forumTopicsSyncTs = cached.lastSyncTs || 0;
