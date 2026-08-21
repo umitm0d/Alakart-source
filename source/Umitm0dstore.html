@@ -15374,14 +15374,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // [v259] ÖNCEDEN: sadece "onay bekleyen kaç kişi var" sayısı için TÜM 'users' düğümü
+    // (her kullanıcının ismi/emaili/cihazları/tvPin'i dahil) admin oturumu boyunca kalıcı
+    // canlı dinleniyordu — 'users' büyüdükçe bu tek başına en pahalı sürekli-açık
+    // dinleyiciydi. Artık orderByChild('approved').equalTo(false) ile sadece onaysız
+    // kullanıcılar çekiliyor (RTDB kuralına 'approved' için .indexOn eklendi).
     function watchPendingApprovalCount() {
       if (!firebaseReady) return;
       if (pendingApprovalRef) pendingApprovalRef.off();
-      pendingApprovalRef = firebaseDB.ref('users');
+      pendingApprovalRef = firebaseDB.ref('users').orderByChild('approved').equalTo(false);
       pendingApprovalRef.on('value', snap => {
         const users = snap.val() || {};
         pendingApprovalUsersCount = Object.entries(users).filter(([uid, u]) =>
-          u && u.approved !== true && u.banned !== true && u.email !== ADMIN_EMAIL
+          u && u.banned !== true && u.email !== ADMIN_EMAIL
         ).length;
         updateAdminPendingBadge();
       }, err => {
@@ -15843,10 +15848,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let adminReportsCount = 0;
     function watchAdminReportsCount() {
       if (!firebaseReady || adminReportsCountRef) return;
-      adminReportsCountRef = firebaseDB.ref('reports');
+      // 'status' zaten .indexOn içinde — resolved olmayanları sunucu tarafında filtreleyip
+      // TÜM 'reports' düğümünü çekmek yerine sadece pending olanları indiriyoruz.
+      adminReportsCountRef = firebaseDB.ref('reports').orderByChild('status').equalTo('pending');
       adminReportsCountRef.on('value', snap => {
         const val = snap.val() || {};
-        adminReportsCount = Object.values(val).filter(r => r && r.status !== 'resolved').length;
+        adminReportsCount = Object.keys(val).length;
         updateAdminReportsTabBadge();
       }, err => {
         console.log('Rapor sayısı okunamadı:', err.message);
@@ -15873,24 +15880,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let adminM3uRef = null;
     let adminM3uCache = [];
 
+    // [v259] watchAdminM3uCount ile loadAdminM3uTab AYNI 'm3uLists' düğümünü iki ayrı
+    // canlı .on('value') dinleyicisiyle çekiyordu — biri sekme rozetini güncellemek için
+    // her admin oturumunda kalıcı açık kalıyor, diğeri panel M3U sekmesi açıldığında.
+    // Tek dinleyiciye birleştirildi: watchAdminM3uCount artık tek gerçek kaynak, hem
+    // rozeti hem (panel açıksa) listeyi güncelliyor. loadAdminM3uTab artık ayrı bir
+    // Firebase isteği atmıyor, sadece watchAdminM3uCount'un zaten başlattığı/cache'lediği
+    // veriyi render ediyor.
     async function loadAdminM3uTab() {
       const list = document.getElementById('adminPanelList');
       if (!list || !firebaseReady) return;
-      list.innerHTML = '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>';
-      if (adminM3uRef) adminM3uRef.off();
-      adminM3uRef = firebaseDB.ref('m3uLists');
-      adminM3uRef.on('value', snap => {
-        const val = snap.val() || {};
-        adminM3uCache = Object.entries(val)
-          .map(([id, v]) => ({ id, ...v }))
-          .filter(v => Number(v.reportCount || 0) > 0)
-          .sort((a, b) => Number(b.reportCount || 0) - Number(a.reportCount || 0));
-        renderAdminM3uTab();
-        updateAdminM3uTabBadge();
-      }, err => {
-        console.log('M3U listesi okunamadı:', err.message);
-        if (adminActiveTab === 'm3u') list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi.</div>';
-      });
+      if (!adminM3uCountRef) {
+        list.innerHTML = '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Yükleniyor...</div>';
+      }
+      watchAdminM3uCount(); // zaten aktifse no-op; değilse başlatır (render'ı da tetikleyecek)
+      renderAdminM3uTab();
     }
 
     function renderAdminM3uTab() {
@@ -15955,10 +15959,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       adminM3uCountRef = firebaseDB.ref('m3uLists');
       adminM3uCountRef.on('value', snap => {
         const val = snap.val() || {};
-        adminM3uCount = Object.values(val).filter(v => v && Number(v.reportCount || 0) > 0).length;
+        const reported = Object.entries(val)
+          .map(([id, v]) => ({ id, ...v }))
+          .filter(v => Number(v.reportCount || 0) > 0);
+        adminM3uCount = reported.length;
+        adminM3uCache = reported.sort((a, b) => Number(b.reportCount || 0) - Number(a.reportCount || 0));
         updateAdminM3uTabBadge();
+        if (adminActiveTab === 'm3u') renderAdminM3uTab();
       }, err => {
         console.log('M3U rapor sayısı okunamadı:', err.message);
+        if (adminActiveTab === 'm3u') {
+          const list = document.getElementById('adminPanelList');
+          if (list) list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi.</div>';
+        }
       });
     }
     function updateAdminM3uTabBadge() {
@@ -27428,7 +27441,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function initM3uListListener() {
       if (!firebaseReady) return;
       if (m3uListRef) return;
-      m3uListRef = firebaseDB.ref('m3uLists').orderByChild('ts');
+      // [v259] limitToLast eklendi: liste büyüdükçe her açılış/değişiklikte TÜM m3uLists
+      // düğümünü indirmek yerine son N kaydı çekiyoruz. Sayfalama/kaydırma olmadığı için
+      // limit yüksek tutuldu (mevcut kayıt sayısının epey üzerinde) — normal kullanımda
+      // fark edilmez, sadece sınırsız büyümeyi durdurur.
+      m3uListRef = firebaseDB.ref('m3uLists').orderByChild('ts').limitToLast(500);
       m3uListRef.on('value', snap => {
         const val = snap.val() || {};
         m3uListCache = Object.entries(val).map(([id, v]) => ({ id, ...v })).sort((a, b) => (b.ts || 0) - (a.ts || 0));
