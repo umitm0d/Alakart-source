@@ -28393,42 +28393,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (status) { status.textContent = 'Aktif hesap aranıyor...'; status.style.color = '#9a9aa8'; }
         if (scanWrap) scanWrap.style.display = 'block';
 
-        const WORKER_BASE = 'https://hediye.umitmodpremiumtr.workers.dev/api/free-link';
-        const CALL_TIMEOUT_MS = 15000;
-        const MAX_ROUNDS = 60; // güvenlik: sonsuz döngü olmasın
+        const READY_LIST_URL = 'https://raw.githubusercontent.com/KiNGTV2025/mekansahibi/main/AktifHesaplar.txt';
+        const CALL_TIMEOUT_MS = 10000;
 
-        async function callWorker(attempt, offset) {
-          const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
-          try {
-            const res = await fetch(`${WORKER_BASE}?attempt=${attempt}&offset=${offset}`, { signal: ctrl.signal });
-            return await res.json();
-          } finally {
-            clearTimeout(t);
+        function parseReadyList(raw) {
+          const out = [];
+          for (let line of raw.split(/\r?\n/)) {
+            const s = line.trim();
+            if (!s || s.startsWith('#')) continue;
+            const parts = s.split('|');
+            if (parts.length < 3) continue;
+            const domain = parts[0].trim();
+            const user = parts[1].trim();
+            const pass = parts[2].trim();
+            if (!domain || !user || !pass) continue;
+            out.push({ domain, user, pass });
           }
+          return out;
         }
 
-        let attempt = 1, offset = 0, data = null, rounds = 0;
-        while (rounds < MAX_ROUNDS) {
-          rounds++;
-          data = await callWorker(attempt, offset);
-
-          if (data.ok) break;
-          if (data.exhausted) break;
-
-          if (status) {
-            const scanned = data.scannedSoFar || 0;
-            const total = data.totalDomains || '?';
-            status.textContent = `Hesap deneniyor (${attempt}/5): ${scanned}/${total} domain tarandı...`;
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
+        let data;
+        try {
+          const res = await fetch(READY_LIST_URL + '?t=' + Date.now(), { signal: ctrl.signal, cache: 'no-store' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const raw = await res.text();
+          const entries = parseReadyList(raw);
+          if (entries.length === 0) {
+            data = { ok: false, error: 'Şu an aktif bir hesap bulunamadı, birazdan tekrar dene.' };
+          } else {
+            const pick = entries[Math.floor(Math.random() * entries.length)];
+            const m3uUrl = `${pick.domain}/get.php?username=${encodeURIComponent(pick.user)}&password=${encodeURIComponent(pick.pass)}&type=m3u`;
+            data = { ok: true, domain: pick.domain, user: pick.user, pass: pick.pass, m3u: m3uUrl };
           }
-
-          if (data.error && !data.credExhausted && data.nextAttempt === undefined) {
-            // beklenmeyen hata (502/500 vs.) - döngüyü kır
-            break;
-          }
-
-          attempt = data.nextAttempt ?? (attempt + 1);
-          offset = data.nextOffset ?? 0;
+        } catch (e) {
+          data = { ok: false, error: 'Liste yüklenemedi, tekrar dene.' };
+        } finally {
+          clearTimeout(t);
         }
 
         if (scanWrap) scanWrap.style.display = 'none';
