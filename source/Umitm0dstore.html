@@ -28398,7 +28398,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const MAX_ROUNDS_PER_LANE = 400; // güvenlik: bir lane sonsuz döngüye girmesin
         const LANE_COUNT = 25;           // MAX_ATTEMPTS ile aynı (worker'daki 1..25 hesap denemesi)
 
-        async function callWorker(attempt, offset) {
+        async function callWorkerOnce(attempt, offset) {
           const ctrl = new AbortController();
           const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
           try {
@@ -28407,6 +28407,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           } finally {
             clearTimeout(t);
           }
+        }
+
+        // Anlık ağ kopmalarında ("Failed to fetch", "NetworkError") direkt pes
+        // etmek yerine kısa aralıklarla birkaç kez tekrar dene.
+        async function callWorker(attempt, offset) {
+          const RETRY_DELAYS_MS = [500, 1500, 3000]; // 3 deneme daha, artan aralıkla
+          let lastErr = null;
+          for (let i = 0; i <= RETRY_DELAYS_MS.length; i++) {
+            try {
+              return await callWorkerOnce(attempt, offset);
+            } catch (e) {
+              lastErr = e;
+              const msg = String(e && e.message || e);
+              const isTransient = msg.includes('Failed to fetch') || msg.includes('NetworkError') || e.name === 'AbortError';
+              if (!isTransient || i === RETRY_DELAYS_MS.length) break;
+              await new Promise(r => setTimeout(r, RETRY_DELAYS_MS[i]));
+            }
+          }
+          throw lastErr;
         }
 
         let winner = null;
@@ -28430,7 +28449,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           let rounds = 0;
           while (!cancelled && rounds < MAX_ROUNDS_PER_LANE) {
             rounds++;
-            const data = await callWorker(laneAttempt, offset);
+            let data;
+            try {
+              data = await callWorker(laneAttempt, offset);
+            } catch (e) {
+              return; // bu lane için ağ ısrarla başarısız oldu, sessizce vazgeç, diğer lane'ler devam eder
+            }
             if (cancelled) return;
 
             if (data.ok) {
