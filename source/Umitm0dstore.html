@@ -28393,13 +28393,48 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (status) { status.textContent = 'Aktif hesap aranıyor...'; status.style.color = '#9a9aa8'; }
         if (scanWrap) scanWrap.style.display = 'block';
 
-        const res = await fetch('https://hediye.umitmodpremiumtr.workers.dev/api/free-link');
-        const data = await res.json();
+        const WORKER_BASE = 'https://hediye.umitmodpremiumtr.workers.dev/api/free-link';
+        const CALL_TIMEOUT_MS = 15000;
+        const MAX_ROUNDS = 60; // güvenlik: sonsuz döngü olmasın
+
+        async function callWorker(attempt, offset) {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
+          try {
+            const res = await fetch(`${WORKER_BASE}?attempt=${attempt}&offset=${offset}`, { signal: ctrl.signal });
+            return await res.json();
+          } finally {
+            clearTimeout(t);
+          }
+        }
+
+        let attempt = 1, offset = 0, data = null, rounds = 0;
+        while (rounds < MAX_ROUNDS) {
+          rounds++;
+          data = await callWorker(attempt, offset);
+
+          if (data.ok) break;
+          if (data.exhausted) break;
+
+          if (status) {
+            const scanned = data.scannedSoFar || 0;
+            const total = data.totalDomains || '?';
+            status.textContent = `Hesap deneniyor (${attempt}/5): ${scanned}/${total} domain tarandı...`;
+          }
+
+          if (data.error && !data.credExhausted && data.nextAttempt === undefined) {
+            // beklenmeyen hata (502/500 vs.) - döngüyü kır
+            break;
+          }
+
+          attempt = data.nextAttempt ?? (attempt + 1);
+          offset = data.nextOffset ?? 0;
+        }
 
         if (scanWrap) scanWrap.style.display = 'none';
 
-        if (!data.ok) {
-          if (status) { status.textContent = data.error || 'Şu an aktif bir hesap bulunamadı, birazdan tekrar dene.'; status.style.color = '#ff6b6b'; }
+        if (!data || !data.ok) {
+          if (status) { status.textContent = (data && data.error) || 'Şu an aktif bir hesap bulunamadı, birazdan tekrar dene.'; status.style.color = '#ff6b6b'; }
           if (actionBtn) { actionBtn.disabled = false; actionBtn.style.opacity = '1'; actionBtn.innerHTML = '<i class="fas fa-gift"></i> Linkimi Al'; }
           freeLinkScanning = false;
           return;
