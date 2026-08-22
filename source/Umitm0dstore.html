@@ -28393,57 +28393,100 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (status) { status.textContent = 'Aktif hesap aranıyor...'; status.style.color = '#9a9aa8'; }
         if (scanWrap) scanWrap.style.display = 'block';
 
-        const READY_LIST_URL = 'https://raw.githubusercontent.com/KiNGTV2025/mekansahibi/main/AktifHesaplar.txt';
-        const CALL_TIMEOUT_MS = 10000;
+        const WORKER_BASE = 'https://hediye.umitmodpremiumtr.workers.dev/api/free-link';
+        const CALL_TIMEOUT_MS = 15000;
+        const MAX_ROUNDS_PER_LANE = 400; // güvenlik: bir lane sonsuz döngüye girmesin
+        const LANE_COUNT = 25;           // MAX_ATTEMPTS ile aynı (worker'daki 1..25 hesap denemesi)
 
-        // Şüpheli/sahte (honeypot) olduğu tespit edilen domainler - bunlardan
-        // gelen kayıtlar listeye tekrar sızsa bile client tarafında da elenir.
-        const BLACKLISTED_DOMAINS = new Set([
-          'http://12345.cdnmax.cc',
-        ]);
-
-        function parseReadyList(raw) {
-          const out = [];
-          for (let line of raw.split(/\r?\n/)) {
-            const s = line.trim();
-            if (!s || s.startsWith('#')) continue;
-            const parts = s.split('|');
-            if (parts.length < 3) continue;
-            const domain = parts[0].trim();
-            const user = parts[1].trim();
-            const pass = parts[2].trim();
-            if (!domain || !user || !pass) continue;
-            if (BLACKLISTED_DOMAINS.has(domain.toLowerCase())) continue;
-            out.push({ domain, user, pass });
+        async function callWorkerOnce(attempt, offset) {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
+          try {
+            const res = await fetch(`${WORKER_BASE}?attempt=${attempt}&offset=${offset}`, { signal: ctrl.signal });
+            return await res.json();
+          } finally {
+            clearTimeout(t);
           }
-          return out;
         }
 
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
-        let data;
-        try {
-          const res = await fetch(READY_LIST_URL + '?t=' + Date.now(), { signal: ctrl.signal, cache: 'no-store' });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const raw = await res.text();
-          const entries = parseReadyList(raw);
-          if (entries.length === 0) {
-            data = { ok: false, error: 'Şu an aktif bir hesap bulunamadı, birazdan tekrar dene.' };
-          } else {
-            const pick = entries[Math.floor(Math.random() * entries.length)];
-            const m3uUrl = `${pick.domain}/get.php?username=${encodeURIComponent(pick.user)}&password=${encodeURIComponent(pick.pass)}&type=m3u`;
-            data = { ok: true, domain: pick.domain, user: pick.user, pass: pick.pass, m3u: m3uUrl };
+        // Anlık ağ kopmalarında ("Failed to fetch", "NetworkError") direkt pes
+        // etmek yerine kısa aralıklarla birkaç kez tekrar dene.
+        async function callWorker(attempt, offset) {
+          const RETRY_DELAYS_MS = [500, 1500, 3000]; // 3 deneme daha, artan aralıkla
+          let lastErr = null;
+          for (let i = 0; i <= RETRY_DELAYS_MS.length; i++) {
+            try {
+              return await callWorkerOnce(attempt, offset);
+            } catch (e) {
+              lastErr = e;
+              const msg = String(e && e.message || e);
+              const isTransient = msg.includes('Failed to fetch') || msg.includes('NetworkError') || e.name === 'AbortError';
+              if (!isTransient || i === RETRY_DELAYS_MS.length) break;
+              await new Promise(r => setTimeout(r, RETRY_DELAYS_MS[i]));
+            }
           }
-        } catch (e) {
-          data = { ok: false, error: 'Liste yüklenemedi, tekrar dene.' };
-        } finally {
-          clearTimeout(t);
+          throw lastErr;
         }
+
+        let winner = null;
+        let cancelled = false;
+        const laneProgress = {}; // attempt -> {scanned, total}
+
+        function updateStatus() {
+          if (!status) return;
+          const entries = Object.values(laneProgress);
+          if (entries.length === 0) return;
+          const totalDomains = entries[0].total || 0;
+          const scannedSum = entries.reduce((s, p) => s + (p.scanned || 0), 0);
+          const avgPct = totalDomains ? Math.round((scannedSum / (entries.length * totalDomains)) * 100) : 0;
+          status.textContent = `Paralel taranıyor: ${entries.length}/${LANE_COUNT} hesap aktif — ortalama %${avgPct} tarandı`;
+        }
+
+        // Her lane kendi attempt numarasıyla (1..5) başlar, o hesabın domain
+        // listesi bitene ya da hit bulunana kadar offset'i ilerletir.
+        async function runLane(laneAttempt) {
+          let offset = 0;
+          let rounds = 0;
+          while (!cancelled && rounds < MAX_ROUNDS_PER_LANE) {
+            rounds++;
+            let data;
+            try {
+              data = await callWorker(laneAttempt, offset);
+            } catch (e) {
+              return; // bu lane için ağ ısrarla başarısız oldu, sessizce vazgeç, diğer lane'ler devam eder
+            }
+            if (cancelled) return;
+
+            if (data.ok) {
+              winner = data;
+              cancelled = true;
+              return;
+            }
+            if (data.exhausted) return; // tüm hesaplar tükendi (worker attempt>MAX_ATTEMPTS dedi)
+
+            laneProgress[laneAttempt] = {
+              scanned: data.scannedSoFar ?? offset,
+              total: data.totalDomains ?? '?',
+            };
+            updateStatus();
+
+            if (data.credExhausted) return; // bu lane'in hesabı bitti, tekrar başka attempt denemeye gerek yok (her lane sabit attempt kullanıyor)
+            if (data.error && data.nextOffset === undefined) return; // beklenmeyen hata
+
+            offset = data.nextOffset ?? (offset + 1);
+          }
+        }
+
+        await Promise.all(
+          Array.from({ length: LANE_COUNT }, (_, i) => runLane(i + 1))
+        );
+
+        const data = winner;
 
         if (scanWrap) scanWrap.style.display = 'none';
 
         if (!data || !data.ok) {
-          if (status) { status.textContent = (data && data.error) || 'Şu an aktif bir hesap bulunamadı, birazdan tekrar dene.'; status.style.color = '#ff6b6b'; }
+          if (status) { status.textContent = 'Şu an aktif bir hesap bulunamadı, birazdan tekrar dene.'; status.style.color = '#ff6b6b'; }
           if (actionBtn) { actionBtn.disabled = false; actionBtn.style.opacity = '1'; actionBtn.innerHTML = '<i class="fas fa-gift"></i> Linkimi Al'; }
           freeLinkScanning = false;
           return;
