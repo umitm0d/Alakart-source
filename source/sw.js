@@ -253,7 +253,16 @@ async function showAppEventNotification(app, kind, prevVersion) {
       silent: false,
       timestamp: Date.now(),
       data: {
-        url: app.url || self.registration.scope,
+        // DÜZELTME: Eskiden buradaki url = app.url (yani doğrudan APK dosyasının
+        // indirme linki) olduğu için, bildirime tıklanınca notificationclick
+        // handler'ı clickId'siz dala düşüp doğrudan APK'yı açıyordu/indiriyordu.
+        // Artık ?appComment=<appId> deep-link'ine yönlendiriyoruz (Umitm0dstore.html
+        // bunu okuyup showAppDetail() ile uygulamanın kart/detay sayfasını açıyor)
+        // ve mevcut 'appcomment:' clickId önekini kullanıyoruz (goToAppComment
+        // commentId=null ile çağrıldığında sadece detay sayfasını açar) ki ayrı
+        // bir postMessage handler'ı eklememize gerek kalmasın.
+        url: self.registration.scope + '?appComment=' + encodeURIComponent(app.id),
+        clickId: 'appcomment:' + app.id,
         id: app.id,
         name: app.name
       }
