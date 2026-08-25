@@ -8273,16 +8273,19 @@ body.low-perf .alarm-text {
       -webkit-user-select: none; user-select: none;
     }
     .forum-img-editwrap {
-      /* [fix-v4] inline-block + img width:% kombinasyonu bazı WebView motorlarında
-         editwrap'ın gerçek genişliğini içeriğe göre YANLIŞ/tutarsız hesaplamasına yol
-         açıyordu (döngüsel genişlik hesabı: img %'si editwrap'a, editwrap'ın shrink-to-fit
-         genişliği de img'e bağlı) — bu da üstteki araç çubuğunun ekranın ortası yerine
-         rastgele bir yatay noktada görünmesine sebep oluyordu. Çözüm: editwrap artık
-         SABİT ve GÜVENİLİR şekilde editable alanın TAM genişliğini kaplayan bir blok
-         (display:block; width:100%). Araç çubuğu bu sabit genişliğin ortasına göre
-         konumlanır ve artık resmin kendi genişliğinden/boyutundan tamamen bağımsızdır.
-         Resmin kendisi ise bu sabit genişlikli kutunun içinde margin:auto ile ortalanır. */
-      position: relative; display: block; width: 100%;
+      /* [fix-v5] Kullanıcılar birden fazla küçük resmi yan yana (aynı satırda)
+         görmek istiyor — önceki sürümde editwrap her zaman display:block;width:100%
+         idi, bu da her resmi (boyutu ne olursa olsun) kendi tam-genişlik satırına
+         hapsediyor, yan yana dizilmeyi imkansız kılıyordu. Artık editwrap inline-block:
+         birden fazla küçük resim (toplam genişlikleri satıra sığdığı sürece) otomatik
+         yan yana akar, tıpkı yayınlanmış gönderideki düz <img> etiketleri gibi (bkz.
+         forumBuildImageHtml — orada zaten width:%;display:inline-block kullanılıyordu,
+         editördeki wrapper bunu önceden geçersiz kılıyordu). Genişliğini img'in width:%
+         stilinden miras almak [fix-v4]'teki döngüsel genişlik sorununu geri getireceği
+         için, editwrap'ın genişliği CSS'te DEĞİL, forumSyncImgWrapWidth() ile JS'te
+         px cinsinden hesaplanıp yazılıyor (bkz. o fonksiyon) — img'in %'si editable'ın
+         genişliğine göre çevrilir, editwrap o sabit px değerini alır, döngü oluşmaz. */
+      position: relative; display: inline-block; vertical-align: top; max-width: 100%;
       /* Resim eklenir eklenmez üstte Sil/Ortala için kalıcı boşluk ayrılıyor. */
       padding-top: 40px;
     }
@@ -8335,6 +8338,18 @@ body.low-perf .alarm-text {
       outline: 2px dashed #00ff88; outline-offset: 2px; cursor: grab;
     }
     .forum-rte-editable img.forum-img-selected:active { cursor: grabbing; }
+    /* Bir resim başka bir resmin üstüne/yanına sürüklenirken: hedef resmin hangi
+       tarafına bırakılacağını gösteren dikey çizgi (bkz. forumInitImageResizeDrag
+       — findDropTarget/setDropIndicator). Bırakınca resim gerçekten bu tarafa
+       taşınıp yan yana dizilir. */
+    .forum-img-editwrap.forum-img-drop-before::before,
+    .forum-img-editwrap.forum-img-drop-after::after {
+      content: ''; position: absolute; top: 40px; bottom: 6px; width: 3px;
+      background: #00ff88; border-radius: 2px; z-index: 60;
+      box-shadow: 0 0 8px rgba(0,255,136,0.7);
+    }
+    .forum-img-editwrap.forum-img-drop-before::before { left: -4px; }
+    .forum-img-editwrap.forum-img-drop-after::after { right: -4px; }
     /* Spoiler / alıntı gibi blok öğeleri için kaldır düğmesi taşıyan sarmalayıcı.
        Resimden farklı olarak tam genişlikte akan bir blok elemanı olduğu için
        inline-block değil block kullanılıyor; buton da sabit üstte durur. */
@@ -13145,6 +13160,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (typeof stopForumNotifications === 'function') stopForumNotifications();
             if (typeof initForumNotifications === 'function') initForumNotifications();
           } catch (e) { console.error('Bildirim dinleyicileri yenilenemedi:', e); }
+
+          // Aynı stale-websocket sorunu, o an EKRANDA AÇIK olan sohbet mesajları,
+          // forum konu listesi ve forum konu detayı (cevaplar) dinleyicilerini de
+          // etkiliyordu: uygulama arka plana atılıp uzun süre sonra öne
+          // getirildiğinde bu ekranlar "Yükleniyor..." durumunda asılı kalıyordu,
+          // çünkü eski .on('value') bağlantısı üzerinden bir daha hiç veri
+          // gelmiyordu ve bu dinleyiciler (bildirimlerin aksine) öne dönüşte
+          // otomatik yenilenmiyordu. Çözüm: hangi ekran o an açıksa sadece onun
+          // dinleyicisini kapatıp taze bir bağlantıyla yeniden açıyoruz.
+          try {
+            const sohbetViewEl = document.getElementById('sohbetView');
+            if (sohbetViewEl && sohbetViewEl.style.display !== 'none' && typeof initSohbetListener === 'function') {
+              initSohbetListener(sohbetCurrentCat);
+            }
+            const forumTopicScreenEl = document.getElementById('forumTopicScreen');
+            if (forumTopicScreenEl && forumTopicScreenEl.style.display !== 'none' && currentForumTopicId && typeof listenForumPosts === 'function') {
+              listenForumPosts(currentForumTopicId);
+            } else {
+              const forumViewEl = document.getElementById('forumView');
+              if (forumViewEl && forumViewEl.style.display !== 'none' && typeof forumTopicsRef !== 'undefined' && forumTopicsRef) {
+                // Konu listesi ekranı açık: eski delta/child_removed dinleyicilerini
+                // kapatıp initForumTopicsListener'ın yeniden kurabilmesi için kilidi
+                // bırakıyoruz (fonksiyon zaten forumTopicsRef doluysa çıkıyordu).
+                try { forumTopicsRef.off(); } catch (e) {}
+                forumTopicsRef = null;
+                if (typeof initForumTopicsListener === 'function') initForumTopicsListener();
+              }
+            }
+          } catch (e) { console.error('Sohbet/forum dinleyicileri yenilenemedi:', e); }
         }
       });
 
@@ -31362,7 +31406,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // mobil tarayıcı parmakla basılı tutmayı kendi native "resmi sürükle/kopyala"
       // jesti sanıp bizim pointermove kodumuza hiç ulaşmadan olayı yutuyordu — bu yüzden
       // sürükleme/pinch güvenilmez çalışıyordu.
-      return `<img src="${safeSrc}" alt="resim" draggable="false" style="width:40%; max-width:40%; display:inline-block; -webkit-user-drag:none; -webkit-touch-callout:none; user-select:none; -webkit-user-select:none;">`;
+      // data-w-pct: gerçek % genişlik burada saklanır (bkz. forumGetImgWidthPct/
+      // forumSyncImgWrapWidth) — editördeyken editwrap inline-block olduğu için
+      // img.style.width geçici olarak '100%' yapılır, gönderim öncesi bu öznitelik
+      // okunup style.width'e geri yazılır (forumStripImageRemoveWrappers).
+      return `<img src="${safeSrc}" alt="resim" draggable="false" data-w-pct="40" style="width:40%; max-width:40%; display:inline-block; -webkit-user-drag:none; -webkit-touch-callout:none; user-select:none; -webkit-user-select:none;">`;
     }
     // RTE (yazma) alanında bir resmi kolayca kaldırabilmek / boyutlandırabilmek için:
     // resmi bir sarmalayıcıya alır — üstte "Sil" butonu içeren mini araç çubuğu,
@@ -31394,7 +31442,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function forumStripImageRemoveWrappers(root) {
       root.querySelectorAll('.forum-img-editwrap').forEach(wrap => {
         const img = wrap.querySelector('img');
-        if (img) wrap.replaceWith(img); else wrap.remove();
+        if (img) {
+          // Editördeyken img.style.width geçici olarak '100%' idi (editwrap'ı
+          // doldurmak için, bkz. forumSyncImgWrapWidth) — gerçek % değeri
+          // data-w-pct'te saklıydı. Kaydedilen/yayınlanan HTML'in her zaman
+          // doğru % genişliği içermesi için burada geri yazıyoruz, editör-özel
+          // data-w-pct özniteliğini de temizliyoruz (yayınlanan içerikte kalmasın).
+          const pct = forumGetImgWidthPct(img);
+          img.style.width = pct.toFixed(1) + '%';
+          img.style.maxWidth = pct.toFixed(1) + '%';
+          img.removeAttribute('data-w-pct');
+          wrap.replaceWith(img);
+        } else {
+          wrap.remove();
+        }
       });
     }
     // Spoiler / alıntı gibi blok öğelerini de resimle aynı mantıkla bir kaldır
@@ -31471,9 +31532,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (img) {
             const current = forumGetImgWidthPct(img);
             const delta = sizeBtn.dataset.sizeAction === 'inc' ? FORUM_IMG_SIZE_STEP : -FORUM_IMG_SIZE_STEP;
-            const next = Math.min(100, Math.max(15, current + delta));
-            img.style.width = next.toFixed(1) + '%';
-            img.style.maxWidth = next.toFixed(1) + '%';
+            forumSetImgWidthPct(img, current + delta);
           }
           editable.dispatchEvent(new Event('input', { bubbles: true }));
           return;
@@ -31536,10 +31595,54 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       forumImgSelected = img;
       img.classList.add('forum-img-selected');
       lastWrap.classList.add('forum-img-editwrap-active');
+      // Resim yeni eklendi: editwrap'ın px genişliğini img'in %'sine göre hemen
+      // hesapla, aksi halde editwrap ilk anda içerik-boş göründüğü için (width
+      // henüz set edilmedi) tuhaf bir şekilde küçük/sıfır genişlikte belirebilirdi.
+      forumSyncImgWrapWidth(img);
     }
+    // [fix-v5] editwrap artık inline-block olduğu için genişliğini img'in %'sinden
+    // CSS ile miras alamıyor (döngüsel genişlik hesabına yol açar — bkz. editwrap
+    // CSS yorumu). Bunun yerine img'in gerçek % değerini data-w-pct özniteliğinde
+    // SAKLIYORUZ (kaynak-of-truth burası, img.style.width artık editördeyken '100%'
+    // olarak ayarlanır ki wrap'ı doldursun) ve editwrap'a editable'ın GERÇEK piksel
+    // genişliğine göre çevrilmiş sabit bir px genişliği yazıyoruz. Gönderim öncesi
+    // forumStripImageRemoveWrappers zaten editwrap'ı tamamen kaldırıp img'i açığa
+    // çıkarır — o an img.style.width'i data-w-pct'ten TEKRAR % olarak yazıyoruz ki
+    // kaydedilen/yayınlanan HTML her zaman % kullansın (editördeki px hiç sızmaz).
     function forumGetImgWidthPct(img) {
+      const attr = img.getAttribute('data-w-pct');
+      if (attr) { const n = parseFloat(attr); if (!isNaN(n)) return n; }
       const m = (img.style.width || '').match(/^([\d.]+)%$/);
       return m ? parseFloat(m[1]) : 40;
+    }
+    function forumSetImgWidthPct(img, pct) {
+      pct = Math.min(100, Math.max(15, pct));
+      img.setAttribute('data-w-pct', pct.toFixed(1));
+      forumSyncImgWrapWidth(img);
+    }
+    // img'in %'sini editable'ın GERÇEK piksel genişliğine göre çevirip editwrap'a
+    // sabit bir px genişliği olarak yazar — img genişliği her değiştiğinde
+    // (ekleme, +/- butonu, pinch, touch-pinch) çağrılmalı.
+    function forumSyncImgWrapWidth(img) {
+      const wrap = img.closest('.forum-img-editwrap');
+      if (!wrap) return;
+      const editable = wrap.closest('.forum-rte-editable');
+      if (!editable) return;
+      const pct = forumGetImgWidthPct(img);
+      const editableWidth = editable.clientWidth || editable.offsetWidth || 0;
+      if (editableWidth <= 0) return;
+      const px = Math.max(40, Math.round(editableWidth * pct / 100));
+      wrap.style.width = px + 'px';
+      img.style.width = '100%';
+      img.style.maxWidth = '100%';
+    }
+    // Bir editable içindeki TÜM resimlerin wrap genişliğini yeniden hesaplar —
+    // editable'ın kendi genişliği değiştiğinde (ör. ekran döndürme, pencere yeniden
+    // boyutlanması, sohbet/forum ekranı yeniden açıldığında) çağrılır ki % oranları
+    // yeni genişliğe göre doğru px'e çevrilsin.
+    function forumSyncAllImgWrapWidths(editable) {
+      if (!editable) return;
+      editable.querySelectorAll('.forum-img-editwrap img').forEach(img => forumSyncImgWrapWidth(img));
     }
     // [fix-v3] Taşıma (translate) tekrar SADECE img üzerine uygulanıyor, editwrap'a
     // DEĞİL. Önceki denemede editwrap'ı taşımıştık ki araç çubuğu resimle "birlikte"
@@ -31570,6 +31673,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       editable.addEventListener('dragstart', (e) => {
         if (e.target.closest && e.target.closest('img')) e.preventDefault();
       });
+
+      // editable'ın genişliği değişirse (ekran döndürme, klavye aç/kapa, pencere
+      // yeniden boyutlanması) px cinsinden sabitlenmiş editwrap genişlikleri artık
+      // eski % oranını yansıtmayabilir — yeniden hesapla. ResizeObserver her
+      // WebView'da bulunmayabileceği için window 'resize' ile birlikte, mevcutsa
+      // ayrıca kullanılıyor (daha hassas: klavye açılışında window resize hiç
+      // tetiklenmeyen bazı mobil tarayıcılar için).
+      const resyncWidths = () => forumSyncAllImgWrapWidths(editable);
+      window.addEventListener('resize', resyncWidths);
+      if (typeof ResizeObserver !== 'undefined') {
+        try { new ResizeObserver(resyncWidths).observe(editable); } catch (e) {}
+      }
 
       function selectImg(img) {
         if (forumImgSelected !== img) {
@@ -31609,9 +31724,39 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       let pinchStartDist = 0;
       let pinchStartPct = 40;
       let dragStartX = 0, dragStartY = 0, dragStartTx = 0, dragStartTy = 0;
+      let dragMovedFar = false;    // eşik aşıldı mı — "resmi başka resmin yanına taşıma" modunu tetiklemek için
+      let dropTargetWrap = null;   // o an üzerine bırakılırsa hedef olacak komşu editwrap
+      let dropAfter = false;       // hedefin önüne mi sonrasına mı bırakılacak
+      const DRAG_REORDER_THRESHOLD = 18; // px — bu kadar sürüklenmeden yeniden sıralama aranmaz (küçük konum ayarlarıyla karışmasın)
 
       function dist(a, b) {
         return Math.hypot(a.x - b.x, a.y - b.y);
+      }
+
+      // Parmağın o an bulunduğu noktadaki (sürüklenen resmin kendisi hariç) en
+      // yakın .forum-img-editwrap'ı bulur ve o kutunun sol/sağ yarısına göre
+      // "öncesine mi sonrasına mı bırakılacak" bilgisini döner — bu, kullanıcı
+      // bir resmi başka bir resmin üstüne/yanına sürükleyip bıraktığında ikisini
+      // gerçekten (DOM sırasında) yan yana getirebilmemizi sağlar.
+      function findDropTarget(clientX, clientY, draggedWrap) {
+        const el = document.elementFromPoint(clientX, clientY);
+        if (!el) return null;
+        const wrap = el.closest('.forum-img-editwrap');
+        if (!wrap || wrap === draggedWrap || !editable.contains(wrap)) return null;
+        const rect = wrap.getBoundingClientRect();
+        const after = (clientX - rect.left) > (rect.width / 2);
+        return { wrap, after };
+      }
+      function clearDropIndicator() {
+        if (dropTargetWrap) dropTargetWrap.classList.remove('forum-img-drop-before', 'forum-img-drop-after');
+        dropTargetWrap = null;
+      }
+      function setDropIndicator(target) {
+        if (dropTargetWrap && (dropTargetWrap !== target.wrap || dropAfter !== target.after)) clearDropIndicator();
+        dropTargetWrap = target.wrap;
+        dropAfter = target.after;
+        dropTargetWrap.classList.toggle('forum-img-drop-after', dropAfter);
+        dropTargetWrap.classList.toggle('forum-img-drop-before', !dropAfter);
       }
 
       function startDrag(img) {
@@ -31621,6 +31766,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         dragStartX = pt.x; dragStartY = pt.y;
         const t = forumGetImgTranslate(img);
         dragStartTx = t.x; dragStartTy = t.y;
+        dragMovedFar = false;
       }
       function startPinch(img) {
         mode = 'pinch';
@@ -31652,13 +31798,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const pts = Array.from(activePointers.values());
           const newDist = dist(pts[0], pts[1]) || 1;
           const scale = newDist / pinchStartDist;
-          const pct = Math.min(100, Math.max(15, pinchStartPct * scale));
-          gestureImg.style.width = pct.toFixed(1) + '%';
-          gestureImg.style.maxWidth = pct.toFixed(1) + '%';
+          forumSetImgWidthPct(gestureImg, pinchStartPct * scale);
         } else if (mode === 'drag') {
           const dx = e.clientX - dragStartX;
           const dy = e.clientY - dragStartY;
           forumSetImgTranslate(gestureImg, dragStartTx + dx, dragStartTy + dy);
+          // Parmak yeterince uzaklaştıysa (küçük konum ayarlarıyla karışmasın diye
+          // bir eşik var) altındaki komşu resmi ara ve "buraya bırakılırsa yan yana
+          // gelecek" göstergesini çiz — asıl DOM taşıması pointerup'ta yapılır.
+          if (!dragMovedFar && Math.hypot(dx, dy) > DRAG_REORDER_THRESHOLD) dragMovedFar = true;
+          if (dragMovedFar) {
+            const draggedWrap = gestureImg.closest('.forum-img-editwrap');
+            const target = findDropTarget(e.clientX, e.clientY, draggedWrap);
+            if (target) setDropIndicator(target); else clearDropIndicator();
+          }
         }
       }, { passive: false });
 
@@ -31668,6 +31821,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         activePointers.delete(e.pointerId);
 
         if (activePointers.size === 0) {
+          // Resim bir komşu resmin üzerine/yanına bırakıldıysa: DOM'da gerçekten
+          // o resmin öncesine/sonrasına taşı (reorder) ve konum kaydırmasını (translate)
+          // sıfırla — artık resim akışın doğal parçası olarak orada duruyor, ayrıca
+          // görsel bir offset'e ihtiyacı yok. Hedef yoksa (boş bir yere bırakıldıysa)
+          // eskisi gibi sadece translate ile kaydırılmış halde kalır.
+          if (mode === 'drag' && gestureImg && dropTargetWrap) {
+            const draggedWrap = gestureImg.closest('.forum-img-editwrap');
+            if (draggedWrap && draggedWrap !== dropTargetWrap) {
+              if (dropAfter) dropTargetWrap.after(draggedWrap); else dropTargetWrap.before(draggedWrap);
+              forumSetImgTranslate(gestureImg, 0, 0);
+              draggedWrap.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            }
+          }
+          clearDropIndicator();
           if (gestureImg) editable.dispatchEvent(new Event('input', { bubbles: true }));
           gestureImg = null;
           mode = null;
@@ -31703,9 +31870,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const t0 = e.touches[0], t1 = e.touches[1];
         const newDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY) || 1;
         const scale = newDist / touchPinchStartDist;
-        const pct = Math.min(100, Math.max(15, touchPinchStartPct * scale));
-        touchPinchImg.style.width = pct.toFixed(1) + '%';
-        touchPinchImg.style.maxWidth = pct.toFixed(1) + '%';
+        forumSetImgWidthPct(touchPinchImg, touchPinchStartPct * scale);
       }, { passive: false });
       editable.addEventListener('touchend', (e) => {
         if (!touchPinchImg) return;
