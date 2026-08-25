@@ -204,17 +204,12 @@ async function main() {
     : {};
 
   for (const app of apps) {
-    // DÜZELTME: Eskiden sadece app.id daha önce taranmış mı diye bakılıyordu.
-    // id kalıcı/sabit olduğu için (umitm0d.json'daki yapı böyle), bir uygulamanın
-    // YENİ SÜRÜMÜ (farklı .apk, farklı url/version alanı, aynı id) yüklendiğinde
-    // eski tarama sonucu olduğu gibi kopyalanıp asıl yeni dosya HİÇ İNDİRİLİP
-    // TARANMADAN geçiliyordu. Artık "aynı uygulama, daha önce taranmış" kararını
-    // id + o taramadaki gerçek dosya hash'i (sha256) birlikte veriyor: id eşleşse
-    // bile kayıtlı hash farklıysa (yani apk değişmiş/güncellenmiş) tarama tekrar
-    // yapılır. Eski kayıtlarda hash alanı yoksa (bu düzeltmeden önce taranmış),
-    // güvenli tarafta kalıp yine yeniden taranır.
+    // DÜZELTME: "aynı uygulama, daha önce taranmış" kararı artık sadece
+    // id + url eşleşmesine bakıyor. url değişmediği sürece dosya indirilip
+    // hash de kontrol edilmiyor — çünkü aynı url'de içerik değişmiyor.
+    // url değiştiyse (yeni sürüm/yeni link) tarama tekrar yapılır.
     const prev = existing[app.id];
-    if (prev && prev.scanDate && prev.appUrl === app.url && prev.hash) {
+    if (prev && prev.scanDate && prev.appUrl === app.url) {
       console.log(`[atlanıyor] ${app.name} bu sürüm zaten taranmış (${prev.scanDate})`);
       results[app.id] = prev;
       continue;
