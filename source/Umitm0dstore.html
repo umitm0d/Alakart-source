@@ -16343,28 +16343,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // "Toplam üye" sayacı (system/userCount) sadece YENİ kayıtlarda +1 yapılarak tutuluyor —
     // bu kod eklenmeden ÖNCE kayıt olmuş kullanıcılar hiç sayılmadı, bu yüzden gerçek üye
     // sayısından geride kalabiliyor (ör. 5 gerçek üye varken sayaç 1 gösterebiliyor).
-    // Admin'in zaten tam 'users' düğümüne erişimi olduğu için, panel her açıldığında
-    // sayacı gerçek kayıt sayısıyla eşitleyip aradaki farkı otomatik onarıyoruz.
-    function syncTotalMemberCountFromUsers(users) {
-      try {
-        const realCount = Object.keys(users || {}).length;
+    // Admin'in zaten tam 'users' düğümüne erişimi olduğu için bunu onarabiliyoruz, ama
+    // bu SADECE panel oturumda ilk açıldığında bir kez yapılır (bkz. adminUserCountSynced) —
+    // tüm 'users' düğümünü indirmek gerektiren tek işlem budur, bu yüzden onay/ban/silme
+    // gibi sık tekrarlanan aksiyonlardan sonra TEKRAR çalıştırılmaz.
+    let adminUserCountSynced = false;
+    function syncTotalMemberCountFromUsers() {
+      if (adminUserCountSynced) return;
+      adminUserCountSynced = true;
+      firebaseDB.ref('users').once('value').then(snap => {
+        const realCount = Object.keys(snap.val() || {}).length;
         firebaseDB.ref('system/userCount').set(realCount);
-      } catch (e) {
+      }).catch(e => {
+        adminUserCountSynced = false; // başarısız oldu, bir sonraki panel açılışında tekrar denensin
         console.log('Toplam üye sayacı onarılamadı:', e);
-      }
+      });
     }
 
+    // DÜZELTME (bant genişliği): Bu fonksiyon eskiden HER çağrıldığında (panel açılışı +
+    // her onay/ban/silme aksiyonu sonrası) tüm 'users' düğümünü indiriyordu. Kullanıcı
+    // sayısı büyüdükçe bu, admin'in tek bir onay işlemi için bile onlarca/yüzlerce kaydı
+    // yeniden indirmesi anlamına geliyordu (bkz. watchPendingApprovalCount'taki server-side
+    // filtre örüntüsü — RTDB rules zaten orderByChild üzerinden bu sorguya izin veriyor).
+    // Artık aynı örüntüyü kullanıp SADECE approved:false olan kayıtları çekiyoruz.
     async function loadAdminPanel(retryCount) {
       if (!firebaseReady) return;
       retryCount = retryCount || 0;
       const list = document.getElementById('adminPanelList');
       if (!list) return;
       try {
-        const snap = await firebaseDB.ref('users').once('value');
+        syncTotalMemberCountFromUsers(); // sadece ilk çağrıda gerçekten okur, sonrasında no-op
+        const snap = await firebaseDB.ref('users').orderByChild('approved').equalTo(false).once('value');
         const users = snap.val() || {};
-        syncTotalMemberCountFromUsers(users);
         const entries = Object.entries(users)
-          .filter(([uid, u]) => u.email !== ADMIN_EMAIL && u.approved !== true)
+          .filter(([uid, u]) => u.email !== ADMIN_EMAIL)
           .sort((a, b) => (b[1].requestedAt || 0) - (a[1].requestedAt || 0));
 
         if (entries.length === 0) {
@@ -19539,7 +19551,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try {
           const usersSnap = await firebaseDB.ref('users').once('value');
           users = usersSnap.val() || {};
-          syncTotalMemberCountFromUsers(users);
+          syncTotalMemberCountFromUsers();
         } catch (usersErr) {
           console.error('users düğümü okunamadı:', usersErr);
           list.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:20px 0;">Yüklenemedi. (users okunamadı — Firebase kurallarını kontrol et)</div>';
