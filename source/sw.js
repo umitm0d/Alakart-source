@@ -12,7 +12,7 @@ const CONFIG = {
 // yok) hem de activate handler'ındaki "eski cache'leri temizle" listesiyle
 // tutarlı kalmaları kolaylaşsın diye tek yerde.
 const STATIC_CACHE = 'umitmod-static-v2';       // CDN font/ikon kütüphaneleri
-const PAGE_CACHE = 'umitmod-pages-v2';          // uygulamanın kendi HTML sayfaları (app shell) — v2: eski bayat HTML kopyalarını temizlemek için isim değiştirildi
+const PAGE_CACHE = 'umitmod-pages-v1';          // uygulamanın kendi HTML sayfaları (app shell)
 
 // === Firebase Cloud Messaging (forum push bildirimleri için) ===
 // data-only mesaj gönderiliyor (bkz. forum-push-worker.js), böylece bildirim
@@ -380,12 +380,7 @@ self.addEventListener('fetch', event => {
       event.respondWith(
         caches.open(PAGE_CACHE).then(async cache => {
           const cached = await cache.match(event.request);
-          // ÖNEMLİ: cache:'reload' olmadan bu fetch() tarayıcının kendi HTTP
-          // cache'ine düşebilir ve "arka planda taze çek" aslında yine bayat
-          // bir kopya döndürüp PAGE_CACHE'i bayat içerikle "güncellemiş" gibi
-          // yapabilir — yeni deploy'lar bu yüzden hiç yansımıyormuş gibi görünür.
-          // 'reload' tarayıcıyı gerçek ağa gitmeye zorlar.
-          const networkFetch = fetch(event.request, { cache: 'reload' }).then(response => {
+          const networkFetch = fetch(event.request).then(response => {
             if (response && response.ok) cache.put(event.request, response.clone());
             return response;
           }).catch(() => null);
