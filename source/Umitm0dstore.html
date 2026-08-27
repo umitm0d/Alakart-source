@@ -14003,6 +14003,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // durumundan bağımsız olarak HER ZAMAN tek seferlik bir kontrol yapıyoruz;
         // bu ekstra bir WebSocket bağlantısı açmaz, sadece hafif bir HTTP isteğidir.
         checkForAppUpdate();
+        // [v256-fix] KÖK ÇÖZÜM: Aşağıdaki tek tek dinleyici kapat/aç mantığı
+        // (mentionFeed, forumFeed, sohbet, forum konu listesi/detayı) sadece
+        // dinleyicileri YENİDEN KURUYOR — ama eğer altındaki Firebase RTDB
+        // WebSocket bağlantısının kendisi hâlâ "stale" (öne dönüş anında henüz
+        // gerçekten kopmamış görünüp veri akıtmayan, zombi) durumdaysa, yeni
+        // kurulan .on('value') aboneliği de aynı bozuk soket üzerinden gideceği
+        // için hâlâ tetiklenmeyebilir ("Cevaplar yükleniyor..." sonsuza kadar
+        // asılı kalır). goOffline()+goOnline() ikilisi SDK'ya bağlantıyı
+        // TAMAMEN kapatıp millisaniyeler içinde sıfırdan kurdurur; bu, o anda
+        // kayıtlı OLAN TÜM .on('value') dinleyicilerinin (aşağıda tek tek
+        // yeniden kurulanlar dahil, kurulmayanlar da dahil) taze veriyle
+        // yeniden tetiklenmesini garanti eder. Bunu tek tek yeniden abone
+        // olma mantığından ÖNCE çağırıyoruz ki forumPostsRef/sohbetRef gibi
+        // referanslar zaten tanımlıysa onlar da bu resetten faydalansın.
+        try {
+          if (typeof firebaseDB !== 'undefined' && firebaseDB && typeof firebaseReady !== 'undefined' && firebaseReady) {
+            firebaseDB.goOffline();
+            firebaseDB.goOnline();
+          }
+        } catch (e) { console.error('[Update] Firebase bağlantısı sıfırlanamadı:', e); }
         // Aynı "stale websocket" sorunu mentionFeed/forumFeed gibi bildirim
         // dinleyicilerini de etkiliyordu: sekme arka plandan öne dönünce eski
         // bağlantı üzerindeki .on('value') callback'leri artık tetiklenmiyor,
@@ -29633,6 +29653,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let sohbetCurrentCat = 'spor';
     let sohbetMessagesRef = null;
     let sohbetListenerRetryCount = 0;
+    let sohbetWatchdogTimer = null;
     let sohbetLastRenderedKey = null;
     let sohbetSending = false;
     // TV'nin bazı ekran/uzaktan kumanda klavyelerinde (özellikle ucuz TV
@@ -29904,10 +29925,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       sohbetListenerRetryCount = 0;
       sohbetMessagesRef = firebaseDB.ref('chatMessages/' + cat).limitToLast(150);
+      // [v256-fix] BEKÇİ ZAMANLAYICI: aynı stale/zombi WebSocket riski burada
+      // da geçerli (bkz. listenForumPosts'taki ayrıntılı açıklama). 8 saniye
+      // içinde hiç veri/hata gelmezse bağlantıyı zorla sıfırlayıp dinleyiciyi
+      // taze kuruyoruz — "Mesajlar yükleniyor..." sonsuza kadar asılı kalmasın.
+      if (sohbetWatchdogTimer) { clearTimeout(sohbetWatchdogTimer); sohbetWatchdogTimer = null; }
+      let sohbetGotData = false;
+      sohbetWatchdogTimer = setTimeout(() => {
+        if (sohbetGotData || sohbetCurrentCat !== cat || document.getElementById('sohbetView')?.style.display === 'none') return;
+        console.warn('[Sohbet] 8sn içinde veri gelmedi, bağlantı zorla sıfırlanıyor.');
+        try { if (firebaseDB) { firebaseDB.goOffline(); firebaseDB.goOnline(); } } catch (e) {}
+        initSohbetListener(cat);
+      }, 8000);
       sohbetMessagesRef.on('value', snap => {
+        sohbetGotData = true;
+        if (sohbetWatchdogTimer) { clearTimeout(sohbetWatchdogTimer); sohbetWatchdogTimer = null; }
         const val = snap.val() || {};
         renderSohbetMessages(val);
       }, err => {
+        sohbetGotData = true;
+        if (sohbetWatchdogTimer) { clearTimeout(sohbetWatchdogTimer); sohbetWatchdogTimer = null; }
         console.error('[Sohbet] Mesajlar dinlenemedi:', err && err.message);
         listEl.innerHTML = '<div class="forum-empty"><i class="fas fa-triangle-exclamation"></i> Sohbet yüklenemedi, tekrar dene.</div>';
       });
@@ -31263,19 +31300,64 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const FORUM_POSTS_PAGE_SIZE = 10;
     let forumCurrentPage = 0; // 0 = henüz belirlenmedi -> son sayfaya atla
     let forumLastPostsList = [];
+    let forumPostsListenerRetryCount = 0;
+    let forumPostsWatchdogTimer = null;
     function listenForumPosts(topicId) {
+      if (forumPostsWatchdogTimer) { clearTimeout(forumPostsWatchdogTimer); forumPostsWatchdogTimer = null; }
       if (forumPostsRef) forumPostsRef.off();
       const listEl = document.getElementById('forumPostsList');
       listEl.innerHTML = `<div class="forum-empty"><i class="fas fa-spinner fa-spin"></i> Cevaplar yükleniyor...</div>`;
       forumCurrentPage = 0;
+      // Firebase henüz hazır değilse (soğuk başlangıç / PWA arka plandan yeni
+      // uyanmış / yavaş ağ) burada sessizce çıkıp bir daha hiç denenmemesi
+      // "Cevaplar yükleniyor..." ekranında sonsuza kadar takılı kalmaya sebep
+      // oluyordu (bkz. initSohbetListener'daki aynı desen). Hazır olana kadar
+      // kısa aralıklarla tekrar dene.
+      if (!firebaseReady || !firebaseDB) {
+        forumPostsListenerRetryCount++;
+        if (forumPostsListenerRetryCount > 25) { // ~15 saniye denendi
+          listEl.innerHTML = `<div class="forum-empty"><i class="fas fa-triangle-exclamation"></i> Bağlantı kurulamadı. <button id="forumPostsRetryBtn" class="forum-action-icon-btn" style="margin-left:6px;">Tekrar dene</button></div>`;
+          document.getElementById('forumPostsRetryBtn')?.addEventListener('click', () => {
+            forumPostsListenerRetryCount = 0;
+            listenForumPosts(topicId);
+          });
+          return;
+        }
+        setTimeout(() => {
+          if (currentForumTopicId === topicId) listenForumPosts(topicId);
+        }, 600);
+        return;
+      }
+      forumPostsListenerRetryCount = 0;
       forumPostsRef = firebaseDB.ref('forumPosts/' + topicId).limitToLast(200);
+      // [v256-fix] BEKÇİ ZAMANLAYICI: PWA uzun süre arka planda kaldıktan sonra
+      // öne dönüldüğünde, altındaki WebSocket "zombi" (görünüşte kurulu ama
+      // artık veri akıtmayan) durumda kalabiliyor — bu durumda .on('value')
+      // callback'i BİR DAHA HİÇ tetiklenmiyor ve ekran sonsuza kadar
+      // "Cevaplar yükleniyor..." yazısında asılı kalıyordu. visibilitychange
+      // olayına dayanan tazeleme bazı native PWA/WebView sarmalayıcılarda
+      // (App24 vb.) güvenilir şekilde ateşlenmeyebilir; bu yüzden ek bir
+      // güvenlik ağı olarak: 8 saniye içinde HİÇ veri gelmezse (ne başarı ne
+      // hata callback'i tetiklenmezse), bağlantıyı zorla sıfırlayıp (goOffline/
+      // goOnline) dinleyiciyi taze bir referansla yeniden kuruyoruz.
+      let forumPostsGotData = false;
+      forumPostsWatchdogTimer = setTimeout(() => {
+        if (forumPostsGotData || currentForumTopicId !== topicId) return;
+        console.warn('[listenForumPosts] 8sn içinde veri gelmedi, bağlantı zorla sıfırlanıyor.');
+        try { if (firebaseDB) { firebaseDB.goOffline(); firebaseDB.goOnline(); } } catch (e) {}
+        listenForumPosts(topicId);
+      }, 8000);
       forumPostsRef.on('value', snap => {
+        forumPostsGotData = true;
+        if (forumPostsWatchdogTimer) { clearTimeout(forumPostsWatchdogTimer); forumPostsWatchdogTimer = null; }
         const val = snap.val() || {};
         const posts = Object.entries(val).map(([id, p]) => ({ id, ...p })).sort((a, b) => (a.ts || 0) - (b.ts || 0));
         renderForumPosts(posts);
         const t = forumTopicsCache.find(x => x.id === topicId);
         if (t) renderForumBestAnswer(t);
       }, err => {
+        forumPostsGotData = true;
+        if (forumPostsWatchdogTimer) { clearTimeout(forumPostsWatchdogTimer); forumPostsWatchdogTimer = null; }
         // Aynı sessiz-takılma kalıbı: izin reddedilirse (PERMISSION_DENIED)
         // callback hiç çağrılmıyordu ve "Cevaplar yükleniyor..." ekranında
         // sonsuza kadar kalınıyordu. Artık hatayı konsola + ekrana yazıyoruz.
