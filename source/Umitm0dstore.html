@@ -8725,15 +8725,11 @@ body.low-perf .alarm-text {
       color: var(--primary, #00ff88); font-size:13px; font-weight:600;
       text-decoration:none; cursor:default; user-select:none;
     }
-    /* Editörde badge'in altında görünen gerçek video önizlemesi (gönderilmeden önce).
-       Sadece editördeyken var — forumStripBlockRemoveWrappers gönderim öncesi bunu
-       söküp yalnızca forum-video-embed-link'i (yukarıdaki <a>) bırakır. */
+    /* Editörde badge'in altında görünen, gönderilmeden önceki gerçek player önizlemesi
+       (forumEnhanceEditorVideoPreviews tarafından içine forumBuildUmpPlayerNode ile
+       inşa edilen .ump-wrap konur) — sadece editördeyken var, gönderim öncesi sökülür. */
     .forum-video-embed-preview {
-      display:block; margin-top:8px; border-radius:10px; overflow:hidden;
-      background:#000; border:1px solid rgba(0,255,136,0.3);
-    }
-    .forum-video-embed-preview-el {
-      display:block; width:100%; max-height:220px; background:#000;
+      display:block; margin-top:8px;
     }
 
     /* ---------- Ümitmod Player: forumda barındırılan (self-hosted) video oynatıcı ----------
@@ -32194,17 +32190,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     function forumBuildVideoEmbedHtml(src) {
       const encoded = encodeURIComponent(src);
-      const safeSrc = src.replace(/"/g, '&quot;');
-      // Rozetin (<a href="#forum-video:...">) HEMEN ARDINDAN gerçek bir <video>
-      // önizlemesi eklenir — böylece gönderilmeden ÖNCE editörde video görünür/oynatılabilir
-      // hale gelir. Bu önizleme SADECE editör DOM'unda yaşar: forumStripBlockRemoveWrappers
-      // gönderim öncesi sarmalayıcıyı söküp sadece ilk çocuğu (yukarıdaki <a> rozetini)
-      // bırakır, dolayısıyla kaydedilen/yayınlanan veriye hiç girmez (ayrıca forumSanitizeHtml
-      // zaten VIDEO etiketine izin vermediği için ikinci bir güvenlik katmanı da var).
+      const safeSrc = encodeURIComponent(src); // data-src için de aynı encode (attribute-safe)
+      // Rozetin (<a href="#forum-video:...">) HEMEN ARDINDAN boş bir önizleme yuvası
+      // eklenir — forumEnhanceEditorVideoPreviews bunu forumBuildUmpPlayerNode ile
+      // inşa edilen GERÇEK player ile doldurur, böylece gönderilmeden ÖNCE editörde
+      // kendi player'ımızla video görünür/oynatılabilir olur. Bu yuva SADECE editör
+      // DOM'unda yaşar: forumStripBlockRemoveWrappers gönderim öncesi sarmalayıcıyı
+      // söküp sadece ilk çocuğu (yukarıdaki <a> rozetini) bırakır, dolayısıyla
+      // kaydedilen/yayınlanan veriye hiç girmez (forumSanitizeHtml zaten DIV/VIDEO
+      // etiketlerine izin vermediği için ikinci bir güvenlik katmanı da var).
       return `<a href="#forum-video:${encoded}" class="forum-video-embed-link" contenteditable="false"><i class="fas fa-circle-play"></i> Video eklendi</a>` +
-        `<span class="forum-video-embed-preview" contenteditable="false">` +
-        `<video class="forum-video-embed-preview-el" src="${safeSrc}" preload="metadata" controls playsinline muted></video>` +
-        `</span>`;
+        `<span class="forum-video-embed-preview" contenteditable="false" data-src="${safeSrc}"></span>`;
     }
 
     // Bir video URL'sinin (blob veya https) süresini <video> metadata'sından okur.
@@ -32288,6 +32284,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return;
         }
         forumInsertHtmlAtCursor(editable, forumWrapBlockWithRemoveBtn(forumBuildVideoEmbedHtml(url), 'Videoyu kaldır') );
+        forumEnhanceEditorVideoPreviews(editable);
       } catch (e) {
         showToast((e && e.message) ? e.message : 'Video linki okunamadı.', 'error');
       }
@@ -32326,6 +32323,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
         if (!result.ok) { showToast(result.error || 'Video yüklenemedi.', 'error'); return; }
         forumInsertHtmlAtCursor(editable, forumWrapBlockWithRemoveBtn(forumBuildVideoEmbedHtml(result.url), 'Videoyu kaldır'));
+        forumEnhanceEditorVideoPreviews(editable);
         showToast('Video eklendi.', 'success');
       } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = origHtml; btn.title = 'Video ekle (dosya yükle veya link yapıştır, en fazla 10 dk)'; }
@@ -33523,11 +33521,177 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
+    // ---------- "Ümitmod Player": ortak oynatıcı inşa fonksiyonu ----------
+    // Verilen video kaynağından, gerçek <video> + özel kontrol arayüzüne (play/pause,
+    // ilerleme çubuğu/seek, 10 sn ileri-geri sarma, ses, tam ekran) sahip, tamamen
+    // kablolanmış bir .ump-wrap DOM öğesi döndürür. Hem yayınlanmış gönderilerde
+    // (forumEnhanceVideoEmbeds) hem de editördeki gönderilmeden-önce önizlemede
+    // (forumEnhanceEditorVideoPreviews) AYNI player kullanılsın diye ortak fonksiyona
+    // çıkarıldı — böylece önizleme de "bizim player" ile gözükür.
+    function forumBuildUmpPlayerNode(src) {
+      const wrap = document.createElement('div');
+      wrap.className = 'ump-wrap';
+      wrap.innerHTML = `
+        <video class="ump-video" playsinline preload="metadata"></video>
+        <div class="ump-loading"><i class="fas fa-circle-notch"></i></div>
+        <div class="ump-error"><i class="fas fa-triangle-exclamation"></i><span>Video oynatılamadı.</span></div>
+        <button type="button" class="ump-center-btn ump-autofade" title="Oynat"><i class="fas fa-play"></i></button>
+        <div class="ump-controls">
+          <div class="ump-progress-row">
+            <span class="ump-time ump-time-cur">0:00</span>
+            <div class="ump-progress-track">
+              <div class="ump-progress-buffered"></div>
+              <div class="ump-progress-fill"></div>
+              <div class="ump-progress-thumb"></div>
+            </div>
+            <span class="ump-time ump-time-dur">0:00</span>
+          </div>
+          <div class="ump-btn-row">
+            <button type="button" class="ump-btn ump-play" title="Oynat/Duraklat"><i class="fas fa-play"></i></button>
+            <button type="button" class="ump-btn ump-back10" title="10 sn geri"><i class="fas fa-rotate-left"></i></button>
+            <button type="button" class="ump-btn ump-fwd10" title="10 sn ileri"><i class="fas fa-rotate-right"></i></button>
+            <div class="ump-vol-wrap">
+              <button type="button" class="ump-btn ump-mute" title="Sesi kapat/aç"><i class="fas fa-volume-high"></i></button>
+              <input type="range" class="ump-vol-range" min="0" max="1" step="0.05" value="1">
+            </div>
+            <span class="ump-btn-spacer"></span>
+            <button type="button" class="ump-btn ump-fullscreen" title="Tam ekran"><i class="fas fa-expand"></i></button>
+          </div>
+          <div class="ump-sig">Ümitmod</div>
+        </div>`;
+
+      const video = wrap.querySelector('.ump-video');
+      video.src = src;
+      const centerBtn = wrap.querySelector('.ump-center-btn');
+      const centerIcon = centerBtn.querySelector('i');
+      const playBtn = wrap.querySelector('.ump-play');
+      const playIcon = playBtn.querySelector('i');
+      const back10Btn = wrap.querySelector('.ump-back10');
+      const fwd10Btn = wrap.querySelector('.ump-fwd10');
+      const muteBtn = wrap.querySelector('.ump-mute');
+      const muteIcon = muteBtn.querySelector('i');
+      const volRange = wrap.querySelector('.ump-vol-range');
+      const fsBtn = wrap.querySelector('.ump-fullscreen');
+      const progressTrack = wrap.querySelector('.ump-progress-track');
+      const progressFill = wrap.querySelector('.ump-progress-fill');
+      const progressBuffered = wrap.querySelector('.ump-progress-buffered');
+      const progressThumb = wrap.querySelector('.ump-progress-thumb');
+      const timeCur = wrap.querySelector('.ump-time-cur');
+      const timeDur = wrap.querySelector('.ump-time-dur');
+
+      function fmtTime(s) {
+        if (!isFinite(s) || s < 0) s = 0;
+        const m = Math.floor(s / 60);
+        const sec = Math.floor(s % 60);
+        return m + ':' + String(sec).padStart(2, '0');
+      }
+      function updatePlayIcons(playing) {
+        wrap.classList.toggle('ump-playing', playing);
+        playIcon.className = playing ? 'fas fa-pause' : 'fas fa-play';
+        centerIcon.className = playing ? 'fas fa-pause' : 'fas fa-play';
+      }
+      function togglePlay() {
+        if (video.paused) video.play().catch(() => {}); else video.pause();
+      }
+      centerBtn.addEventListener('click', togglePlay);
+      playBtn.addEventListener('click', togglePlay);
+      video.addEventListener('play', () => updatePlayIcons(true));
+      video.addEventListener('pause', () => updatePlayIcons(false));
+      video.addEventListener('waiting', () => wrap.classList.add('ump-loading-active'));
+      video.addEventListener('playing', () => wrap.classList.remove('ump-loading-active'));
+      video.addEventListener('canplay', () => wrap.classList.remove('ump-loading-active'));
+      video.addEventListener('error', () => { wrap.classList.add('ump-error-active'); wrap.classList.remove('ump-loading-active'); });
+      video.addEventListener('loadedmetadata', () => { timeDur.textContent = fmtTime(video.duration); });
+      video.addEventListener('ended', () => updatePlayIcons(false));
+
+      back10Btn.addEventListener('click', () => { video.currentTime = Math.max(0, video.currentTime - 10); });
+      fwd10Btn.addEventListener('click', () => { video.currentTime = Math.min(video.duration || video.currentTime + 10, video.currentTime + 10); });
+
+      // İlerleme çubuğu: oynatma ilerledikçe dolum + tampon (buffered) güncellenir.
+      video.addEventListener('timeupdate', () => {
+        if (!video.duration) return;
+        const pct = (video.currentTime / video.duration) * 100;
+        progressFill.style.width = pct + '%';
+        progressThumb.style.left = pct + '%';
+        timeCur.textContent = fmtTime(video.currentTime);
+      });
+      video.addEventListener('progress', () => {
+        if (!video.duration || !video.buffered.length) return;
+        try {
+          const end = video.buffered.end(video.buffered.length - 1);
+          progressBuffered.style.width = ((end / video.duration) * 100) + '%';
+        } catch (e) {}
+      });
+
+      // Sarma (seek): tıklama + sürükleme (mouse/touch) ile ilerleme çubuğunda istenen noktaya atlama.
+      let seeking = false;
+      function seekToClientX(clientX) {
+        const rect = progressTrack.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        if (video.duration) video.currentTime = ratio * video.duration;
+      }
+      progressTrack.addEventListener('pointerdown', (e) => {
+        seeking = true;
+        progressTrack.setPointerCapture(e.pointerId);
+        seekToClientX(e.clientX);
+      });
+      progressTrack.addEventListener('pointermove', (e) => { if (seeking) seekToClientX(e.clientX); });
+      progressTrack.addEventListener('pointerup', (e) => { seeking = false; try { progressTrack.releasePointerCapture(e.pointerId); } catch (err) {} });
+      progressTrack.addEventListener('pointercancel', () => { seeking = false; });
+
+      // Ses: kısma/kapatma + kaydırıcı.
+      muteBtn.addEventListener('click', () => {
+        video.muted = !video.muted;
+        muteIcon.className = video.muted ? 'fas fa-volume-xmark' : 'fas fa-volume-high';
+      });
+      volRange.addEventListener('input', () => {
+        video.volume = parseFloat(volRange.value);
+        video.muted = video.volume === 0;
+        muteIcon.className = video.muted ? 'fas fa-volume-xmark' : 'fas fa-volume-high';
+      });
+
+      // Tam ekran.
+      fsBtn.addEventListener('click', () => {
+        if (document.fullscreenElement === wrap) { document.exitFullscreen(); }
+        else if (wrap.requestFullscreen) { wrap.requestFullscreen().catch(() => {}); }
+      });
+
+      // Kontrol barı varsayılan olarak GİZLİ: kullanıcı bir düğmeye/videoya dokunmadan
+      // görünmez. Videoya (boş alana) dokunmak barı açar/kapatır; oynatılırken bir
+      // süre hareketsiz kalınırsa otomatik gizlenir (canlı yayın player'ındaki
+      // hidden-controls deseniyle aynı fikir, sadece varsayılan durum ters).
+      let hideTimer = null;
+      function showControls() { wrap.classList.add('ump-ctrls-on'); }
+      function hideControls() { wrap.classList.remove('ump-ctrls-on'); }
+      function scheduleHide() {
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => {
+          if (!video.paused) hideControls();
+        }, 2800);
+      }
+      // Videonun boş alanına (buton/çubuk değil) dokunmak kontrol barını açar/kapatır.
+      wrap.addEventListener('click', (e) => {
+        if (e.target !== video && e.target !== wrap) return;
+        if (wrap.classList.contains('ump-ctrls-on')) { hideControls(); clearTimeout(hideTimer); }
+        else { showControls(); if (!video.paused) scheduleHide(); }
+      });
+      // Masaüstünde fare video üzerine gelince de kontrolleri göster (dokunmatik
+      // olmayan cihazlarda "önce dokun" beklemek gereksiz).
+      wrap.addEventListener('pointermove', (e) => {
+        if (e.pointerType === 'mouse') { showControls(); scheduleHide(); }
+      });
+      wrap.addEventListener('mouseleave', () => { if (!video.paused) hideControls(); });
+      video.addEventListener('play', () => { showControls(); scheduleHide(); });
+      video.addEventListener('pause', () => { clearTimeout(hideTimer); showControls(); });
+
+      return wrap;
+    }
+
     // ---------- "Ümitmod Player": forumdaki barındırılan videoları zenginleştirme ----------
     // forumSanitizeHtml çıktısında href="#forum-video:BASE64URL" formatlı linkler düz
     // metin gibi görünür (bkz. forumEnhanceTopicCardLinks'teki aynı desen); bu fonksiyon
-    // böyle bir link bulduğunda onu gerçek <video> + özel kontrol arayüzüne (play/pause,
-    // ilerleme çubuğu/seek, 10 sn ileri-geri sarma, ses, tam ekran) dönüştürür.
+    // böyle bir link bulduğunda onu forumBuildUmpPlayerNode ile inşa edilen gerçek
+    // player'a dönüştürür (gönderi ekrana basıldıktan SONRA çalışır).
     function forumEnhanceVideoEmbeds(container) {
       if (!container) return;
       const links = container.querySelectorAll('a[href^="#forum-video:"]');
@@ -33538,163 +33702,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         link.classList.remove('forum-ext-link');
         link.removeAttribute('target');
         link.removeAttribute('href');
+        link.replaceWith(forumBuildUmpPlayerNode(src));
+      });
+    }
 
-        const wrap = document.createElement('div');
-        wrap.className = 'ump-wrap';
-        wrap.innerHTML = `
-          <video class="ump-video" playsinline preload="metadata"></video>
-          <div class="ump-loading"><i class="fas fa-circle-notch"></i></div>
-          <div class="ump-error"><i class="fas fa-triangle-exclamation"></i><span>Video oynatılamadı.</span></div>
-          <button type="button" class="ump-center-btn ump-autofade" title="Oynat"><i class="fas fa-play"></i></button>
-          <div class="ump-controls">
-            <div class="ump-progress-row">
-              <span class="ump-time ump-time-cur">0:00</span>
-              <div class="ump-progress-track">
-                <div class="ump-progress-buffered"></div>
-                <div class="ump-progress-fill"></div>
-                <div class="ump-progress-thumb"></div>
-              </div>
-              <span class="ump-time ump-time-dur">0:00</span>
-            </div>
-            <div class="ump-btn-row">
-              <button type="button" class="ump-btn ump-play" title="Oynat/Duraklat"><i class="fas fa-play"></i></button>
-              <button type="button" class="ump-btn ump-back10" title="10 sn geri"><i class="fas fa-rotate-left"></i></button>
-              <button type="button" class="ump-btn ump-fwd10" title="10 sn ileri"><i class="fas fa-rotate-right"></i></button>
-              <div class="ump-vol-wrap">
-                <button type="button" class="ump-btn ump-mute" title="Sesi kapat/aç"><i class="fas fa-volume-high"></i></button>
-                <input type="range" class="ump-vol-range" min="0" max="1" step="0.05" value="1">
-              </div>
-              <span class="ump-btn-spacer"></span>
-              <button type="button" class="ump-btn ump-fullscreen" title="Tam ekran"><i class="fas fa-expand"></i></button>
-            </div>
-            <div class="ump-sig">Ümitmod</div>
-          </div>`;
-        link.replaceWith(wrap);
-
-        const video = wrap.querySelector('.ump-video');
-        video.src = src;
-        const loadingEl = wrap;
-        const centerBtn = wrap.querySelector('.ump-center-btn');
-        const centerIcon = centerBtn.querySelector('i');
-        const playBtn = wrap.querySelector('.ump-play');
-        const playIcon = playBtn.querySelector('i');
-        const back10Btn = wrap.querySelector('.ump-back10');
-        const fwd10Btn = wrap.querySelector('.ump-fwd10');
-        const muteBtn = wrap.querySelector('.ump-mute');
-        const muteIcon = muteBtn.querySelector('i');
-        const volRange = wrap.querySelector('.ump-vol-range');
-        const fsBtn = wrap.querySelector('.ump-fullscreen');
-        const progressTrack = wrap.querySelector('.ump-progress-track');
-        const progressFill = wrap.querySelector('.ump-progress-fill');
-        const progressBuffered = wrap.querySelector('.ump-progress-buffered');
-        const progressThumb = wrap.querySelector('.ump-progress-thumb');
-        const timeCur = wrap.querySelector('.ump-time-cur');
-        const timeDur = wrap.querySelector('.ump-time-dur');
-
-        function fmtTime(s) {
-          if (!isFinite(s) || s < 0) s = 0;
-          const m = Math.floor(s / 60);
-          const sec = Math.floor(s % 60);
-          return m + ':' + String(sec).padStart(2, '0');
-        }
-        function updatePlayIcons(playing) {
-          wrap.classList.toggle('ump-playing', playing);
-          playIcon.className = playing ? 'fas fa-pause' : 'fas fa-play';
-          centerIcon.className = playing ? 'fas fa-pause' : 'fas fa-play';
-        }
-        function togglePlay() {
-          if (video.paused) video.play().catch(() => {}); else video.pause();
-        }
-        centerBtn.addEventListener('click', togglePlay);
-        playBtn.addEventListener('click', togglePlay);
-        video.addEventListener('play', () => updatePlayIcons(true));
-        video.addEventListener('pause', () => updatePlayIcons(false));
-        video.addEventListener('waiting', () => wrap.classList.add('ump-loading-active'));
-        video.addEventListener('playing', () => wrap.classList.remove('ump-loading-active'));
-        video.addEventListener('canplay', () => wrap.classList.remove('ump-loading-active'));
-        video.addEventListener('error', () => { wrap.classList.add('ump-error-active'); wrap.classList.remove('ump-loading-active'); });
-        video.addEventListener('loadedmetadata', () => { timeDur.textContent = fmtTime(video.duration); });
-        video.addEventListener('ended', () => updatePlayIcons(false));
-
-        back10Btn.addEventListener('click', () => { video.currentTime = Math.max(0, video.currentTime - 10); });
-        fwd10Btn.addEventListener('click', () => { video.currentTime = Math.min(video.duration || video.currentTime + 10, video.currentTime + 10); });
-
-        // İlerleme çubuğu: oynatma ilerledikçe dolum + tampon (buffered) güncellenir.
-        video.addEventListener('timeupdate', () => {
-          if (!video.duration) return;
-          const pct = (video.currentTime / video.duration) * 100;
-          progressFill.style.width = pct + '%';
-          progressThumb.style.left = pct + '%';
-          timeCur.textContent = fmtTime(video.currentTime);
-        });
-        video.addEventListener('progress', () => {
-          if (!video.duration || !video.buffered.length) return;
-          try {
-            const end = video.buffered.end(video.buffered.length - 1);
-            progressBuffered.style.width = ((end / video.duration) * 100) + '%';
-          } catch (e) {}
-        });
-
-        // Sarma (seek): tıklama + sürükleme (mouse/touch) ile ilerleme çubuğunda istenen noktaya atlama.
-        let seeking = false;
-        function seekToClientX(clientX) {
-          const rect = progressTrack.getBoundingClientRect();
-          const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-          if (video.duration) video.currentTime = ratio * video.duration;
-        }
-        progressTrack.addEventListener('pointerdown', (e) => {
-          seeking = true;
-          progressTrack.setPointerCapture(e.pointerId);
-          seekToClientX(e.clientX);
-        });
-        progressTrack.addEventListener('pointermove', (e) => { if (seeking) seekToClientX(e.clientX); });
-        progressTrack.addEventListener('pointerup', (e) => { seeking = false; try { progressTrack.releasePointerCapture(e.pointerId); } catch (err) {} });
-        progressTrack.addEventListener('pointercancel', () => { seeking = false; });
-
-        // Ses: kısma/kapatma + kaydırıcı.
-        muteBtn.addEventListener('click', () => {
-          video.muted = !video.muted;
-          muteIcon.className = video.muted ? 'fas fa-volume-xmark' : 'fas fa-volume-high';
-        });
-        volRange.addEventListener('input', () => {
-          video.volume = parseFloat(volRange.value);
-          video.muted = video.volume === 0;
-          muteIcon.className = video.muted ? 'fas fa-volume-xmark' : 'fas fa-volume-high';
-        });
-
-        // Tam ekran.
-        fsBtn.addEventListener('click', () => {
-          if (document.fullscreenElement === wrap) { document.exitFullscreen(); }
-          else if (wrap.requestFullscreen) { wrap.requestFullscreen().catch(() => {}); }
-        });
-
-        // Kontrol barı varsayılan olarak GİZLİ: kullanıcı bir düğmeye/videoya dokunmadan
-        // görünmez. Videoya (boş alana) dokunmak barı açar/kapatır; oynatılırken bir
-        // süre hareketsiz kalınırsa otomatik gizlenir (canlı yayın player'ındaki
-        // hidden-controls deseniyle aynı fikir, sadece varsayılan durum ters).
-        let hideTimer = null;
-        function showControls() { wrap.classList.add('ump-ctrls-on'); }
-        function hideControls() { wrap.classList.remove('ump-ctrls-on'); }
-        function scheduleHide() {
-          clearTimeout(hideTimer);
-          hideTimer = setTimeout(() => {
-            if (!video.paused) hideControls();
-          }, 2800);
-        }
-        // Videonun boş alanına (buton/çubuk değil) dokunmak kontrol barını açar/kapatır.
-        wrap.addEventListener('click', (e) => {
-          if (e.target !== video && e.target !== wrap) return;
-          if (wrap.classList.contains('ump-ctrls-on')) { hideControls(); clearTimeout(hideTimer); }
-          else { showControls(); if (!video.paused) scheduleHide(); }
-        });
-        // Masaüstünde fare video üzerine gelince de kontrolleri göster (dokunmatik
-        // olmayan cihazlarda "önce dokun" beklemek gereksiz).
-        wrap.addEventListener('pointermove', (e) => {
-          if (e.pointerType === 'mouse') { showControls(); scheduleHide(); }
-        });
-        wrap.addEventListener('mouseleave', () => { if (!video.paused) hideControls(); });
-        video.addEventListener('play', () => { showControls(); scheduleHide(); });
-        video.addEventListener('pause', () => { clearTimeout(hideTimer); showControls(); });
+    // ---------- "Ümitmod Player": editör önizlemesi ----------
+    // forumBuildVideoEmbedHtml tarafından bırakılan boş .forum-video-embed-preview
+    // yuvasını (henüz gönderilmemiş, düzenlenmekte olan gönderi) forumBuildUmpPlayerNode
+    // ile inşa edilen GERÇEK/ÇALIŞAN player ile doldurur — kullanıcı göndermeden önce
+    // videoyu kendi player'ımızda görür ve oynatabilir. Bu yuva sadece editör DOM'unda
+    // yaşar; gönderim öncesi forumStripBlockRemoveWrappers tarafından tamamen sökülür.
+    function forumEnhanceEditorVideoPreviews(container) {
+      if (!container) return;
+      const slots = container.querySelectorAll('.forum-video-embed-preview[data-src]');
+      slots.forEach(slot => {
+        if (slot.dataset.umpEnhanced) return;
+        slot.dataset.umpEnhanced = '1';
+        const src = decodeURIComponent(slot.getAttribute('data-src'));
+        slot.appendChild(forumBuildUmpPlayerNode(src));
       });
     }
 
