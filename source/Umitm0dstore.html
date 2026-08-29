@@ -8639,6 +8639,47 @@ body.low-perf .alarm-text {
     }
     .sohbet-poll-bar-btn:active { transform: scale(0.97); }
 
+    /* ---- Sohbette çoklu anket: kaydırmalı (swipe) kart alanı + nokta göstergeleri ---- */
+    #sohbetPollContainer.sohbet-poll-multi {
+      overflow: hidden;
+      position: relative;
+    }
+    .sohbet-poll-track {
+      display: flex;
+      transition: transform .28s cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: transform;
+    }
+    .sohbet-poll-track.no-anim { transition: none; }
+    .sohbet-poll-slide {
+      flex: 0 0 100%;
+      min-width: 100%;
+      box-sizing: border-box;
+    }
+    .sohbet-poll-slide > div { margin-top: 0 !important; }
+    .sohbet-poll-dots {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .sohbet-poll-dot {
+      width: 6px; height: 6px;
+      border-radius: 50%;
+      background: rgba(var(--surface-rgb), 0.25);
+      cursor: pointer;
+      transition: background .2s, transform .2s;
+      flex-shrink: 0;
+    }
+    .sohbet-poll-dot.active { background: #00ff88; transform: scale(1.35); }
+    .sohbet-poll-nav-hint {
+      text-align: center;
+      font-size: 10px;
+      color: var(--text-secondary);
+      margin-top: 2px;
+      opacity: 0.7;
+    }
+
     /* ---- [v2 chat-scroll-fix] Sohbet ekranını sabit-yükseklik flex sütununa
        çeviriyoruz: üstteki toolbar/banner/embedded player/anket alanları hep
        aynı yerde sabit kalır, SADECE mesaj listesi kendi içinde kayar.
@@ -12244,6 +12285,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <div class="poll-create-field" id="sohbetPollCreateCustomWrap" style="display:none;">
           <label for="sohbetPollCreateCustomDatetime">Bitiş Tarihi ve Saati</label>
           <input type="datetime-local" id="sohbetPollCreateCustomDatetime" class="poll-create-duration-select" style="width:100%;">
+        </div>
+
+        <div class="poll-create-field">
+          <label style="display:flex; align-items:center; justify-content:space-between; gap:8px; cursor:pointer;" for="sohbetPollCreateShowInChat">
+            <span><i class="fas fa-eye" style="margin-right:4px;"></i> Sohbette Göster</span>
+            <input type="checkbox" id="sohbetPollCreateShowInChat" checked style="width:18px; height:18px; accent-color:#00ff88; cursor:pointer;">
+          </label>
+          <div class="poll-create-duration-hint">Kapalıysa bu anket sırası gelse bile sohbette otomatik gösterilmez; sadece geçmişten elle açabilirsin.</div>
         </div>
 
         <div class="poll-create-error" id="sohbetPollCreateError"><i class="fas fa-triangle-exclamation"></i><span id="sohbetPollCreateErrorText"></span></div>
@@ -30663,7 +30712,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     //  - Admin/moderatör aktif anketi iptal edip kaldırabilir.
     const SOHBET_POLL_HIDE_AFTER_MS = 24 * 60 * 60 * 1000; // bitişten 1 gün sonra aktif kutudan kaybolur
     const SOHBET_POLL_HISTORY_WINDOW_MS = 24 * 60 * 60 * 1000; // geçmiş listesi son 24 saat
-    let sohbetActivePollRef = null;
+    const SOHBET_POLL_LOAD_WINDOW_MS = 24 * 60 * 60 * 1000; // sorgu için geriye ne kadar bakılacak (hide-after ile aynı)
+    // Çoklu anket kuyruğu: aynı anda birden fazla anket "aktif" (henüz
+    // SOHBET_POLL_HIDE_AFTER_MS sınırını geçmemiş, cancelled olmayan VE
+    // showInChat !== false olan) olabilir. Bunlar zaman sırasına göre
+    // (createdAt) bir diziye konur; kullanıcı yana kaydırarak aralarında
+    // gezinir. Süresi dolan bir anket otomatik olarak sonuç görünümüne
+    // geçer ve birkaç saniye sonra kuyruktaki bir sonraki ankete otomatik
+    // atlanır — "9 olunca anketin süresi bitti, sonucu göster, sonra
+    // sıradaki anketi göster" davranışı budur. showInChat=false olan
+    // anketler bu otomatik kuyruğa hiç girmez; sadece geçmiş panelinden
+    // elle açılabilir.
+    let sohbetActivePollRefs = {};      // id -> firebase ref (dinleyicileri kapatmak için)
+    let sohbetActivePolls = [];         // [{id, ...pollData}] zaman sırasına göre, showInChat'e göre filtrelenmiş
+    let sohbetActivePollIndex = 0;      // o an gösterilen slide index'i
+    let sohbetPollAutoAdvanceTimer = null;
+    let sohbetPollSwipeState = null;
+    // Geriye dönük uyumluluk: eski kod bazı yerlerde sohbetActivePollId /
+    // sohbetActivePollData okuyabilir (ör. iptal butonu) — bunları o an
+    // gösterilen slide'a işaret edecek şekilde senkron tutuyoruz.
     let sohbetActivePollId = null;
     let sohbetActivePollData = null;
 
@@ -30671,60 +30738,223 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return typeof liveCanManage === 'function' && liveCanManage();
     }
 
-    // Sohbet ekranına her girişte/tazelemede en güncel (henüz "hidden" süresi
-    // dolmamış) anketi bulup dinlemeye başlar. Firebase'de "en son" kaydı
-    // bulmak için createdAt'e göre sondan 1 kayıt çekiyoruz.
+    // Sohbet ekranına her girişte/tazelemede henüz "hidden" süresi dolmamış
+    // TÜM anketleri çeker (tek bir anket değil), showInChat'e göre filtreler,
+    // zaman sırasına dizer ve her biri için canlı (realtime) dinleyici kurar.
     function sohbetRenderPoll() {
       const bar = document.getElementById('sohbetPollBar');
       const canManage = sohbetPollCanManage();
       if (bar) bar.style.display = canManage ? 'flex' : 'none';
       if (!firebaseReady || !firebaseDB) return;
-      if (sohbetActivePollRef) { try { sohbetActivePollRef.off(); } catch (e) {} sohbetActivePollRef = null; }
-      firebaseDB.ref('sohbetPolls').orderByChild('createdAt').limitToLast(1).once('value').then(snap => {
+      Object.values(sohbetActivePollRefs).forEach(ref => { try { ref.off(); } catch (e) {} });
+      sohbetActivePollRefs = {};
+      const cutoff = Date.now() - SOHBET_POLL_LOAD_WINDOW_MS;
+      firebaseDB.ref('sohbetPolls').orderByChild('createdAt').startAt(cutoff).once('value').then(snap => {
         const val = snap.val();
-        if (!val) { sohbetActivePollId = null; sohbetActivePollData = null; sohbetRenderActivePollWidget(); return; }
-        const id = Object.keys(val)[0];
-        const poll = val[id];
-        const endsAt = Number(poll.endsAt) || 0;
-        const cutoff = endsAt > 0 ? endsAt + SOHBET_POLL_HIDE_AFTER_MS : (Number(poll.createdAt) || 0) + SOHBET_POLL_HIDE_AFTER_MS;
-        if (Date.now() >= cutoff || poll.cancelled) {
-          sohbetActivePollId = null; sohbetActivePollData = null; sohbetRenderActivePollWidget();
-          return;
-        }
-        sohbetActivePollId = id;
-        sohbetActivePollData = poll;
+        if (!val) { sohbetActivePolls = []; sohbetActivePollIndex = 0; sohbetSyncLegacyActivePoll(); sohbetRenderActivePollWidget(); return; }
+        const items = Object.keys(val).map(id => ({ id, ...val[id] }));
+        const visible = items.filter(p => sohbetPollIsQueueEligible(p));
+        visible.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+        sohbetActivePolls = visible;
+        sohbetActivePollIndex = sohbetPickInitialPollIndex(visible);
+        sohbetSyncLegacyActivePoll();
         sohbetRenderActivePollWidget();
-        sohbetActivePollRef = firebaseDB.ref('sohbetPolls/' + id);
-        sohbetActivePollRef.on('value', s2 => {
-          const p2 = s2.val();
-          if (!p2) { sohbetActivePollId = null; sohbetActivePollData = null; sohbetRenderActivePollWidget(); return; }
-          sohbetActivePollData = p2;
-          sohbetRenderActivePollWidget();
+        // Her aktif anket için ayrı realtime dinleyici: biri oy alınca/iptal
+        // edilince/süresi dolunca sadece o slide güncellenir.
+        visible.forEach(p => {
+          const ref = firebaseDB.ref('sohbetPolls/' + p.id);
+          sohbetActivePollRefs[p.id] = ref;
+          ref.on('value', s2 => {
+            const p2 = s2.val();
+            const idx = sohbetActivePolls.findIndex(x => x.id === p.id);
+            if (!p2 || p2.cancelled || !sohbetPollIsQueueEligible({ id: p.id, ...p2 })) {
+              // Anket kuyruktan düşüyor (silindi/iptal edildi/süresi+gizlenme
+              // penceresi geçti/showInChat kapatıldı) — listeden çıkar.
+              if (idx !== -1) {
+                sohbetActivePolls.splice(idx, 1);
+                if (sohbetActivePollIndex > idx) sohbetActivePollIndex--;
+                if (sohbetActivePollIndex >= sohbetActivePolls.length) sohbetActivePollIndex = Math.max(0, sohbetActivePolls.length - 1);
+              }
+              try { ref.off(); } catch (e) {}
+              delete sohbetActivePollRefs[p.id];
+              sohbetSyncLegacyActivePoll();
+              sohbetRenderActivePollWidget();
+              return;
+            }
+            if (idx !== -1) sohbetActivePolls[idx] = { id: p.id, ...p2 };
+            sohbetSyncLegacyActivePoll();
+            sohbetRenderActivePollWidget();
+          });
         });
       }).catch(e => { console.error('[SohbetPoll] Anket yüklenemedi:', e); });
     }
 
+    // Bir anket kuyrukta (aktif kutuda) gösterilmeye uygun mu?
+    function sohbetPollIsQueueEligible(p) {
+      if (!p || p.cancelled) return false;
+      if (p.showInChat === false) return false; // yönetici bu anketi sohbette göstermemeyi seçmiş
+      const endsAt = Number(p.endsAt) || 0;
+      const cutoff = endsAt > 0 ? endsAt + SOHBET_POLL_HIDE_AFTER_MS : (Number(p.createdAt) || 0) + SOHBET_POLL_HIDE_AFTER_MS;
+      return Date.now() < cutoff;
+    }
+
+    // Açılışta hangi slide gösterilsin: önce süresi dolmamış (hâlâ oy
+    // alınabilen) en eski anket; hiçbiri yoksa en son biten anketin sonucu.
+    function sohbetPickInitialPollIndex(list) {
+      if (!list.length) return 0;
+      const runningIdx = list.findIndex(p => {
+        const endsAt = Number(p.endsAt) || 0;
+        return endsAt === 0 || Date.now() < endsAt;
+      });
+      return runningIdx !== -1 ? runningIdx : list.length - 1;
+    }
+
+    function sohbetSyncLegacyActivePoll() {
+      const cur = sohbetActivePolls[sohbetActivePollIndex] || null;
+      sohbetActivePollId = cur ? cur.id : null;
+      sohbetActivePollData = cur || null;
+    }
+
     function sohbetRenderActivePollWidget() {
       const btnLabel = document.getElementById('sohbetPollBtnLabel');
-      const poll = sohbetActivePollData;
-      const cancelled = !!(poll && poll.cancelled);
-      if (btnLabel) btnLabel.textContent = (poll && !cancelled) ? 'Anketi Göster/Gizle' : 'Anket Başlat';
+      const list = sohbetActivePolls;
       const container = document.getElementById('sohbetPollContainer');
-      if (!poll || cancelled) {
-        if (container) { container.innerHTML = ''; container.style.display = 'none'; }
-        if (pollCountdownTimers['sohbetPollContainer']) { clearInterval(pollCountdownTimers['sohbetPollContainer']); delete pollCountdownTimers['sohbetPollContainer']; }
+      if (btnLabel) btnLabel.textContent = list.length ? 'Anketi Göster/Gizle' : 'Anket Başlat';
+      if (sohbetPollAutoAdvanceTimer) { clearTimeout(sohbetPollAutoAdvanceTimer); sohbetPollAutoAdvanceTimer = null; }
+      if (!list.length) {
+        if (container) { container.innerHTML = ''; container.style.display = 'none'; container.classList.remove('sohbet-poll-multi'); }
+        Object.keys(pollCountdownTimers).forEach(k => { if (k.indexOf('sohbetPollSlide_') === 0) { clearInterval(pollCountdownTimers[k]); delete pollCountdownTimers[k]; } });
         return;
       }
-      if (typeof renderPollWidget === 'function') {
-        renderPollWidget(poll, 'sohbetPolls/' + sohbetActivePollId, 'sohbetPollContainer');
-        sohbetAppendPollAdminControls(poll);
+      if (sohbetActivePollIndex >= list.length) sohbetActivePollIndex = list.length - 1;
+      if (sohbetActivePollIndex < 0) sohbetActivePollIndex = 0;
+      sohbetSyncLegacyActivePoll();
+      if (!container) return;
+      container.style.display = 'block';
+      // Süregelen eski slide sayaçlarını temizle (renderPollWidget her slide
+      // için kendi containerId'sine göre yeniden kuracak).
+      Object.keys(pollCountdownTimers).forEach(k => { if (k.indexOf('sohbetPollSlide_') === 0) { clearInterval(pollCountdownTimers[k]); delete pollCountdownTimers[k]; } });
+      if (list.length === 1) {
+        container.classList.remove('sohbet-poll-multi');
+        container.innerHTML = '<div id="sohbetPollSlide_0"></div>';
+        if (typeof renderPollWidget === 'function') {
+          renderPollWidget(list[0], 'sohbetPolls/' + list[0].id, 'sohbetPollSlide_0');
+          sohbetAppendPollAdminControls(list[0], 'sohbetPollSlide_0');
+        }
+        sohbetScheduleAutoAdvanceIfEnded(list[0]);
+        return;
       }
+      // Çoklu anket: kaydırmalı (swipe) kart şeridi + nokta göstergeleri.
+      container.classList.add('sohbet-poll-multi');
+      container.innerHTML = `
+        <div class="sohbet-poll-track no-anim" id="sohbetPollTrack">
+          ${list.map((p, i) => `<div class="sohbet-poll-slide" id="sohbetPollSlideWrap_${i}"><div id="sohbetPollSlide_${i}"></div></div>`).join('')}
+        </div>
+        <div class="sohbet-poll-dots" id="sohbetPollDots">
+          ${list.map((p, i) => `<div class="sohbet-poll-dot${i === sohbetActivePollIndex ? ' active' : ''}" data-idx="${i}"></div>`).join('')}
+        </div>
+        <div class="sohbet-poll-nav-hint"><i class="fas fa-arrows-left-right"></i> Diğer anketler için kaydır</div>
+      `;
+      list.forEach((p, i) => {
+        if (typeof renderPollWidget === 'function') {
+          renderPollWidget(p, 'sohbetPolls/' + p.id, 'sohbetPollSlide_' + i);
+          sohbetAppendPollAdminControls(p, 'sohbetPollSlide_' + i);
+        }
+      });
+      sohbetPositionPollTrack(false);
+      sohbetBindPollSwipe();
+      document.getElementById('sohbetPollDots')?.querySelectorAll('.sohbet-poll-dot').forEach(dot => {
+        dot.addEventListener('click', () => {
+          sohbetActivePollIndex = parseInt(dot.getAttribute('data-idx'), 10) || 0;
+          sohbetSyncLegacyActivePoll();
+          sohbetPositionPollTrack(true);
+          sohbetUpdatePollDots();
+        });
+      });
+      sohbetScheduleAutoAdvanceIfEnded(list[sohbetActivePollIndex]);
+    }
+
+    function sohbetPositionPollTrack(animate) {
+      const track = document.getElementById('sohbetPollTrack');
+      if (!track) return;
+      if (!animate) track.classList.add('no-anim'); else track.classList.remove('no-anim');
+      track.style.transform = `translateX(-${sohbetActivePollIndex * 100}%)`;
+      if (!animate) requestAnimationFrame(() => track.classList.remove('no-anim'));
+    }
+
+    function sohbetUpdatePollDots() {
+      document.getElementById('sohbetPollDots')?.querySelectorAll('.sohbet-poll-dot').forEach((dot, i) => {
+        dot.classList.toggle('active', i === sohbetActivePollIndex);
+      });
+    }
+
+    // Anketler arası yana kaydırma (touch swipe) desteği.
+    function sohbetBindPollSwipe() {
+      const container = document.getElementById('sohbetPollContainer');
+      if (!container) return;
+      let startX = 0, startY = 0, dragging = false, locked = null;
+      container.addEventListener('touchstart', (e) => {
+        if (!e.touches || e.touches.length !== 1) return;
+        startX = e.touches[0].clientX; startY = e.touches[0].clientY;
+        dragging = true; locked = null;
+      }, { passive: true });
+      container.addEventListener('touchmove', (e) => {
+        if (!dragging || !e.touches || e.touches.length !== 1) return;
+        const dx = e.touches[0].clientX - startX;
+        const dy = e.touches[0].clientY - startY;
+        if (locked === null) locked = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+        if (locked !== 'x') return; // dikey kaydırma ise (sayfa scroll'u) müdahale etme
+        const track = document.getElementById('sohbetPollTrack');
+        if (!track) return;
+        track.classList.add('no-anim');
+        const pct = (dx / container.clientWidth) * 100;
+        track.style.transform = `translateX(calc(-${sohbetActivePollIndex * 100}% + ${pct}%))`;
+      }, { passive: true });
+      container.addEventListener('touchend', (e) => {
+        if (!dragging) return;
+        dragging = false;
+        if (locked !== 'x') return;
+        const dx = (e.changedTouches && e.changedTouches[0] ? e.changedTouches[0].clientX : startX) - startX;
+        const threshold = container.clientWidth * 0.18;
+        if (dx <= -threshold && sohbetActivePollIndex < sohbetActivePolls.length - 1) sohbetActivePollIndex++;
+        else if (dx >= threshold && sohbetActivePollIndex > 0) sohbetActivePollIndex--;
+        sohbetSyncLegacyActivePoll();
+        sohbetPositionPollTrack(true);
+        sohbetUpdatePollDots();
+      }, { passive: true });
+    }
+
+    // Bir anketin süresi dolduğunda (endsAt geçtiğinde) sonucu bir süre
+    // gösterip, kuyrukta başka anket varsa otomatik olarak sıradakine geçer.
+    // Böylece "7:00-8:59 arası anket 9'da bitince sonucu göster, sonra
+    // 9:00-10:59 arası anketi göster" akışı otomatik sağlanır.
+    const SOHBET_POLL_AUTO_ADVANCE_DELAY_MS = 6000;
+    function sohbetScheduleAutoAdvanceIfEnded(poll) {
+      if (!poll) return;
+      const endsAt = Number(poll.endsAt) || 0;
+      if (endsAt <= 0) return; // süresiz anket: otomatik ilerleme yok
+      const remain = endsAt - Date.now();
+      const fireIn = remain > 0 ? remain + 300 : SOHBET_POLL_AUTO_ADVANCE_DELAY_MS;
+      sohbetPollAutoAdvanceTimer = setTimeout(() => {
+        const list = sohbetActivePolls;
+        if (!list.length) return;
+        const curIdx = list.findIndex(p => p.id === poll.id);
+        if (curIdx === -1) return;
+        const stillEnded = Number(list[curIdx].endsAt) > 0 && Date.now() >= Number(list[curIdx].endsAt);
+        if (!stillEnded) return; // arada yeniden aktifleşmiş olamaz ama emin olalım
+        if (curIdx < list.length - 1) {
+          sohbetActivePollIndex = curIdx + 1;
+          sohbetSyncLegacyActivePoll();
+          if (list.length > 1) { sohbetPositionPollTrack(true); sohbetUpdatePollDots(); }
+          sohbetScheduleAutoAdvanceIfEnded(sohbetActivePolls[sohbetActivePollIndex]);
+        }
+      }, fireIn);
     }
 
     // Admin/moderatör için sonuç kutusunun altına "İptal Et / Kaldır" butonu ekler.
-    function sohbetAppendPollAdminControls(poll) {
+    function sohbetAppendPollAdminControls(poll, containerId) {
       if (!sohbetPollCanManage()) return;
-      const container = document.getElementById('sohbetPollContainer');
+      const container = document.getElementById(containerId || 'sohbetPollContainer');
       if (!container || !container.firstElementChild) return;
       const box = container.firstElementChild;
       if (box.querySelector('.sohbet-poll-cancel-btn')) return; // zaten eklenmiş
@@ -30733,21 +30963,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       btn.className = 'sohbet-poll-cancel-btn';
       btn.style.cssText = 'margin-top:9px; width:100%; padding:7px 10px; border-radius:8px; border:1px solid rgba(255,71,87,0.35); background:rgba(255,71,87,0.1); color:#ff4757; font-size:12px; font-weight:700; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:6px;';
       btn.innerHTML = '<i class="fas fa-ban"></i> Anketi İptal Et / Kaldır';
-      btn.addEventListener('click', () => sohbetCancelActivePoll());
+      btn.addEventListener('click', () => sohbetCancelPoll(poll.id));
       box.appendChild(btn);
     }
 
-    async function sohbetCancelActivePoll() {
-      if (!sohbetPollCanManage() || !sohbetActivePollId) return;
+    async function sohbetCancelPoll(pollId) {
+      if (!sohbetPollCanManage() || !pollId) return;
       if (!confirm('Bu anketi iptal edip kaldırmak istediğine emin misin?')) return;
       try {
-        await firebaseDB.ref('sohbetPolls/' + sohbetActivePollId).update({ cancelled: true });
+        await firebaseDB.ref('sohbetPolls/' + pollId).update({ cancelled: true });
         showToast('Anket iptal edildi.', 'success');
       } catch (e) {
         console.error('[SohbetPoll] İptal edilemedi:', e);
         showToast('Anket iptal edilemedi, tekrar dene.', 'error');
       }
     }
+    // Geriye dönük uyumluluk: eski çağrılar (varsa) hâlâ çalışsın.
+    async function sohbetCancelActivePoll() { return sohbetCancelPoll(sohbetActivePollId); }
 
     document.getElementById('sohbetPollBtn')?.addEventListener('click', () => {
       const poll = sohbetActivePollData;
@@ -30823,6 +31055,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         customInput.min = now.toISOString().slice(0, 16);
         customInput.value = '';
       }
+      const showInChatBox = document.getElementById('sohbetPollCreateShowInChat');
+      if (showInChatBox) showInChatBox.checked = true;
       const submitBtn = document.getElementById('sohbetPollCreateSubmitBtn');
       submitBtn?.classList.remove('loading');
       if (submitBtn) submitBtn.disabled = false;
@@ -30897,11 +31131,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       const votes = {};
       options.forEach((_, i) => { votes[i] = 0; });
+      const showInChat = !!document.getElementById('sohbetPollCreateShowInChat')?.checked;
       const pollData = {
         question, options, votes, voters: {},
         createdBy: currentUser.uid,
         createdByName: (currentUser.displayName || 'Yönetici'),
-        createdAt: Date.now()
+        createdAt: Date.now(),
+        showInChat
       };
       if (endsAt) pollData.endsAt = endsAt;
       const submitBtn = document.getElementById('sohbetPollCreateSubmitBtn');
@@ -30961,6 +31197,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             }
           });
         });
+        list.querySelectorAll('.sohbet-poll-history-showchat-toggle').forEach(toggle => {
+          toggle.addEventListener('change', async (e) => {
+            e.stopPropagation();
+            const id = toggle.getAttribute('data-poll-id');
+            const showInChat = toggle.checked;
+            try {
+              await firebaseDB.ref('sohbetPolls/' + id).update({ showInChat });
+              showToast(showInChat ? 'Bu anket sohbette gösterilecek.' : 'Bu anket sohbette gösterilmeyecek.', 'success');
+              sohbetRenderPoll();
+            } catch (err) {
+              toggle.checked = !showInChat;
+              showToast('İşlem başarısız, tekrar dene.', 'error');
+            }
+          });
+        });
       } catch (e) {
         console.error('[SohbetPoll] Geçmiş yüklenemedi:', e);
         list.innerHTML = '<div style="text-align:center; padding:20px; color:var(--text-secondary); font-size:13px;">Geçmiş yüklenemedi.</div>';
@@ -30993,6 +31244,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const cancelBtn = (canManage && !cancelled)
         ? `<button type="button" class="sohbet-poll-history-cancel-btn" data-poll-id="${escapeHtml(p.id)}" style="margin-top:6px; padding:5px 10px; border-radius:7px; border:1px solid rgba(255,71,87,0.35); background:rgba(255,71,87,0.1); color:#ff4757; font-size:11px; font-weight:700; cursor:pointer;"><i class="fas fa-ban"></i> İptal Et</button>`
         : '';
+      // showInChat alanı olmayan eski kayıtlar varsayılan olarak true sayılır.
+      const showInChat = p.showInChat !== false;
+      const showChatToggle = (canManage && !cancelled)
+        ? `<label style="margin-top:6px; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:5px 9px; border-radius:7px; border:1px solid rgba(var(--surface-rgb), 0.1); background:rgba(var(--surface-rgb), 0.03); font-size:11px; color:var(--text-secondary); cursor:pointer;">
+            <span><i class="fas fa-eye" style="margin-right:4px;"></i> Sohbette Göster</span>
+            <input type="checkbox" class="sohbet-poll-history-showchat-toggle" data-poll-id="${escapeHtml(p.id)}" ${showInChat ? 'checked' : ''} style="width:16px; height:16px; accent-color:#00ff88; cursor:pointer;">
+          </label>`
+        : (!cancelled ? `<div style="margin-top:6px; font-size:10.5px; color:var(--text-secondary);"><i class="fas fa-eye${showInChat ? '' : '-slash'}"></i> ${showInChat ? 'Sohbette gösteriliyor' : 'Sohbette gizli'}</div>` : '');
       return `
         <div style="margin-bottom:10px; padding:11px; border:1px solid rgba(var(--surface-rgb), 0.1); border-radius:11px; background:rgba(var(--surface-rgb), 0.02);">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
@@ -31004,6 +31263,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           </div>
           ${optsHtml}
           <div style="font-size:10.5px; color:var(--text-secondary); margin-top:4px;">${totalVotes} oy</div>
+          ${showChatToggle}
           ${cancelBtn}
         </div>`;
     }
