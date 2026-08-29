@@ -12226,7 +12226,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
          canlı yayın maç anketinden bağımsızdır — böylece günde birden fazla
          anket açılabilir ve geçmişleri saklanır. -->
     <div class="sohbet-poll-bar" id="sohbetPollBar" style="display:none; flex-shrink:0; gap:8px;">
-      <button type="button" class="sohbet-poll-bar-btn" id="sohbetPollBtn" style="flex:1;"><i class="fas fa-square-poll-vertical"></i> <span id="sohbetPollBtnLabel">Anket Başlat</span></button>
+      <button type="button" class="sohbet-poll-bar-btn" id="sohbetPollBtn" style="flex:1;"><i class="fas fa-square-poll-vertical"></i> Anket Başlat</button>
+      <button type="button" class="sohbet-poll-bar-btn" id="sohbetPollToggleBtn" title="Aktif anketi göster/gizle" style="flex:0 0 auto; padding:0 12px; display:none;"><i class="fas fa-eye"></i></button>
       <button type="button" class="sohbet-poll-bar-btn" id="sohbetPollHistoryBtn" title="Anket geçmişi" style="flex:0 0 auto; padding:0 12px;"><i class="fas fa-clock-rotate-left"></i></button>
     </div>
     <div id="sohbetPollContainer" style="display:none; margin:0 12px; flex-shrink:0;"></div>
@@ -30816,10 +30817,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     function sohbetRenderActivePollWidget() {
-      const btnLabel = document.getElementById('sohbetPollBtnLabel');
+      const toggleBtn = document.getElementById('sohbetPollToggleBtn');
       const list = sohbetActivePolls;
       const container = document.getElementById('sohbetPollContainer');
-      if (btnLabel) btnLabel.textContent = list.length ? 'Anketi Göster/Gizle' : 'Anket Başlat';
+      if (toggleBtn) toggleBtn.style.display = list.length ? 'flex' : 'none';
       if (sohbetPollAutoAdvanceTimer) { clearTimeout(sohbetPollAutoAdvanceTimer); sohbetPollAutoAdvanceTimer = null; }
       if (!list.length) {
         if (container) { container.innerHTML = ''; container.style.display = 'none'; container.classList.remove('sohbet-poll-multi'); }
@@ -30958,13 +30959,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!container || !container.firstElementChild) return;
       const box = container.firstElementChild;
       if (box.querySelector('.sohbet-poll-cancel-btn')) return; // zaten eklenmiş
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'sohbet-poll-cancel-btn';
-      btn.style.cssText = 'margin-top:9px; width:100%; padding:7px 10px; border-radius:8px; border:1px solid rgba(255,71,87,0.35); background:rgba(255,71,87,0.1); color:#ff4757; font-size:12px; font-weight:700; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:6px;';
-      btn.innerHTML = '<i class="fas fa-ban"></i> Anketi İptal Et / Kaldır';
-      btn.addEventListener('click', () => sohbetCancelPoll(poll.id));
-      box.appendChild(btn);
+      const isCancelled = !!poll.cancelled;
+      const endsAt = Number(poll.endsAt) || 0;
+      const isAlreadyEnded = isCancelled || (endsAt > 0 && Date.now() >= endsAt);
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'margin-top:9px; display:flex; gap:8px;';
+      if (!isAlreadyEnded) {
+        const endBtn = document.createElement('button');
+        endBtn.type = 'button';
+        endBtn.className = 'sohbet-poll-end-btn';
+        endBtn.style.cssText = 'flex:1; padding:7px 10px; border-radius:8px; border:1px solid rgba(0,255,136,0.35); background:rgba(0,255,136,0.1); color:#00ff88; font-size:12px; font-weight:700; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:6px;';
+        endBtn.innerHTML = '<i class="fas fa-flag-checkered"></i> Erken Sonuçlandır';
+        endBtn.addEventListener('click', () => sohbetEndPollNow(poll.id));
+        wrap.appendChild(endBtn);
+      }
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'sohbet-poll-cancel-btn';
+      cancelBtn.style.cssText = `${isAlreadyEnded ? 'width:100%;' : 'flex:1;'} padding:7px 10px; border-radius:8px; border:1px solid rgba(255,71,87,0.35); background:rgba(255,71,87,0.1); color:#ff4757; font-size:12px; font-weight:700; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:6px;`;
+      cancelBtn.innerHTML = '<i class="fas fa-ban"></i> Anketi İptal Et / Kaldır';
+      cancelBtn.addEventListener('click', () => sohbetCancelPoll(poll.id));
+      wrap.appendChild(cancelBtn);
+      box.appendChild(wrap);
+    }
+
+    // Süresi devam eden bir anketi hemen bitirir: endsAt'i şu ana çeker.
+    // renderPollWidget bunu görünce otomatik olarak sonuç görünümüne geçer;
+    // kuyrukta sıradaki anket varsa mevcut otomatik-ilerleme mekanizması
+    // (sohbetScheduleAutoAdvanceIfEnded) birkaç saniye sonra ona atlar —
+    // "İptal Et" gibi anketi tamamen silmez, sadece süresini kısaltır.
+    async function sohbetEndPollNow(pollId) {
+      if (!sohbetPollCanManage() || !pollId) return;
+      if (!confirm('Anketi şimdi sonuçlandırmak istediğine emin misin? Oy toplamayı hemen durdurur ve sonucu herkese gösterir.')) return;
+      try {
+        await firebaseDB.ref('sohbetPolls/' + pollId).update({ endsAt: Date.now() });
+        showToast('Anket sonuçlandırıldı.', 'success');
+      } catch (e) {
+        console.error('[SohbetPoll] Erken sonuçlandırılamadı:', e);
+        showToast('İşlem başarısız, tekrar dene.', 'error');
+      }
     }
 
     async function sohbetCancelPoll(pollId) {
@@ -30982,14 +31015,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     async function sohbetCancelActivePoll() { return sohbetCancelPoll(sohbetActivePollId); }
 
     document.getElementById('sohbetPollBtn')?.addEventListener('click', () => {
-      const poll = sohbetActivePollData;
-      if (poll && !poll.cancelled) {
-        const container = document.getElementById('sohbetPollContainer');
-        if (container) container.style.display = (container.style.display === 'none') ? 'block' : 'none';
-        return;
-      }
       if (!sohbetPollCanManage()) { showToast('Anket sadece yayını yöneten kişi tarafından açılabilir.', 'error'); return; }
+      // Artık mevcut aktif anket olsa bile her zaman yeni bir anket oluşturma
+      // paneli açılır (kuyruğa eklenir) — daha önce açık anket varken bu
+      // buton sadece göster/gizle yapıp yeni anket eklemeyi engelliyordu.
+      // Göster/gizle artık ayrı bir buton (sohbetPollToggleBtn).
       sohbetPollCreateOpenPanel();
+    });
+    document.getElementById('sohbetPollToggleBtn')?.addEventListener('click', () => {
+      const container = document.getElementById('sohbetPollContainer');
+      if (container) container.style.display = (container.style.display === 'none') ? 'block' : 'none';
     });
 
     // ---------- Sohbete özel anket oluşturma paneli ----------
@@ -31197,6 +31232,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             }
           });
         });
+        list.querySelectorAll('.sohbet-poll-history-end-btn').forEach(btn => {
+          btn.addEventListener('click', async (e) => {
+            e.stopPropagation();
+            const id = btn.getAttribute('data-poll-id');
+            if (!confirm('Anketi şimdi sonuçlandırmak istediğine emin misin? Oy toplamayı hemen durdurur ve sonucu herkese gösterir.')) return;
+            try {
+              await firebaseDB.ref('sohbetPolls/' + id).update({ endsAt: Date.now() });
+              showToast('Anket sonuçlandırıldı.', 'success');
+              sohbetPollHistoryLoad();
+              sohbetRenderPoll();
+            } catch (err) {
+              showToast('İşlem başarısız, tekrar dene.', 'error');
+            }
+          });
+        });
         list.querySelectorAll('.sohbet-poll-history-showchat-toggle').forEach(toggle => {
           toggle.addEventListener('change', async (e) => {
             e.stopPropagation();
@@ -31242,7 +31292,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }).join('');
       const canManage = sohbetPollCanManage();
       const cancelBtn = (canManage && !cancelled)
-        ? `<button type="button" class="sohbet-poll-history-cancel-btn" data-poll-id="${escapeHtml(p.id)}" style="margin-top:6px; padding:5px 10px; border-radius:7px; border:1px solid rgba(255,71,87,0.35); background:rgba(255,71,87,0.1); color:#ff4757; font-size:11px; font-weight:700; cursor:pointer;"><i class="fas fa-ban"></i> İptal Et</button>`
+        ? `<button type="button" class="sohbet-poll-history-cancel-btn" data-poll-id="${escapeHtml(p.id)}" style="flex:1; padding:5px 10px; border-radius:7px; border:1px solid rgba(255,71,87,0.35); background:rgba(255,71,87,0.1); color:#ff4757; font-size:11px; font-weight:700; cursor:pointer;"><i class="fas fa-ban"></i> İptal Et</button>`
+        : '';
+      const endNowBtn = (canManage && !cancelled && !isEnded)
+        ? `<button type="button" class="sohbet-poll-history-end-btn" data-poll-id="${escapeHtml(p.id)}" style="flex:1; padding:5px 10px; border-radius:7px; border:1px solid rgba(0,255,136,0.35); background:rgba(0,255,136,0.1); color:#00ff88; font-size:11px; font-weight:700; cursor:pointer;"><i class="fas fa-flag-checkered"></i> Erken Sonuçlandır</button>`
         : '';
       // showInChat alanı olmayan eski kayıtlar varsayılan olarak true sayılır.
       const showInChat = p.showInChat !== false;
@@ -31264,7 +31317,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           ${optsHtml}
           <div style="font-size:10.5px; color:var(--text-secondary); margin-top:4px;">${totalVotes} oy</div>
           ${showChatToggle}
-          ${cancelBtn}
+          ${(endNowBtn || cancelBtn) ? `<div style="margin-top:6px; display:flex; gap:6px;">${endNowBtn}${cancelBtn}</div>` : ''}
         </div>`;
     }
     document.getElementById('sohbetPollHistoryBtn')?.addEventListener('click', sohbetPollHistoryOpenPanel);
