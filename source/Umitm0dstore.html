@@ -24503,6 +24503,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (t) renderForumTopicHeader(t);
           } catch (e) {}
         }
+        sohbetReRenderIfRoleCacheChanged();
       }, (err) => {
         dlog('[Admin] system/adminUid dinlenemedi:', err.message);
       });
@@ -24551,6 +24552,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             renderForumPosts(forumLastPostsList);
           }
         } catch (e) {}
+        sohbetReRenderIfRoleCacheChanged();
       }, err => {
         dlog('[Forum] moderatorUids dinlenemedi:', err.message);
       });
@@ -24584,6 +24586,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             renderForumPosts(forumLastPostsList);
           }
         } catch (e) {}
+        sohbetReRenderIfRoleCacheChanged();
       }, err => {
         dlog('[Forum] supporterUids dinlenemedi:', err.message);
       });
@@ -24624,6 +24627,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveBroadcasterUidsRef.on('value', snap => {
         liveBroadcasterUids = snap.val() || {};
         liveUpdateManageBtnVisibility();
+        if (typeof sohbetReRenderIfRoleCacheChanged === 'function') sohbetReRenderIfRoleCacheChanged();
       }, err => {
         dlog('[Live] broadcasterUids dinlenemedi:', err.message);
       });
@@ -25246,10 +25250,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       liveCloseWatch();
     });
 
+    // Yayının kendisi (maç/başlık) değiştiğinde de kanal banner'ı gösterilir —
+    // streamId (yoksa title'a) bakarak önceki yayından farklı olup olmadığını
+    // anlarız. Aynı yayının içindeki alakasız Firebase güncellemelerinde
+    // (izleyici sayacı, anket vb.) tekrar tekrar banner çıkmasın diye sadece
+    // gerçek bir değişiklikte tetiklenir.
+    let liveLastBannerStreamKey = null;
     function liveRenderWatchScreen() {
       if (!liveCurrentStream) { liveCloseWatch(); return; }
       const titleEl = document.getElementById('liveWatchTitle');
       if (titleEl) titleEl.textContent = liveCurrentStream.title || 'Canlı Yayın';
+
+      const streamKey = liveCurrentStream.streamId || liveCurrentStream.title || liveCurrentStream.url || null;
+      if (streamKey && liveLastBannerStreamKey !== null && streamKey !== liveLastBannerStreamKey) {
+        liveShowChannelBanner(0, liveCurrentStream.title || 'Yeni Yayın');
+      }
+      liveLastBannerStreamKey = streamKey;
 
       const now = Date.now();
       const startAt = Number(liveCurrentStream.startAt || 0);
@@ -25621,11 +25637,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // üst ortasında kısa süreliğine beliren bir bildirim şeridi. Ana yayın
     // için "Ana Yayın", yedekler için "Yedek Link N" yazar. ----
     let liveChannelBannerHideTimeoutId = null;
-    function liveShowChannelBanner(idx) {
+    function liveShowChannelBanner(idx, customText) {
       const banner = document.getElementById('liveChannelBanner');
       const textEl = document.getElementById('liveChannelBannerText');
       if (!banner || !textEl) return;
-      textEl.textContent = idx === 0 ? 'Ana Yayın' : `Yedek Link ${idx}`;
+      textEl.textContent = customText || (idx === 0 ? 'Ana Yayın' : `Yedek Link ${idx}`);
       liveUpdateChannelListBtnVisibility();
       banner.classList.add('show');
       if (liveChannelBannerHideTimeoutId) clearTimeout(liveChannelBannerHideTimeoutId);
@@ -31609,6 +31625,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let sohbetWatchdogTimer = null;
     let sohbetLastRenderedKey = null;
     let sohbetSending = false;
+    // Sohbet mesajlarının son çizilen Firebase verisi — admin/mod/destekçi/
+    // yayıncıbaşı uid önbellekleri (forumWatchAdminUid vb.) geç doldurulduğunda
+    // rozet/renklerin sohbette güncellenmesi için kullanılır (bkz. sohbetReRenderIfRoleCacheChanged).
+    let sohbetLastRenderedVal = null;
     // TV'nin bazı ekran/uzaktan kumanda klavyelerinde (özellikle ucuz TV
     // Box'lardaki basit izgara klavyeler), her karakter onaylandığında
     // gerçek bir kumanda basışı olmadan SAHTE bir ArrowRight tuş olayı da
@@ -32090,8 +32110,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }, 600);
         return;
       }
-      sohbetListenerRetryCount = 0;
-      sohbetMessagesRef = firebaseDB.ref('chatMessages/' + cat).limitToLast(150);
+
       // [v256-fix] BEKÇİ ZAMANLAYICI: aynı stale/zombi WebSocket riski burada
       // da geçerli (bkz. listenForumPosts'taki ayrıntılı açıklama). 8 saniye
       // içinde hiç veri/hata gelmezse bağlantıyı zorla sıfırlayıp dinleyiciyi
@@ -32108,6 +32127,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         sohbetGotData = true;
         if (sohbetWatchdogTimer) { clearTimeout(sohbetWatchdogTimer); sohbetWatchdogTimer = null; }
         const val = snap.val() || {};
+        sohbetLastRenderedVal = val;
         renderSohbetMessages(val);
       }, err => {
         sohbetGotData = true;
@@ -32116,6 +32136,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         listEl.innerHTML = '<div class="forum-empty"><i class="fas fa-triangle-exclamation"></i> Sohbet yüklenemedi, tekrar dene.</div>';
       });
       initSohbetTypingListener(cat);
+    }
+
+    // Rol önbelleklerinden biri (admin/mod/destekçi/yayıncıbaşı uid listesi)
+    // ilk kez dolduğunda ya da değiştiğinde çağrılır. Sayfa yenilendiğinde
+    // sohbet mesajları Firebase'den bu önbellekler dolmadan ÖNCE gelip rolsüz
+    // (isim/rozet renksiz) çizilebiliyordu; forum tarafı kendini yeniden
+    // çiziyordu ama sohbet ekranı unutulmuştu — mesaj balonları/rozetleri
+    // sayfa yenilenince kaybolmuş gibi görünüyordu. Bu fonksiyon o boşluğu kapatır.
+    function sohbetReRenderIfRoleCacheChanged() {
+      if (sohbetLastRenderedVal && document.getElementById('sohbetMessagesList')) {
+        renderSohbetMessages(sohbetLastRenderedVal);
+      }
     }
 
     // Bir kullanıcının sohbet balonu/isim rengi için rol sınıfını döndürür.
