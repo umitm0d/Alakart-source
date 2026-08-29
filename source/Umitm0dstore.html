@@ -26494,23 +26494,42 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Native PIP açılıp kapanınca uygulama içi mini kutuyu gizle/geri göster
     // — ikisi aynı anda görünüp görsel karmaşa yaratmasın.
     document.getElementById('livePlayerVideo')?.addEventListener('enterpictureinpicture', () => {
-      document.getElementById('liveMiniPlayer')?.classList.add('pip-hidden');
+      try {
+        document.getElementById('liveMiniPlayer')?.classList.add('pip-hidden');
+      } catch (e) { console.warn('[umitmod] enterpictureinpicture işlenirken hata (yutuldu):', e); }
     });
     let liveMiniJustLeftPip = false;
     document.getElementById('livePlayerVideo')?.addEventListener('leavepictureinpicture', () => {
-      document.getElementById('liveMiniPlayer')?.classList.remove('pip-hidden');
-      // Native PIP penceresindeki "X" (kapat) butonu tarayıcı tarafından
-      // otomatik olarak video.pause() da çağırıyor — biz burada sadece
-      // PIP'ten çıkıyoruz, yayını KAPATMIYORUZ, o yüzden mini kutuya
-      // dönünce oynatmaya devam etmesi gerekiyor. Tarayıcının kendi
-      // pause() çağrısı bizim play() çağrımızdan SONRA da gelebiliyor
-      // (event sırası garantili değil) — bu yüzden kısa bir süre boyunca
-      // gelecek her pause olayını da tekrar play() ile geri alıyoruz.
-      const video = document.getElementById('livePlayerVideo');
-      if (video && liveMiniActive) {
-        liveMiniJustLeftPip = true;
-        video.play().catch(() => {});
-        setTimeout(() => { liveMiniJustLeftPip = false; }, 1200);
+      // [fix: Samsung'da native PIP penceresindeki "büyüt/geri dön" butonuna
+      // basınca sayfa çökmüş/yeniden başlamış gibi görünüyordu] Bu olay
+      // sadece uygulama içi mini kutu (liveMiniActive) için değil, sohbete
+      // gömülü oynatıcı (sohbetEmbeddedActive) açıkken de tetiklenebiliyordu.
+      // Önceki kod sadece liveMiniActive'i kontrol ediyordu; sohbet gömülü
+      // modundayken hiçbir dal çalışmıyor, video görünmez bir yerde asılı
+      // kalıyor, üstüne Samsung'un kendi PIP-çıkış tuhaflığı binince "çökmüş"
+      // izlenimi doğuyordu. Ayrıca tüm blok try/catch'siz çalışıyordu; DOM
+      // artık beklenmedik bir durumdaysa (örn. eleman taşınmış/kaldırılmışsa)
+      // yakalanmayan bir hata script'i ortasında durdurup aynı "çökme"
+      // görüntüsünü tekrar üretebiliyordu.
+      try {
+        document.getElementById('liveMiniPlayer')?.classList.remove('pip-hidden');
+        const video = document.getElementById('livePlayerVideo');
+        const embeddedOpen = typeof sohbetEmbeddedActive !== 'undefined' && sohbetEmbeddedActive;
+        // Native PIP penceresindeki "X" (kapat) butonu tarayıcı tarafından
+        // otomatik olarak video.pause() da çağırıyor — biz burada sadece
+        // PIP'ten çıkıyoruz, yayını KAPATMIYORUZ, o yüzden mini kutuya ya da
+        // sohbetteki gömülü kutuya dönünce oynatmaya devam etmesi gerekiyor.
+        // Tarayıcının kendi pause() çağrısı bizim play() çağrımızdan SONRA
+        // da gelebiliyor (event sırası garantili değil) — bu yüzden kısa bir
+        // süre boyunca gelecek her pause olayını da tekrar play() ile geri
+        // alıyoruz.
+        if (video && (liveMiniActive || embeddedOpen)) {
+          liveMiniJustLeftPip = true;
+          video.play().catch(() => {});
+          setTimeout(() => { liveMiniJustLeftPip = false; }, 1200);
+        }
+      } catch (e) {
+        console.warn('[umitmod] leavepictureinpicture işlenirken hata (yutuldu):', e);
       }
     });
     document.getElementById('liveMiniCloseBtn')?.addEventListener('click', (e) => {
@@ -31573,13 +31592,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ---------- Sohbet mesajı sil (admin/moderatör) ----------
     async function deleteSohbetMessage(msgId) {
       if (!msgId || !forumIsStaff()) { showToast('Bu mesajı silme yetkin yok', 'error'); return; }
+      if (!firebaseDB) { showToast('Bağlantı hazır değil, birkaç saniye sonra tekrar dene.', 'error'); return; }
       if (!(await customConfirm({ title: 'Mesajı sil', message: 'Bu sohbet mesajını silmek istediğine emin misin?', danger: true, confirmText: 'Sil' }))) return;
       try {
         await firebaseDB.ref('chatMessages/' + sohbetCurrentCat + '/' + msgId).remove();
+        // [fix] .remove() var olmayan bir path'te bile hatasız (başarılı)
+        // döner — bu yüzden "silindi" toast'ı görülüp mesaj hâlâ listede
+        // duruyorsa asıl sebep genelde RTDB güvenlik kurallarının yazmayı
+        // sessizce reddetmesi ya da id/yol uyuşmazlığıdır. Burada silme
+        // sonrası önbellekte (sohbetMessagesCache) hâlâ görünüyorsa bunu
+        // konsola açıkça logluyoruz ki "silindi diyor ama silinmiyor"
+        // durumunda hata Firebase kurallarında aranabilsin.
+        setTimeout(() => {
+          if (sohbetMessagesCache && sohbetMessagesCache[msgId]) {
+            console.warn('[umitmod] Mesaj silme isteği hata vermedi ama mesaj hâlâ listede — muhtemelen RTDB güvenlik kuralları reddediyor. Path: chatMessages/' + sohbetCurrentCat + '/' + msgId);
+          }
+        }, 1500);
         showToast('Mesaj silindi', 'success');
       } catch (e) {
-        console.error('Sohbet mesajı silinemedi:', e);
-        showToast('Mesaj silinemedi, tekrar dene.', 'error');
+        console.error('Sohbet mesajı silinemedi:', e && e.code, e);
+        const denied = e && (e.code === 'PERMISSION_DENIED' || /permission/i.test(String(e.message || '')));
+        showToast(denied ? 'Yetki reddedildi (Firebase kuralları) — mesaj silinemedi.' : 'Mesaj silinemedi, tekrar dene.', 'error');
       }
     }
 
