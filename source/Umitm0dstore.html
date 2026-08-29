@@ -1630,6 +1630,7 @@
     /* ---------- Canlı yayın anket oluşturma modalı ---------- */
     .poll-create-panel {
       position: fixed; inset: 0; z-index: 100065;
+      height: 100dvh;
       background: rgba(6,8,12,0.72);
       backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
       display: none; align-items: flex-end; justify-content: center;
@@ -1643,7 +1644,7 @@
       border-radius: 20px 20px 0 0;
       padding: 20px 20px calc(20px + env(safe-area-inset-bottom, 0px));
       width: 100%; max-width: 460px;
-      max-height: 88vh; overflow-y: auto;
+      max-height: min(88vh, 88dvh); overflow-y: auto;
       position: relative;
       animation: pollBoxSlideUp 0.28s cubic-bezier(0.16, 1, 0.3, 1);
     }
@@ -11198,6 +11199,10 @@ body.low-perf .alarm-text {
         </button>
       </div>
     </div>
+    <div id="notifPushStatusRow" style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 16px; font-size:12.5px; color:var(--text-secondary); border-bottom:1px solid rgba(255,255,255,0.06);">
+      <span id="notifPushStatusText" style="display:flex; align-items:center; gap:7px;"><i class="fas fa-circle" id="notifPushStatusDot" style="font-size:8px;"></i><span id="notifPushStatusLabel">Push bildirim durumu kontrol ediliyor…</span></span>
+      <button type="button" id="notifPushToggleBtn" class="notification-action-btn" style="white-space:nowrap; font-size:11.5px; padding:5px 10px; width:auto; height:auto; border-radius:8px;">Aç</button>
+    </div>
     <label class="filter-checkbox" id="notifScopeToggleWrap" style="padding:10px 16px; font-size:12.5px; color:var(--text-secondary); border-bottom:1px solid rgba(255,255,255,0.06);">
       <input type="checkbox" id="notifScopeFavOnly">
       <span>Sadece favori/yorumladığım uygulamalar için yorum ve puan bildirimi al</span>
@@ -13074,6 +13079,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         initNotifScope(),
         initNotifForumScope()
       ]);
+      refreshPushStatusUI();
       
       // Bilinmeyen kaynak izni rehberini (ilk ziyarette) göster
       await initOnboarding();
@@ -13160,6 +13166,93 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       updateNotificationUI();
     });
+
+    // ---- Push bildirim durumu göstergesi + aç/kapat butonu ----
+    // Uygulama içi tercih (notifForumEnabled) açık olsa bile tarayıcı
+    // seviyesinde bildirim izni reddedilmiş/verilmemiş olabilir; bu durumda
+    // push hiç ulaşmaz ama kullanıcının bunu görüp düzeltebileceği bir yer
+    // yoktu. Bu blok mevcut izin durumunu gösterir ve izin verilmemişse
+    // yeniden istemeyi, verilmişse uygulama içi tercihi kapatmayı sağlar.
+    function refreshPushStatusUI() {
+      const dot = document.getElementById('notifPushStatusDot');
+      const label = document.getElementById('notifPushStatusLabel');
+      const btn = document.getElementById('notifPushToggleBtn');
+      if (!dot || !label || !btn) return;
+
+      if (!('Notification' in window)) {
+        dot.style.color = '#9a9aa8';
+        label.textContent = 'Bu tarayıcı push bildirimi desteklemiyor';
+        btn.style.display = 'none';
+        return;
+      }
+
+      const perm = Notification.permission; // 'granted' | 'denied' | 'default'
+      btn.style.display = '';
+
+      if (perm === 'granted' && notifForumEnabled) {
+        dot.style.color = '#00ff88';
+        label.textContent = 'Push bildirimleri açık';
+        btn.textContent = 'Kapat';
+        btn.onclick = async function() {
+          notifForumEnabled = false;
+          const checkbox = document.getElementById('notifForumEnabled');
+          if (checkbox) checkbox.checked = false;
+          await dbSet('notifForumEnabled', false);
+          if (firebaseReady && currentUser) {
+            firebaseDB.ref('users/' + currentUser.uid + '/notifForumEnabled').set(false).catch(() => {});
+          }
+          updateNotificationUI();
+          refreshPushStatusUI();
+        };
+      } else if (perm === 'granted' && !notifForumEnabled) {
+        dot.style.color = '#f5a524';
+        label.textContent = 'Tarayıcı izni var, uygulama içinden kapatılmış';
+        btn.textContent = 'Aç';
+        btn.onclick = async function() {
+          notifForumEnabled = true;
+          const checkbox = document.getElementById('notifForumEnabled');
+          if (checkbox) checkbox.checked = true;
+          await dbSet('notifForumEnabled', true);
+          if (firebaseReady && currentUser) {
+            firebaseDB.ref('users/' + currentUser.uid + '/notifForumEnabled').set(true).catch(() => {});
+          }
+          if (typeof initPushNotifications === 'function') initPushNotifications();
+          updateNotificationUI();
+          refreshPushStatusUI();
+        };
+      } else if (perm === 'denied') {
+        dot.style.color = '#ff5b5b';
+        label.textContent = 'Tarayıcı bildirimleri engellemiş — ayarlardan izin ver';
+        btn.textContent = 'Nasıl?';
+        btn.onclick = function() {
+          showToast('Tarayıcı adres çubuğundaki kilit/site ayarları simgesine dokun, "Bildirimler" iznini Aç yap, sonra sayfayı yenile.', 'info');
+        };
+      } else {
+        // 'default' — henüz hiç sorulmamış
+        dot.style.color = '#9a9aa8';
+        label.textContent = 'Push bildirimleri kapalı';
+        btn.textContent = 'Aç';
+        btn.onclick = async function() {
+          try {
+            const result = await Notification.requestPermission();
+            if (result === 'granted') {
+              notifForumEnabled = true;
+              const checkbox = document.getElementById('notifForumEnabled');
+              if (checkbox) checkbox.checked = true;
+              await dbSet('notifForumEnabled', true);
+              if (firebaseReady && currentUser) {
+                firebaseDB.ref('users/' + currentUser.uid + '/notifForumEnabled').set(true).catch(() => {});
+              }
+              if (typeof initPushNotifications === 'function') initPushNotifications();
+              updateNotificationUI();
+            }
+          } catch (err) {
+            dlog('Bildirim izni istenemedi:', err);
+          }
+          refreshPushStatusUI();
+        };
+      }
+    }
     // Yorum bildirimleri (Firebase 'commentFeed' düğümünden canlı gelir)
     let commentNotifications = [];
     let commentFeedRef = null;
@@ -14781,6 +14874,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       notificationPanel.classList.toggle('show');
       if (notificationPanel.classList.contains('show')) {
         currentNotificationIndex = -1;
+        if (typeof refreshPushStatusUI === 'function') refreshPushStatusUI();
         // X butonunu focusable yap
         closeNotifications.setAttribute('tabindex', '0');
         
@@ -25705,6 +25799,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function pollCreateClosePanel() {
       document.getElementById('pollCreatePanel')?.classList.remove('show');
     }
+    // Klavye açıldığında (visualViewport küçüldüğünde) odaklanan alanın
+    // klavyenin altında kalmamasını sağlar; input'u görünür alana kaydırır.
+    (function pollCreateKeyboardFix() {
+      if (!window.visualViewport) return;
+      let raf = null;
+      window.visualViewport.addEventListener('resize', () => {
+        const panel = document.getElementById('pollCreatePanel');
+        if (!panel || !panel.classList.contains('show')) return;
+        const active = document.activeElement;
+        if (!active || (active.tagName !== 'INPUT' && active.tagName !== 'TEXTAREA')) return;
+        if (!panel.contains(active)) return;
+        if (raf) cancelAnimationFrame(raf);
+        raf = requestAnimationFrame(() => {
+          active.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        });
+      });
+    })();
 
     document.getElementById('pollCreateAddOptBtn')?.addEventListener('click', () => {
       const wrap = document.getElementById('pollCreateOptsWrap');
