@@ -30671,6 +30671,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Deploy ettikten sonra buraya kendi adresini yaz (bkz. worker dosyasındaki
     // "Deploy sonrası" notu) — yer tutucu haldeyken Futbol sekmesi hata gösterir.
     const FUTBOL_DATA_PROXY_URL = "https://futbol-data-proxy.umitm0d.workers.dev";
+    // Takım/lig logoları Ballinc'in kendi GitHub Pages sitesinden doğrudan
+    // çekiliyor — bunlar statik <img> istekleri olduğu için CORS proxy'ye
+    // ihtiyaç yok (proxy yalnızca fetch ile okunan JSON için gerekliydi).
+    const FUTBOL_ASSETS_BASE = "https://ballinc.batuhanciftci.com/assets/";
+    const futbolTeamLogo = (id) => id ? `${FUTBOL_ASSETS_BASE}teams/${encodeURIComponent(id)}.png` : '';
+    const futbolLeagueLogo = (code) => code ? `${FUTBOL_ASSETS_BASE}leagues/${encodeURIComponent(code)}.png` : '';
     // Ballinc pipeline'ının ürettiği liglerin TAMAMI (bkz. ballinc-web-main/
     // pipeline/config.py LEAGUES) — büyük 5 lig, Süper Lig, Avrupa
     // kupalarına takım gönderen 10 ikinci kademe lig ve 3 Avrupa kupası.
@@ -30719,8 +30725,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!wrap) return;
       wrap.innerHTML = FUTBOL_LEAGUES.map(lg => `
         <button type="button" class="futbol-league-btn" data-league="${lg.code}"
-          style="flex:0 0 auto; padding:8px 14px; border-radius:999px; border:1px solid ${lg.code === futbolCurrentLeague ? 'rgba(0,255,136,0.7)' : 'rgba(255,255,255,0.12)'}; background:${lg.code === futbolCurrentLeague ? 'rgba(0,255,136,0.16)' : 'transparent'}; color:${lg.code === futbolCurrentLeague ? '#00ff88' : 'var(--text-secondary)'}; font-size:13px; font-weight:${lg.code === futbolCurrentLeague ? '800' : '500'}; white-space:nowrap; cursor:pointer;">
-          ${lg.icon} ${esc2(lg.label)}
+          style="flex:0 0 auto; display:flex; align-items:center; gap:6px; padding:7px 14px; border-radius:999px; border:1px solid ${lg.code === futbolCurrentLeague ? 'rgba(0,255,136,0.7)' : 'rgba(255,255,255,0.12)'}; background:${lg.code === futbolCurrentLeague ? 'rgba(0,255,136,0.16)' : 'transparent'}; color:${lg.code === futbolCurrentLeague ? '#00ff88' : 'var(--text-secondary)'}; font-size:13px; font-weight:${lg.code === futbolCurrentLeague ? '800' : '500'}; white-space:nowrap; cursor:pointer;">
+          <img src="${futbolLeagueLogo(lg.code)}" alt="" loading="lazy" style="width:16px; height:16px; object-fit:contain;" onerror="this.style.display='none'; this.nextElementSibling.style.display='inline';">
+          <span style="display:none;">${lg.icon}</span> ${esc2(lg.label)}
         </button>`).join('');
       wrap.querySelectorAll('.futbol-league-btn').forEach(btn => {
         btn.addEventListener('click', () => {
@@ -30777,9 +30784,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const contentEl = document.getElementById('futbolContent');
       if (!contentEl) return;
       if (!data) { contentEl.innerHTML = ''; return; }
-      if (futbolCurrentSubTab === 'puan') contentEl.innerHTML = futbolStandingsHTML(data);
-      else if (futbolCurrentSubTab === 'sonuclar') contentEl.innerHTML = futbolResultsHTML(data);
-      else contentEl.innerHTML = futbolFixturesHTML(data);
+      let body;
+      if (futbolCurrentSubTab === 'puan') body = futbolStandingsHTML(data);
+      else if (futbolCurrentSubTab === 'sonuclar') body = futbolResultsHTML(data);
+      else body = futbolFixturesHTML(data);
+      // Maçlar sekmesinde tahminler gösterildiği için modelin genel güven
+      // durumu bir kez üstte özetleniyor (bkz. models/metrics.json).
+      const note = futbolCurrentSubTab === 'fikstur' ? futbolReliabilityNoteHTML(data) : '';
+      contentEl.innerHTML = note + body;
+    }
+    function futbolReliabilityNoteHTML(data) {
+      const r = data?.metrics?.result;
+      if (!r) return '';
+      const weak = [];
+      if (!r.reliable) weak.push('MS1/X/MS2');
+      if (data?.metrics?.over_2_5 && !data.metrics.over_2_5.reliable) weak.push('2.5 Alt/Üst');
+      if (data?.metrics?.btts && !data.metrics.btts.reliable) weak.push('Karşılıklı Gol');
+      const weakTxt = weak.length ? ` ${weak.join(', ')} tahmini bu ligde taban orandan belirgin farklı değil.` : '';
+      return `<div style="font-size:11px; color:#7a7a88; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.06); border-radius:8px; padding:8px 10px; margin-bottom:10px;">
+        <i class="fas fa-circle-info"></i> Model isabet oranı MS1/X/MS2'de %${Math.round((r.accuracy || 0) * 100)}.${weakTxt}
+      </div>`;
     }
 
     // ---- Yardımcılar ----
@@ -30806,6 +30830,66 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return groups;
     }
     const FUTBOL_CARD_STYLE = 'background:var(--card-bg, rgba(255,255,255,0.03)); border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:10px 12px; margin-bottom:8px;';
+    function futbolTeamCrest(id, alt) {
+      const src = futbolTeamLogo(id);
+      if (!src) return '';
+      return `<img src="${src}" alt="" loading="lazy" style="width:22px; height:22px; object-fit:contain; flex:0 0 auto;" onerror="this.style.visibility='hidden';">`;
+    }
+    // Model çıktısı %-ye çevrilir; en olası isim öne çıkar (MS1/X/MS2, Üst/Alt, Var/Yok)
+    function futbolPct(p) { return Math.round((p || 0) * 100); }
+    // metrics.json'daki 'reliable:false' marketler için kısa uyarı — README'de
+    // ölçülen: 2.5 Alt/Üst ve KG Var/Yok tahminleri %2'lik güven eşiğinin altında.
+    function futbolMarketReliable(data, marketKey) {
+      const m = data?.metrics?.[marketKey];
+      return m ? !!m.reliable : true;
+    }
+    // ---- Tahmin bloğu: 1X2 / 2.5 / KG çubukları + en olası skor ----
+    function futbolPredictionHTML(m, data) {
+      if (!m || !m.markets) return '';
+      const mk = m.markets;
+      const bar = (label, segments, reliable) => {
+        const total = segments.reduce((s, x) => s + x.pct, 0) || 1;
+        const barInner = segments.map(s => `<div style="flex:${s.pct}; background:${s.color}; height:100%;" title="${esc2(s.name)} %${s.pct}"></div>`).join('');
+        const leader = segments.slice().sort((a, b) => b.pct - a.pct)[0];
+        return `
+          <div style="margin-top:6px;">
+            <div style="display:flex; justify-content:space-between; font-size:10.5px; color:#9a9aa8; margin-bottom:2px;">
+              <span>${esc2(label)}${reliable === false ? ' <span style="color:#ffc107;">•düşük güven</span>' : ''}</span>
+              <span style="color:var(--text); font-weight:700;">${esc2(leader.name)} %${leader.pct}</span>
+            </div>
+            <div style="display:flex; width:100%; height:6px; border-radius:4px; overflow:hidden; background:rgba(255,255,255,0.06);">${barInner}</div>
+          </div>`;
+      };
+      let html = '<div style="margin-top:8px; padding-top:8px; border-top:1px dashed rgba(255,255,255,0.08);">';
+      if (mk.result) {
+        html += bar('MS 1 / X / 2', [
+          { name: 'MS1', pct: futbolPct(mk.result[0]), color: '#00ff88' },
+          { name: 'X',   pct: futbolPct(mk.result[1]), color: '#ffc107' },
+          { name: 'MS2', pct: futbolPct(mk.result[2]), color: '#38bdf8' }
+        ], futbolMarketReliable(data, 'result'));
+      }
+      if (mk.over_2_5) {
+        html += bar('2.5 Alt / Üst', [
+          { name: 'Alt', pct: futbolPct(mk.over_2_5[0]), color: '#9a9aa8' },
+          { name: 'Üst', pct: futbolPct(mk.over_2_5[1]), color: '#00ff88' }
+        ], futbolMarketReliable(data, 'over_2_5'));
+      }
+      if (mk.btts) {
+        html += bar('Karşılıklı Gol', [
+          { name: 'Yok', pct: futbolPct(mk.btts[0]), color: '#9a9aa8' },
+          { name: 'Var', pct: futbolPct(mk.btts[1]), color: '#00ff88' }
+        ], futbolMarketReliable(data, 'btts'));
+      }
+      if (m.top_scores && m.top_scores.length) {
+        const top3 = m.top_scores.slice(0, 3);
+        html += `
+          <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
+            ${top3.map(s => `<span style="background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.08); border-radius:6px; padding:3px 8px; font-size:11px; color:var(--text-secondary);">${s.home}-${s.away} <b style="color:var(--text);">%${futbolPct(s.prob)}</b></span>`).join('')}
+          </div>`;
+      }
+      html += '</div>';
+      return html;
+    }
 
     // ---- Maçlar (fikstür) ----
     function futbolFixturesHTML(data) {
@@ -30815,18 +30899,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       const groups = futbolGroupByDate(matches, 'kickoff');
       let html = '';
+      let lastRound = null;
       for (const [dayKey, dayMatches] of groups) {
         html += `<div style="color:#9a9aa8; font-size:12.5px; font-weight:700; margin:14px 0 8px;">${esc2(futbolFmtDate(dayMatches[0].kickoff))}</div>`;
         for (const m of dayMatches) {
+          // Hafta/tur bilgisi değiştiğinde ayraç başlığı göster (cup formatında
+          // "round" tur adı/sayısı olabiliyor, double/split'te hafta numarası).
+          if (m.round != null && m.round !== lastRound) {
+            lastRound = m.round;
+            html += `<div style="color:#5a5a68; font-size:11px; font-weight:600; margin:4px 0 6px;">${typeof m.round === 'number' ? m.round + '. Hafta' : esc2(m.round)}</div>`;
+          }
           html += `
             <div style="${FUTBOL_CARD_STYLE}">
               <div style="display:flex; align-items:center; gap:10px;">
                 <div style="color:#9a9aa8; font-size:12.5px; min-width:38px;">${esc2(futbolFmtTime(m.kickoff))}</div>
                 <div style="flex:1; min-width:0;">
-                  <div style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</div>
-                  <div style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</div>
+                  <div style="display:flex; align-items:center; gap:6px; margin-bottom:3px;">
+                    ${futbolTeamCrest(m.home?.id)}
+                    <span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</span>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:6px;">
+                    ${futbolTeamCrest(m.away?.id)}
+                    <span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</span>
+                  </div>
                 </div>
               </div>
+              ${futbolPredictionHTML(m, data)}
             </div>`;
         }
       }
@@ -30846,18 +30944,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         for (const m of dayResults) {
           const hg = m.home_goals ?? m.homeGoals ?? m.score?.[0];
           const ag = m.away_goals ?? m.awayGoals ?? m.score?.[1];
+          // forecast.hit: model maç öncesi bu sonucu (1X2) doğru tahmin etmiş mi —
+          // geriye dönük bilgi, yalnızca oynanmış maçlarda var.
+          const hitBadge = m.forecast && typeof m.forecast.hit === 'boolean'
+            ? `<span style="display:inline-block; margin-top:4px; font-size:10px; padding:2px 6px; border-radius:5px; background:${m.forecast.hit ? 'rgba(0,255,136,0.12)' : 'rgba(255,107,107,0.1)'}; color:${m.forecast.hit ? '#00ff88' : '#ff6b6b'};">${m.forecast.hit ? 'Tahmin tuttu' : 'Tahmin tutmadı'}</span>`
+            : '';
           html += `
             <div style="${FUTBOL_CARD_STYLE}">
               <div style="display:flex; align-items:center; gap:10px;">
                 <div style="flex:1; min-width:0;">
-                  <div style="display:flex; justify-content:space-between; gap:8px;">
-                    <span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</span>
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px;">
+                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrest(m.home?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</span></span>
                     <span style="color:var(--text); font-size:13.5px; font-weight:800;">${hg ?? '-'}</span>
                   </div>
-                  <div style="display:flex; justify-content:space-between; gap:8px;">
-                    <span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</span>
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrest(m.away?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</span></span>
                     <span style="color:var(--text); font-size:13.5px; font-weight:800;">${ag ?? '-'}</span>
                   </div>
+                  ${hitBadge}
                 </div>
               </div>
             </div>`;
@@ -30897,7 +31001,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         html += `
             <tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
               <td style="padding:7px 4px; color:#9a9aa8;">${r.rank}</td>
-              <td style="padding:7px 4px; color:var(--text); font-weight:600; max-width:120px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(r.short || r.team || '')}</td>
+              <td style="padding:7px 4px; color:var(--text); font-weight:600; max-width:120px;">
+                <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
+                  ${futbolTeamCrest(r.team_id)}
+                  <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(r.short || r.team || '')}</span>
+                </div>
+              </td>
               <td style="padding:7px 4px; text-align:center; color:var(--text-secondary);">${r.played ?? ''}</td>
               <td style="padding:7px 4px; text-align:center; color:var(--text-secondary);">${r.w ?? ''}</td>
               <td style="padding:7px 4px; text-align:center; color:var(--text-secondary);">${r.d ?? ''}</td>
