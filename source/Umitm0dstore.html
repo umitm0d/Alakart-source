@@ -30490,9 +30490,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       const msgById = {};
       entries.forEach(([id, m]) => { msgById[id] = m; });
+      // [fix] sohbetMessagesList kendi içinde scroll etmiyor — asıl kayan
+      // (scrollable) element sayfanın kendisi (window/document.scrollingElement).
+      // Bu yüzden "en alttaydı mı" ve "en alta kaydır" kontrollerini de listEl
+      // yerine gerçek scroll container'ına göre yapmamız gerekiyor; aksi halde
+      // yeni mesaj DOM'a giriyor ama ekranın görünmeyen kısmında kalıyor,
+      // kullanıcı ancak sayfayı yenileyip yeniden en alta scroll edince görüyordu.
+      const scroller = document.scrollingElement || document.documentElement;
+      const wasNearBottom = (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) < 160;
+      const isOwnNewMessage = entries.length > 0 && sohbetMessagesCache &&
+        entries[entries.length - 1][0] in sohbetMessagesCache === false &&
+        currentUser && entries[entries.length - 1][1].uid === currentUser.uid;
       sohbetMessagesCache = msgById;
       const canDelete = forumIsStaff();
-      const wasNearBottom = (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight) < 120;
       listEl.innerHTML = entries.map(([id, m]) => {
         const safeName = escapeHtml(m.userName || 'Kullanıcı');
         const photo = safePhotoUrl(m.photoURL);
@@ -30532,7 +30542,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           </div>
         </div>`;
       }).join('');
-      if (wasNearBottom) listEl.scrollTop = listEl.scrollHeight;
+      if (wasNearBottom || isOwnNewMessage) {
+        // Bir sonraki frame'de kaydır — innerHTML henüz layout'a yansımamış
+        // olabilir, hemen scrollHeight okumak eski (kısa) değeri verebilir.
+        requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; });
+      }
     }
 
     // Zaten kaçırılmış (escapeHtml'den geçmiş) metin üzerinde @isim
@@ -30682,6 +30696,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         await msgRef.set(payload);
         sohbetLastSentAt = now;
+        // Mesajda @isim ile bahsedilen kullanıcı(lar) varsa, onlara bildirim
+        // yaz + gerçek push tetikle. Worker'ın mentionFeed işleyicisi zaten
+        // "sohbet_" önekli topicId'yi sohbet bildirimi olarak tanıyıp ayrı
+        // başlık/link üretiyor (bkz. forum-push-worker.js mentionFeed bloğu,
+        // "isSohbet" kontrolü) — o yüzden şemayı olduğu gibi kullanıyoruz.
+        // NOT: sohbetteki HER mesajı herkese push atmak spam olacağından,
+        // bilinçli olarak sadece mention edilen kişiye push gönderiliyor.
+        try {
+          const mentionTargets = await resolveMentionTargets(text);
+          for (const target of mentionTargets) {
+            const mRef = await firebaseDB.ref('mentionFeed/' + target.uid).push({
+              topicId: 'sohbet_' + sohbetCurrentCat,
+              topicTitle: text.slice(0, 120),
+              uid: currentUser.uid,
+              userName: (currentUser.displayName || 'Kullanıcı').slice(0, 40),
+              ts: now
+            });
+            triggerPush('mentionFeed', target.uid + '/' + mRef.key);
+          }
+        } catch (mErr) {
+          console.error('Sohbet bahsetme bildirimi gönderilemedi:', mErr);
+        }
         input.value = '';
         clearMySohbetTyping();
         sohbetCancelReply();
