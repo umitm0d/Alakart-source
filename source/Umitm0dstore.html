@@ -31015,6 +31015,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     };
     let liveMatchPollIndex = 0; // canlı yayın panelinin KENDİ kaydırma index'i (sohbetten bağımsız)
 
+    // [fix] getIdx/setIdx eskiden render anındaki 'activeIdx' parametresine
+    // kapanan (closure) sabit değerlerdi; sohbetBindPollSwipe ise dinleyicileri
+    // SADECE İLK render'da bağlıyordu (data-swipeBound guard'ı). Sonuç: 1'den
+    // 2'ye kaydırınca state güncelleniyordu ama swipe her zaman "ilk render
+    // anındaki" eski index'i okuyup yazmaya devam ediyordu — bu yüzden 2.
+    // ankete kayıyor gibi görünüp 3.'ye hiç geçemiyordu (taban index hep
+    // yanlış hesaplanıyordu). Çözüm: activeIdx yerine, her zaman GÜNCEL
+    // state'i okuyan/yazan get/set fonksiyonlarını target'ın kendisine
+    // sabit olarak koyuyoruz — swipe ilk bağlandığında bu fonksiyonları
+    // closure'a alır ve her çağrıda güncel değeri görür.
+    SOHBET_POLL_TARGET.getIndex = () => sohbetActivePollIndex;
+    SOHBET_POLL_TARGET.setIndex = (i) => { sohbetActivePollIndex = i; sohbetSyncLegacyActivePoll(); };
+    LIVE_POLL_TARGET.getIndex = () => liveMatchPollIndex;
+    LIVE_POLL_TARGET.setIndex = (i) => { liveMatchPollIndex = i; };
+
     function sohbetRenderActivePollWidget() {
       const list = sohbetActivePolls;
       if (sohbetActivePollIndex >= list.length) sohbetActivePollIndex = Math.max(0, list.length - 1);
@@ -31022,16 +31037,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (liveMatchPollIndex >= list.length) liveMatchPollIndex = Math.max(0, list.length - 1);
       if (liveMatchPollIndex < 0) liveMatchPollIndex = 0;
       sohbetSyncLegacyActivePoll();
-      sohbetRenderPollInto(SOHBET_POLL_TARGET, sohbetActivePollIndex, (i) => { sohbetActivePollIndex = i; sohbetSyncLegacyActivePoll(); });
-      sohbetRenderPollInto(LIVE_POLL_TARGET, liveMatchPollIndex, (i) => { liveMatchPollIndex = i; });
+      sohbetRenderPollInto(SOHBET_POLL_TARGET);
+      sohbetRenderPollInto(LIVE_POLL_TARGET);
     }
 
-    // Ortak render mantığı: verilen target (container/track/dots id seti) ve
-    // "bu target için şu an gösterilen index" bilgisiyle sohbetActivePolls
-    // listesini tek/çoklu kart olarak çizer. onIndexChange, o target'ın kendi
-    // index değişkenini günceller (iki target birbirinden bağımsız gezinebilir).
-    function sohbetRenderPollInto(target, activeIdx, onIndexChange) {
+    // Ortak render mantığı: verilen target (container/track/dots id seti +
+    // getIndex/setIndex) ile sohbetActivePolls listesini tek/çoklu kart
+    // olarak çizer. Index her zaman target.getIndex() üzerinden okunur —
+    // render'lar tekrar tekrar tetiklense bile (oy, yeni anket, Firebase
+    // ilk bağlanış vb.) swipe/dot tıklaması hep GÜNCEL index'i görür.
+    function sohbetRenderPollInto(target) {
       const list = sohbetActivePolls;
+      const activeIdx = target.getIndex();
       const container = document.getElementById(target.containerId);
       const toggleBtn = target.toggleBtnId ? document.getElementById(target.toggleBtnId) : null;
       if (toggleBtn) toggleBtn.style.display = list.length ? 'flex' : 'none';
@@ -31077,11 +31094,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       });
       sohbetPositionPollTrack(target, activeIdx, false);
-      sohbetBindPollSwipe(target, () => activeIdx, onIndexChange);
+      // [fix] getIdx/setIdx artık target.getIndex/target.setIndex — her
+      // zaman güncel state'i okur/yazar, render'ın o anki activeIdx'ine
+      // kilitlenmez (yukarıdaki not: bu satırlar eski "kaymıyor/3'e
+      // gitmiyor" bug'ının kökeniydi).
+      sohbetBindPollSwipe(target);
       document.getElementById(target.dotsId)?.querySelectorAll('.sohbet-poll-dot').forEach(dot => {
         dot.addEventListener('click', () => {
           const idx = parseInt(dot.getAttribute('data-idx'), 10) || 0;
-          onIndexChange(idx);
+          target.setIndex(idx);
           sohbetPositionPollTrack(target, idx, true);
           sohbetUpdatePollDots(target, idx);
         });
@@ -31103,11 +31124,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
-    // Anketler arası yana kaydırma (touch swipe) desteği. target belirtilen
-    // container/track id setine, getIdx/setIdx ise o target'ın KENDİ aktif
-    // index okuma/yazma fonksiyonlarına bağlanır (sohbet ve canlı yayın
-    // paneli birbirinden bağımsız gezinebilsin diye).
-    function sohbetBindPollSwipe(target, getIdx, setIdx) {
+    // Anketler arası yana kaydırma (touch swipe) desteği. target.getIndex()/
+    // target.setIndex() her zaman o hedefin GÜNCEL aktif index'ini okur/yazar
+    // (bkz. yukarıdaki SOHBET_POLL_TARGET.getIndex/setIndex ataması) — bu
+    // sayede dinleyiciler sadece ilk render'da bağlansa bile (aşağıdaki
+    // swipeBound guard'ı), sonraki her render'dan sonra da doğru index'i
+    // görürler; artık render anındaki eski bir değere kilitlenmezler.
+    function sohbetBindPollSwipe(target) {
       const container = document.getElementById(target.containerId);
       if (!container) return;
       // [fix] sohbetRenderActivePollWidget() her anket güncellemesinde (oy,
@@ -31146,7 +31169,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!track) return;
         track.classList.add('no-anim');
         const pct = (dx / container.clientWidth) * 100;
-        track.style.transform = `translateX(calc(-${getIdx() * 100}% + ${pct}%))`;
+        track.style.transform = `translateX(calc(-${target.getIndex() * 100}% + ${pct}%))`;
       }, { passive: true });
       container.addEventListener('touchend', (e) => {
         if (!dragging) return;
@@ -31158,10 +31181,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // fazla kaydırdığını düşünse de ölçülen dx normalden küçük kalabiliyor.
         const isLowPerf = document.body.classList.contains('low-perf');
         const threshold = container.clientWidth * (isLowPerf ? 0.12 : 0.18);
-        let idx = getIdx();
+        let idx = target.getIndex();
         if (dx <= -threshold && idx < sohbetActivePolls.length - 1) idx++;
         else if (dx >= threshold && idx > 0) idx--;
-        setIdx(idx);
+        target.setIndex(idx);
         sohbetPositionPollTrack(target, idx, true);
         sohbetUpdatePollDots(target, idx);
       }, { passive: true });
