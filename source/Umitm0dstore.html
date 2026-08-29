@@ -28263,9 +28263,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function liveChatPath() {
       return 'chatMessages/' + SOHBET_ROOM;
     }
-    // Sohbette mesaj silme yetkisi: admin veya moderatör.
+    // Sohbette mesaj silme yetkisi: SADECE admin (moderatör dahil değil).
     function liveChatCanModerate() {
-      return !!(currentUser && (currentUser.email === ADMIN_EMAIL || forumIsModeratorUidCached(currentUser.uid)));
+      return forumCanDeleteChatMessage();
     }
 
     function liveOpenChatPanel() {
@@ -29271,10 +29271,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // aralığın başlığını döndürür; hiçbirine denk gelmiyorsa null döner
     // (bu durumda çağıran taraf ana başlığa (liveCurrentStream.title) düşer).
     function liveGetScheduledTitle(stream, at = new Date()) {
-      const schedule = stream && Array.isArray(stream.titleSchedule) ? stream.titleSchedule : null;
+      // [fix] Firebase RTDB, index'li bir listeyi (özellikle bir ara satır
+      // silinip diziden "boşluk" kalınca) her zaman gerçek bir JS Array olarak
+      // döndürmez — {0:{...}, 2:{...}} gibi düz bir OBJE olarak da dönebilir.
+      // Eskiden sadece Array.isArray(stream.titleSchedule) kontrol edildiği
+      // için bu durumda zamanlı başlıklar sessizce yok sayılıyor, saat
+      // aralığına girilse bile başlık hiç değişmiyordu. Artık hem gerçek
+      // array hem de Firebase'in obje şeklinde döndürdüğü hal kabul ediliyor.
+      const raw = stream && stream.titleSchedule;
+      const schedule = Array.isArray(raw)
+        ? raw
+        : (raw && typeof raw === 'object' ? Object.values(raw) : null);
       if (!schedule || !schedule.length) return null;
       const nowMin = at.getHours() * 60 + at.getMinutes();
       for (const slot of schedule) {
+        if (!slot) continue;
         const startMin = liveTimeToMinutes(slot.start);
         const endMin = liveTimeToMinutes(slot.end);
         if (startMin === null || endMin === null) continue;
@@ -29757,21 +29768,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const btn = document.getElementById('liveManageStopBtn');
       btn.disabled = true;
       try {
-        // Sohbeti, yayının kendi özel path'inden temizle (streamId'ye göre) —
-        // ayrıca eski/geriye dönük 'current' path'i de her ihtimale karşı
-        // temizlenir. Böylece bu yayının mesajları asla bir sonrakine taşınmaz.
-        const chatPathToClear = liveChatPath();
-        // NOT: liveStream/current TAMAMEN silinmiyor (eskiden .remove()
-        // kullanılıyordu) — sadece active:false yazılıyor. Böylece admin
-        // panele tekrar girdiğinde son kullanılan link/başlık/saat hâlâ
-        // formda dolu gelir, admin aynı linki tekrar yazmak zorunda kalmaz.
-        // hasStream kontrolleri zaten kod genelinde "active !== false" şartını
-        // aradığı için izleyiciler yayının bittiğini doğru şekilde görür.
+        // [fix] Eskiden burada yayın sonlanınca chatMessages/genel (artık Sohbet
+        // bölümüyle PAYLAŞILAN tek genel oda — bkz. liveChatPath() yorumu)
+        // .remove() ile TAMAMEN siliniyordu. Bu path canlı yayına özel değil,
+        // tüm Sohbet sekmesiyle ortak olduğu için yayın her sonlandırıldığında
+        // sohbetteki bütün mesajlar (canlı yayınla ilgisi olmayanlar dahil) da
+        // kayboluyordu. Artık yayın sonlandırılırken mesajlara hiç dokunulmuyor;
+        // mesajlar sadece admin tarafından elle silinebilir (bkz. deleteSohbetMessage,
+        // deleteAllSohbetMessages).
         await firebaseDB.ref('liveStream/current').update({ active: false });
-        firebaseDB.ref(chatPathToClear).remove().catch(() => {});
-        if (chatPathToClear !== 'liveStream/chat/current') {
-          firebaseDB.ref('liveStream/chat/current').remove().catch(() => {});
-        }
         showToast('Yayın sonlandırıldı', 'success');
         liveCloseManagePanel();
       } catch (e) {
@@ -30327,6 +30332,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Admin veya moderatör olma durumu — içerik yönetimi yetkilerinin ortak kısayolu
     function forumIsStaff() {
       return forumIsAdmin() || forumIsModerator();
+    }
+    // Sohbet mesajı silme yetkisi: SADECE admin (moderatör dahil değil).
+    // deleteSohbetMessage / deleteAllSohbetMessages / liveChatCanModerate ve
+    // ilgili "sil" butonlarının görünürlüğü bunu kullanır.
+    function forumCanDeleteChatMessage() {
+      return forumIsAdmin();
     }
     function forumCanEditTopic(t) {
       return !!(currentUser && (forumIsStaff() || t.uid === currentUser.uid));
@@ -32953,7 +32964,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const listEl = document.getElementById('sohbetMessagesList');
       listEl.innerHTML = '<div class="forum-empty"><i class="fas fa-spinner fa-spin"></i> Mesajlar yükleniyor...</div>';
       const deleteAllBtn = document.getElementById('sohbetDeleteAllBtn');
-      if (deleteAllBtn) deleteAllBtn.style.display = forumIsStaff() ? 'flex' : 'none';
+      if (deleteAllBtn) deleteAllBtn.style.display = forumCanDeleteChatMessage() ? 'flex' : 'none';
       stopSohbetTyping();
       sohbetCancelReply();
       sohbetHideMentionList();
@@ -33129,7 +33140,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         entries[entries.length - 1][0] in sohbetMessagesCache === false &&
         currentUser && entries[entries.length - 1][1].uid === currentUser.uid;
       sohbetMessagesCache = msgById;
-      const canDelete = forumIsStaff();
+      const canDelete = forumCanDeleteChatMessage();
       const mutedUids = sohbetGetMutedUids();
       // Ardışık mesaj gruplama: aynı kişi 3 dakikadan kısa aralıkla art arda
       // yazınca avatar/isim tekrar edilmez (Discord/Slack tarzı), sadece saat
@@ -33451,9 +33462,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    // ---------- Sohbet mesajı sil (admin/moderatör) ----------
+    // ---------- Sohbet mesajı sil (SADECE admin) ----------
     async function deleteSohbetMessage(msgId) {
-      if (!msgId || !forumIsStaff()) { showToast('Bu mesajı silme yetkin yok', 'error'); return; }
+      if (!msgId || !forumCanDeleteChatMessage()) { showToast('Bu mesajı silme yetkin yok', 'error'); return; }
       if (!firebaseDB) { showToast('Bağlantı hazır değil, birkaç saniye sonra tekrar dene.', 'error'); return; }
       if (!(await customConfirm({ title: 'Mesajı sil', message: 'Bu sohbet mesajını silmek istediğine emin misin?', danger: true, confirmText: 'Sil' }))) return;
       try {
@@ -33554,9 +33565,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    // ---------- Kategorideki tüm sohbet mesajlarını sil (admin/moderatör) ----------
+    // ---------- Kategorideki tüm sohbet mesajlarını sil (SADECE admin) ----------
     async function deleteAllSohbetMessages() {
-      if (!forumIsStaff()) { showToast('Bu işlem için yetkin yok', 'error'); return; }
+      if (!forumCanDeleteChatMessage()) { showToast('Bu işlem için yetkin yok', 'error'); return; }
       if (!(await customConfirm({ title: 'Tüm mesajları sil', message: 'Sohbetteki TÜM mesajlar kalıcı olarak silinecek. Emin misin?', danger: true, confirmText: 'Hepsini Sil' }))) return;
       try {
         await firebaseDB.ref('chatMessages/' + sohbetCurrentCat).remove();
