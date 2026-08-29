@@ -8658,15 +8658,38 @@ body.low-perf .alarm-text {
     #umitFlipStage {
       perspective: 1800px;
     }
+    /* [fix: takla animasyonu kasıyor] #umitFlipInner, header + mağaza + forum +
+       tüm modalleri barındıran ÇOK büyük bir DOM ağacı olduğu için, tarayıcı
+       rotateY animasyonu başlamadan önce bunun için bir GPU katmanı
+       (compositor layer) hazırlamak zorunda kalıyordu — bu hazırlık animasyonun
+       İLK karelerinde yapıldığından "takılma/kasma" hissi veriyordu.
+       Çözüm iki parçalı: (1) will-change:transform, animasyon başlamadan HEMEN
+       önce JS ile eklenip (bkz. umitFlipBeginAnimating) bitince kaldırılıyor —
+       aşağıdaki .umit-flip-animating kuralına bakın; statik/kalıcı bırakmak
+       tarayıcının GPU katmanını sürekli rezerve etmesine yol açardı.
+       (2) backface-visibility:hidden, dönüşün görünmeyen arka yüzünü boşuna
+       render etmesini engelliyor — özellikle düşük/orta seviye Android
+       cihazlarda (Samsung dahil) ciddi fark yaratır. translateZ(0) katmanı
+       garantiye almak için ek bir GPU-hızlandırma ipucu. */
     #umitFlipInner {
       transform-style: preserve-3d;
       transition: transform 0.62s cubic-bezier(0.65, 0, 0.35, 1);
-      transform: rotateY(0deg);
+      transform: rotateY(0deg) translateZ(0);
       min-height: 100vh;
       min-height: 100dvh;
+      backface-visibility: hidden;
+      -webkit-backface-visibility: hidden;
+    }
+    /* will-change SADECE animasyon sırasında JS ile eklenir/kaldırılır (bkz.
+       sohbetFlipIn/sohbetFlipOut → umitFlipBeginAnimating) — sürekli açık
+       bırakmak tarayıcının GPU katmanını kalıcı rezerve etmesine, belleği
+       gereksiz tüketmesine yol açar. Sadece dönüşün olduğu 0.62s'lik
+       pencerede aktif. */
+    #umitFlipInner.umit-flip-animating {
+      will-change: transform;
     }
     body.sohbet-flip-active #umitFlipInner {
-      transform: rotateY(-180deg);
+      transform: rotateY(-180deg) translateZ(0);
     }
     /* Sohbet açıkken arkadaki mağaza/forum içeriği (header dahil) tamamen
        gizlenir — hem görsel karmaşayı önler hem "sadece sohbet kalsın"
@@ -8680,6 +8703,14 @@ body.low-perf .alarm-text {
     body.sohbet-flip-active .umit-flip-hide-during {
       visibility: hidden;
       transition-delay: 0.62s;
+    }
+    /* Animasyon oynarken (class eklenip 0.62s dolana kadar) arkadaki devasa
+       ağaç hâlâ etkileşime açık kalıyordu — kullanıcı animasyon bitmeden
+       parmağıyla dokunursa hem gereksiz tıklamalar tetikleniyor hem de
+       tarayıcı hit-testing için ekstra iş yapıp kasılmayı artırıyordu.
+       Animasyon süresince tüm etkileşimi kapatıyoruz. */
+    body.sohbet-flip-active #umitFlipInner {
+      pointer-events: none;
     }
     #sohbetView {
       position: fixed;
@@ -31054,10 +31085,47 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       umitFlipReady = true;
     }
+    // Animasyon bitince will-change'i kaldırmak için bekleyen zamanlayıcıyı
+    // burada tutuyoruz — flip-in/flip-out art arda hızlı tetiklenirse
+    // (kullanıcı hızlıca açıp kapatırsa) önceki zamanlayıcı iptal edilip
+    // yenisi kurulur, will-change asla yanlışlıkla erken kaldırılmaz.
+    let umitFlipAnimTimer = null;
+    function umitFlipBeginAnimating() {
+      const inner = document.getElementById('umitFlipInner');
+      if (!inner) return;
+      clearTimeout(umitFlipAnimTimer);
+      inner.classList.add('umit-flip-animating');
+      // Transition süresiyle aynı (0.62s) + küçük bir güvenlik payı.
+      umitFlipAnimTimer = setTimeout(() => {
+        inner.classList.remove('umit-flip-animating');
+      }, 700);
+    }
     function sohbetFlipIn() {
+      // İlk açılışta initSohbetFlipWrapper, body'nin TÜM içeriğini tek seferde
+      // yeniden DOM'a yerleştiriyor (büyük bir reparent/reflow işlemi). Bunu
+      // animasyonun başlamasıyla AYNI frame'de yaparsak, tarayıcı hem bu ağır
+      // DOM işini hem de transform animasyonunun ilk karesini üst üste
+      // bindirip "takılma" hissi yaratıyor. Bu yüzden ilk seferde: DOM'u bu
+      // frame'de kur, animasyonu (class ekleme) bir sonraki frame'e ertele —
+      // tarayıcı taşımayı sindirsin, sonra animasyon pürüzsüz başlasın.
+      // Sonraki açılışlarda wrapper zaten hazır olduğu için gecikmeye gerek
+      // yok, aynı frame'de devam edilir.
+      const isFirstTime = !umitFlipReady;
       initSohbetFlipWrapper();
-      document.documentElement.classList.add('sohbet-flip-active');
-      document.body.classList.add('sohbet-flip-active');
+      const startAnimation = () => {
+        // will-change'i transform DEĞİŞMEDEN hemen önce ekliyoruz ki tarayıcı
+        // GPU katmanını animasyon başlamadan bir kare önce hazırlasın —
+        // aksi halde katman oluşturma maliyeti animasyonun ilk karesine
+        // biner ve "takılma" hissi verir.
+        umitFlipBeginAnimating();
+        document.documentElement.classList.add('sohbet-flip-active');
+        document.body.classList.add('sohbet-flip-active');
+      };
+      if (isFirstTime) {
+        requestAnimationFrame(() => requestAnimationFrame(startAnimation));
+      } else {
+        startAnimation();
+      }
       // Sohbet ekranını bir sonraki frame'de görünür yap — böylece arkadaki
       // devrilme animasyonuyla birlikte hafif bir fade+scale ile "iner".
       const sohbetViewEl = document.getElementById('sohbetView');
@@ -31069,6 +31137,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
     function sohbetFlipOut() {
+      umitFlipBeginAnimating();
       document.documentElement.classList.remove('sohbet-flip-active');
       document.body.classList.remove('sohbet-flip-active');
       document.getElementById('sohbetView')?.classList.remove('sohbet-fade-in');
