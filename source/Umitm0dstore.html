@@ -38355,7 +38355,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // çık" onay modalini gösteriyoruz; Evet'e basılırsa gerçekten kapanır,
         // Hayır'a ya da tekrar geri tuşuna basılırsa (cmConfirmOverlay zaten
         // BACK_CLOSABLE_IDS listesinde olduğu için) sadece modal kapanır.
-        if (!isAuthGateVisible()) {
+        // appExitInProgress: umitTryCloseApp() içindeki history.back() tüketim
+        // döngüsü sırasında tetiklenen ara popstate'lerde tekrar onay modali
+        // AÇMIYORUZ — aksi halde döngü yarıda kesilip uygulama kapanmıyordu.
+        if (!isAuthGateVisible() && !appExitInProgress) {
           showAppExitConfirm();
         }
       });
@@ -38368,8 +38371,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // gösterir. "Evet" -> gerçekten kapanır (bir sonraki popstate'e karışmadan
       // tarayıcı/PWA'nın varsayılan geri gitme davranışına izin verilir).
       let appExitConfirmOpen = false;
+      // [fix] "Evet" sonrası umitTryCloseApp() içindeki history.back() döngüsü
+      // popstate'i tekrar tetikleyebiliyordu; bu bayrak açıkken popstate
+      // handler'ı yeni bir çıkış onay modali AÇMIYOR (aşağıda kontrol edilir),
+      // yoksa döngü kendi kendini kesip yarım kalıyor, uygulama kapanmıyordu.
+      let appExitInProgress = false;
       async function showAppExitConfirm() {
-        if (appExitConfirmOpen) return;
+        if (appExitConfirmOpen || appExitInProgress) return;
         appExitConfirmOpen = true;
         // Modal da bir "back-closable" overlay olduğu için MutationObserver
         // zaten görünür hale gelince otomatik pushBackGuardState() çağıracak —
@@ -38387,6 +38395,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
         appExitConfirmOpen = false;
         if (confirmed) {
+          appExitInProgress = true;
           umitTryCloseApp();
         }
         // "Hayır" / dışarı tıklama / ESC: hiçbir şey yapmaya gerek yok — guard
@@ -38430,13 +38439,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // Native köprü yoksa: standart tarayıcı/PWA kapatma denemesi.
         try { window.open('', '_self'); } catch (e) {}
         try { window.close(); } catch (e) {}
-        // 150ms sonra hâlâ açıksa (yani close() engellendiyse), tarayıcı bunu
-        // kesin olarak reddetmiştir — kullanıcıyı bilgilendiriyoruz.
+        // [fix] AppCreator24 gibi WebView sarmalayıcılarda (native bridge
+        // enjekte edilmemiş) yukarıdaki hiçbiri işe yaramıyordu — window.close()
+        // bu ortamlarda sessizce yok sayılıyor, modal kapanıp uygulama açık
+        // kalıyordu. Bilinen en güvenilir üçüncü yol: WebView'in kendi
+        // history'sini tamamen tüketip history.back() çağırmak — Android
+        // WebView'i (ve onu sarmalayan çoğu native activity) geri gidecek
+        // history kalmadığında varsayılan olarak activity'yi kapatır/finish
+        // eder. 150ms sonra hâlâ görünürsek bunu deniyoruz.
+        setTimeout(() => {
+          if (document.visibilityState === 'hidden') return;
+          try {
+            const stackLen = window.history.length || 1;
+            window.history.go(-(stackLen + 2));
+          } catch (e) {}
+        }, 150);
+        // Bu da işe yaramadıysa (ör. saf Chrome sekmesi/WebAPK — platform
+        // script'in pencereyi kapatmasına kesinlikle izin vermiyor), 450ms
+        // sonra hâlâ açıksa artık kullanıcıyı bilgilendiriyoruz ve normal geri
+        // tuşu akışına dönebilmesi için bayrağı sıfırlıyoruz.
         setTimeout(() => {
           if (document.visibilityState !== 'hidden') {
+            appExitInProgress = false;
             showToast('Tarayıcı güvenlik nedeniyle otomatik kapatmaya izin vermiyor, uygulamayı manuel kapatman gerekebilir.', 'error');
           }
-        }, 150);
+        }, 450);
       }
 
       // ------------------------------------------------------------------------
