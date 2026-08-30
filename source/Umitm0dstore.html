@@ -31175,6 +31175,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const futbolMatchDetailCache = {}; // matchId -> proxy yanıtı, aynı maça tekrar girişte fetch yapmasın
     const futbolTeamLogo = (id) => id ? `${FUTBOL_ASSETS_BASE}teams/${encodeURIComponent(id)}.png` : '';
     const futbolLeagueLogo = (code) => code ? `${FUTBOL_ASSETS_BASE}leagues/${encodeURIComponent(code)}.png` : '';
+    // Maç detay verisi (teamForm/topScorers/miniStandings/h2h — hepsi worker'ın
+    // FotMob matchDetails ucundan geldiği yerler) takım kimliklerini Ballinc'in
+    // DEĞİL FotMob'un kendi id sistemiyle taşıyor (worker'a giden home/away
+    // parametreleri = FotMob fm id'leri). futbolTeamLogo/futbolTeamCrest bu
+    // id'leri Ballinc'in assets sunucusunda arıyordu ve hep 404 alıp logoyu
+    // gizliyordu (bkz. onerror). Bu yüzden maç detayı içindeki HER logo için
+    // FotMob'un kendi CDN'i (oyuncu fotoğraflarıyla aynı domain) kullanılıyor.
+    const futbolTeamLogoFm = (fmId) => fmId ? `https://images.fotmob.com/image_resources/logo/teamlogo/${encodeURIComponent(fmId)}.png` : '';
+    function futbolTeamCrestFm(fmId) {
+      const src = futbolTeamLogoFm(fmId);
+      if (!src) return '';
+      return `<img src="${src}" alt="" loading="lazy" style="width:22px; height:22px; object-fit:contain; flex:0 0 auto;" onerror="this.style.visibility='hidden';">`;
+    }
     // Ballinc pipeline'ının ürettiği liglerin TAMAMI (bkz. ballinc-web-main/
     // pipeline/config.py LEAGUES) — büyük 5 lig, Süper Lig, Avrupa
     // kupalarına takım gönderen 10 ikinci kademe lig ve 3 Avrupa kupası.
@@ -31382,8 +31395,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // ---- Sonuçlar ----
+    // Ballinc'in ürettiği data.results, kendi pipeline'ının çalışma sıklığına
+    // (worker'da 15 dk cache) bağlı — bugün oynanmış/biten bir maç, Ballinc
+    // henüz güncellemediyse bu listede görünmeyebiliyor. Bunu telafi etmek
+    // için data.matches (fikstür) içinden kick-off saati geçmiş olan
+    // maçları da "muhtemelen bitmiş" sayıp sonuçlara ekliyoruz — skor henüz
+    // elimizde olmasa da kart tıklanınca futbolFetchMatchDetail zaten
+    // FotMob'dan güncel skoru/detayı çekip gösteriyor (bkz. futbolMatchHeaderHTML,
+    // payload geldiğinde skor ve "Bitti"/"CANLI" durumunu kendisi çiziyor).
     function futbolResultsHTML(data) {
-      const results = (data.results || []).slice().sort((a, b) => (b.kickoff || '').localeCompare(a.kickoff || ''));
+      const now = Date.now();
+      const byKey = new Map();
+      for (const r of (data.results || [])) {
+        const key = `${r.home?.id || ''}:${r.away?.id || ''}:${(r.kickoff || '').slice(0, 10)}`;
+        byKey.set(key, r);
+      }
+      // Fikstürden, saati geçmiş ama results listesinde henüz karşılığı
+      // olmayan maçları ekle. Skor alanları bilinmediği için '-' gösterilir,
+      // detay açılınca gerçek sonuç FotMob'dan gelir.
+      for (const m of (data.matches || [])) {
+        if (!m.kickoff) continue;
+        const kt = Date.parse(m.kickoff);
+        if (!Number.isFinite(kt) || kt > now) continue;
+        const key = `${m.home?.id || ''}:${m.away?.id || ''}:${(m.kickoff || '').slice(0, 10)}`;
+        if (byKey.has(key)) continue;
+        byKey.set(key, m);
+      }
+      const results = [...byKey.values()].sort((a, b) => (b.kickoff || '').localeCompare(a.kickoff || ''));
       if (!results.length) {
         return `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Henüz oynanmış maç yok.</div>`;
       }
@@ -31678,6 +31716,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!view || !contentEl) return;
       titleEl.innerHTML = `<i class="fas fa-futbol" style="color:#00ff88;"></i> ${esc2(m.homeName)} - ${esc2(m.awayName)}`;
       if (headerEl) headerEl.innerHTML = futbolMatchHeaderHTML(m, null);
+      if (m.kickoff && Date.parse(m.kickoff) > Date.now()) futbolStartStartCountdown(m.kickoff);
+      else futbolStopStartCountdown();
       futbolMatchDetailCurrentTab = 'bilgiler';
       renderFutbolMatchDetailTabs();
       view.style.display = 'block';
@@ -31694,9 +31734,61 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // gibi sekmelerin üstünde sabit kalır. İki aşamalı çizilir: önce (henüz
     // maç detayı gelmeden) sade saat/logo hali, veri gelince goller ve
     // "Bitti" durumuyla birlikte tam hali (bkz. futbolFetchMatchDetail).
+    // Başlamamış maçlarda saat altında geri sayım (gün/saat/dk/sn — kickoff
+    // 24 saatten yakınsa saat:dk:sn, uzaksa X gün Y saat şeklinde kısaltılmış
+    // gösterim). futbolStartCountdownInterval her maç detay açılışında
+    // temizlenip yeniden kuruluyor ki arka planda birikmesin.
+    let futbolStartCountdownInterval = null;
+    function futbolStartCountdownText(kickoffIso) {
+      const target = Date.parse(kickoffIso);
+      if (!Number.isFinite(target)) return null;
+      const diff = target - Date.now();
+      if (diff <= 0) return null; // kickoff geçti: countdown yerine üst katman zaten "Bitti"/"CANLI"ya geçecek
+      const totalSec = Math.floor(diff / 1000);
+      const days = Math.floor(totalSec / 86400);
+      const hours = Math.floor((totalSec % 86400) / 3600);
+      const mins = Math.floor((totalSec % 3600) / 60);
+      const secs = totalSec % 60;
+      const pad = (n) => String(n).padStart(2, '0');
+      if (days > 0) return `${days} gün ${pad(hours)} sa sonra başlıyor`;
+      return `${pad(hours)}:${pad(mins)}:${pad(secs)} sonra başlıyor`;
+    }
+    function futbolStopStartCountdown() {
+      if (futbolStartCountdownInterval) {
+        clearInterval(futbolStartCountdownInterval);
+        futbolStartCountdownInterval = null;
+      }
+    }
+    function futbolStartStartCountdown(kickoffIso) {
+      futbolStopStartCountdown();
+      const tick = () => {
+        const el = document.getElementById('futbolStartCountdown');
+        if (!el) { futbolStopStartCountdown(); return; }
+        const text = futbolStartCountdownText(kickoffIso);
+        if (!text) {
+          // Kickoff anına ulaşıldı: sabit metne düşüp interval'i durdur —
+          // gerçek "CANLI"/"Bitti" durumu bir sonraki veri yenilemesinde
+          // (futbolFetchMatchDetail tekrar açılınca) header zaten güncellenir.
+          el.textContent = 'Başlıyor...';
+          futbolStopStartCountdown();
+          return;
+        }
+        el.textContent = text;
+      };
+      tick();
+      futbolStartCountdownInterval = setInterval(tick, 1000);
+    }
     function futbolMatchHeaderHTML(m, payload) {
       const goals = payload?.goals || [];
-      const played = !!payload; // payload geldiyse maç detayına ulaşılmış demektir
+      // "played": worker'ın kendi hesapladığı preview.played (olay listesi
+      // dolu mu / header.status.finished|started) öncelikli — yalnızca
+      // payload varlığına bakmak yanlış pozitif veriyordu: henüz kickoff'u
+      // gelmemiş bir fikstür maçına (futbolFixturesHTML üzerinden) girilince
+      // FotMob preview verisi (stadyum/hakem gibi) payload olarak dönüyor
+      // ama maç oynanmamış oluyor — bu durumda "Bitti" yerine saat+geri
+      // sayım gösterilmesi gerekiyor (bkz. Görsel: başlamamış maçta
+      // countdown talebi).
+      const played = payload ? (payload.preview?.played ?? true) : false;
       const homeGoals = goals.filter(g => (g.own ? !g.home : g.home));
       const awayGoals = goals.filter(g => (g.own ? g.home : !g.home));
       // Skor: kendi kalesine atılan goller karşı takımın hanesine yazılır —
@@ -31704,10 +31796,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // yansıtılıyor, burada da aynı kuralı uyguluyoruz.
       const scoreOf = (isHome) => goals.filter(g => (g.own ? g.home !== isHome : g.home === isHome)).length;
       const hg = scoreOf(true), ag = scoreOf(false);
+      // Başlamamış maçta saatin altına geri sayım satırı eklenir; id'si
+      // sabit tutulup futbolStartStartCountdown ile saniyede bir güncellenir
+      // (bkz. futbolOpenMatchDetail/futbolRenderMatchDetailTab çağrıları).
+      const countdownText = !played ? futbolStartCountdownText(m.kickoff) : null;
       const scoreLine = played
         ? `<div style="color:var(--text); font-size:30px; font-weight:800; line-height:1;">${hg} - ${ag}</div>
            <div style="color:#9a9aa8; font-size:12px; font-weight:600; margin-top:3px;">${payload?.ongoing ? 'CANLI' : 'Bitti'}</div>`
-        : `<div style="color:var(--text); font-size:20px; font-weight:800;">${esc2(futbolFmtTime(m.kickoff))}</div>`;
+        : `<div style="color:var(--text); font-size:20px; font-weight:800;">${esc2(futbolFmtTime(m.kickoff))}</div>
+           ${countdownText ? `<div id="futbolStartCountdown" style="color:#00ff88; font-size:11px; font-weight:700; margin-top:3px; white-space:nowrap;">${esc2(countdownText)}</div>` : ''}`;
       const goalLine = (g) => `<div style="color:#9a9aa8; font-size:11px; line-height:1.6; white-space:nowrap;">${esc2(g.name)}${g.minute != null ? ` ${esc2(g.minute)}'` : ''}${g.penalty ? ' (P)' : ''}${g.own ? ' (KK)' : ''}</div>`;
       return `
         <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:8px; padding:6px 0 4px;">
@@ -31776,6 +31873,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // durumu ilk açılışta (payload yok) gösterilemiyordu.
       const headerEl = document.getElementById('futbolMatchDetailHeader');
       if (headerEl) headerEl.innerHTML = futbolMatchHeaderHTML(m, payload);
+      // futbolMatchHeaderHTML'deki AYNI played hesabı: preview.played varsa
+      // onu kullan, yoksa payload varlığı (bkz. yukarıdaki fonksiyon
+      // yorumu). Maç oynanmadıysa (yeniden çizilen header'daki YENİ
+      // #futbolStartCountdown elemanına bağlı olarak) geri sayımı başlat;
+      // oynandıysa/canlıysa durdur.
+      const played = payload ? (payload.preview?.played ?? true) : false;
+      if (!played && m.kickoff && Date.parse(m.kickoff) > Date.now()) futbolStartStartCountdown(m.kickoff);
+      else futbolStopStartCountdown();
       futbolRenderCurrentMatchDetailTab();
     }
     function futbolRenderCurrentMatchDetailTab() {
@@ -31788,6 +31893,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (view) view.style.display = 'none';
       futbolMatchDetailLastPayload = null;
       futbolMatchDetailLastM = null;
+      futbolStopStartCountdown();
     }
     document.getElementById('futbolMatchDetailBackBtn')?.addEventListener('click', futbolCloseMatchDetail);
     // Sağ/sol sürükleme ile sekmeler arası hızlı geçiş (FotMob'daki gibi):
@@ -31917,6 +32023,47 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         ${goals.length ? `<div style="color:#9a9aa8; font-size:11px; font-weight:700; margin-bottom:4px;">GOLLER</div>${goals.map(goalLine).join('')}` : ''}
         ${reds.length ? `<div style="color:#9a9aa8; font-size:11px; font-weight:700; margin:${goals.length ? '10px' : '0'} 0 4px;">KIRMIZI KARTLAR</div>${reds.map(redLine).join('')}` : ''}
       </section>`;
+    }
+    // "not" tipi olaylar (worker'ın Offside/Comment gibi tipleri düz metin
+    // olarak geçirdiği durumlar — bkz. futbol-data-proxy.js buildTimeline):
+    // FotMob'un bu alanı ham İngilizce cümle olarak dolduruyor (Görsel 4'teki
+    // "Attempt missed...", "Foul by...", "...wins a free kick..." gibi).
+    // En sık görülen kalıpları burada Türkçeye çeviriyoruz; tanımadığımız
+    // yeni bir kalıp gelirse ham İngilizce cümleye düşülüyor (bilgi
+    // kaybolmasın diye) — kalıp havuzu genişledikçe burası güncellenir.
+    function futbolTranslateEventText(text) {
+      if (!text) return text;
+      const rules = [
+        [/^Foul by (.+?)\s*\((.+?)\)\.?$/i, (m) => `Faul: ${m[1]} (${m[2]}).`],
+        [/^(.+?) \((.+?)\) wins a free kick in the (attacking|defensive) half\.?$/i,
+          (m) => `${m[1]} (${m[2]}) ${m[3] === 'attacking' ? 'hücum' : 'savunma'} bölgesinde faul kazandı.`],
+        [/^Corner,\s*(.+?)\.\s*Conceded by (.+?)\.?$/i,
+          (m) => `Korner, ${m[1]}. Kornere sebep olan: ${m[2]}.`],
+        [/^Offside,\s*(.+?)\.\s*(.+?) is caught offside\.?$/i,
+          (m) => `Ofsayt, ${m[1]}. ${m[2]} ofsayt pozisyonunda kaldı.`],
+        [/^Attempt (missed|saved|blocked)\.\s*(.+?)\s*(header|left[- ]?foot(?:ed)? shot|right[- ]?foot(?:ed)? shot)\s*from\s*(.+?)\s*(?:misses to the (left|right)(?: and high)?|is saved (?:in the centre of the goal|in the bottom (?:left|right) corner)|is blocked)\.?\s*(?:Assisted by (.+?)(?:\s*with a (.+?))?)?\.?$/i,
+          (m) => {
+            const who = m[2];
+            const shotType = /header/i.test(m[3]) ? 'kafa vuruşu' : /left/i.test(m[3]) ? 'sol ayak vuruşu' : 'sağ ayak vuruşu';
+            const outcome = m[1] === 'missed' ? 'auta gitti' : m[1] === 'saved' ? 'kurtarıldı' : 'bloklandı';
+            const assist = m[6] ? ` (${m[6]} asisti${m[7] ? `, ${m[7]}` : ''})` : '';
+            return `Şut ${outcome}. ${who} ${shotType} çekti${assist}.`;
+          }],
+        [/^Substitution,\s*(.+?)\.\s*(.+?) replaces (.+?)\.?$/i,
+          (m) => `Oyuncu değişikliği, ${m[1]}. ${m[2]} girdi, ${m[3]} çıktı.`],
+        [/^Delay in match(?:,\s*(.+?))? because of an injury\.?$/i,
+          (m) => `Maçta sakatlık nedeniyle gecikme${m[1] ? ` (${m[1]})` : ''}.`],
+        [/^(.+?) is shown the yellow card(?:\s*for a bad foul)?\.?$/i,
+          (m) => `${m[1]} sarı kart gördü.`],
+        [/^Hand ball by (.+?)\.?$/i, (m) => `El: ${m[1]}.`],
+        [/^Penalty (.+?)\.\s*(.+?) draws a foul in the penalty area\.?$/i,
+          (m) => `Penaltı ${m[1] === 'conceded' ? 'verildi' : m[1]}. ${m[2]} ceza sahasında faule uğradı.`]
+      ];
+      for (const [re, fn] of rules) {
+        const m = text.match(re);
+        if (m) return fn(m);
+      }
+      return text; // tanınmayan kalıp: ham İngilizce metin (bilgi kaybolmasın)
     }
     // VAR kararlarının Türkçesi — worker zaten anahtar+FotMob metnini
     // birlikte gönderiyor, listede olmayan bir karar gelirse ham metne düşülüyor.
@@ -32048,27 +32195,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       if (e.t === 'gol') {
-        // Görseldeki gibi: altın/sarı gradyanlı kart, üstte dakika + "Goal!",
-        // altında oyuncu satırı, sonra ham cümle, en altta kale diyagramı +
-        // Shot type / Situation / Result.
+        // Görseldeki gibi: altın/sarı gradyanlı kart, üstte dakika + "Gol!",
+        // altında oyuncu satırı, sonra Türkçe cümle, en altta kale diyagramı +
+        // Şut tipi / Pozisyon / Sonuç.
         const marks = `${e.pen ? ' (P)' : ''}${e.own ? ' (KK)' : ''}`;
         const scoreLine = e.score
-          ? `Goal! ${esc2(m?.homeName || '')} ${e.score[0]}, ${esc2(m?.awayName || '')} ${e.score[1]}. ${esc2(e.name)}${marks}${e.assist ? ` (${esc2(e.assist)} asisti)` : ''}.`
-          : `Goal! ${esc2(e.name)}${marks}.`;
+          ? `Gol! ${esc2(m?.homeName || '')} ${e.score[0]}, ${esc2(m?.awayName || '')} ${e.score[1]}. ${esc2(e.name)}${marks}${e.assist ? ` (${esc2(e.assist)} asisti)` : ''}.`
+          : `Gol! ${esc2(e.name)}${marks}.`;
         const shot = e.shot;
         const shotRows = shot ? `
           <div style="display:flex; gap:14px; align-items:flex-start; margin-top:12px;">
             ${futbolGoalMouthSVG(shot.onGoal)}
             <div style="flex:1; min-width:0; font-size:12px;">
-              ${shot.shotType ? `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,0.08);"><span style="color:#9a9aa8;">Shot type</span><span style="color:var(--text); font-weight:600;">${esc2(shot.shotType)}</span></div>` : ''}
-              ${shot.situation ? `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,0.08);"><span style="color:#9a9aa8;">Situation</span><span style="color:var(--text); font-weight:600;">${esc2(shot.situation)}</span></div>` : ''}
-              <div style="display:flex; justify-content:space-between; padding:3px 0;"><span style="color:#9a9aa8;">Result</span><span style="color:var(--text); font-weight:600;">Goal</span></div>
+              ${shot.shotType ? `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,0.08);"><span style="color:#9a9aa8;">Şut tipi</span><span style="color:var(--text); font-weight:600;">${esc2(shot.shotType)}</span></div>` : ''}
+              ${shot.situation ? `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,0.08);"><span style="color:#9a9aa8;">Pozisyon</span><span style="color:var(--text); font-weight:600;">${esc2(shot.situation)}</span></div>` : ''}
+              <div style="display:flex; justify-content:space-between; padding:3px 0;"><span style="color:#9a9aa8;">Sonuç</span><span style="color:var(--text); font-weight:600;">Gol</span></div>
             </div>
           </div>` : '';
         return `<div style="border-radius:10px; padding:14px; margin-bottom:10px; background:linear-gradient(180deg, rgba(230,180,20,0.22), rgba(230,180,20,0.05));">
           <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px;">
             <span style="background:rgba(0,0,0,0.35); color:var(--text); font-size:12px; font-weight:800; padding:2px 8px; border-radius:10px;">${esc2(minute)}</span>
-            <span style="color:var(--text); font-size:17px; font-weight:800;">Goal!</span>
+            <span style="color:var(--text); font-size:17px; font-weight:800;">Gol!</span>
           </div>
           ${playerRow()}
           <div style="color:var(--text); font-size:13px; line-height:1.5;">${scoreLine}</div>
@@ -32077,16 +32224,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       // Diğer tüm olaylar: standart kart, dakika kalın üstte, oyuncu satırı
-      // (varsa), altında ham/özet metin.
+      // (varsa), altında Türkçe özet metin.
       let bodyText = '';
       if (e.t === 'not') {
-        bodyText = e.text ? esc2(e.text) : '';
+        bodyText = e.text ? esc2(futbolTranslateEventText(e.text)) : '';
         if (!bodyText) return '';
       } else if (e.t === 'kart') {
-        const title = e.card === 'ikinci' ? 'Second yellow card' : e.card === 'kirmizi' ? 'Red card' : 'Yellow card';
-        bodyText = `${esc2(title)}${teamName ? `, ${esc2(teamName)}` : ''}. ${esc2(e.name)} ${e.card === 'sari' ? 'is booked' : 'is sent off'}.`;
+        const title = e.card === 'ikinci' ? 'İkinci sarı kart' : e.card === 'kirmizi' ? 'Kırmızı kart' : 'Sarı kart';
+        bodyText = `${esc2(title)}${teamName ? `, ${esc2(teamName)}` : ''}. ${esc2(e.name)} ${e.card === 'sari' ? 'sarı kart gördü' : 'oyundan atıldı'}.`;
       } else if (e.t === 'degisiklik') {
-        bodyText = `Substitution, ${esc2(teamName || '')}. ${esc2(e.in)} replaces ${esc2(e.out)}.`;
+        bodyText = `Oyuncu değişikliği, ${esc2(teamName || '')}. ${esc2(e.in)} oyuna girdi, ${esc2(e.out)} oyundan çıktı.`;
       } else if (e.t === 'var') {
         const what = futbolVarText(e);
         bodyText = `VAR${what ? ` — ${esc2(what)}` : ''}${e.name ? `: ${esc2(e.name)}` : ''}.`;
@@ -32353,9 +32500,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         ${subs.map(card).join('')}
       </div>`;
     }
-    // Sakat/cezalı oyuncular tek sütun liste: solda yuvarlak foto (kırmızı
-    // + ikonu ile), sağda isim + gerekçe (görseldeki gibi).
-    function futbolLineupUnavailableGridHTML(list) {
+    // Sakat/cezalı oyuncular: iki takım AYRI bölüm halinde (görseldeki gibi
+    // tek karışık liste yerine önce ev sahibi, sonra deplasman takımının
+    // kendi başlığı altında) — solda yuvarlak foto (kırmızı + ikonu ile),
+    // sağda isim + gerekçe (worker artık "Sakat"/"Cezalı" + varsa dönüş
+    // tahminini Türkçeye çevirip tek reason string'inde döndürüyor).
+    function futbolUnavailableTeamSectionHTML(list, teamName, teamId) {
       if (!list || !list.length) return '';
       const card = (p) => {
         const photoUrl = p.id ? `https://images.fotmob.com/image_resources/playerimages/${p.id}.png` : null;
@@ -32369,11 +32519,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         </div>`;
       };
       return `<section style="${FUTBOL_CARD_STYLE}">
-        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:14px;">Sakat ve cezalı oyuncular</div>
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:14px;">
+          ${futbolTeamCrest(teamId)}
+          <div style="color:var(--text); font-size:13px; font-weight:700;">${esc2(teamName || '')} — Sakat ve cezalı oyuncular</div>
+        </div>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:18px 10px;">
           ${list.map(card).join('')}
         </div>
       </section>`;
+    }
+    function futbolLineupUnavailableGridHTML(home, away, m) {
+      return futbolUnavailableTeamSectionHTML(home?.unavailable, m?.homeName, m?.homeId)
+        + futbolUnavailableTeamSectionHTML(away?.unavailable, m?.awayName, m?.awayId);
     }
     // Görseldeki gibi: bir takım üstte sahadaki 11 diziliş, hemen altında
     // aynı takımın antrenörü + yedek kulübesi + sakat/cezalılar, sonra
@@ -32407,10 +32564,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function futbolLineupHTML(lineup, m) {
       if (!lineup || (!lineup.home && !lineup.away)) return '';
       const home = lineup.home, away = lineup.away;
-      const combinedUnavailable = [...(home?.unavailable || []), ...(away?.unavailable || [])];
       return futbolLineupTeamBlockHTML(home, m?.homeName, m?.homeId)
         + futbolLineupTeamBlockHTML(away, m?.awayName, m?.awayId)
-        + futbolLineupUnavailableGridHTML(combinedUnavailable);
+        + futbolLineupUnavailableGridHTML(home, away, m);
     }
 
     // ---- Önizleme (stadyum / hava / hakem / TV / oylama) ----
@@ -32471,7 +32627,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             ${rows.map(r => `<tr>
               <td style="padding:6px 4px; color:#9a9aa8;">${esc2(r.rank ?? '')}</td>
               <td style="padding:6px 4px; color:var(--text); font-weight:600;">
-                <div style="display:flex; align-items:center; gap:6px;">${futbolTeamCrest(r.id)}<span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(r.name)}</span></div>
+                <div style="display:flex; align-items:center; gap:6px;">${futbolTeamCrestFm(r.id)}<span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(r.name)}</span></div>
               </td>
               <td style="padding:6px 4px; text-align:center; color:var(--text-secondary);">${r.played ?? ''}</td>
               <td style="padding:6px 4px; text-align:center; color:var(--text-secondary);">${r.w ?? ''}</td>
@@ -32497,7 +32653,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const col = (list) => (list || []).map(mm => `
         <div style="display:flex; align-items:center; gap:8px; padding:6px 0;">
           ${badge(mm)}
-          ${futbolTeamCrest(mm.opponentId)}
+          ${futbolTeamCrestFm(mm.opponentId)}
         </div>`).join('');
       return `<section style="${FUTBOL_CARD_STYLE}">
         <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:10px;">Takım formu</div>
@@ -32519,9 +32675,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             ${nm.league ? `<span style="background:rgba(255,255,255,0.06); color:var(--text); font-size:10.5px; font-weight:700; padding:3px 9px; border-radius:10px;">${esc2(nm.league)}</span>` : ''}
           </div>
           <div style="display:flex; align-items:center; justify-content:center; gap:10px; font-size:13px; color:var(--text); font-weight:600;">
-            <span>${esc2(nm.homeName)}</span>${futbolTeamCrest(nm.homeId)}
+            <span>${esc2(nm.homeName)}</span>${futbolTeamCrestFm(nm.homeId)}
             <span style="color:#9a9aa8; font-weight:700;">${esc2(futbolFmtTime ? futbolFmtTime(nm.date) : '')}</span>
-            ${futbolTeamCrest(nm.awayId)}<span>${esc2(nm.awayName)}</span>
+            ${futbolTeamCrestFm(nm.awayId)}<span>${esc2(nm.awayName)}</span>
           </div>
         </div>`;
       return `<section style="${FUTBOL_CARD_STYLE}">
@@ -32535,7 +32691,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!notes || !notes.length) return '';
       const row = (n) => `
         <div style="display:flex; align-items:stretch; gap:12px; padding:10px 0; ${n !== notes[0] ? 'border-top:1px solid rgba(255,255,255,0.05);' : ''}">
-          ${n.teamId ? `<div style="flex:0 0 auto; display:flex; align-items:center;">${futbolTeamCrest(n.teamId)}</div>` : '<div style="flex:0 0 auto; width:24px;"></div>'}
+          ${n.teamId ? `<div style="flex:0 0 auto; display:flex; align-items:center;">${futbolTeamCrestFm(n.teamId)}</div>` : '<div style="flex:0 0 auto; width:24px;"></div>'}
           <div style="flex:0 0 auto; width:2px; background:#ff7a45; border-radius:2px;"></div>
           <div style="flex:1; color:var(--text); font-size:13px; line-height:1.5;">${esc2(n.text)}</div>
         </div>`;
