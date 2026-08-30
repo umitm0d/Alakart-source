@@ -1025,6 +1025,7 @@ select:focus-visible, textarea:focus-visible,
 
       <div id="pw">
         <video id="vid" autoplay playsinline webkit-playsinline></video>
+        <iframe id="embedFrame" style="display:none;position:absolute;inset:0;width:100%;height:100%;border:0;background:#000" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>
         <div id="spin"></div>
 
         <div id="dbl-hint">
@@ -1558,6 +1559,36 @@ function addPl(){
 function delPl(ev,i){ev.stopPropagation();pls.splice(i,1);if(actPl>=pls.length)actPl=pls.length-1;if(actPl<0)actPl=null;savePls();renderSaved();updLaunch();}
 function updLaunch(){document.getElementById('btn-launch').disabled=!pls.length||actPl===null;}
 
+/* films.m3u gibi listelerde bazı girdiler canlı yayın değil, kendi
+   oynatıcısını barındıran bir embed sayfasıdır (vidmody.com/vs/{imdb_id}).
+   Bunlar Xtream/JSON akışı gibi ayrı "vod" alanıyla gelmiyor — normal
+   #EXTINF satırları olarak channels listesine karışıyor. M3U yüklendikten
+   sonra bu girdileri isEmbedUrl() ile ayıklayıp gerçek vodList'e taşıyoruz
+   ki hem doğru sekmede (Filmler) hem doğru player mantığıyla (playVod →
+   openEmbedPlayer) açılsınlar, "CANLI" listesinde kalıp HLS.js'e
+   sokulmasınlar.
+   İsimdeki "⭐ 9.198" gibi TMDB puanını da ayrıştırıp rating/vcard-meta
+   alanına, tvg-logo'yu poster'a taşıyoruz. */
+function splitEmbedVodFromChannels(chs){
+  const live=[], vod=[];
+  chs.forEach((c,i)=>{
+    if(isEmbedUrl(c.url)){
+      const m=c.name.match(/^(.*?)\s*⭐\s*([\d.]+)\s*$/);
+      vod.push({
+        id:'m3u_embed_'+i,
+        name:(m?m[1]:c.name).trim(),
+        rating:m?m[2]:'',
+        poster:c.logo||'',
+        group:c.group||'DİĞER',
+        url:c.url
+      });
+    }else{
+      live.push(c);
+    }
+  });
+  return {live,vod};
+}
+
 function loadDemo(){
   pls.push({name:'Demo — TRT Kanalları',url:'DEMO',epg:'',channels:[],epgData:{},loaded:false,demo:true});
   actPl=pls.length-1; savePls(); renderSaved(); updLaunch();
@@ -1594,7 +1625,8 @@ async function launch(){
       if(!pl.channels.length)throw new Error('Kanal bulunamadı');
       if(pl.epg){setLd(60);setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPG(pl.epg);}catch(x){}}
       pl.loaded=true;
-      pl.vod=[]; pl.series=[];
+      const split=splitEmbedVodFromChannels(pl.channels);
+      pl.channels=split.live; pl.vod=split.vod; pl.series=[];
     }catch(x){hideLoad();toast(x.message,'err');return;}
   }
   setLd(90);
@@ -1809,13 +1841,14 @@ function chCreatePoolRow(){
     <button class="chi-fav" title="Favoriye ekle">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
     </button>
-    <div class="ltag">CANLI</div>`;
+    <div class="ltag" data-ltag>CANLI</div>`;
   d._els={
     n:d.querySelector('.chi-n'),
     logoWrap:d.querySelector('.chi-logo'),
     nm:d.querySelector('.chi-nm'),
     ep:d.querySelector('.chi-ep'),
-    fav:d.querySelector('.chi-fav')
+    fav:d.querySelector('.chi-fav'),
+    ltag:d.querySelector('[data-ltag]')
   };
   return d;
 }
@@ -1836,6 +1869,10 @@ function chFillPoolRow(d,ch,posIdx){
   els.fav.classList.toggle('on',isFav);
   els.fav.dataset.favRi=ri;
   els.fav.title=isFav?'Favoriden çıkar':'Favoriye ekle';
+  // vidmody gibi embed-sayfa linkleri canlı yayın değildir; liste
+  // rozetini buna göre değiştiriyoruz ki kullanıcı "CANLI" görüp
+  // yanlış beklentiye girmesin.
+  if(els.ltag) els.ltag.textContent=isEmbedUrl(ch.url)?'FİLM':'CANLI';
   // Logo: sadece URL değiştiyse img'i güncelle (aynı satır node'u yeniden
   // kullanıldığında gereksiz img yeniden yükleme/decode'unu önler).
   if(chLastLogoUrl.get(d)!==ch.logo){
@@ -2322,6 +2359,7 @@ function openPlayerOverlay(title,poster){
 }
 /* VOD/bölüm oynatırken üst sekme ve grid'e geri dönmek için. */
 function closeVodPlayer(){
+  closeEmbedPlayer();
   if(hls){hls.destroy();hls=null;}
   vid.pause(); vid.removeAttribute('src'); vid.load();
   curPlayItem=null;
@@ -2332,6 +2370,11 @@ function closeVodPlayer(){
 }
 
 function loadVodStream(url){
+  closeEmbedPlayer();
+  if(isEmbedUrl(url)){
+    openEmbedPlayer(url,curPlayItem?curPlayItem.name:'');
+    return;
+  }
   if(hls){hls.destroy();hls=null;}
   vid.pause(); vid.removeAttribute('src'); vid.load();
   vid.dataset.fit=curFit;
@@ -2425,7 +2468,38 @@ vid.addEventListener('pause',()=>{
    bilinen domainler ise proxy ile açılır. Diğerleri önce doğrudan denenir,
    HLS hata verirse proxy zincirine (STREAM_PROXY → STREAM_PROXY2 → native) düşer. */
 
+/* Doğrudan medya akışı (m3u8/ts/mp4) OLMAYIP, kendi oynatıcısını barındıran
+   bir HTML sayfası döndüren "embed" kaynaklar (ör. vidmody.com/vs/{imdb_id}).
+   Bunlar <video>/HLS.js'e asla verilemez — manifest/parse hatası verir ve
+   ekran, arkada kalan önceki (genelde canlı) yayında donuk kalır. Bu yüzden
+   streamLoad/loadVodStream bu tür linkleri hiç video pipeline'ına sokmadan
+   ayrı bir iframe'de açar. */
+const EMBED_URL_PATTERNS=[/vidmody\.com\/vs\//i];
+function isEmbedUrl(url){return EMBED_URL_PATTERNS.some(re=>re.test(url));}
+
+function openEmbedPlayer(url,title){
+  if(hls){hls.destroy();hls=null;}
+  vid.pause(); vid.removeAttribute('src'); vid.load();
+  const frame=document.getElementById('embedFrame');
+  frame.src=url;
+  frame.style.display='block';
+  vid.style.display='none';
+  showSpin(false);
+  setStatus(title||'','ok');
+}
+function closeEmbedPlayer(){
+  const frame=document.getElementById('embedFrame');
+  frame.style.display='none';
+  frame.src='about:blank';
+  vid.style.display='';
+}
+
 function streamLoad(rawUrl){
+  closeEmbedPlayer();
+  if(isEmbedUrl(rawUrl)){
+    openEmbedPlayer(rawUrl,channels[curIdx]?.name);
+    return;
+  }
   if(hls){hls.destroy();hls=null;}
   vid.pause();
   vid.removeAttribute('src');
