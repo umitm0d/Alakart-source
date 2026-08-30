@@ -11579,6 +11579,56 @@ body.low-perf .alarm-text {
         margin-bottom: 0 !important;
       }
     }
+
+    /* ---- Futbol: maç kartı favori/bildirim butonları ---- */
+    .futbol-result-card { position: relative; }
+    .futbol-card-actions {
+      position: absolute;
+      top: 8px;
+      right: 10px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      z-index: 2;
+    }
+    .futbol-action-btn {
+      flex: 0 0 auto;
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      border: none;
+      background: transparent;
+      color: #5a5a68;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+    }
+    .futbol-action-btn:hover { background: rgba(255,255,255,0.08); }
+    .futbol-action-btn:active { transform: scale(0.9); }
+    .futbol-action-btn.bell-btn.active { color: #ffc94d; }
+    .futbol-result-card.futbol-followed {
+      border-color: rgba(0,255,136,0.35) !important;
+      background: rgba(0,255,136,0.05) !important;
+    }
+    .futbol-followed-divider {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 4px 0 10px;
+      color: #00ff88;
+      font-size: 12px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+    }
+    .futbol-followed-divider .line {
+      flex: 1;
+      height: 1px;
+      background: rgba(0,255,136,0.25);
+    }
     </style>
     <!-- Firebase SDK (İndirme Sayacı + Puanlama/Yorum için) -->
     <!-- PERFORMANS: Bu 6 script önceden defer/async OLMADAN buradaydı — tarayıcı
@@ -14652,7 +14702,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         initNotifForumScope(),
         initNotifSohbetScope(),
         initNotifSuperligScope(),
-        initNotifFavTeam()
+        initNotifFavTeam(),
+        initFutbolFavMatches()
       ]);
       refreshPushStatusUI();
       
@@ -14897,6 +14948,87 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (firebaseReady && currentUser) {
         firebaseDB.ref('users/' + currentUser.uid + '/favoriTakim').set(notifFavTeam || null).catch(() => {});
       }
+    }
+    // ---- Maç bazlı favori/bildirim takibi (fikstür/sonuç kartlarındaki ⭐ / 🔔) ----
+    // notifFavTeam (yukarısı) tek bir takımı isim eşleşmesiyle izliyor; bu ise
+    // istenen SAYIDA belirli maçı ayrı ayrı işaretleyebilmek için. Anahtar
+    // home.id:away.id:kickoff-günü — aynı iki takımın farklı tarihte oynadığı
+    // maçları da ayırt eder, kickoff saatine duyarlı değildir (ertelenirse de
+    // aynı anahtar kalsın diye sadece YYYY-MM-DD kısmı kullanılır).
+    // Değer: { home, away, kickoff, addedAt } — worker tarafı bunu
+    // users/{uid}/favMatches altında okuyup canlı tarama sırasında maç
+    // eşleşirse push atar (bkz. forum-push-worker.js findFavoriteMatchUids).
+    let futbolFavMatches = {};
+    let futbolFavMatchesLoaded = false;
+    function futbolMatchKey(homeId, awayId, kickoff) {
+      const day = String(kickoff || '').slice(0, 10);
+      return `${homeId || ''}:${awayId || ''}:${day}`;
+    }
+    async function initFutbolFavMatches() {
+      if (futbolFavMatchesLoaded) return;
+      futbolFavMatches = await dbGet('futbolFavMatches', {}) || {};
+      futbolFavMatchesLoaded = true;
+      if (firebaseReady && currentUser) {
+        try {
+          const snap = await firebaseDB.ref('users/' + currentUser.uid + '/favMatches').once('value');
+          const remote = snap.val();
+          if (remote) {
+            futbolFavMatches = remote;
+            await dbSet('futbolFavMatches', futbolFavMatches);
+          }
+        } catch (e) {}
+      }
+    }
+    function isFutbolMatchFavorited(homeId, awayId, kickoff) {
+      return !!futbolFavMatches[futbolMatchKey(homeId, awayId, kickoff)];
+    }
+    async function toggleFutbolFavMatch(homeId, awayId, kickoff, homeName, awayName) {
+      await initFutbolFavMatches();
+      const key = futbolMatchKey(homeId, awayId, kickoff);
+      const willAdd = !futbolFavMatches[key];
+      if (willAdd) {
+        futbolFavMatches[key] = { home: homeName || '', away: awayName || '', kickoff: kickoff || '', addedAt: Date.now() };
+      } else {
+        delete futbolFavMatches[key];
+      }
+      await dbSet('futbolFavMatches', futbolFavMatches);
+      if (firebaseReady && currentUser) {
+        firebaseDB.ref('users/' + currentUser.uid + '/favMatches/' + encodeURIComponent(key))
+          .set(willAdd ? futbolFavMatches[key] : null).catch(() => {});
+      } else if (willAdd) {
+        showToast('Bildirim almak için giriş yapmalısın — maç yine de favorilerde en üstte kalacak.', 'info');
+      }
+      if (willAdd) showToast(`${homeName || 'Ev sahibi'} - ${awayName || 'Deplasman'} favorilere eklendi`, 'success');
+      return willAdd;
+    }
+    // Bir gün/sonuç listesindeki maçları, favorilenenler en üste (kendi
+    // aralarında kickoff sırasına göre), geri kalanı olduğu sırada kalacak
+    // şekilde yeniden diziyor. Render fonksiyonları listeyi bu fonksiyondan
+    // geçirip sonra HTML üretir.
+    function futbolSortFollowedFirst(list, getHome, getAway, getKickoff) {
+      const followed = [];
+      const rest = [];
+      for (const m of list) {
+        const h = getHome(m), a = getAway(m), k = getKickoff(m);
+        if (h && a && isFutbolMatchFavorited(h, a, k)) followed.push(m);
+        else rest.push(m);
+      }
+      followed.sort((x, y) => String(getKickoff(x) || '').localeCompare(String(getKickoff(y) || '')));
+      return { followed, rest };
+    }
+    // Tek buton: favoriye ekleme = hem "listede üstte göster" hem "bu maç için
+    // push bildirimi al" anlamına gelir (favMatches'e girmek worker taramasında
+    // otomatik push tetikler, bkz. forum-push-worker.js findFavoriteMatchUids).
+    // Zil ikonu kullanılıyor ki bildirim işlevi görsel olarak da anlaşılsın.
+    function futbolCardActionsHTML(homeId, awayId, kickoff) {
+      if (!homeId || !awayId) return '';
+      const fav = isFutbolMatchFavorited(homeId, awayId, kickoff);
+      return `
+        <div class="futbol-card-actions">
+          <button type="button" class="futbol-action-btn bell-btn${fav ? ' active' : ''}" data-fav-action="1" data-home-id="${esc2(homeId)}" data-away-id="${esc2(awayId)}" data-kickoff="${esc2(kickoff)}" title="${fav ? 'Takipten çık (bildirim kapanır)' : 'Favorile — bildirim al, üstte göster'}">
+            <i class="fa${fav ? 's' : 'r'} fa-bell"></i>
+          </button>
+        </div>`;
     }
     async function initNotifFavTeam() {
       notifFavTeam = await dbGet('notifFavTeam', '');
@@ -31389,6 +31521,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!m.started && !m.finished) return '';
       return `<span style="color:var(--text); font-size:13.5px; font-weight:800;">${esc2(String(m.homeScore ?? '-'))}</span>`;
     }
+    // Tek bir "Maçlar" (fikstür) kartını üretir — hem lig gruplarında hem
+    // üstteki "Takip ettiklerin" özetinde aynı görünüm kullanılsın diye
+    // futbolDayHTML'den ayrıştırıldı.
+    function futbolDayMatchCardHTML(m) {
+      const canOpenDetail = !!(m.home?.id && m.away?.id && m.kickoff);
+      const followed = canOpenDetail && isFutbolMatchFavorited(m.home.id, m.away.id, m.kickoff);
+      const clickAttrs = canOpenDetail
+        ? ` class="futbol-result-card${followed ? ' futbol-followed' : ''}" data-fm-home="${esc2(m.home.id)}" data-fm-away="${esc2(m.away.id)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer; padding-right:44px;"`
+        : ` style="${FUTBOL_CARD_STYLE}"`;
+      return `
+        <div${clickAttrs}>
+          ${canOpenDetail ? futbolCardActionsHTML(m.home.id, m.away.id, m.kickoff) : ''}
+          <div style="display:flex; align-items:center; gap:10px;">
+            <div style="min-width:38px; text-align:center;">${futbolDayMatchStatusHTML(m)}</div>
+            <div style="flex:1; min-width:0;">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px;">
+                <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrestFm(m.home?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</span></span>
+                ${futbolDayHomeScoreHTML(m)}
+              </div>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrestFm(m.away?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</span></span>
+                <span style="color:var(--text); font-size:13.5px; font-weight:800;">${m.started || m.finished ? esc2(String(m.awayScore ?? '-')) : ''}</span>
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
     function futbolDayHTML(data) {
       const leagues = (data.leagues || [])
         .map(lg => ({ meta: futbolDayLeagueMeta(lg), lg }))
@@ -31398,6 +31557,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       // FUTBOL_LEAGUES sırasına göre diz — Süper Lig ve büyük 5 lig önde.
       leagues.sort((a, b) => FUTBOL_LEAGUES.findIndex(x => x.code === a.meta.code) - FUTBOL_LEAGUES.findIndex(x => x.code === b.meta.code));
+      // Bu güne ait TÜM liglerdeki maçlardan favorilenenleri topla — ayrı bir
+      // "Takip ettiklerin" bloğu olarak en üste basılır. Lig grupları altında
+      // da normal yerlerinde kalırlar (kart üstünde yeşil kenarlıkla işaretli),
+      // tek fark: üstte bir kez daha, hepsi bir arada görünürler.
+      let followedHtml = '';
+      const followedMatches = [];
+      for (const { lg } of leagues) {
+        for (const m of (lg.matches || [])) {
+          if (m.home?.id && m.away?.id && m.kickoff && isFutbolMatchFavorited(m.home.id, m.away.id, m.kickoff)) {
+            followedMatches.push(m);
+          }
+        }
+      }
+      if (followedMatches.length) {
+        followedMatches.sort((a, b) => (a.kickoff || '').localeCompare(b.kickoff || ''));
+        followedHtml = `<div class="futbol-followed-divider"><i class="fas fa-bell"></i> Takip ettiklerin<span class="line"></span></div>`
+          + followedMatches.map(futbolDayMatchCardHTML).join('');
+      }
       let html = '';
       for (const { meta, lg } of leagues) {
         const matches = (lg.matches || []).slice().sort((a, b) => (a.kickoff || '').localeCompare(b.kickoff || ''));
@@ -31407,33 +31584,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <img src="${futbolLeagueLogo(meta.code)}" alt="" loading="lazy" style="width:18px; height:18px; object-fit:contain;" onerror="this.style.visibility='hidden';">
             <span style="color:var(--text); font-size:13px; font-weight:800;">${esc2(meta.label)}</span>
           </div>`;
-        for (const m of matches) {
-          const canOpenDetail = !!(m.home?.id && m.away?.id && m.kickoff);
-          const clickAttrs = canOpenDetail
-            ? ` class="futbol-result-card" data-fm-home="${esc2(m.home.id)}" data-fm-away="${esc2(m.away.id)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer;"`
-            : ` style="${FUTBOL_CARD_STYLE}"`;
-          html += `
-            <div${clickAttrs}>
-              <div style="display:flex; align-items:center; gap:10px;">
-                <div style="min-width:38px; text-align:center;">${futbolDayMatchStatusHTML(m)}</div>
-                <div style="flex:1; min-width:0;">
-                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px;">
-                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrestFm(m.home?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</span></span>
-                    ${futbolDayHomeScoreHTML(m)}
-                  </div>
-                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
-                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrestFm(m.away?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</span></span>
-                    <span style="color:var(--text); font-size:13.5px; font-weight:800;">${m.started || m.finished ? esc2(String(m.awayScore ?? '-')) : ''}</span>
-                  </div>
-                </div>
-              </div>
-            </div>`;
-        }
+        for (const m of matches) html += futbolDayMatchCardHTML(m);
       }
-      return html || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu tarihte takip edilen liglerde maç yok.</div>`;
+      if (!html && !followedHtml) {
+        return `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu tarihte takip edilen liglerde maç yok.</div>`;
+      }
+      return followedHtml + html;
     }
 
     function futbolEnsureLoaded() {
+      // Favori maç listesi bir kez okunup önbelleğe alınır; render fonksiyonları
+      // (futbolDayHTML/futbolResultsHTML) senkron çalıştığından okuma açılışta
+      // bitmiş olmalı — yüklendikten sonra ekran zaten açıksa yeniden çizilir.
+      if (!futbolFavMatchesLoaded) {
+        initFutbolFavMatches().then(() => {
+          const view = document.getElementById('futbolView');
+          if (view && view.style.display !== 'none') {
+            if (futbolCurrentSubTab === 'fikstur') futbolLoadDay(futbolCurrentDayOffset);
+            else futbolRenderCurrentTab();
+          }
+        });
+      }
       renderFutbolTopTabs();
       renderFutbolSubTabs();
       if (futbolCurrentSubTab === 'fikstur') {
@@ -31538,7 +31709,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Sonuç kartları innerHTML ile her render'da yeniden yazıldığından
     // (bkz. futbolRenderCurrentTab), tek dinleyici üst konteynere event
     // delegation ile bağlanıyor — her satıra ayrı addEventListener yerine.
-    document.getElementById('futbolContent')?.addEventListener('click', (ev) => {
+    document.getElementById('futbolContent')?.addEventListener('click', async (ev) => {
+      // Zil butonu, altındaki karta tıklanmış gibi maç detayını AÇMAMALI —
+      // stopPropagation yerine burada erken dönülüyor çünkü buton da aynı
+      // delegation konteynerine (futbolContent) bağlı.
+      const actionBtn = ev.target.closest('[data-fav-action]');
+      if (actionBtn) {
+        ev.preventDefault();
+        const homeId = actionBtn.getAttribute('data-home-id');
+        const awayId = actionBtn.getAttribute('data-away-id');
+        const kickoff = actionBtn.getAttribute('data-kickoff');
+        const card = actionBtn.closest('.futbol-result-card');
+        const homeName = card?.getAttribute('data-home-name') || '';
+        const awayName = card?.getAttribute('data-away-name') || '';
+        await toggleFutbolFavMatch(homeId, awayId, kickoff, homeName, awayName);
+        // Favorileme sırası/görünümü değişti — o an açık olan sekmeyi
+        // (fikstür günü ya da sonuçlar) yeniden çiziyoruz ki "Takip
+        // ettiklerin" bloğu ve kart kenarlığı hemen güncellensin.
+        if (futbolCurrentSubTab === 'fikstur') {
+          const dayData = futbolDayCache[futbolDayParamFor(futbolCurrentDayOffset)];
+          if (dayData) ev.currentTarget.innerHTML = futbolDayHTML(dayData);
+        } else {
+          futbolRenderCurrentTab();
+        }
+        return;
+      }
       const card = ev.target.closest('.futbol-result-card');
       if (!card) return;
       futbolOpenMatchDetail({
@@ -31637,6 +31832,41 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // elimizde olmasa da kart tıklanınca futbolFetchMatchDetail zaten
     // FotMob'dan güncel skoru/detayı çekip gösteriyor (bkz. futbolMatchHeaderHTML,
     // payload geldiğinde skor ve "Bitti"/"CANLI" durumunu kendisi çiziyor).
+    // Tek bir "Sonuçlar" kartını üretir — hem tarih gruplarında hem üstteki
+    // "Takip ettiklerin" özetinde kullanılır (bkz. futbolDayMatchCardHTML).
+    function futbolResultMatchCardHTML(m) {
+      const hg = m.home_goals ?? m.homeGoals ?? m.score?.[0];
+      const ag = m.away_goals ?? m.awayGoals ?? m.score?.[1];
+      // Detay panelini açabilmek için FotMob takım kimlikleri (home.fm/
+      // away.fm, bkz. pipeline/export.py attach_fotmob_ids) ve kickoff
+      // tarihi gerekiyor. İkisi de yoksa kart tıklanabilir olmaz — kadro
+      // dışı ligler/kupalarda fm eşlemesi eksik kalabiliyor.
+      const canOpenDetail = !!(m.home?.fm && m.away?.fm && m.kickoff);
+      // Favori anahtarı fikstürle TUTARLI olsun diye home.id/away.id kullanır
+      // (home.fm/away.fm sadece detay panelini açmak için ayrı bir kimlik seti).
+      const canFollow = !!(m.home?.id && m.away?.id && m.kickoff);
+      const followed = canFollow && isFutbolMatchFavorited(m.home.id, m.away.id, m.kickoff);
+      const clickAttrs = canOpenDetail
+        ? ` class="futbol-result-card${followed ? ' futbol-followed' : ''}" data-fm-home="${esc2(m.home.fm)}" data-fm-away="${esc2(m.away.fm)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-home-id="${esc2(m.home?.id || '')}" data-away-id="${esc2(m.away?.id || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer; padding-right:44px;"`
+        : ` style="${FUTBOL_CARD_STYLE}${canFollow ? ' padding-right:44px;' : ''}"`;
+      return `
+        <div${clickAttrs}>
+          ${canFollow ? futbolCardActionsHTML(m.home.id, m.away.id, m.kickoff) : ''}
+          <div style="display:flex; align-items:center; gap:10px;">
+            <div style="flex:1; min-width:0;">
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px;">
+                <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrest(m.home?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</span></span>
+                <span style="color:var(--text); font-size:13.5px; font-weight:800;">${hg ?? '-'}</span>
+              </div>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrest(m.away?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</span></span>
+                <span style="color:var(--text); font-size:13.5px; font-weight:800;">${ag ?? '-'}</span>
+              </div>
+              ${canOpenDetail ? `<div style="margin-top:6px; font-size:11px; color:#5a5a68;"><i class="fas fa-list-ul"></i> Kadro, kartlar ve goller için dokun</div>` : ''}
+            </div>
+          </div>
+        </div>`;
+    }
     function futbolResultsHTML(data) {
       const now = Date.now();
       const byKey = new Map();
@@ -31659,40 +31889,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!results.length) {
         return `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Henüz oynanmış maç yok.</div>`;
       }
+      let followedHtml = '';
+      const followedMatches = results.filter(m => m.home?.id && m.away?.id && m.kickoff && isFutbolMatchFavorited(m.home.id, m.away.id, m.kickoff));
+      if (followedMatches.length) {
+        followedHtml = `<div class="futbol-followed-divider"><i class="fas fa-bell"></i> Takip ettiklerin<span class="line"></span></div>`
+          + followedMatches.map(futbolResultMatchCardHTML).join('');
+      }
       const groups = futbolGroupByDate(results, 'kickoff');
       let html = '';
       for (const [dayKey, dayResults] of groups) {
         html += `<div style="color:#9a9aa8; font-size:12.5px; font-weight:700; margin:14px 0 8px;">${esc2(futbolFmtDate(dayResults[0].kickoff))}</div>`;
-        for (const m of dayResults) {
-          const hg = m.home_goals ?? m.homeGoals ?? m.score?.[0];
-          const ag = m.away_goals ?? m.awayGoals ?? m.score?.[1];
-          // Detay panelini açabilmek için FotMob takım kimlikleri (home.fm/
-          // away.fm, bkz. pipeline/export.py attach_fotmob_ids) ve kickoff
-          // tarihi gerekiyor. İkisi de yoksa kart tıklanabilir olmaz — kadro
-          // dışı ligler/kupalarda fm eşlemesi eksik kalabiliyor.
-          const canOpenDetail = !!(m.home?.fm && m.away?.fm && m.kickoff);
-          const clickAttrs = canOpenDetail
-            ? ` class="futbol-result-card" data-fm-home="${esc2(m.home.fm)}" data-fm-away="${esc2(m.away.fm)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-home-id="${esc2(m.home?.id || '')}" data-away-id="${esc2(m.away?.id || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer;"`
-            : ` style="${FUTBOL_CARD_STYLE}"`;
-          html += `
-            <div${clickAttrs}>
-              <div style="display:flex; align-items:center; gap:10px;">
-                <div style="flex:1; min-width:0;">
-                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px;">
-                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrest(m.home?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</span></span>
-                    <span style="color:var(--text); font-size:13.5px; font-weight:800;">${hg ?? '-'}</span>
-                  </div>
-                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
-                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrest(m.away?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</span></span>
-                    <span style="color:var(--text); font-size:13.5px; font-weight:800;">${ag ?? '-'}</span>
-                  </div>
-                  ${canOpenDetail ? `<div style="margin-top:6px; font-size:11px; color:#5a5a68;"><i class="fas fa-list-ul"></i> Kadro, kartlar ve goller için dokun</div>` : ''}
-                </div>
-              </div>
-            </div>`;
-        }
+        for (const m of dayResults) html += futbolResultMatchCardHTML(m);
       }
-      return html;
+      return followedHtml + html;
     }
 
     // ---- Puan Durumu (Kısa / Tam / Form + Genel/İç Saha/Deplasman/xG filtresi) ----
