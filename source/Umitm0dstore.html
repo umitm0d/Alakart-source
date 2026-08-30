@@ -31451,6 +31451,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         || (futbolStandingsFilter === 'deplasman' && allRows.some(r => r.away))
         || (futbolStandingsFilter === 'xg' && allRows.some(r => r.xg != null || r.xG != null));
       const rows = allRows.map(r => futbolStandingsRowForFilter(r, filterUsable ? futbolStandingsFilter : 'genel'));
+      // xG görünümü seçiliyse FotMob'daki gibi xG değerine göre sırala (yüksekten
+      // düşüğe) — aksi halde filtre bir şey değiştirmiş gibi görünmez, çünkü
+      // sıralama hep rank'e göre kalır.
+      if (futbolStandingsFilter === 'xg' && filterUsable) {
+        rows.sort((a, b) => (parseFloat(b.xg ?? b.xG) || 0) - (parseFloat(a.xg ?? a.xG) || 0));
+      }
       // Kullanıcı İç Saha/Deplasman/xG seçtiğinde veri gerçekten yoksa (worker
       // bu kırılımı sağlayamadıysa) sessizce Genel'e düşmek yerine bunu üstte
       // küçük bir notla belirtiyoruz — böylece "tıklayınca değişmiyor" izlenimi
@@ -31525,6 +31531,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 <th style="padding:6px 4px; text-align:center;">YG</th>
                 <th style="padding:6px 4px; text-align:center;">AV</th>
                 <th style="padding:6px 4px; text-align:center; font-weight:800;">P</th>
+                ${futbolStandingsFilter === 'xg' && filterUsable ? '<th style="padding:6px 4px; text-align:center;">xG</th>' : ''}
                 <th style="padding:6px 4px; text-align:right;">Form</th>
               </tr>
             </thead>
@@ -31546,6 +31553,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                   <td style="padding:7px 4px; text-align:center; color:var(--text-secondary);">${r.ga ?? ''}</td>
                   <td style="padding:7px 4px; text-align:center; color:var(--text-secondary);">${r.gd ?? ''}</td>
                   <td style="padding:7px 4px; text-align:center; color:var(--text); font-weight:800;">${r.points ?? ''}</td>
+                  ${futbolStandingsFilter === 'xg' && filterUsable ? `<td style="padding:7px 4px; text-align:center; color:#00ff88; font-weight:700;">${(parseFloat(r.xg ?? r.xG) || 0).toFixed(2)}</td>` : ''}
                   <td style="padding:7px 4px; text-align:right;">${(r.form || []).slice(-5).map(formBadge).join('')}</td>
                 </tr>`).join('')}
             </tbody>
@@ -31565,6 +31573,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 <th style="padding:6px 4px; text-align:center;">M</th>
                 <th style="padding:6px 4px; text-align:center;">AV</th>
                 <th style="padding:6px 4px; text-align:center; font-weight:800;">P</th>
+                ${futbolStandingsFilter === 'xg' && filterUsable ? '<th style="padding:6px 4px; text-align:center;">xG</th>' : ''}
                 <th style="padding:6px 4px; text-align:right;">Form</th>
               </tr>
             </thead>
@@ -31584,6 +31593,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                   <td style="padding:7px 4px; text-align:center; color:var(--text-secondary);">${r.l ?? ''}</td>
                   <td style="padding:7px 4px; text-align:center; color:var(--text-secondary);">${r.gd ?? ''}</td>
                   <td style="padding:7px 4px; text-align:center; color:var(--text); font-weight:800;">${r.points ?? ''}</td>
+                  ${futbolStandingsFilter === 'xg' && filterUsable ? `<td style="padding:7px 4px; text-align:center; color:#00ff88; font-weight:700;">${(parseFloat(r.xg ?? r.xG) || 0).toFixed(2)}</td>` : ''}
                   <td style="padding:7px 4px; text-align:right; white-space:nowrap;">${(r.form || []).slice(-5).map(f => `<span style="display:inline-block; width:7px; height:7px; border-radius:50%; background:${f === 'G' ? '#00ff88' : f === 'B' ? '#ffc107' : f === 'M' ? '#ff6b6b' : '#555'}; margin-left:3px;"></span>`).join('')}</td>
                 </tr>`).join('')}
             </tbody>
@@ -31780,6 +31790,41 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       futbolMatchDetailLastM = null;
     }
     document.getElementById('futbolMatchDetailBackBtn')?.addEventListener('click', futbolCloseMatchDetail);
+    // Sağ/sol sürükleme ile sekmeler arası hızlı geçiş (FotMob'daki gibi):
+    // yatay hareket dikey hareketten belirgin şekilde büyükse ve eşiği
+    // geçiyorsa aktif sekmeyi bir öncekine/sonrakine kaydırır. Dikey
+    // scroll'u bozmamak için yalnızca net yatay sürüklemede tetiklenir.
+    (function setupFutbolSwipe() {
+      const contentEl = document.getElementById('futbolMatchDetailContent');
+      if (!contentEl) return;
+      let startX = 0, startY = 0, tracking = false;
+      const SWIPE_THRESHOLD = 50;
+      contentEl.addEventListener('touchstart', (ev) => {
+        if (ev.touches.length !== 1) return;
+        startX = ev.touches[0].clientX;
+        startY = ev.touches[0].clientY;
+        tracking = true;
+      }, { passive: true });
+      contentEl.addEventListener('touchend', (ev) => {
+        if (!tracking) return;
+        tracking = false;
+        const endX = ev.changedTouches[0].clientX;
+        const endY = ev.changedTouches[0].clientY;
+        const dx = endX - startX;
+        const dy = endY - startY;
+        if (Math.abs(dx) < SWIPE_THRESHOLD || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+        const idx = FUTBOL_MATCH_TABS.findIndex(([slug]) => slug === futbolMatchDetailCurrentTab);
+        if (idx === -1) return;
+        // Sağa kaydırma (dx > 0) → önceki sekme, sola kaydırma → sonraki sekme.
+        const nextIdx = dx > 0 ? idx - 1 : idx + 1;
+        if (nextIdx < 0 || nextIdx >= FUTBOL_MATCH_TABS.length) return;
+        futbolMatchDetailCurrentTab = FUTBOL_MATCH_TABS[nextIdx][0];
+        renderFutbolMatchDetailTabs();
+        futbolRenderCurrentMatchDetailTab();
+        document.querySelector(`.futbol-matchdetail-tab-btn[data-tab="${futbolMatchDetailCurrentTab}"]`)
+          ?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+      }, { passive: true });
+    })();
     // Kadro sekmesindeki takım toggle butonları için event delegation —
     // içerik her render'da innerHTML ile yeniden yazıldığından tek
     // dinleyici üst konteynere bağlanıyor.
@@ -31844,8 +31889,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (futbolMatchDetailCurrentTab === 'karsilasma') {
         return futbolH2hHTML(payload?.h2h, m) || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Karşılaşma geçmişi bulunamadı.</div>`;
       }
-      // bilgiler (varsayılan): stadyum/hava/hakem/TV/oylama bloğu.
-      const preview = futbolPreviewHTML(payload?.preview);
+      // bilgiler (varsayılan): en çok puan alan / mini puan durumu / takım
+      // formu / sonraki maç / kim kazanır / stadyum / hava / hakem / TV.
+      const preview = futbolPreviewHTML(payload?.preview, payload?.bilgilerExtra, m);
       return preview || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu maç için bilgi bulunamadı.</div>`;
     }
     // Üstte kısa özet: kim gol attı, kim kırmızı kart gördü — timeline'a
@@ -32283,63 +32329,305 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         ${fallback}
       </div>`;
     }
-    function futbolLineupTeamPanelHTML(team, teamName, teamId, active) {
+    // Yedek kulübesi: FotMob'daki gibi 2 sütunlu grid, her kartta üstte
+    // yeşil ok + reyting rozeti (girdiyse), altında yuvarlak foto, isim,
+    // mevki. Reyting yoksa (oynamadıysa) rozet gösterilmiyor.
+    function futbolLineupSubsGridHTML(subs) {
+      if (!subs || !subs.length) return '';
+      const card = (p) => {
+        const photoUrl = p.id ? `https://images.fotmob.com/image_resources/playerimages/${p.id}.png` : null;
+        return `<div style="text-align:center;">
+          <div style="display:flex; align-items:center; justify-content:center; gap:4px; margin-bottom:4px; min-height:16px;">
+            ${p.subbedIn ? '<span style="color:#00c26f; font-size:11px;">&#8635;</span>' : ''}
+            ${p.minute != null ? `<span style="color:#9a9aa8; font-size:10px;">${esc2(p.minute)}'</span>` : ''}
+            ${p.rating != null ? `<span style="display:inline-flex; align-items:center; gap:2px; font-size:10.5px; font-weight:800; color:#03150c; background:${futbolRatingColor(p.rating)}; border-radius:5px; padding:1px 5px;">${p.potm ? '<span style="font-size:9px;">★</span>' : ''}${p.rating.toFixed(1)}</span>` : ''}
+          </div>
+          <div style="width:52px; height:52px; margin:0 auto; border-radius:50%; background:rgba(255,255,255,0.08); position:relative; overflow:hidden;">
+            ${photoUrl ? `<img src="${photoUrl}" alt="" style="width:100%; height:100%; object-fit:cover;" onerror="this.style.display='none';">` : ''}
+          </div>
+          <div style="font-size:12.5px; color:var(--text); font-weight:600; margin-top:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(p.number ?? '')} ${esc2(p.name)}</div>
+          ${p.pos ? `<div style="font-size:10.5px; color:#9a9aa8;">${esc2(p.pos)}</div>` : ''}
+        </div>`;
+      };
+      return `<div style="display:grid; grid-template-columns:1fr 1fr; gap:18px 10px; margin-top:12px;">
+        ${subs.map(card).join('')}
+      </div>`;
+    }
+    // Sakat/cezalı oyuncular tek sütun liste: solda yuvarlak foto (kırmızı
+    // + ikonu ile), sağda isim + gerekçe (görseldeki gibi).
+    function futbolLineupUnavailableGridHTML(list) {
+      if (!list || !list.length) return '';
+      const card = (p) => {
+        const photoUrl = p.id ? `https://images.fotmob.com/image_resources/playerimages/${p.id}.png` : null;
+        return `<div style="text-align:center;">
+          <div style="width:52px; height:52px; margin:0 auto; border-radius:50%; background:rgba(255,255,255,0.08); position:relative; overflow:hidden;">
+            ${photoUrl ? `<img src="${photoUrl}" alt="" style="width:100%; height:100%; object-fit:cover; filter:grayscale(0.4);" onerror="this.style.display='none';">` : ''}
+            <span style="position:absolute; right:-1px; bottom:-1px; width:16px; height:16px; border-radius:50%; background:#ff6b6b; border:2px solid #16161c; display:flex; align-items:center; justify-content:center; font-size:9px; color:#fff;">+</span>
+          </div>
+          <div style="font-size:12.5px; color:var(--text); font-weight:600; margin-top:6px;">${esc2(p.name)}</div>
+          <div style="font-size:10.5px; color:#9a9aa8;">${esc2(p.reason || '')}</div>
+        </div>`;
+      };
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:14px;">Sakat ve cezalı oyuncular</div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:18px 10px;">
+          ${list.map(card).join('')}
+        </div>
+      </section>`;
+    }
+    // Görseldeki gibi: bir takım üstte sahadaki 11 diziliş, hemen altında
+    // aynı takımın antrenörü + yedek kulübesi + sakat/cezalılar, sonra
+    // ikinci takım aynı sırayla devam eder — sekmeli toggle YOK, tek akış
+    // halinde alt alta (kullanıcı ekran görüntüsündeki gibi kaydırarak
+    // ikinci takıma geçiyor).
+    function futbolLineupTeamBlockHTML(team, teamName, teamId) {
       if (!team || !team.starters || !team.starters.length) return '';
-      return `<div class="futbol-lineup-team-panel" data-team="${active ? 'home' : 'away'}" style="${active ? '' : 'display:none;'}">
+      return `<section style="${FUTBOL_CARD_STYLE}">
         <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
           ${futbolTeamCrest(teamId)}
           <b style="color:var(--text); font-size:14px;">${esc2(teamName || '')}</b>
           <span style="color:#9a9aa8; font-size:12.5px;">${team.formation ? esc2(team.formation) : ''}</span>
         </div>
         ${futbolLineupSquadPitchHTML(team)}
-        ${team.coach ? `
-        <div style="display:flex; align-items:center; gap:8px; margin-top:12px;">
-          <div style="width:30px; height:30px; border-radius:50%; overflow:hidden; flex:0 0 auto; background:rgba(255,255,255,0.06); position:relative;">
+      </section>
+      ${team.coach ? `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:14px;">Antrenör</div>
+        <div style="text-align:center;">
+          <div style="width:52px; height:52px; margin:0 auto; border-radius:50%; overflow:hidden; background:rgba(255,255,255,0.06); position:relative;">
             ${team.coachId ? `<img src="https://images.fotmob.com/image_resources/playerimages/${team.coachId}.png" alt="" style="width:100%; height:100%; object-fit:cover;" onerror="this.style.display='none';">` : ''}
           </div>
-          <div>
-            <div style="color:#5a5a68; font-size:10.5px;">Teknik Direktör</div>
-            <div style="color:var(--text); font-size:12.5px; font-weight:600;">${esc2(team.coach)}</div>
-          </div>
-        </div>` : ''}
-        ${futbolLineupListHTML(team.subs, 'YEDEK KULÜBESİ')}
-        ${futbolUnavailableHTML(team.unavailable, 'SAKAT / CEZALI')}
-      </div>`;
+          <div style="font-size:12.5px; color:var(--text); font-weight:600; margin-top:6px;">${esc2(team.coach)}</div>
+        </div>
+      </section>` : ''}
+      ${team.subs && team.subs.length ? `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:4px;">Y. Kulübesi</div>
+        ${futbolLineupSubsGridHTML(team.subs)}
+      </section>` : ''}`;
     }
     function futbolLineupHTML(lineup, m) {
       if (!lineup || (!lineup.home && !lineup.away)) return '';
       const home = lineup.home, away = lineup.away;
-      const hasHome = home?.starters?.length, hasAway = away?.starters?.length;
-      const toggle = (hasHome && hasAway) ? `
-        <div style="display:flex; gap:6px; margin-bottom:12px; padding:3px; background:rgba(255,255,255,0.03); border-radius:8px;">
-          <button type="button" class="futbol-lineup-toggle-btn" data-team="home" style="flex:1; border:none; background:rgba(0,255,136,0.14); color:var(--text); font-size:12.5px; font-weight:700; padding:8px 4px; border-radius:6px; display:flex; align-items:center; justify-content:center; gap:6px;">${futbolTeamCrest(m?.homeId)} ${esc2(m?.homeName || '')}</button>
-          <button type="button" class="futbol-lineup-toggle-btn" data-team="away" style="flex:1; border:none; background:transparent; color:#9a9aa8; font-size:12.5px; font-weight:700; padding:8px 4px; border-radius:6px; display:flex; align-items:center; justify-content:center; gap:6px;">${futbolTeamCrest(m?.awayId)} ${esc2(m?.awayName || '')}</button>
-        </div>` : '';
-      return `<section style="${FUTBOL_CARD_STYLE}" class="futbol-lineup-wrap">
-        ${toggle}
-        ${futbolLineupTeamPanelHTML(home, m?.homeName, m?.homeId, true)}
-        ${futbolLineupTeamPanelHTML(away, m?.awayName, m?.awayId, !hasHome)}
-      </section>`;
+      const combinedUnavailable = [...(home?.unavailable || []), ...(away?.unavailable || [])];
+      return futbolLineupTeamBlockHTML(home, m?.homeName, m?.homeId)
+        + futbolLineupTeamBlockHTML(away, m?.awayName, m?.awayId)
+        + futbolLineupUnavailableGridHTML(combinedUnavailable);
     }
 
     // ---- Önizleme (stadyum / hava / hakem / TV / oylama) ----
-    function futbolPreviewHTML(preview) {
-      if (!preview) return '';
-      const { venue, weather, referee, tv, poll, round } = preview;
+    // "En çok puan alan": Player of the Match solda (mavi rozet + yıldız),
+    // sağda karşı takımın en iyisi; altında iki takımın sıradaki en iyi
+    // ikişer oyuncusu satır satır yan yana.
+    function futbolTopPlayersHTML(topPlayers) {
+      if (!topPlayers || !topPlayers.length) return '';
+      const home = topPlayers.filter(p => p.home).sort((a, b) => (b.rating || 0) - (a.rating || 0));
+      const away = topPlayers.filter(p => !p.home).sort((a, b) => (b.rating || 0) - (a.rating || 0));
+      const rows = Math.max(home.length, away.length);
+      const cell = (p) => {
+        if (!p) return '<div style="flex:1;"></div>';
+        const photoUrl = p.id ? `https://images.fotmob.com/image_resources/playerimages/${p.id}.png` : null;
+        const badgeBg = p.potm ? '#2f9bff' : futbolRatingColor(p.rating);
+        return `<div style="flex:1; display:flex; align-items:center; gap:10px;">
+          <div style="width:44px; height:44px; border-radius:50%; overflow:hidden; flex:0 0 auto; background:rgba(255,255,255,0.06); position:relative;">
+            ${photoUrl ? `<img src="${photoUrl}" alt="" style="width:100%; height:100%; object-fit:cover;" onerror="this.style.display='none';">` : ''}
+            <span style="position:absolute; top:-3px; left:-3px; display:inline-flex; align-items:center; gap:2px; font-size:10.5px; font-weight:800; color:#03150c; background:${badgeBg}; border-radius:5px; padding:1px 5px;">${p.potm ? '★' : ''}${p.rating.toFixed(1)}</span>
+          </div>
+          <div style="min-width:0;">
+            <div style="color:var(--text); font-size:13px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(p.name)}</div>
+            ${p.pos ? `<div style="color:#9a9aa8; font-size:11px;">${esc2(p.pos)}</div>` : ''}
+          </div>
+        </div>`;
+      };
+      const bodyRows = [];
+      for (let i = 0; i < rows; i++) {
+        bodyRows.push(`<div style="display:flex; gap:12px; padding:10px 0; ${i > 0 ? 'border-top:1px solid rgba(255,255,255,0.05);' : ''}">${cell(home[i])}${cell(away[i])}</div>`);
+      }
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:4px;">En çok puan alan</div>
+        ${bodyRows.join('')}
+      </section>`;
+    }
+    // Mini puan durumu: yalnızca bu iki takımın satırı, "Tablo" sekmesindeki
+    // tam tabloya göre çok daha kısa bir özet.
+    function futbolMiniStandingsHTML(rows) {
+      if (!rows || !rows.length) return '';
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="display:flex; align-items:center; gap:8px; color:var(--text); font-size:13px; font-weight:700; margin-bottom:10px;">
+          <i class="fas fa-shield-halved" style="color:#9a9aa8;"></i> Super Lig
+        </div>
+        <table style="width:100%; border-collapse:collapse; font-size:12.5px;">
+          <thead>
+            <tr style="color:#9a9aa8; text-align:left;">
+              <th style="padding:4px 4px; width:20px;"></th>
+              <th style="padding:4px 4px;"></th>
+              <th style="padding:4px 4px; text-align:center;">O</th>
+              <th style="padding:4px 4px; text-align:center;">G</th>
+              <th style="padding:4px 4px; text-align:center;">B</th>
+              <th style="padding:4px 4px; text-align:center;">M</th>
+              <th style="padding:4px 4px; text-align:center;">Av</th>
+              <th style="padding:4px 4px; text-align:center; font-weight:800;">Puan</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(r => `<tr>
+              <td style="padding:6px 4px; color:#9a9aa8;">${esc2(r.rank ?? '')}</td>
+              <td style="padding:6px 4px; color:var(--text); font-weight:600;">
+                <div style="display:flex; align-items:center; gap:6px;">${futbolTeamCrest(r.id)}<span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(r.name)}</span></div>
+              </td>
+              <td style="padding:6px 4px; text-align:center; color:var(--text-secondary);">${r.played ?? ''}</td>
+              <td style="padding:6px 4px; text-align:center; color:var(--text-secondary);">${r.w ?? ''}</td>
+              <td style="padding:6px 4px; text-align:center; color:var(--text-secondary);">${r.d ?? ''}</td>
+              <td style="padding:6px 4px; text-align:center; color:var(--text-secondary);">${r.l ?? ''}</td>
+              <td style="padding:6px 4px; text-align:center; color:var(--text-secondary);">${r.gd ?? ''}</td>
+              <td style="padding:6px 4px; text-align:center; color:var(--text); font-weight:800;">${r.points ?? ''}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </section>`;
+    }
+    // Takım formu: iki sütun (ev sahibi solda, deplasman sağda), her satır
+    // bir maç: skor rozet (yeşil=galibiyet, gri=beraberlik, kırmızı=mağlubiyet)
+    // + rakip logosu.
+    function futbolTeamFormHTML(teamForm) {
+      if (!teamForm || (!teamForm.home?.length && !teamForm.away?.length)) return '';
+      const badge = (mm) => {
+        if (mm.forScore == null || mm.againstScore == null) return '';
+        const bg = mm.forScore > mm.againstScore ? '#00c26f' : mm.forScore < mm.againstScore ? '#ff6b6b' : '#5a5a68';
+        return `<span style="display:inline-block; min-width:38px; text-align:center; background:${bg}; color:#fff; font-size:12px; font-weight:800; padding:5px 8px; border-radius:5px;">${mm.forScore} - ${mm.againstScore}</span>`;
+      };
+      const col = (list) => (list || []).map(mm => `
+        <div style="display:flex; align-items:center; gap:8px; padding:6px 0;">
+          ${badge(mm)}
+          ${futbolTeamCrest(mm.opponentId)}
+        </div>`).join('');
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:10px;">Takım formu</div>
+        <div style="display:flex; gap:24px;">
+          <div style="flex:1;">${col(teamForm.home)}</div>
+          <div style="flex:1;">${col(teamForm.away)}</div>
+        </div>
+      </section>`;
+    }
+    // Sonraki maç: tarih + lig rozeti üstte, altında takım adları/logoları +
+    // saat ortada.
+    function futbolNextMatchHTML(nextMatchHome, nextMatchAway) {
+      const matches = [nextMatchHome, nextMatchAway].filter(Boolean);
+      if (!matches.length) return '';
+      const row = (nm) => `
+        <div style="padding:10px 0; ${nm !== matches[0] ? 'border-top:1px solid rgba(255,255,255,0.05);' : ''}">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <span style="color:#9a9aa8; font-size:11.5px;">${esc2(futbolFmtDate ? futbolFmtDate(nm.date) : (nm.date || ''))}</span>
+            ${nm.league ? `<span style="background:rgba(255,255,255,0.06); color:var(--text); font-size:10.5px; font-weight:700; padding:3px 9px; border-radius:10px;">${esc2(nm.league)}</span>` : ''}
+          </div>
+          <div style="display:flex; align-items:center; justify-content:center; gap:10px; font-size:13px; color:var(--text); font-weight:600;">
+            <span>${esc2(nm.homeName)}</span>${futbolTeamCrest(nm.homeId)}
+            <span style="color:#9a9aa8; font-weight:700;">${esc2(futbolFmtTime ? futbolFmtTime(nm.date) : '')}</span>
+            ${futbolTeamCrest(nm.awayId)}<span>${esc2(nm.awayName)}</span>
+          </div>
+        </div>`;
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:2px;">Sonraki maç</div>
+        ${matches.map(row).join('')}
+      </section>`;
+    }
+    // Bilgiler notları: FotMob'un serbest metin ipuçları ("son 5 maçında
+    // 6 gol attı" gibi), sol kenarda takım logosuyla hizalı turuncu çizgi.
+    function futbolInfoNotesHTML(notes, m) {
+      if (!notes || !notes.length) return '';
+      const row = (n) => `
+        <div style="display:flex; align-items:stretch; gap:12px; padding:10px 0; ${n !== notes[0] ? 'border-top:1px solid rgba(255,255,255,0.05);' : ''}">
+          ${n.teamId ? `<div style="flex:0 0 auto; display:flex; align-items:center;">${futbolTeamCrest(n.teamId)}</div>` : '<div style="flex:0 0 auto; width:24px;"></div>'}
+          <div style="flex:0 0 auto; width:2px; background:#ff7a45; border-radius:2px;"></div>
+          <div style="flex:1; color:var(--text); font-size:13px; line-height:1.5;">${esc2(n.text)}</div>
+        </div>`;
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:2px;">Bilgiler</div>
+        ${notes.map(row).join('')}
+      </section>`;
+    }
+    // En çok gol atan: iki takımın en golcü oyuncusu yan yana (reyting
+    // rozeti + isim + mevki), altında lig adı ve tam genişlik satır satır
+    // sezon karşılaştırma tablosu (Puan/Goller/xG/Asist/... iki sütun,
+    // ortada metrik adı).
+    function futbolTopScorersHTML(topScorers, seasonComparison, m) {
+      if (!topScorers?.length && !seasonComparison) return '';
+      const home = (topScorers || []).filter(p => p.home)[0];
+      const away = (topScorers || []).filter(p => !p.home)[0];
+      const playerCell = (p) => {
+        if (!p) return '<div style="flex:1;"></div>';
+        const photoUrl = p.id ? `https://images.fotmob.com/image_resources/playerimages/${p.id}.png` : null;
+        return `<div style="flex:1; display:flex; align-items:center; gap:10px;">
+          <div style="width:44px; height:44px; border-radius:50%; overflow:hidden; flex:0 0 auto; background:rgba(255,255,255,0.06); position:relative;">
+            ${photoUrl ? `<img src="${photoUrl}" alt="" style="width:100%; height:100%; object-fit:cover;" onerror="this.style.display='none';">` : ''}
+            ${p.rating != null ? `<span style="position:absolute; top:-3px; left:-3px; display:inline-flex; font-size:10.5px; font-weight:800; color:#03150c; background:${futbolRatingColor(p.rating)}; border-radius:5px; padding:1px 5px;">${p.rating.toFixed(1)}</span>` : ''}
+          </div>
+          <div style="min-width:0;">
+            <div style="color:var(--text); font-size:13px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(p.name)}</div>
+            ${p.pos ? `<div style="color:#9a9aa8; font-size:11px;">${esc2(p.pos)}</div>` : ''}
+          </div>
+        </div>`;
+      };
+      const metricRow = (label, hv, av, decimals) => {
+        if (hv == null && av == null) return '';
+        const fmt = (v) => v == null ? '' : (decimals != null ? parseFloat(v).toFixed(decimals) : v);
+        const hBetter = decimals != null || typeof hv === 'number' ? (parseFloat(hv) || 0) >= (parseFloat(av) || 0) : null;
+        return `<div style="display:flex; align-items:center; padding:8px 0; border-top:1px solid rgba(255,255,255,0.05); font-size:13px;">
+          <div style="flex:1; text-align:left;"><span style="display:inline-block; padding:2px 10px; border-radius:10px; background:${hBetter === true ? 'rgba(0,255,136,0.16)' : 'transparent'}; color:${hBetter === true ? '#00ff88' : 'var(--text)'}; font-weight:700;">${esc2(fmt(hv))}</span></div>
+          <div style="flex:1.4; text-align:center; color:#9a9aa8; font-size:12px;">${esc2(label)}</div>
+          <div style="flex:1; text-align:right;"><span style="display:inline-block; padding:2px 10px; border-radius:10px; background:${hBetter === false ? 'rgba(0,255,136,0.16)' : 'transparent'}; color:${hBetter === false ? '#00ff88' : 'var(--text)'}; font-weight:700;">${esc2(fmt(av))}</span></div>
+        </div>`;
+      };
+      const sc = seasonComparison;
+      const metrics = sc ? [
+        metricRow('Puan', sc.home?.rating, sc.away?.rating, 2),
+        metricRow('Goller', sc.home?.goals, sc.away?.goals),
+        metricRow('Beklenen goller (xG)', sc.home?.xg, sc.away?.xg, 1),
+        metricRow('Asistler', sc.home?.assists, sc.away?.assists),
+        metricRow('Gol başına dakika', sc.home?.minutesPerGoal, sc.away?.minutesPerGoal),
+        metricRow('Maç başına isabetli şut', sc.home?.shotsOnTargetPerMatch, sc.away?.shotsOnTargetPerMatch),
+        metricRow('Maçın adamı', sc.home?.potm, sc.away?.potm),
+        metricRow('Oynanan maçlar', sc.home?.matchesPlayed, sc.away?.matchesPlayed),
+        metricRow('Oyun süresi', sc.home?.minutesPlayed, sc.away?.minutesPlayed)
+      ].filter(Boolean).join('') : '';
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        ${topScorers?.length ? `
+        <div style="color:var(--text); font-size:13px; font-weight:700; margin-bottom:14px;">En çok gol atan</div>
+        <div style="display:flex; gap:12px; margin-bottom:14px;">${playerCell(home)}${playerCell(away)}</div>` : ''}
+        ${sc?.tournament ? `<div style="display:flex; align-items:center; gap:8px; color:#9a9aa8; font-size:12.5px; font-weight:700; padding:8px 0; border-top:1px solid rgba(255,255,255,0.08);"><i class="fas fa-shield-halved"></i> ${esc2(sc.tournament)}</div>` : ''}
+        ${metrics}
+      </section>`;
+    }
+    function futbolPreviewHTML(preview, extra, m) {
       let html = '';
+      html += futbolTopPlayersHTML(extra?.topPlayers);
+      html += futbolMiniStandingsHTML(extra?.miniStandings);
+      html += futbolTeamFormHTML(extra?.teamForm);
+      html += futbolNextMatchHTML(extra?.nextMatchHome, extra?.nextMatchAway);
+      html += futbolInfoNotesHTML(extra?.infoNotes);
+      html += futbolTopScorersHTML(extra?.topScorers, extra?.seasonComparison);
+      if (!preview) return html;
+      const { venue, weather, referee, tv, poll, round, played } = preview;
       if (poll && (poll.home != null || poll.draw != null || poll.away != null)) {
         const total = [poll.home, poll.draw, poll.away].map(v => parseFloat(v) || 0).reduce((a, b) => a + b, 0) || 1;
         const pct = (v) => Math.round(((parseFloat(v) || 0) / total) * 100);
+        // Maç henüz oynanmamışsa FotMob oy oranlarını göstermek yerine
+        // takım logolu/çerçeveli "oy ver" butonları gösteriyor (görsel 2);
+        // maç bittiyse yüzdelik dolgulu kutucuklara dönüyor (görsel 1).
+        const votingButtons = `<div style="display:flex; gap:8px;">
+          <button type="button" style="flex:1; display:flex; align-items:center; justify-content:center; gap:8px; border:1px solid rgba(255,255,255,0.15); background:transparent; border-radius:10px; padding:12px 4px; cursor:pointer;">${futbolTeamCrest(m?.homeId)}</button>
+          <button type="button" style="flex:1; display:flex; align-items:center; justify-content:center; border:1px solid rgba(255,255,255,0.15); background:transparent; border-radius:10px; padding:12px 4px; color:var(--text); font-size:12.5px; font-weight:700; cursor:pointer;">Berabere</button>
+          <button type="button" style="flex:1; display:flex; align-items:center; justify-content:center; gap:8px; border:1px solid rgba(255,255,255,0.15); background:transparent; border-radius:10px; padding:12px 4px; cursor:pointer;">${futbolTeamCrest(m?.awayId)}</button>
+        </div>`;
+        const pctBoxes = `<div style="display:flex; gap:6px;">
+          <div style="flex:1; text-align:center; padding:8px 4px; border-radius:8px; background:rgba(255,255,255,0.04); color:var(--text); font-size:12.5px; font-weight:700;">${pct(poll.home)}%</div>
+          <div style="flex:1; text-align:center; padding:8px 4px; border-radius:8px; background:rgba(255,255,255,0.04); color:var(--text); font-size:12.5px; font-weight:700;">${pct(poll.draw)}%</div>
+          <div style="flex:1; text-align:center; padding:8px 4px; border-radius:8px; background:rgba(255,255,255,0.04); color:var(--text); font-size:12.5px; font-weight:700;">${pct(poll.away)}%</div>
+        </div>`;
         html += `<section style="${FUTBOL_CARD_STYLE}">
           <div style="display:flex; justify-content:space-between; font-size:11px; color:#9a9aa8; margin-bottom:8px;">
-            <span style="font-weight:700;">KİM KAZANIR?</span>
+            <span style="font-weight:700; color:var(--text); font-size:14px;">Kim kazanır?</span>
             ${poll.totalVotes != null ? `<span>Toplam oy: ${esc2(poll.totalVotes)}</span>` : ''}
           </div>
-          <div style="display:flex; gap:6px;">
-            <div style="flex:1; text-align:center; padding:8px 4px; border-radius:8px; background:rgba(255,255,255,0.04); color:var(--text); font-size:12.5px; font-weight:700;">${pct(poll.home)}%</div>
-            <div style="flex:1; text-align:center; padding:8px 4px; border-radius:8px; background:rgba(255,255,255,0.04); color:var(--text); font-size:12.5px; font-weight:700;">${pct(poll.draw)}%</div>
-            <div style="flex:1; text-align:center; padding:8px 4px; border-radius:8px; background:rgba(255,255,255,0.04); color:var(--text); font-size:12.5px; font-weight:700;">${pct(poll.away)}%</div>
-          </div>
+          ${played ? pctBoxes : votingButtons}
         </section>`;
       }
       if (venue) {
@@ -32409,9 +32697,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <div style="width:${pct(awayWins)}%; background:#ffc107;"></div>
           </div>
         </section>
-        <div style="margin-bottom:10px;">
+        <div style="display:flex; gap:8px; margin-bottom:10px;">
           <span style="display:inline-flex; align-items:center; gap:6px; background:rgba(255,255,255,0.05); border-radius:20px; padding:6px 12px; font-size:12px; color:var(--text); font-weight:600;">
             ${futbolTeamCrest(m?.homeId)} İç Saha
+          </span>
+          <span style="display:inline-flex; align-items:center; gap:6px; background:rgba(255,255,255,0.05); border-radius:20px; padding:6px 12px; font-size:12px; color:var(--text); font-weight:600;">
+            <i class="fas fa-shield-halved" style="font-size:11px;"></i> Bu turnuva
           </span>
         </div>`;
       }
