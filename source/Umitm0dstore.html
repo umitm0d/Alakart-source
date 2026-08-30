@@ -31451,6 +31451,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         || (futbolStandingsFilter === 'deplasman' && allRows.some(r => r.away))
         || (futbolStandingsFilter === 'xg' && allRows.some(r => r.xg != null || r.xG != null));
       const rows = allRows.map(r => futbolStandingsRowForFilter(r, filterUsable ? futbolStandingsFilter : 'genel'));
+      // Kullanıcı İç Saha/Deplasman/xG seçtiğinde veri gerçekten yoksa (worker
+      // bu kırılımı sağlayamadıysa) sessizce Genel'e düşmek yerine bunu üstte
+      // küçük bir notla belirtiyoruz — böylece "tıklayınca değişmiyor" izlenimi
+      // yerine kullanıcı verinin bu lig için mevcut olmadığını anlıyor.
+      const filterNoticeHTML = (!filterUsable && futbolStandingsFilter !== 'genel')
+        ? `<div style="color:#9a9aa8; font-size:11px; padding:4px 2px 8px;">Bu lig için ${esc2(FUTBOL_STANDINGS_FILTERS.find(([s]) => s === futbolStandingsFilter)?.[1] || '')} verisi mevcut değil, genel sıralama gösteriliyor.</div>`
+        : '';
 
       const viewTabsHTML = `<div style="display:flex; gap:6px; margin-bottom:10px;">
         ${FUTBOL_STANDINGS_VIEWS.map(([slug, label]) => `
@@ -31583,7 +31590,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           </table>
         </div>`;
       }
-      return `<div id="futbolStandingsWrap">${viewTabsHTML}${body}</div>`;
+      return `<div id="futbolStandingsWrap">${viewTabsHTML}${filterNoticeHTML}${body}</div>`;
     }
     // Kısa/Tam/Form butonları ve filtre menüsü — içerik her sekme
     // değişiminde innerHTML ile yeniden yazıldığından event delegation
@@ -31814,15 +31821,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // verisinden (futbolDataCache) besleniyor — ayrı bir ağ isteği atmıyor.
     function futbolMatchDetailHTML(payload, m) {
       if (futbolMatchDetailCurrentTab === 'anlatim') {
-        // Ham yorum akışı (FotMob'un "Anlatım" sekmesi ile birebir): üstte
-        // gol/kırmızı kart özeti, altında worker'ın commentary alanı —
-        // dakika, oyuncu fotoğrafı + takım logosu (varsa), İngilizce ham
-        // açıklama metni. commentary boşsa (worker eski sürüm ya da alan
-        // adı tutmadıysa) yapılandırılmış timeline'a düşülüyor.
-        const summary = futbolGoalsCardsSummaryHTML(payload, m);
-        const commentary = futbolCommentaryHTML(payload?.commentary, m);
-        const fallback = commentary ? '' : futbolTimelineHTML(payload?.timeline, m);
-        return (summary + commentary + fallback) || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu maç için anlatım bulunamadı.</div>`;
+        // FotMob'un native "Anlatım" tasarımı (bkz. futbolAnlatimHTML): her
+        // olay ayrı kart, goller özel sarı kart + kale diyagramı + shot
+        // detayları. worker'ın timeline'ı üzerinden üretiliyor, ekstra bir
+        // commentary alanına ihtiyaç yok.
+        const anlatim = futbolAnlatimHTML(payload?.timeline, m);
+        return anlatim || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu maç için anlatım bulunamadı.</div>`;
       }
       if (futbolMatchDetailCurrentTab === 'kadro') {
         return futbolLineupHTML(payload?.lineup, m) || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu maç için kadro bilgisi bulunamadı.</div>`;
@@ -31966,6 +31970,97 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         </div>`;
       });
       return rows.join('');
+    }
+    // FotMob'un native "Anlatım" tasarımı (ekran görüntüsüyle birebir):
+    // her olay tam genişlikte ayrı koyu kart. Gol olayları özel: sarı/altın
+    // gradyanlı "Goal!" başlıklı kart, altında oyuncu satırı, sonra
+    // "Goal! EvSahibi X, Deplasman Y. ..." cümlesi, en altta kale diyagramı +
+    // Shot type / Situation / Result üç satırı. Diğer olaylar (kart, ofsayt,
+    // değişiklik, VAR, devre/maç sonu) standart kart: dakika kalın üstte,
+    // oyuncu varsa logo+isim+foto satırı, altında ham açıklama cümlesi.
+    function futbolAnlatimEventCardHTML(e, m) {
+      const minute = e.m == null ? '' : (e.add ? `${e.m}'+${e.add}` : `${e.m}'`);
+      const teamId = e.home == null ? null : (e.home ? m?.homeId : m?.awayId);
+      const teamName = e.home == null ? null : (e.home ? m?.homeName : m?.awayName);
+      const hasPlayer = !!(e.name || e.playerId);
+      const photoUrl = e.playerId ? `https://images.fotmob.com/image_resources/playerimages/${e.playerId}.png` : null;
+      const playerRow = (label) => hasPlayer ? `
+        <div style="display:flex; align-items:center; gap:10px; margin-bottom:10px;">
+          ${teamId ? futbolTeamCrest(teamId) : ''}
+          <span style="color:var(--text); font-size:13.5px; font-weight:600; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(label ?? e.name)}</span>
+          <div style="width:34px; height:34px; border-radius:50%; overflow:hidden; flex:0 0 auto; background:rgba(255,255,255,0.06); position:relative;">
+            ${photoUrl ? `<img src="${photoUrl}" alt="" style="width:100%; height:100%; object-fit:cover;" onerror="this.style.display='none';">` : ''}
+          </div>
+        </div>` : '';
+
+      if (e.t === 'devre') {
+        const label = e.label === 'HT' ? 'İY' : e.label === 'FT' ? 'MS' : esc2(e.label ?? '');
+        return `<div style="text-align:center; color:#9a9aa8; font-size:11px; font-weight:700; padding:8px 0; background:rgba(255,255,255,0.02); border-radius:6px; margin:4px 0;">${label}${e.score ? ` ${e.score[0]} - ${e.score[1]}` : ''}</div>`;
+      }
+      if (e.t === 'uzatma') {
+        return e.mins ? `<div style="text-align:center; color:#5a5a68; font-size:10.5px; padding:4px 0;">+${e.mins} dakika uzatma</div>` : '';
+      }
+
+      if (e.t === 'gol') {
+        // Görseldeki gibi: altın/sarı gradyanlı kart, üstte dakika + "Goal!",
+        // altında oyuncu satırı, sonra ham cümle, en altta kale diyagramı +
+        // Shot type / Situation / Result.
+        const marks = `${e.pen ? ' (P)' : ''}${e.own ? ' (KK)' : ''}`;
+        const scoreLine = e.score
+          ? `Goal! ${esc2(m?.homeName || '')} ${e.score[0]}, ${esc2(m?.awayName || '')} ${e.score[1]}. ${esc2(e.name)}${marks}${e.assist ? ` (${esc2(e.assist)} asisti)` : ''}.`
+          : `Goal! ${esc2(e.name)}${marks}.`;
+        const shot = e.shot;
+        const shotRows = shot ? `
+          <div style="display:flex; gap:14px; align-items:flex-start; margin-top:12px;">
+            ${futbolGoalMouthSVG(shot.onGoal)}
+            <div style="flex:1; min-width:0; font-size:12px;">
+              ${shot.shotType ? `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,0.08);"><span style="color:#9a9aa8;">Shot type</span><span style="color:var(--text); font-weight:600;">${esc2(shot.shotType)}</span></div>` : ''}
+              ${shot.situation ? `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,0.08);"><span style="color:#9a9aa8;">Situation</span><span style="color:var(--text); font-weight:600;">${esc2(shot.situation)}</span></div>` : ''}
+              <div style="display:flex; justify-content:space-between; padding:3px 0;"><span style="color:#9a9aa8;">Result</span><span style="color:var(--text); font-weight:600;">Goal</span></div>
+            </div>
+          </div>` : '';
+        return `<div style="border-radius:10px; padding:14px; margin-bottom:10px; background:linear-gradient(180deg, rgba(230,180,20,0.22), rgba(230,180,20,0.05));">
+          <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px;">
+            <span style="background:rgba(0,0,0,0.35); color:var(--text); font-size:12px; font-weight:800; padding:2px 8px; border-radius:10px;">${esc2(minute)}</span>
+            <span style="color:var(--text); font-size:17px; font-weight:800;">Goal!</span>
+          </div>
+          ${playerRow()}
+          <div style="color:var(--text); font-size:13px; line-height:1.5;">${scoreLine}</div>
+          ${shotRows}
+        </div>`;
+      }
+
+      // Diğer tüm olaylar: standart kart, dakika kalın üstte, oyuncu satırı
+      // (varsa), altında ham/özet metin.
+      let bodyText = '';
+      if (e.t === 'not') {
+        bodyText = e.text ? esc2(e.text) : '';
+        if (!bodyText) return '';
+      } else if (e.t === 'kart') {
+        const title = e.card === 'ikinci' ? 'Second yellow card' : e.card === 'kirmizi' ? 'Red card' : 'Yellow card';
+        bodyText = `${esc2(title)}${teamName ? `, ${esc2(teamName)}` : ''}. ${esc2(e.name)} ${e.card === 'sari' ? 'is booked' : 'is sent off'}.`;
+      } else if (e.t === 'degisiklik') {
+        bodyText = `Substitution, ${esc2(teamName || '')}. ${esc2(e.in)} replaces ${esc2(e.out)}.`;
+      } else if (e.t === 'var') {
+        const what = futbolVarText(e);
+        bodyText = `VAR${what ? ` — ${esc2(what)}` : ''}${e.name ? `: ${esc2(e.name)}` : ''}.`;
+      } else {
+        return '';
+      }
+
+      return `<div style="${FUTBOL_CARD_STYLE}">
+        <div style="color:var(--text); font-size:13px; font-weight:800; margin-bottom:${hasPlayer ? '8' : '4'}px;">${esc2(minute)}</div>
+        ${playerRow()}
+        <div style="color:${hasPlayer ? '#c8c8d4' : 'var(--text)'}; font-size:${hasPlayer ? '13' : '13.5'}px; font-weight:${hasPlayer ? '400' : '600'}; line-height:1.5;">${bodyText}</div>
+      </div>`;
+    }
+    function futbolAnlatimHTML(timeline, m) {
+      if (!timeline || !timeline.length) return '';
+      const rows = timeline.map(e => futbolAnlatimEventCardHTML(e, m)).filter(Boolean);
+      if (!rows.length) return '';
+      // FotMob'un uygulamasında akış en yeni olay üstte olacak şekilde
+      // ters kronolojik gösteriliyor (ekran görüntüsünde 67' üstte, 65' altta).
+      return rows.slice().reverse().join('');
     }
     // Dakikalar ortada, ev sahibi olayları solda, deplasman sağda.
     function futbolTimelineHTML(timeline, m) {
