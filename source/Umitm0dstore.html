@@ -31832,7 +31832,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return leagueData ? futbolStandingsHTML(leagueData) : `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Puan durumu yüklenemedi.</div>`;
       }
       if (futbolMatchDetailCurrentTab === 'istatistikler') {
-        return futbolStatsHTML(payload?.stats) || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu maç için istatistik bulunamadı.</div>`;
+        const teamStats = futbolStatsHTML(payload?.stats);
+        const shotmap = futbolShotmapHTML(payload?.shotmap, m);
+        const players = futbolPlayerStatsHTML(payload?.playerStats, m);
+        return (teamStats + shotmap + players) || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu maç için istatistik bulunamadı.</div>`;
       }
       if (futbolMatchDetailCurrentTab === 'karsilasma') {
         return futbolH2hHTML(payload?.h2h, m) || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Karşılaşma geçmişi bulunamadı.</div>`;
@@ -31890,11 +31893,36 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (parts.length) return parts.join(' · ');
       return e.pending ? 'inceleniyor' : '';
     }
+    // Kale ağı mini diyagramı: worker'ın shotDetail()'den gönderdiği onGoal
+    // {x,y} — x 0-2 (0 sol direk, 2 sağ direk), y 0-1+ (0 yer, 1 üst direk
+    // civarı). Burada 30x18'lik küçük bir kale çerçevesine clamp'lenerek
+    // nokta olarak basılıyor.
+    function futbolGoalMouthSVG(onGoal) {
+      if (!onGoal || !isFinite(onGoal.x) || !isFinite(onGoal.y)) return '';
+      const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+      const px = clamp(onGoal.x / 2, 0, 1) * 28 + 1;
+      const py = (1 - clamp(onGoal.y, 0, 1)) * 16 + 1;
+      return `<svg width="30" height="18" viewBox="0 0 30 18" style="flex:0 0 auto;">
+        <rect x="1" y="1" width="28" height="16" fill="none" stroke="#5a5a68" stroke-width="1.4"/>
+        <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="2.3" fill="#00ff88"/>
+      </svg>`;
+    }
     function futbolEventBody(e) {
       if (e.t === 'gol') {
         const marks = `${e.pen ? ' (P)' : ''}${e.own ? ' (KK)' : ''}`;
         const score = e.score ? `<b style="margin-left:6px;">${e.score[0]} - ${e.score[1]}</b>` : '';
-        return `<span style="margin-right:4px;">⚽</span><span style="color:var(--text);">${esc2(e.name)}${marks}</span>${score}`;
+        const head = `<span style="margin-right:4px;">⚽</span><span style="color:var(--text);">${esc2(e.name)}${marks}</span>${score}`;
+        if (!e.shot) return head;
+        // xG/şut tipi/durumu — dakikanın altında ikinci satır, kale
+        // diyagramı ile birlikte. Ev sahibi satırı sağa, deplasman sola
+        // hizalı (üstteki isim/skor satırıyla aynı yönde).
+        const detailBits = [e.shot.situation, e.shot.shotType].filter(Boolean).map(esc2).join(' · ');
+        const xgTxt = e.shot.xg != null ? `xG ${e.shot.xg.toFixed(2)}` : '';
+        const justify = e.home ? 'justify-content:flex-end;' : 'justify-content:flex-start;';
+        return `${head}<div style="display:flex; align-items:center; gap:5px; margin-top:3px; ${justify}">
+          ${futbolGoalMouthSVG(e.shot.onGoal)}
+          <span style="color:#9a9aa8; font-size:10px;">${detailBits}${detailBits && xgTxt ? ' · ' : ''}${xgTxt}</span>
+        </div>`;
       }
       if (e.t === 'kart') {
         const title = e.card === 'ikinci' ? 'İkinci sarıdan kırmızı' : e.card === 'kirmizi' ? 'Kırmızı kart' : 'Sarı kart';
@@ -31957,9 +31985,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // sığmayabiliyor: nowrap+ellipsis kullanan diğer olay tiplerinin aksine
         // burada satırın sarmasına (white-space:normal) izin veriyoruz ki isimler
         // "..." ile kesilmesin, alt alta devam etsin.
-        const wrap = e.t === 'degisiklik' ? 'normal' : 'nowrap';
-        const overflow = e.t === 'degisiklik' ? 'visible' : 'hidden';
-        const ellipsis = e.t === 'degisiklik' ? 'clip' : 'ellipsis';
+        const multiLine = e.t === 'degisiklik' || (e.t === 'gol' && e.shot);
+        const wrap = multiLine ? 'normal' : 'nowrap';
+        const overflow = multiLine ? 'visible' : 'hidden';
+        const ellipsis = multiLine ? 'clip' : 'ellipsis';
         return `<div style="display:flex; align-items:flex-start; gap:8px; padding:5px 0; border-bottom:1px solid rgba(255,255,255,0.04); font-size:12.5px;">
           <div style="flex:1; text-align:right; min-width:0; overflow:${overflow}; text-overflow:${ellipsis}; white-space:${wrap}; line-height:1.5;">${e.home ? body : ''}</div>
           <div style="flex:0 0 auto; color:#9a9aa8; font-size:11px; width:34px; text-align:center; padding-top:1px;">${minute}</div>
@@ -31991,6 +32020,82 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return `<section style="${FUTBOL_CARD_STYLE}">
         <div style="color:#9a9aa8; font-size:11px; font-weight:700; margin-bottom:8px;">İSTATİSTİKLER</div>
         ${rows.join('')}
+      </section>`;
+    }
+    // Şut haritası: worker'ın shotmap alanı (goller + kaçan/kurtarılan/
+    // bloklanan tüm şutlar). x/y "kaleye uzaklık" mantığında geldiği için
+    // (0=uzak, 100=kale çizgisi) her takımın şutları kendi yarı sahasına,
+    // kendi kalesine yakınsayacak şekilde ayna simetriyle basılıyor — böylece
+    // tam sahada iki takımın şutları iki ayrı yarıda toplanıyor.
+    function futbolShotmapHTML(shotmap, m) {
+      if (!shotmap || !shotmap.length) return '';
+      const W = 100, H = 62;
+      const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+      const dots = shotmap.map((s) => {
+        if (s.x == null || s.y == null) return '';
+        const xPct = clamp(s.x, 0, 100) / 100;
+        const yPct = clamp(s.y, 0, 100) / 100;
+        const cx = s.home ? 50 + xPct * 50 : 50 - xPct * 50;
+        const cy = yPct * H;
+        const color = s.home ? '#00ff88' : '#38bdf8';
+        const r = clamp(2.2 + Math.sqrt(Math.max(s.xg || 0, 0)) * 4.5, 2.2, 7);
+        const title = `${esc2(s.name)} ${s.m != null ? s.m + "'" : ''} · xG ${s.xg != null ? s.xg.toFixed(2) : '-'}`;
+        if (s.result === 'gol') {
+          return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${Math.max(r, 4).toFixed(1)}" fill="${color}" stroke="#fff" stroke-width="0.8"><title>${title}</title></circle>`;
+        }
+        if (s.result === 'kurtarildi') {
+          return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}" fill="none" stroke="${color}" stroke-width="1"><title>${title}</title></circle>`;
+        }
+        if (s.result === 'bloklandi') {
+          return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}" fill="${color}" opacity="0.35"><title>${title}</title></circle>`;
+        }
+        return `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}" fill="${color}" opacity="0.18"><title>${title}</title></circle>`;
+      }).join('');
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:#9a9aa8; font-size:11px; font-weight:700; margin-bottom:8px;">ŞUT HARİTASI</div>
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto; display:block; background:rgba(255,255,255,0.02); border-radius:8px;">
+          <rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="0.5"/>
+          <line x1="${W / 2}" y1="0" x2="${W / 2}" y2="${H}" stroke="rgba(255,255,255,0.12)" stroke-width="0.5"/>
+          <circle cx="${W / 2}" cy="${H / 2}" r="8" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="0.5"/>
+          ${dots}
+        </svg>
+        <div style="display:flex; justify-content:space-between; font-size:10.5px; color:#9a9aa8; margin-top:6px;">
+          <span><span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#00ff88; margin-right:4px; vertical-align:middle;"></span>${esc2(m?.homeName || '')}</span>
+          <span>${esc2(m?.awayName || '')}<span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#38bdf8; margin-left:4px; vertical-align:middle;"></span></span>
+        </div>
+      </section>`;
+    }
+    // Oyuncu performansı: worker'ın playerStats alanı — reyting, gol/asist/xG
+    // özet satırı. Ev sahibi/deplasman ayrı bloklar halinde, reyting yüksekten
+    // düşüğe sıralı geliyor (worker zaten sıralıyor).
+    function futbolPlayerStatRow(p) {
+      const bits = [];
+      if (p.goals) bits.push(`⚽${p.goals}`);
+      if (p.assists) bits.push(`🅰️${p.assists}`);
+      if (p.xg != null) bits.push(`xG ${p.xg.toFixed(2)}`);
+      return `<div style="display:flex; align-items:center; gap:8px; font-size:12.5px; padding:6px 0; border-bottom:1px solid rgba(255,255,255,0.04);">
+        <div style="width:28px; height:28px; border-radius:50%; overflow:hidden; flex:0 0 auto; background:rgba(255,255,255,0.06); position:relative;">
+          ${p.id ? `<img src="https://images.fotmob.com/image_resources/playerimages/${p.id}.png" alt="" style="width:100%; height:100%; object-fit:cover;" onerror="this.style.display='none';">` : ''}
+        </div>
+        <div style="flex:1; min-width:0;">
+          <div style="color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(p.name)}${p.potm ? ' <span style="color:#ffc107;">★</span>' : ''}</div>
+          ${bits.length ? `<div style="color:#5a5a68; font-size:10.5px;">${bits.join('  ')}</div>` : ''}
+        </div>
+        ${p.rating != null ? `<span style="flex:0 0 auto; font-size:11px; font-weight:800; color:#03150c; background:${futbolRatingColor(p.rating)}; border-radius:5px; padding:1px 5px;">${p.rating.toFixed(1)}</span>` : ''}
+      </div>`;
+    }
+    function futbolPlayerStatsHTML(playerStats, m) {
+      if (!playerStats || !playerStats.length) return '';
+      const home = playerStats.filter((p) => p.home === true);
+      const away = playerStats.filter((p) => p.home === false);
+      const side = (list, title) => list.length ? `<div style="margin-top:10px;">
+        <div style="color:#9a9aa8; font-size:11px; font-weight:700; margin-bottom:4px;">${esc2(title)}</div>
+        ${list.map(futbolPlayerStatRow).join('')}
+      </div>` : '';
+      return `<section style="${FUTBOL_CARD_STYLE}">
+        <div style="color:#9a9aa8; font-size:11px; font-weight:700;">OYUNCU PERFORMANSI</div>
+        ${side(home, m?.homeName || 'Ev sahibi')}
+        ${side(away, m?.awayName || 'Deplasman')}
       </section>`;
     }
 
