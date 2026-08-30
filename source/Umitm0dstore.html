@@ -14464,9 +14464,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // notifSuperligEnabled'dan AYRI bir özellik: o genel "sohbete bot mesajı" akışı,
     // bu ise kullanıcıya özel push (users/{uid}/favoriTakim alanına göre worker
     // tarafında filtrelenip SADECE o kullanıcıya gönderiliyor — bkz. forum-push-worker.js
-    // runFavoriteTeamScan). Takım adları TSL puan durumundan (Ballinc verisi) doldurulur,
-    // FUTBOL_DATA_PROXY_URL zaten Futbol sekmesi için çekiliyor, burada da TSL'i
-    // ayrıca çekip <select>'i dolduruyoruz (sekmeye hiç girilmemiş olsa bile).
+    // runSuperligLiveScan / fetchAllLeagueMatchesToday). Takım adları FUTBOL_LEAGUES'teki
+    // TÜM liglerin puan durumundan (Ballinc verisi) doldurulur, lig başlığıyla
+    // gruplanmış (<optgroup>) tek bir <select> olarak — worker tarafı da artık
+    // FOTMOB_LEAGUE_IDS'te AYNI ligleri tarıyor, hangi ligden seçilirse seçilsin
+    // bildirim çalışır.
     let notifFavTeam = '';
     let favTeamListLoaded = false;
     async function loadFavTeamOptions() {
@@ -14474,23 +14476,36 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const select = document.getElementById('notifFavTeamSelect');
       if (!select) return;
       try {
-        const data = futbolDataCache['TSL'] || await (async () => {
-          const res = await fetch(`${FUTBOL_DATA_PROXY_URL}/?league=TSL`, { cache: 'no-cache' });
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          return res.json();
-        })();
-        const teams = (data.standings || [])
-          .map(r => r.team || r.short || '')
-          .filter(Boolean)
-          .sort((a, b) => a.localeCompare(b, 'tr'));
+        // Kupalar (UCL/UEL/UECL) grup formatında oynanmadığı sürelerde puan
+        // durumu boş dönebiliyor — Promise.allSettled ile bir ligin hatası
+        // diğerlerini engellemiyor, sadece o lig listede görünmüyor.
+        const results = await Promise.allSettled(FUTBOL_LEAGUES.map(async (lg) => {
+          const data = futbolDataCache[lg.code] || await (async () => {
+            const res = await fetch(`${FUTBOL_DATA_PROXY_URL}/?league=${encodeURIComponent(lg.code)}`, { cache: 'no-cache' });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+          })();
+          const teams = (data.standings || [])
+            .map(r => r.team || r.short || '')
+            .filter(Boolean)
+            .sort((a, b) => a.localeCompare(b, 'tr'));
+          return { label: lg.label, teams };
+        }));
+
         const current = select.value;
-        select.innerHTML = '<option value="">Takım seçilmedi</option>' +
-          teams.map(t => `<option value="${esc2(t)}">${esc2(t)}</option>`).join('');
+        let html = '<option value="">Takım seçilmedi</option>';
+        for (const r of results) {
+          if (r.status !== 'fulfilled' || !r.value.teams.length) continue;
+          html += `<optgroup label="${esc2(r.value.label)}">` +
+            r.value.teams.map(t => `<option value="${esc2(t)}">${esc2(t)}</option>`).join('') +
+            `</optgroup>`;
+        }
+        select.innerHTML = html;
         select.value = notifFavTeam || current || '';
         favTeamListLoaded = true;
       } catch (e) {
-        // Liste çekilemezse select boş kalır ama sayfa kırılmaz; kullanıcı
-        // Futbol sekmesine girip TSL'i yükledikten sonra panel tekrar açılırsa dolar.
+        // Liste çekilemezse select boş kalır ama sayfa kırılmaz; panel tekrar
+        // açıldığında (favTeamListLoaded hâlâ false) yeniden denenir.
       }
     }
     async function initNotifFavTeam() {
