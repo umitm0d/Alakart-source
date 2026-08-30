@@ -13443,8 +13443,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       </div>
     </div>
     <div style="max-width:720px; margin:0 auto; padding:14px 12px 40px;">
-      <div id="futbolLeagueTabs" style="display:flex; gap:8px; overflow-x:auto; padding-bottom:10px; margin-bottom:12px; -webkit-overflow-scrolling:touch;"></div>
       <div id="futbolSubTabs" style="display:flex; gap:6px; margin-bottom:14px; border-bottom:1px solid rgba(255,255,255,0.08);"></div>
+      <!-- FotMob tarzı gün seçici: yalnızca "Maçlar" alt sekmesinde görünür.
+           "Puan Durumu" ve "Sonuçlar" hâlâ lig seçimine dayalı olduğundan
+           (bkz. futbolLeagueTabs), o iki sekmede bunun yerine lig sekmeleri
+           gösterilir — ikisi aynı anda görünmez (bkz. renderFutbolSubTabs). -->
+      <div id="futbolDayTabs" style="display:none; gap:8px; overflow-x:auto; padding-bottom:10px; margin-bottom:12px; -webkit-overflow-scrolling:touch;"></div>
+      <div id="futbolLeagueTabs" style="display:flex; gap:8px; overflow-x:auto; padding-bottom:10px; margin-bottom:12px; -webkit-overflow-scrolling:touch;"></div>
       <div id="futbolContent"></div>
       <div id="futbolLoading" style="color:#9a9aa8; font-size:13px; text-align:center; padding:40px 0;">
         <i class="fas fa-spinner fa-spin"></i> Yükleniyor...
@@ -31252,15 +31257,199 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let futbolCurrentSubTab = 'fikstur'; // fikstur | puan | sonuclar
     const futbolDataCache = {}; // { TSL: {...}, UCL: {...}, ... } — sekmeler arası geçişte tekrar fetch yapmasın
 
+    // ---- "Maçlar" sekmesi: FotMob tarzı günlük görünüm ----
+    // FotMob uygulamasındaki "Bugün/Yarın/..." şeridiyle aynı mantık: seçili
+    // günün TÜM liglerini (yalnızca aşağıdaki isim listesindekiler) tek
+    // istekte, canlı/bitmiş skorlarla birlikte gösterir. Lig bazlı fikstür
+    // artık yalnızca Puan Durumu/Sonuçlar sekmelerinde kullanılıyor (bkz.
+    // futbolCurrentLeague), "Maçlar" sekmesi kendi ayrı önbelleğini kullanır.
+    const futbolDayCache = {}; // 'YYYYMMDD' -> proxy yanıtı
+    let futbolCurrentDayOffset = 0; // 0=bugün, -1=dün, 1=yarın ...
+    // FotMob'un döndürdüğü lig adları arasından yalnızca bunları göster —
+    // FUTBOL_LEAGUES'teki Türkçe etiketle eşlenir (bkz. futbolDayLeagueMeta).
+    // İsimler FotMob'un kendi "name" alanına göre (örn. "Turkey - Super Lig",
+    // "England - Premier League") — henüz gerçek yanıtla doğrulanmadığından
+    // eşleşme normalize edilmiş (küçük harf, aksan/boşluk toleranslı) bir
+    // içerme testiyle yapılıyor; birebir string eşleşmesi ARANMIYOR.
+    const FUTBOL_DAY_LEAGUE_HINTS = [
+      { code: 'TSL',        hints: ['super lig', 'süper lig', 'turkiye', 'türkiye'] },
+      { code: 'EPL',        hints: ['premier league'] },
+      { code: 'La_Liga',    hints: ['la liga', 'laliga'] },
+      { code: 'Serie_A',    hints: ['serie a'] },
+      { code: 'Bundesliga', hints: ['bundesliga'] },
+      { code: 'Ligue_1',    hints: ['ligue 1'] },
+      { code: 'NED',        hints: ['eredivisie'] },
+      { code: 'POR',        hints: ['liga portugal', 'primeira liga'] },
+      { code: 'BEL',        hints: ['pro league', 'jupiler'] },
+      { code: 'SCO',        hints: ['premiership'] },
+      { code: 'GRE',        hints: ['super league'] },
+      { code: 'CZE',        hints: ['chance liga', 'czech'] },
+      { code: 'DEN',        hints: ['superliga'] },
+      { code: 'AUT',        hints: ['bundesliga'] }, // AUT/Bundesliga örtüşürse ccode ile ayrıştırılır (bkz. futbolDayLeagueMeta)
+      { code: 'SUI',        hints: ['super league'] },
+      { code: 'POL',        hints: ['ekstraklasa'] },
+      { code: 'CRO',        hints: ['hnl'] },
+      { code: 'UCL',        hints: ['champions league'] },
+      { code: 'UEL',        hints: ['europa league'] },
+      { code: 'UECL',       hints: ['conference league'] }
+    ];
+    function futbolDayLeagueMeta(fmLeague) {
+      const name = (fmLeague.name || '').toLowerCase();
+      const ccode = (fmLeague.ccode || '').toUpperCase();
+      // ccode varsa önce onunla ülke bazlı ayrım (AUT vs Bundesliga çakışması
+      // gibi durumlar için) — yoksa isim ipuçlarına düşer.
+      const byCcode = FUTBOL_LEAGUES.find(lg => lg.code === ccode);
+      if (byCcode && FUTBOL_DAY_LEAGUE_HINTS.some(h => h.code === ccode && h.hints.some(x => name.includes(x)))) {
+        return byCcode;
+      }
+      for (const h of FUTBOL_DAY_LEAGUE_HINTS) {
+        if (h.hints.some(x => name.includes(x))) {
+          const meta = FUTBOL_LEAGUES.find(lg => lg.code === h.code);
+          if (meta) return meta;
+        }
+      }
+      return null;
+    }
+    function futbolDayParamFor(offset) {
+      const d = new Date();
+      d.setDate(d.getDate() + offset);
+      const y = d.getFullYear();
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      const da = String(d.getDate()).padStart(2, '0');
+      return `${y}${mo}${da}`;
+    }
+    function futbolDayLabel(offset) {
+      if (offset === 0) return 'Bugün';
+      if (offset === -1) return 'Dün';
+      if (offset === 1) return 'Yarın';
+      const d = new Date();
+      d.setDate(d.getDate() + offset);
+      return d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', weekday: 'short' });
+    }
+    function renderFutbolDayTabs() {
+      const wrap = document.getElementById('futbolDayTabs');
+      if (!wrap) return;
+      const offsets = [-1, 0, 1, 2, 3, 4, 5];
+      wrap.innerHTML = offsets.map(off => `
+        <button type="button" class="futbol-day-btn" data-offset="${off}"
+          style="flex:0 0 auto; padding:7px 14px; border-radius:999px; border:1px solid ${off === futbolCurrentDayOffset ? 'rgba(0,255,136,0.7)' : 'rgba(255,255,255,0.12)'}; background:${off === futbolCurrentDayOffset ? 'rgba(0,255,136,0.16)' : 'transparent'}; color:${off === futbolCurrentDayOffset ? '#00ff88' : 'var(--text-secondary)'}; font-size:13px; font-weight:${off === futbolCurrentDayOffset ? '800' : '500'}; white-space:nowrap; cursor:pointer;">
+          ${esc2(futbolDayLabel(off))}
+        </button>`).join('');
+      wrap.querySelectorAll('.futbol-day-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const off = parseInt(btn.getAttribute('data-offset'), 10);
+          if (off === futbolCurrentDayOffset) return;
+          futbolCurrentDayOffset = off;
+          renderFutbolDayTabs();
+          futbolLoadDay(off);
+        });
+      });
+    }
+    async function futbolLoadDay(offset) {
+      const dayParam = futbolDayParamFor(offset);
+      const loadingEl = document.getElementById('futbolLoading');
+      const errorEl = document.getElementById('futbolError');
+      const contentEl = document.getElementById('futbolContent');
+      if (futbolDayCache[dayParam]) {
+        if (contentEl) contentEl.innerHTML = futbolDayHTML(futbolDayCache[dayParam]);
+        return;
+      }
+      if (contentEl) contentEl.innerHTML = '';
+      if (errorEl) errorEl.style.display = 'none';
+      if (loadingEl) loadingEl.style.display = '';
+      try {
+        const res = await fetch(`${FUTBOL_DATA_PROXY_URL}/?date=${encodeURIComponent(dayParam)}`, { cache: 'no-cache' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        futbolDayCache[dayParam] = data;
+        if (loadingEl) loadingEl.style.display = 'none';
+        if (futbolCurrentSubTab === 'fikstur' && futbolDayParamFor(futbolCurrentDayOffset) === dayParam && contentEl) {
+          contentEl.innerHTML = futbolDayHTML(data);
+        }
+      } catch (e) {
+        if (loadingEl) loadingEl.style.display = 'none';
+        if (errorEl) errorEl.style.display = '';
+      }
+    }
+    function futbolDayMatchStatusHTML(m) {
+      if (m.cancelled) return `<span style="color:#ff6b6b; font-size:11px; font-weight:700;">İptal</span>`;
+      if (m.finished) return `<span style="color:#9a9aa8; font-size:11px; font-weight:700;">MS</span>`;
+      if (m.started) return `<span style="color:#00ff88; font-size:11px; font-weight:800;">${esc2(m.liveMinute || 'CANLI')}</span>`;
+      return `<span style="color:#9a9aa8; font-size:12.5px;">${esc2(futbolFmtTime(m.kickoff))}</span>`;
+    }
+    function futbolDayHomeScoreHTML(m) {
+      // Skor yalnızca başladıysa/bittiyse gösterilir — henüz oynanmamış
+      // maçta homeScore/awayScore FotMob'dan null gelir, o durumda sağ
+      // tarafta hiçbir şey basılmaz (saat zaten solda gösteriliyor).
+      if (!m.started && !m.finished) return '';
+      return `<span style="color:var(--text); font-size:13.5px; font-weight:800;">${esc2(String(m.homeScore ?? '-'))}</span>`;
+    }
+    function futbolDayHTML(data) {
+      const leagues = (data.leagues || [])
+        .map(lg => ({ meta: futbolDayLeagueMeta(lg), lg }))
+        .filter(x => x.meta);
+      if (!leagues.length) {
+        return `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu tarihte takip edilen liglerde maç yok.</div>`;
+      }
+      // FUTBOL_LEAGUES sırasına göre diz — Süper Lig ve büyük 5 lig önde.
+      leagues.sort((a, b) => FUTBOL_LEAGUES.findIndex(x => x.code === a.meta.code) - FUTBOL_LEAGUES.findIndex(x => x.code === b.meta.code));
+      let html = '';
+      for (const { meta, lg } of leagues) {
+        const matches = (lg.matches || []).slice().sort((a, b) => (a.kickoff || '').localeCompare(b.kickoff || ''));
+        if (!matches.length) continue;
+        html += `
+          <div style="display:flex; align-items:center; gap:8px; margin:16px 0 8px;">
+            <img src="${futbolLeagueLogo(meta.code)}" alt="" loading="lazy" style="width:18px; height:18px; object-fit:contain;" onerror="this.style.visibility='hidden';">
+            <span style="color:var(--text); font-size:13px; font-weight:800;">${esc2(meta.label)}</span>
+          </div>`;
+        for (const m of matches) {
+          const canOpenDetail = !!(m.home?.id && m.away?.id && m.kickoff);
+          const clickAttrs = canOpenDetail
+            ? ` class="futbol-result-card" data-fm-home="${esc2(m.home.id)}" data-fm-away="${esc2(m.away.id)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer;"`
+            : ` style="${FUTBOL_CARD_STYLE}"`;
+          html += `
+            <div${clickAttrs}>
+              <div style="display:flex; align-items:center; gap:10px;">
+                <div style="min-width:38px; text-align:center;">${futbolDayMatchStatusHTML(m)}</div>
+                <div style="flex:1; min-width:0;">
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:3px;">
+                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrestFm(m.home?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.home?.name || '')}</span></span>
+                    ${futbolDayHomeScoreHTML(m)}
+                  </div>
+                  <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                    <span style="display:flex; align-items:center; gap:6px; min-width:0;">${futbolTeamCrestFm(m.away?.id)}<span style="color:var(--text); font-size:13.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(m.away?.name || '')}</span></span>
+                    <span style="color:var(--text); font-size:13.5px; font-weight:800;">${m.started || m.finished ? esc2(String(m.awayScore ?? '-')) : ''}</span>
+                  </div>
+                </div>
+              </div>
+            </div>`;
+        }
+      }
+      return html || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu tarihte takip edilen liglerde maç yok.</div>`;
+    }
+
     function futbolEnsureLoaded() {
-      renderFutbolLeagueTabs();
+      renderFutbolTopTabs();
       renderFutbolSubTabs();
-      if (!futbolLoadedOnce) {
+      if (futbolCurrentSubTab === 'fikstur') {
+        renderFutbolDayTabs();
+        futbolLoadDay(futbolCurrentDayOffset);
+      } else if (!futbolLoadedOnce) {
         futbolLoadedOnce = true;
         futbolLoadLeague(futbolCurrentLeague);
       } else {
         futbolRenderCurrentTab();
       }
+    }
+    // "Maçlar" sekmesinde gün şeridi, diğer iki sekmede lig şeridi gösterilir
+    // — ikisi aynı satırı paylaşıyor, birlikte görünmezler.
+    function renderFutbolTopTabs() {
+      const dayWrap = document.getElementById('futbolDayTabs');
+      const lgWrap = document.getElementById('futbolLeagueTabs');
+      const isFixtures = futbolCurrentSubTab === 'fikstur';
+      if (dayWrap) dayWrap.style.display = isFixtures ? 'flex' : 'none';
+      if (lgWrap) lgWrap.style.display = isFixtures ? 'none' : 'flex';
+      if (!isFixtures) renderFutbolLeagueTabs();
     }
 
     function renderFutbolLeagueTabs() {
@@ -31297,7 +31486,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         btn.addEventListener('click', () => {
           futbolCurrentSubTab = btn.getAttribute('data-subtab');
           renderFutbolSubTabs();
-          futbolRenderCurrentTab();
+          renderFutbolTopTabs();
+          if (futbolCurrentSubTab === 'fikstur') {
+            renderFutbolDayTabs();
+            futbolLoadDay(futbolCurrentDayOffset);
+          } else if (!futbolLoadedOnce) {
+            futbolLoadedOnce = true;
+            futbolLoadLeague(futbolCurrentLeague);
+          } else {
+            futbolRenderCurrentTab();
+          }
         });
       });
     }
@@ -31322,15 +31520,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Yalnızca Puan Durumu/Sonuçlar için — "Maçlar" artık futbolLoadDay/
+    // futbolDayHTML üzerinden ayrı akışta render ediliyor (bkz. futbolEnsureLoaded).
     function futbolRenderCurrentTab() {
       const data = futbolDataCache[futbolCurrentLeague];
       const contentEl = document.getElementById('futbolContent');
       if (!contentEl) return;
       if (!data) { contentEl.innerHTML = ''; return; }
-      let body;
-      if (futbolCurrentSubTab === 'puan') body = futbolStandingsHTML(data);
-      else if (futbolCurrentSubTab === 'sonuclar') body = futbolResultsHTML(data);
-      else body = futbolFixturesHTML(data);
+      const body = futbolCurrentSubTab === 'puan' ? futbolStandingsHTML(data) : futbolResultsHTML(data);
       contentEl.innerHTML = body;
     }
     // Sonuç kartları innerHTML ile her render'da yeniden yazıldığından
