@@ -12303,6 +12303,15 @@ body.low-perf .alarm-text {
       <input type="checkbox" id="notifSuperligEnabled" checked>
       <span>Süper Lig canlı gol/skor bildirimi al</span>
     </label>
+    <div id="notifFavTeamWrap" style="padding:10px 16px 12px; border-bottom:1px solid rgba(255,255,255,0.06);">
+      <div style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--text-secondary); margin-bottom:8px;">
+        <i class="fas fa-shield-halved" style="width:14px; text-align:center; color:#00ff88;"></i>
+        <span>Favori takımım — maç başladı/bitti, gol, kırmızı kart, oyuncu değişikliği bildirimi al</span>
+      </div>
+      <select id="notifFavTeamSelect" style="width:100%; padding:8px 10px; border-radius:8px; border:1px solid rgba(255,255,255,0.12); background:var(--bg-secondary,#1a1a22); color:var(--text); font-size:13px;">
+        <option value="">Takım seçilmedi</option>
+      </select>
+    </div>
     <div id="notificationList">
       <div class="notification-empty">
         <i class="fas fa-bell-slash"></i>
@@ -14323,7 +14332,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         initNotifScope(),
         initNotifForumScope(),
         initNotifSohbetScope(),
-        initNotifSuperligScope()
+        initNotifSuperligScope(),
+        initNotifFavTeam()
       ]);
       refreshPushStatusUI();
       
@@ -14450,6 +14460,52 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     });
 
+    // ---- Favori takım bildirimi (maç başladı/bitti + gol + kırmızı kart + oyuncu değişikliği) ----
+    // notifSuperligEnabled'dan AYRI bir özellik: o genel "sohbete bot mesajı" akışı,
+    // bu ise kullanıcıya özel push (users/{uid}/favoriTakim alanına göre worker
+    // tarafında filtrelenip SADECE o kullanıcıya gönderiliyor — bkz. forum-push-worker.js
+    // runFavoriteTeamScan). Takım adları TSL puan durumundan (Ballinc verisi) doldurulur,
+    // FUTBOL_DATA_PROXY_URL zaten Futbol sekmesi için çekiliyor, burada da TSL'i
+    // ayrıca çekip <select>'i dolduruyoruz (sekmeye hiç girilmemiş olsa bile).
+    let notifFavTeam = '';
+    let favTeamListLoaded = false;
+    async function loadFavTeamOptions() {
+      if (favTeamListLoaded) return;
+      const select = document.getElementById('notifFavTeamSelect');
+      if (!select) return;
+      try {
+        const data = futbolDataCache['TSL'] || await (async () => {
+          const res = await fetch(`${FUTBOL_DATA_PROXY_URL}/?league=TSL`, { cache: 'no-cache' });
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.json();
+        })();
+        const teams = (data.standings || [])
+          .map(r => r.team || r.short || '')
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b, 'tr'));
+        const current = select.value;
+        select.innerHTML = '<option value="">Takım seçilmedi</option>' +
+          teams.map(t => `<option value="${esc2(t)}">${esc2(t)}</option>`).join('');
+        select.value = notifFavTeam || current || '';
+        favTeamListLoaded = true;
+      } catch (e) {
+        // Liste çekilemezse select boş kalır ama sayfa kırılmaz; kullanıcı
+        // Futbol sekmesine girip TSL'i yükledikten sonra panel tekrar açılırsa dolar.
+      }
+    }
+    async function initNotifFavTeam() {
+      notifFavTeam = await dbGet('notifFavTeam', '');
+      await loadFavTeamOptions();
+      const select = document.getElementById('notifFavTeamSelect');
+      if (select) select.value = notifFavTeam || '';
+    }
+    document.getElementById('notifFavTeamSelect')?.addEventListener('change', async function() {
+      notifFavTeam = this.value || '';
+      await dbSet('notifFavTeam', notifFavTeam);
+      if (firebaseReady && currentUser) {
+        firebaseDB.ref('users/' + currentUser.uid + '/favoriTakim').set(notifFavTeam || null).catch(() => {});
+      }
+    });
     // ---- Push bildirim durumu göstergesi + aç/kapat butonu ----
     // Uygulama içi tercih (notifForumEnabled) açık olsa bile tarayıcı
     // seviyesinde bildirim izni reddedilmiş/verilmemiş olabilir; bu durumda
@@ -16248,6 +16304,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (notificationPanel.classList.contains('show')) {
         currentNotificationIndex = -1;
         if (typeof refreshPushStatusUI === 'function') refreshPushStatusUI();
+        // Panel her açıldığında favori takım listesini tazelemeyi dene — ilk
+        // açılışta Futbol sekmesine hiç girilmemişse liste ilk kez burada dolar.
+        if (typeof loadFavTeamOptions === 'function') loadFavTeamOptions();
         // X butonunu focusable yap
         closeNotifications.setAttribute('tabindex', '0');
         
@@ -31114,7 +31173,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return `<span title="${title}" style="display:inline-block; width:10px; height:14px; border-radius:2px; background:${color}; margin-right:4px; vertical-align:middle;"></span><span style="color:var(--text);">${esc2(e.name)}</span>`;
       }
       if (e.t === 'degisiklik') {
-        return `<span style="color:#00ff88;">↑${esc2(e.in)}</span> <span style="color:#ff6b6b;">↓${esc2(e.out)}</span>`;
+        // Giren/çıkan alt alta: dar sütunda iki isim yan yana nadiren sığıyor,
+        // alt alta yazınca hem tam isim görünüyor hem de kesilme olmuyor.
+        return `<span style="color:#00ff88; display:block;">↑${esc2(e.in)}</span><span style="color:#ff6b6b; display:block;">↓${esc2(e.out)}</span>`;
       }
       if (e.t === 'var') {
         const what = futbolVarText(e);
@@ -31136,10 +31197,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const body = futbolEventBody(e);
         if (!body) return '';
         const minute = e.add ? `${e.m}+${e.add}'` : `${e.m}'`;
-        return `<div style="display:flex; align-items:center; gap:8px; padding:5px 0; border-bottom:1px solid rgba(255,255,255,0.04); font-size:12.5px;">
-          <div style="flex:1; text-align:right; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${e.home ? body : ''}</div>
-          <div style="flex:0 0 auto; color:#9a9aa8; font-size:11px; width:34px; text-align:center;">${minute}</div>
-          <div style="flex:1; text-align:left; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${e.home ? '' : body}</div>
+        // Oyuncu değişikliği iki isim (giren+çıkan) taşıdığı için tek satıra
+        // sığmayabiliyor: nowrap+ellipsis kullanan diğer olay tiplerinin aksine
+        // burada satırın sarmasına (white-space:normal) izin veriyoruz ki isimler
+        // "..." ile kesilmesin, alt alta devam etsin.
+        const wrap = e.t === 'degisiklik' ? 'normal' : 'nowrap';
+        const overflow = e.t === 'degisiklik' ? 'visible' : 'hidden';
+        const ellipsis = e.t === 'degisiklik' ? 'clip' : 'ellipsis';
+        return `<div style="display:flex; align-items:flex-start; gap:8px; padding:5px 0; border-bottom:1px solid rgba(255,255,255,0.04); font-size:12.5px;">
+          <div style="flex:1; text-align:right; min-width:0; overflow:${overflow}; text-overflow:${ellipsis}; white-space:${wrap}; line-height:1.5;">${e.home ? body : ''}</div>
+          <div style="flex:0 0 auto; color:#9a9aa8; font-size:11px; width:34px; text-align:center; padding-top:1px;">${minute}</div>
+          <div style="flex:1; text-align:left; min-width:0; overflow:${overflow}; text-overflow:${ellipsis}; white-space:${wrap}; line-height:1.5;">${e.home ? '' : body}</div>
         </div>`;
       });
       return `<section style="${FUTBOL_CARD_STYLE}">
