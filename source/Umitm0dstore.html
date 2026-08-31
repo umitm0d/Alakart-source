@@ -16916,6 +16916,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 if (typeof initForumTopicsListener === 'function') initForumTopicsListener();
               }
             }
+            // [fix: "arkaplandan dönünce canlı yayının altındaki 'Canlı Sohbet'
+            // paneli Sohbet yükleniyor'da takılı kalıyor"] Yukarıdaki blok
+            // sadece ana Sohbet sekmesini (sohbetView) ve forumu kapsıyordu —
+            // tam ekran canlı yayının içindeki liveChatPanel (liveChatRef,
+            // farklı bir Firebase yolu dinliyor) bu genel reset'e dahil
+            // değildi. Panel o an açıksa (liveChatPanel.show) aynı stale-
+            // websocket sorunu onu da etkiliyordu; burada da aynı taze
+            // referansla yeniden kurma mantığını uyguluyoruz.
+            const liveChatPanelEl = document.getElementById('liveChatPanel');
+            const liveChatPanelIsOpen = (typeof liveChatPanelOpen !== 'undefined' && liveChatPanelOpen)
+              || (liveChatPanelEl && liveChatPanelEl.classList.contains('show'));
+            if (liveChatPanelIsOpen && typeof liveTeardownChatListener === 'function' && typeof liveInitChatListener === 'function') {
+              liveTeardownChatListener();
+              liveInitChatListener();
+            }
           } catch (e) { console.error('Sohbet/forum dinleyicileri yenilenemedi:', e); }
         }
         }, 300);
@@ -30712,6 +30727,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       edgeZone.addEventListener('pointercancel', onEnd);
     })();
 
+    let liveChatWatchdogTimer = null; // [fix] 8sn'lik bekçi — bkz. sohbetWatchdogTimer'daki aynı desen
     function liveInitChatListener() {
       if (typeof firebaseReady === 'undefined' || !firebaseReady || !firebaseDB) {
         setTimeout(liveInitChatListener, 800);
@@ -30724,9 +30740,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const listEl = document.getElementById('liveChatPanelList');
       if (listEl) listEl.innerHTML = '<div class="live-chat-empty"><i class="fas fa-spinner fa-spin"></i> Sohbet yükleniyor...</div>';
       liveChatRef = firebaseDB.ref(path).limitToLast(150);
+      // [fix: "arkaplandan dönünce Sohbet yükleniyor'da takılı kalıyor"]
+      // sohbetWatchdogTimer/listenForumPosts'taki AYNI desen: mobil işletim
+      // sistemleri arka planda WebSocket'i sessizce kesebiliyor; öne dönüşte
+      // visibilitychange reset'i bu paneli kapsasa bile (bkz. ilgili blok),
+      // o tetiklenmezse veya bağlantı hâlâ zombi kalırsa diye ikinci bir
+      // güvenlik ağı: 8 saniye içinde hiç veri/hata gelmezse bağlantıyı
+      // zorla sıfırlayıp dinleyiciyi taze kuruyoruz.
+      if (liveChatWatchdogTimer) { clearTimeout(liveChatWatchdogTimer); liveChatWatchdogTimer = null; }
+      let liveChatGotData = false;
+      liveChatWatchdogTimer = setTimeout(() => {
+        if (liveChatGotData || liveChatStreamId !== path) return;
+        console.warn('[Live] Sohbet 8sn içinde veri gelmedi, bağlantı zorla sıfırlanıyor.');
+        try { if (firebaseDB) { firebaseDB.goOffline(); firebaseDB.goOnline(); } } catch (e) {}
+        setTimeout(() => {
+          if (liveChatStreamId === path) {
+            liveChatStreamId = null; // initChatListener'ın "zaten dinleniyor" kısayolunu atlaması için
+            liveInitChatListener();
+          }
+        }, 300);
+      }, 8000);
       liveChatRef.on('value', snap => {
+        liveChatGotData = true;
+        if (liveChatWatchdogTimer) { clearTimeout(liveChatWatchdogTimer); liveChatWatchdogTimer = null; }
         liveRenderChatMessages(snap.val() || {});
       }, err => {
+        liveChatGotData = true;
+        if (liveChatWatchdogTimer) { clearTimeout(liveChatWatchdogTimer); liveChatWatchdogTimer = null; }
         dlog('[Live] Sohbet dinlenemedi:', err.message);
         // Dinleyici hata verirse (izin sorunu, bağlantı kopması vb.)
         // ekranda "Sohbet yükleniyor..." sonsuza kadar takılı kalmasın diye
@@ -30741,6 +30781,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
     function liveTeardownChatListener() {
+      if (liveChatWatchdogTimer) { clearTimeout(liveChatWatchdogTimer); liveChatWatchdogTimer = null; }
       if (liveChatRef) { liveChatRef.off(); liveChatRef = null; }
       liveChatStreamId = null;
       liveChatLastSeenTs = 0;
