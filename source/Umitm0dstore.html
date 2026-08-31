@@ -25207,8 +25207,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         let voiceEnabled = true;
         try { voiceEnabled = localStorage.getItem('umitWelcomeVoiceEnabled') !== '0'; } catch (e) {}
         if (!voiceEnabled) return;
-        function speakNow() {
+        // [fix] Samsung Internet: getVoices() ilk çağrıda çoğunlukla BOŞ döner
+        // (Chrome'a göre çok daha yavaş/async doluyor) ve bu tarayıcı, ses
+        // listesi hiç dolmadan speak() çağrılırsa utterance'ı SESSİZCE
+        // yutuyor — hata da fırlatmıyor, "speaking" de bazen yanlışlıkla
+        // true dönebiliyor. Bu yüzden: (1) speak() çağrısını en fazla
+        // ~1.5sn, 150ms aralıklarla, ses listesi gerçekten dolana veya
+        // süre dolana kadar erteliyoruz — böylece Samsung'da da tr-TR sesi
+        // bulunma ihtimali Chrome'daki kadar yükseliyor; (2) ses hiç
+        // bulunamasa bile speak() yine de çağrılıyor (utter.lang='tr-TR'
+        // ile tarayıcı varsayılan Türkçe sesi kullanmayı deneyebilir).
+        function speakNow(attempt) {
           try {
+            attempt = attempt || 0;
+            if (!__umitTtsVoicesReady && attempt < 10) {
+              __umitPrimeTtsVoices();
+              if (!__umitTtsVoicesReady) {
+                setTimeout(() => speakNow(attempt + 1), 150);
+                return;
+              }
+            }
             window.speechSynthesis.cancel(); // önceki yarım kalmış konuşmayı temizle
             const utter = new SpeechSynthesisUtterance(greetingText);
             utter.lang = 'tr-TR';
@@ -25224,6 +25242,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             utter.pitch = 0.80;
             utter.volume = 0.95;
             window.speechSynthesis.speak(utter);
+            // [fix] Samsung Internet'te speak() çağrısından hemen sonra bile
+            // speechSynthesis.speaking bazen false/true arasında yanlış rapor
+            // verebiliyor (motor henüz gerçekten başlamamışken). 250ms sonra
+            // hâlâ ne speaking ne pending ise (yani sessizce yutulduysa),
+            // TEK seferlik bir "zorla yeniden dene" yapıyoruz — çift ses
+            // riskini azaltmak için sadece attempt===0 iken.
+            if (attempt === 0) {
+              setTimeout(() => {
+                if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+                  try { window.speechSynthesis.speak(utter); } catch (e2) {}
+                }
+              }, 250);
+            }
           } catch (e) {}
         }
         speakNow();
