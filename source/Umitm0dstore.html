@@ -11991,6 +11991,13 @@ body.low-perf .alarm-text {
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"
       onerror="this.dataset.failed='1'; var s=document.createElement('script'); s.src='https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js'; document.head.appendChild(s);"></script>
     <!-- Firebase Storage kaldırıldı (Blaze planı gerektiriyordu) — profil resmi artık Cloudinary üzerinden yükleniyor -->
+    <!-- Google Cast Web Sender SDK — TV İzle'deki ile aynı SDK. PWA/standalone
+         modda Remote Playback API'nin (video.remote) izin sorunlarına
+         takılmadan Chromecast cihazlarına doğrudan bağlanır. Hazır olunca
+         window.__onGCastApiAvailable otomatik çağrılır (bkz. sohbetInitCastDetection
+         yakınındaki gcast init kodu). Script engellenir/yüklenemezse (ağ/adblock)
+         cast butonu eski Remote Playback API'ye sessizce geri döner. -->
+    <script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
 </head>
 <body>
   <script>
@@ -12748,6 +12755,7 @@ body.low-perf .alarm-text {
           <div class="live-player-scroll-hint left" id="liveCtrlScrollLeft"><i class="fas fa-chevron-left"></i></div>
           <div class="live-player-btn-row" id="livePlayerBtnRow">
           <button class="live-player-ctrl-btn" id="liveFitBtn" title="Ekran Modu"><span class="material-symbols-outlined" id="liveFitIcon" style="font-size:18px;">fit_screen</span></button>
+          <button class="live-player-ctrl-btn" id="liveCastBtn" title="Ekrana yansıt" style="display:none;"><i class="fas fa-tv"></i></button>
           <button class="live-player-ctrl-btn" id="liveFullscreenBtn" title="Tam ekran"><i class="fas fa-up-right-and-down-left-from-center"></i></button>
           <div class="live-player-ctrl-btn" id="liveQualityBtn" title="Yayın Kalitesi" style="position:relative;">
             <i class="fas fa-gauge-high"></i><span id="liveQualityLabel" style="font-size:11px; margin-left:3px;">Oto</span>
@@ -27983,6 +27991,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (liveCountdownIntervalId) { clearInterval(liveCountdownIntervalId); liveCountdownIntervalId = null; }
         stopLiveWaitSound(); // her ihtimale karşı: player açıldıysa tik sesi kesin dursun
         liveInitPlayerIfNeeded(liveCurrentStream.url, liveCurrentStream.backupUrls);
+        // Ekrana yansıtma (Cast/AirPlay) tespiti: video elementi artık DOM'da
+        // ve tam ekran görünür durumda — sohbete hiç girilmeden de liveCastBtn
+        // burada devreye girsin diye burada da kuruluyor. sohbetCastDetectionInitialized
+        // bayrağı sayesinde sohbetten önce/sonra açılsa da tekrar kurulmaz.
+        if (typeof sohbetInitCastDetection === 'function') sohbetInitCastDetection();
       }
     }
 
@@ -28378,6 +28391,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function liveStartPlayerForUrl(url, onDispatched) {
       liveDestroyPlayer();
       liveCurrentPlayingUrl = url;
+      // Sohbetteki gömülü playerdan bir Cast oturumu açıksa (bkz.
+      // sohbetLoadCurrentIntoCastSession), yayın linki değiştiğinde
+      // (yedek linke geçiş, admin güncellemesi vb.) Cast cihazına da
+      // yeni URL'yi gönder — aksi halde Cast cihazı eski/kopmuş linkte
+      // takılı kalır, sender tarafı ise yeni linki oynatır.
+      if (typeof sohbetGcastSession !== 'undefined' && sohbetGcastSession) sohbetLoadCurrentIntoCastSession();
       const video = document.getElementById('livePlayerVideo');
       const loadingEl = document.getElementById('livePlayerLoading');
       const errorEl = document.getElementById('livePlayerError');
@@ -36284,20 +36303,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('sohbetEmbeddedFullscreenBtn')?.addEventListener('click', () => sohbetExitEmbeddedPlayer(true));
 
     // ---------- Sohbette gömülü player: ekrana yansıtma (Cast/AirPlay) ----------
-    // İki standart web API'sini destekler:
-    //  - Remote Playback API (video.remote): Chrome/Android, Chromecast dahil
-    //    çoğu "cast" hedefini kapsar. watchAvailability ile bir hedef cihaz
-    //    açılıp kapanınca canlı olarak haber verir.
-    //  - AirPlay (webkitShowPlaybackTargetPicker): Safari/iOS'a özel; hedef
-    //    kullanılabilirliği webkitplaybacktargetavailabilitychanged event'i
-    //    ile bildirilir.
-    // İkisi de yoksa (API desteklenmiyor) buton hiç gösterilmez — cihaz var
-    // mı yok mu bilinmediği için "belki vardır" diye buton eklemek yanıltıcı
-    // olur. Kullanıcı "Hayır" derse (modalde reddederse) buton GİZLENMEZ,
-    // sohbetCastDismissed=true olur ve sonraki otomatik modal tetiklenmez —
-    // ama buton yerinde kalır, istediği an elle tıklayıp açabilir.
+    // İKİ KATMANLI (TV İzle ile aynı yaklaşım): önce Google Cast Web Sender SDK
+    // (chrome.cast/cast.framework) denenir — PWA/standalone modda bile sistemin
+    // Cast bileşenine doğrudan bağlanır, Remote Playback API'nin (video.remote)
+    // izin sorunlarına takılmaz. SDK yüklenemezse veya hiç Chromecast cihazı
+    // yoksa, tarayıcının yerleşik API'lerine sessizce geri düşülür:
+    //  - Remote Playback API (video.remote): Chrome/Android, çoğu cast hedefini
+    //    kapsar. watchAvailability ile hedef cihaz açılıp kapanınca haber verir.
+    //  - AirPlay (webkitShowPlaybackTargetPicker): Safari/iOS'a özel.
+    // Üçü de yoksa buton hiç gösterilmez. Kullanıcı "Hayır" derse (modalde
+    // reddederse) buton GİZLENMEZ, sohbetCastDismissed=true olur ve sonraki
+    // otomatik modal tetiklenmez — ama buton yerinde kalır, istediği an elle
+    // tıklayıp açabilir.
+    let sohbetGcastReady = false;    // Cast SDK yüklenip initialize edildi mi
+    let sohbetGcastAvailable = false; // SDK yüklendi VE en az bir Cast cihazı algılandı
+    let sohbetGcastSession = null;   // Aktif chrome.cast oturumu (varsa)
     let sohbetCastAvailabilityId = null; // Remote Playback watchAvailability id'si
-    let sohbetCastMode = null; // 'remote' | 'airplay' | null
+    let sohbetCastMode = null; // 'gcast' | 'remote' | 'airplay' | null
     let sohbetCastDismissed = false; // kullanıcı "Hayır" dedi mi (oturum başına bir kez otomatik sorar)
     let sohbetCastActive = false;
     function sohbetGetEmbeddedVideo() {
@@ -36306,15 +36328,57 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return document.getElementById('livePlayerVideo');
     }
     function sohbetUpdateCastBtnVisibility(show) {
+      // Aynı cast durumunu hem sohbetteki gömülü player butonuna hem de
+      // tam ekran canlı yayın kontrol barındaki butona uygular — ikisi de
+      // aynı #livePlayerVideo'yu ve aynı Cast oturumunu paylaşıyor.
       const btn = document.getElementById('sohbetEmbeddedCastBtn');
       if (btn) btn.style.display = show ? 'flex' : 'none';
+      const liveBtn = document.getElementById('liveCastBtn');
+      if (liveBtn) liveBtn.style.display = show ? '' : 'none';
     }
     function sohbetUpdateCastBtnActiveState(active) {
       sohbetCastActive = active;
       const btn = document.getElementById('sohbetEmbeddedCastBtn');
-      if (!btn) return;
-      btn.classList.toggle('cast-active', active);
-      btn.title = active ? 'Yansıtmayı durdur' : 'Ekrana yansıt';
+      if (btn) {
+        btn.classList.toggle('cast-active', active);
+        btn.title = active ? 'Yansıtmayı durdur' : 'Ekrana yansıt';
+      }
+      const liveBtn = document.getElementById('liveCastBtn');
+      if (liveBtn) {
+        liveBtn.classList.toggle('active', active);
+        liveBtn.title = active ? 'Yansıtmayı durdur' : 'Ekrana yansıt';
+      }
+    }
+    /* Akış URL'sinden Cast receiver'ın anlayacağı MIME/içerik tipini tahmin eder. */
+    function sohbetGuessCastContentType(url) {
+      if (/\.m3u8($|\?)/i.test(url)) return 'application/x-mpegurl';
+      if (/\.ts($|\?)/i.test(url)) return 'video/mp2t';
+      if (/\.mpd($|\?)/i.test(url)) return 'application/dash+xml';
+      if (/\.mp4($|\?)/i.test(url)) return 'video/mp4';
+      return 'application/x-mpegurl'; // IPTV linklerinin büyük çoğunluğu HLS
+    }
+    /* Aktif Cast oturumuna, sohbette o an gömülü oynatılan canlı yayının
+       URL'sini yükler. Hem sohbetStartCasting() içinden (yeni bağlanınca)
+       hem de yayın linki değiştiğinde çağrılabilir. */
+    function sohbetLoadCurrentIntoCastSession() {
+      if (!sohbetGcastSession) return;
+      const url = typeof liveCurrentPlayingUrl !== 'undefined' ? liveCurrentPlayingUrl : null;
+      if (!url) return;
+      const contentType = sohbetGuessCastContentType(url);
+      const mediaInfo = new chrome.cast.media.MediaInfo(url, contentType);
+      if (contentType === 'application/x-mpegurl') {
+        mediaInfo.hlsSegmentFormat = chrome.cast.media.HlsSegmentFormat.TS;
+      }
+      mediaInfo.metadata = new chrome.cast.media.GenericMediaMetadata();
+      mediaInfo.metadata.title = document.getElementById('liveWatchTitle')?.textContent
+        || document.getElementById('sohbetEmbeddedPlayerTitle')?.textContent
+        || 'Canlı Yayın';
+      mediaInfo.streamType = chrome.cast.media.StreamType.LIVE;
+      const req = new chrome.cast.media.LoadRequest(mediaInfo);
+      sohbetGcastSession.loadMedia(req).then(
+        () => {},
+        (err) => { dlog('[Sohbet] Cast loadMedia hatası:', err); showToast('Cihaza yayın gönderilemedi', 'error'); }
+      );
     }
     async function sohbetPromptCastIfNeeded() {
       if (sohbetCastDismissed || sohbetCastActive) return;
@@ -36333,6 +36397,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
     async function sohbetStartCasting() {
+      // ── 1. Öncelik: Google Cast SDK (PWA'da da güvenilir çalışır) ──
+      if (sohbetGcastReady) {
+        try {
+          const ctx = cast.framework.CastContext.getInstance();
+          if (sohbetCastActive && sohbetCastMode === 'gcast') {
+            // Zaten bağlıyken tekrar tıklanırsa oturumu sonlandır.
+            const s = ctx.getCurrentSession();
+            if (s) s.endSession(true);
+            return;
+          }
+          await ctx.requestSession();
+          // requestSession() çözülünce SESSION_STARTED event'i aşağıda
+          // yakalanıp sohbetLoadCurrentIntoCastSession() otomatik tetiklenecek.
+        } catch (err) {
+          if (err !== 'cancel' && err?.code !== 'cancel') {
+            dlog('[Sohbet] Cast SDK oturum hatası:', err);
+            showToast('Ekrana yansıtma başlatılamadı', 'error');
+          }
+        }
+        return;
+      }
+      // ── 2. Geri düşüş: tarayıcının yerleşik Remote Playback / AirPlay API'si ──
       const video = sohbetGetEmbeddedVideo();
       if (!video) return;
       try {
@@ -36349,19 +36435,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
     document.getElementById('sohbetEmbeddedCastBtn')?.addEventListener('click', () => {
-      if (sohbetCastActive) {
-        // Zaten yansıtılıyorsa buton "durdur" işlevi görür — Remote Playback
-        // API'de kesin bir "disconnect" metodu yok, kullanıcıyı seçim
-        // penceresine geri götürüp oradan bağlantıyı kesmesini sağlıyoruz.
-        sohbetStartCasting();
-        return;
-      }
+      sohbetStartCasting();
+    });
+    document.getElementById('liveCastBtn')?.addEventListener('click', () => {
       sohbetStartCasting();
     });
     // Embedded player her açıldığında (sohbetEnterEmbeddedPlayer) video
     // elementi hazır olduğunda cast tespitini kur. Video elementi DOM'da
     // kalıcı olduğu için (taşınıyor, yeniden oluşturulmuyor) bu kurulum
     // sayfa başına bir kez yeterli — video her embedded açılışta aynı kalır.
+    // Player görünürde mi? (sohbete gömülü kutu VEYA tam ekran izleme —
+    // ikisinden biri açıksa cast cihazı bulununca otomatik sorulabilir)
+    function sohbetIsPlayerVisible() {
+      const embedded = document.getElementById('sohbetEmbeddedPlayer');
+      const fullscreen = document.getElementById('liveWatchOverlay');
+      return (embedded && embedded.style.display !== 'none')
+        || (fullscreen && fullscreen.classList.contains('show'));
+    }
     let sohbetCastDetectionInitialized = false;
     function sohbetInitCastDetection() {
       if (sohbetCastDetectionInitialized) return;
@@ -36371,42 +36461,85 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // ---- Remote Playback API (Chrome/Android, Chromecast vb.) ----
       if ('remote' in video && typeof video.remote.watchAvailability === 'function') {
         video.remote.watchAvailability(available => {
-          if (available) {
+          if (available && !sohbetGcastReady) {
             sohbetCastMode = 'remote';
             sohbetUpdateCastBtnVisibility(true);
-            if (document.getElementById('sohbetEmbeddedPlayer')?.style.display !== 'none') {
+            if (sohbetIsPlayerVisible()) {
               sohbetPromptCastIfNeeded();
             }
-          } else if (sohbetCastMode === 'remote') {
+          } else if (!available && sohbetCastMode === 'remote') {
             sohbetCastMode = null;
-            sohbetUpdateCastBtnVisibility(false);
+            sohbetUpdateCastBtnVisibility(sohbetGcastReady);
           }
         }).catch(err => {
           // Bazı tarayıcılar (ör. mobil Chrome bazı sürümlerde) watchAvailability'yi
-          // "not supported" diye reddedebiliyor — bu durumda buton hiç gösterilmez.
+          // "not supported" diye reddedebiliyor — bu durumda buton hiç gösterilmez
+          // (Cast SDK zaten hazırsa sorun değil, buton yine de görünür).
           dlog('[Sohbet] Remote Playback watchAvailability desteklenmiyor:', err && err.message);
         });
-        video.remote.addEventListener('connect', () => sohbetUpdateCastBtnActiveState(true));
-        video.remote.addEventListener('disconnect', () => sohbetUpdateCastBtnActiveState(false));
+        video.remote.addEventListener('connecting', () => {
+          if (!sohbetGcastSession) { /* Cast SDK bir oturum açmadıysa RP'nin kendi durumu geçerli */ }
+        });
+        video.remote.addEventListener('connect', () => { if (!sohbetGcastSession) { sohbetCastMode = 'remote'; sohbetUpdateCastBtnActiveState(true); } });
+        video.remote.addEventListener('disconnect', () => { if (!sohbetGcastSession) sohbetUpdateCastBtnActiveState(false); });
       }
       // ---- AirPlay (Safari/iOS) ----
       if (typeof video.webkitShowPlaybackTargetPicker === 'function') {
         video.addEventListener('webkitplaybacktargetavailabilitychanged', (e) => {
-          if (e.availability === 'available') {
+          if (e.availability === 'available' && !sohbetGcastReady) {
             sohbetCastMode = 'airplay';
             sohbetUpdateCastBtnVisibility(true);
-            if (document.getElementById('sohbetEmbeddedPlayer')?.style.display !== 'none') {
+            if (sohbetIsPlayerVisible()) {
               sohbetPromptCastIfNeeded();
             }
-          } else if (sohbetCastMode === 'airplay') {
+          } else if (e.availability !== 'available' && sohbetCastMode === 'airplay') {
             sohbetCastMode = null;
-            sohbetUpdateCastBtnVisibility(false);
+            sohbetUpdateCastBtnVisibility(sohbetGcastReady);
           }
         });
         video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', () => {
-          sohbetUpdateCastBtnActiveState(!!video.webkitCurrentPlaybackTargetIsWireless);
+          if (!sohbetGcastSession) sohbetUpdateCastBtnActiveState(!!video.webkitCurrentPlaybackTargetIsWireless);
         });
       }
+    }
+    /* SDK script'i yüklendiğinde tarayıcı bu global fonksiyonu otomatik çağırır
+       (bkz. <head>'deki cast_sender.js). isLoaded=false ise SDK bu cihazda/
+       tarayıcıda kullanılamıyor demektir — sessizce Remote Playback/AirPlay'e
+       düşülür. window.__onGCastApiAvailable sayfada tek olmalı — eğer TV İzle
+       kodu aynı sayfaya gömülüyse burada değil, orada tanımlanmalı. */
+    if (!window.__onGCastApiAvailable) {
+      window['__onGCastApiAvailable'] = function (isLoaded) {
+        if (!isLoaded) return;
+        try {
+          cast.framework.CastContext.getInstance().setOptions({
+            receiverApplicationId: chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
+            autoJoinPolicy: chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED
+          });
+          sohbetGcastReady = true;
+          const ctx = cast.framework.CastContext.getInstance();
+          const applyState = (st) => {
+            sohbetGcastAvailable = st && st !== 'NO_DEVICES_AVAILABLE';
+            sohbetUpdateCastBtnVisibility(sohbetGcastAvailable || sohbetCastMode === 'remote' || sohbetCastMode === 'airplay');
+          };
+          applyState(ctx.getCastState());
+          ctx.addEventListener(cast.framework.CastContextEventType.CAST_STATE_CHANGED,
+            (ev) => applyState(ev.castState));
+          ctx.addEventListener(cast.framework.CastContextEventType.SESSION_STATE_CHANGED,
+            (ev) => {
+              const S = cast.framework.SessionState;
+              if (ev.sessionState === S.SESSION_STARTED || ev.sessionState === S.SESSION_RESUMED) {
+                sohbetGcastSession = ctx.getCurrentSession();
+                sohbetCastMode = 'gcast';
+                sohbetUpdateCastBtnActiveState(true);
+                sohbetLoadCurrentIntoCastSession(); // bağlanır bağlanmaz şu an oynayanı gönder
+              } else if (ev.sessionState === S.SESSION_ENDED) {
+                sohbetGcastSession = null;
+                sohbetCastMode = null;
+                sohbetUpdateCastBtnActiveState(false);
+              }
+            });
+        } catch (err) { dlog('[Sohbet] Cast SDK init hatası:', err); }
+      };
     }
 
     // ---------- Sohbette anket (bağımsız sistem: sohbetPolls/$pollId) ----------
