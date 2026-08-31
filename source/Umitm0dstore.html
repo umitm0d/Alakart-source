@@ -14738,18 +14738,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       loadStaticAssets();
       // Sonra tüm verileri yükle
       await initializeApp();
-      // Uygulama hazır: açılış logosunu kapat. ÖNEMLİ: sadece initializeApp
-      // bitmesi yetmiyordu — initFirebase() içindeki onAuthStateChanged async
-      // çalıştığından, splash çok erken kapanıp arkasındaki authGate (auth
-      // durumu netleşmeden varsayılan "Google ile giriş yap" formuyla) anlık
-      // olarak görünüyordu; onaylı kullanıcı bile bu formu bir an için
-      // görüyordu. authReadyPromise, onAuthStateChanged'in İLK tetiklendiği anı
-      // (currentUser set edildiği an) işaretliyor — splash'ı bu ana kadar (en
-      // fazla birkaç yüz ms) açık tutmak, formun görünmesini engelliyor.
-      // 4 saniyelik üst sınır: Firebase hiç yanıt vermezse (network sorunu)
-      // splash sonsuza dek takılı kalmasın diye.
+      // Uygulama hazır: açılış logosunu kapat. ÖNEMLİ: authReadyPromise tek başına
+      // yetmiyordu — o sadece Firebase Auth SDK'nın "user var/yok" dediği anı
+      // işaretliyor, ama bu noktada activateVerifiedUser/watchUserStatus (onay/ban
+      // durumunu RTDB'den okuyan asıl zincir) henüz bitmemiş olabiliyordu. Splash
+      // authReadyPromise'a bağlıyken, splash kapanıp henüz varsayılan haldeki
+      // (approved bilgisi gelmemiş) authGate — yani "Google ile giriş yap" formu —
+      // bir anlığına görünüyordu, onaylı kullanıcıda bile. authFirstRenderPromise,
+      // renderAuthUI'nin approved/banned/kicked gibi GERÇEK bir durumla ilk kez
+      // çalıştığı anı bekliyor — bu olmadan authGate'in İÇERİĞİ henüz doğru değildir.
+      // 4 saniyelik üst sınır: Firebase hiç yanıt vermezse (network sorunu) splash
+      // sonsuza dek takılı kalmasın diye.
       await Promise.race([
-        authReadyPromise,
+        authFirstRenderPromise,
         new Promise(resolve => setTimeout(resolve, 4000))
       ]);
       hideAppSplashScreen();
@@ -17643,6 +17644,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // bunu awaitliyor.
     let authReadyResolve = null;
     const authReadyPromise = new Promise(resolve => { authReadyResolve = resolve; });
+    // authReadyPromise sadece onAuthStateChanged'in İLK tetiklenişini (currentUser
+    // set edildiği an) işaretler — ama bu noktada activateVerifiedUser/watchUserStatus
+    // henüz çalışmamış olabilir, yani renderAuthUI henüz kullanıcının GERÇEK onay/ban
+    // durumuyla çağrılmamıştır. Splash ekranını sadece authReadyPromise'a bağlamak,
+    // splash'ı auth SDK "user var" dediği an kapatıp arkasında hâlâ varsayılan
+    // (giriş formu) haldeki authGate'i göstermeye devam ediyordu — onaylı kullanıcı
+    // olsa bile splash kapanır kapanmaz "Google ile giriş yap" ekranı bir anlığına
+    // görünüyordu. authFirstRenderPromise, renderAuthUI'nin approved/banned/kicked
+    // gibi GERÇEK bir durumla ilk kez çağrıldığı anı işaretler (bkz. renderAuthUI
+    // içindeki resolve çağrısı) — splash artık bunu bekliyor.
+    let authFirstRenderResolve = null;
+    const authFirstRenderPromise = new Promise(resolve => { authFirstRenderResolve = resolve; });
     // Kullanıcının kayıt olma zamanı (users/{uid}/requestedAt) — yeni üyelere kayıttan
     // ÖNCE oluşmuş bildirimlerin (yorum/puan/forum/canlı yayın vb.) gösterilmemesi için
     // getAllNotificationItems() içinde timestamp karşılaştırmasında kullanılır.
@@ -18648,6 +18661,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Header'daki giriş/çıkış alanını ve gate durumunu günceller
     function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto) {
+      if (authFirstRenderResolve) { authFirstRenderResolve(); authFirstRenderResolve = null; }
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
       const gateLoading = document.getElementById('authGateLoading');
@@ -18660,12 +18674,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (gateError) gateError.style.display = 'none';
 
       if (user && banned) {
-        // Kullanıcı banlanmış: hiçbir şeye erişemesin
+        // Kullanıcı banlanmış: hiçbir şeye erişemesin. content'i gizlemek video/canlı
+        // yayın gibi appContent DIŞINDA ayrı bir overlay olarak render edilen ekranları
+        // (liveWatchOverlay, sohbetView vb.) KAPATMAZ — bu yüzden "banlandın" ekranı
+        // görünse bile arkada video/sohbet bir süre daha oynamaya/görünmeye devam
+        // edebiliyordu. Ban tespit edilir edilmez bunları da açıkça kapatıyoruz.
         stopEmailVerifyPolling();
         if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         if (gate) { gate.style.display = 'flex'; gate.classList.remove('authGateClosed'); }
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+        if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') {
+          liveCloseWatch();
+        }
+        if (typeof closeSohbet === 'function') {
+          const sohbetViewEl = document.getElementById('sohbetView');
+          if (sohbetViewEl && sohbetViewEl.style.display !== 'none') closeSohbet();
+        }
         if (gatePending) {
           gatePending.style.display = 'block';
           gatePending.innerHTML = `
@@ -18686,6 +18711,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (gate) { gate.style.display = 'flex'; gate.classList.remove('authGateClosed'); }
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+        if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') {
+          liveCloseWatch();
+        }
+        if (typeof closeSohbet === 'function') {
+          const sohbetViewEl2 = document.getElementById('sohbetView');
+          if (sohbetViewEl2 && sohbetViewEl2.style.display !== 'none') closeSohbet();
+        }
         if (gatePending) {
           gatePending.style.display = 'block';
           const remainingMs = Math.max(0, (kickedUntil || 0) - Date.now());
