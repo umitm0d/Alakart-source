@@ -37,11 +37,15 @@ const MATCH_EVENT_VIBRATE = {
   fulltime: [700]
 };
 
-function notifyClientsMatchSound(matchEvent) {
-  if (!matchEvent) return;
+function notifyClientsMatchSound(data) {
+  if (!data || !data.matchEvent) return;
   self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
     clients.forEach(c => {
-      try { c.postMessage({ type: 'PLAY_MATCH_SOUND', matchEvent }); } catch (e) {}
+      // matchEvent dışında homeName/awayName/homeGoals/awayGoals/scorer/minute
+      // gibi tüm alanlar da olduğu gibi geçiriliyor — sayfa tarafındaki
+      // MATCH_TOAST (gol/kart/yarı) bunları doğrudan kullanıyor (bkz.
+      // Umitm0dstore.html 'PLAY_MATCH_SOUND' dinleyicisi).
+      try { c.postMessage({ type: 'PLAY_MATCH_SOUND', matchEvent: data.matchEvent, matchData: data }); } catch (e) {}
     });
   }).catch(() => {});
 }
@@ -51,7 +55,7 @@ function showPushNotificationFromData(data) {
   if ('setAppBadge' in self.navigator) {
     self.navigator.setAppBadge().catch(() => {});
   }
-  if (data.matchEvent) notifyClientsMatchSound(data.matchEvent);
+  if (data.matchEvent) notifyClientsMatchSound(data);
   return self.registration.showNotification(title, {
     body: data.body || '',
     icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
