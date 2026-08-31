@@ -14568,18 +14568,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return false;
     }
 
-    function applyAppUpdateNow() {
+    function applyAppUpdateNow(remoteVersion) {
       if (window.__umitAppClosing) return;
       const url = new URL(window.location.href);
       url.searchParams.set('_v', Date.now());
+      // Hangi sürüme geçilmeye çalışıldığını URL'e de yazıyoruz (bkz.
+      // announceAppUpdate'teki URL tabanlı guard açıklaması) — sessionStorage
+      // reload'da sıfırlansa bile bu bilgi kaybolmaz.
+      if (remoteVersion) url.searchParams.set('_uv', remoteVersion);
       window.location.replace(url.toString());
+    }
+
+    // Bazı Android WebView sarmalayıcılarında (özellikle AppCreator24 gibi
+    // native shell'ler) window.location.replace() ile yapılan navigasyon,
+    // sessionStorage'ı YENİ bir context gibi ele alıp SIFIRLIYOR — bu durumda
+    // announceAppUpdate() içindeki "son 20 saniyede aynı sürüme geçiş
+    // denendi mi" guard'ı (sessionStorage tabanlı) her reload'da kaybolur,
+    // guard hiç işe yaramaz ve uygulama "güncelleme var" / "yeniden yükleniyor"
+    // döngüsüne sonsuza kadar girer. Bunu KESİN olarak önlemek için, guard'ı
+    // ayrıca URL'in kendisine de yazıyoruz: applyAppUpdateNow zaten _v=<ts>
+    // parametresini URL'e ekliyor, biz de hangi sürüme geçilmeye çalışıldığını
+    // (_uv=<remoteVersion>) URL'e ekleyip, sayfa o sürümle zaten aynı URL'den
+    // açıldıysa bir daha aynı sürüm için otomatik yenilemeyi tetiklemiyoruz.
+    // URL, sessionStorage'dan farklı olarak WebView reload'undan etkilenmez.
+    function umitGetLastAttemptedVersionFromUrl() {
+      try {
+        return new URL(window.location.href).searchParams.get('_uv') || '';
+      } catch (e) { return ''; }
     }
 
     // Kullanıcı yazmayı bitirdiğinde (gönderdiğinde ya da alanı boşalttığında) bekleyen güncellemeyi uygula.
     function tryApplyPendingAppUpdate() {
       if (!pendingAppUpdateVersion) return;
       if (isUserComposingContent()) return;
-      applyAppUpdateNow();
+      applyAppUpdateNow(pendingAppUpdateVersion);
     }
     // Yazı alanlarındaki her değişiklikte bekleyen güncelleme var mı kontrol et.
     document.addEventListener('input', () => {
@@ -14617,12 +14639,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     function announceAppUpdate(remoteVersion) {
       if (window.__umitAppClosing) return;
-      // Aynı sürüme geçmeyi art arda deneyip döngüye girmeyelim: aynı remoteVersion'a
-      // son 20 saniye içinde zaten bir reload denediysek ve hâlâ aynı fark bildiriliyorsa
-      // (muhtemelen reload bir CDN/WebView cache'i yüzünden işe yaramıyordur, ya da hash
-      // yöntemi kullanılıyorsa sunucu her isteğe hafifçe farklı bir yanıt veriyordur),
-      // otomatik denemeyi durduruyoruz — aksi halde sürekli kendini yeniler, uygulama
-      // kullanılamaz hale gelir.
+      // Aynı sürüme geçmeyi art arda deneyip döngüye girmeyelim. İKİ AYRI
+      // guard birden kullanılıyor:
+      // 1) sessionStorage — hızlı/normal tarayıcılarda çalışır.
+      // 2) URL parametresi (_uv) — sessionStorage'ı reload'da sıfırlayan
+      //    WebView'lere karşı KESİN güvence; sayfa zaten bu remoteVersion'a
+      //    geçmeye çalışılarak açıldıysa (_uv URL'de mevcut ve eşleşiyorsa),
+      //    version.json'daki değer hâlâ farklı görünse bile (muhtemelen
+      //    CDN/WebView cache'i yüzünden reload işe yaramadı) otomatik
+      //    yenilemeyi bir daha DENEMİYORUZ — aksi halde uygulama sonsuza
+      //    kadar kendini yeniler ve kullanılamaz hale gelir.
+      const urlAttemptedVersion = umitGetLastAttemptedVersionFromUrl();
+      if (urlAttemptedVersion && urlAttemptedVersion === remoteVersion) {
+        dlog('[Update] Bu sayfa zaten "' + remoteVersion + '" sürümüne geçiş denenerek açılmış (URL _uv parametresi eşleşiyor) — tekrar otomatik yenileme denenmiyor, muhtemelen cache/CDN engelliyor. Sayfayı elle yenile.');
+        return;
+      }
       let lastAttempt = null;
       try { lastAttempt = JSON.parse(sessionStorage.getItem('umitmod_update_attempt') || 'null'); } catch (e) {}
       const nowTs = Date.now();
@@ -14639,7 +14670,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         ensurePendingUpdateWatcher();
       } else {
         showToast('Ümit yenilik ekledi, güncelleniyor...', 'downloading');
-        setTimeout(applyAppUpdateNow, 1200);
+        setTimeout(() => applyAppUpdateNow(remoteVersion), 1200);
       }
     }
 
