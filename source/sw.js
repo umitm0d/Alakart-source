@@ -21,16 +21,42 @@ const PAGE_CACHE = 'umitmod-pages-v1';          // uygulamanın kendi HTML sayfa
 // ham 'push' event handler'ı (bkz. dosya sonu) devreye girip yine de bildirimi
 // göstermeye çalışır — tek noktadan bağımlı kalmamak için iki katmanlı korumadayız.
 let fcmBackgroundHandlerReady = false;
+
+// Maç olayına göre titreşim deseni (bkz. forum-push-worker.js matchEvent alanı).
+// Web Notification API'sinde özel ses dosyası seçme desteği YOK (spec'ten
+// kaldırıldı) — bu yüzden gerçek ses, sayfa/SW hâlâ bellekte çalışıyorsa
+// aşağıdaki notifyClientsMatchSound() ile postMessage üzerinden sayfaya
+// (Umitm0dstore.html -> playMatchEventSound, Web Audio API) devrediliyor.
+// Titreşim, sayfa hiç açık olmasa bile en azından olayı hissettirsin diye
+// olay türüne göre ayrıştırıldı.
+const MATCH_EVENT_VIBRATE = {
+  goal: [200, 80, 200, 80, 400],
+  penalty: [120, 70, 120, 70, 120, 70, 400],
+  redcard: [120, 70, 120, 70, 120, 70, 400],
+  halftime: [700],
+  fulltime: [700]
+};
+
+function notifyClientsMatchSound(matchEvent) {
+  if (!matchEvent) return;
+  self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
+    clients.forEach(c => {
+      try { c.postMessage({ type: 'PLAY_MATCH_SOUND', matchEvent }); } catch (e) {}
+    });
+  }).catch(() => {});
+}
+
 function showPushNotificationFromData(data) {
   const title = data.title || '📬 Yeni bildirim';
   if ('setAppBadge' in self.navigator) {
     self.navigator.setAppBadge().catch(() => {});
   }
+  if (data.matchEvent) notifyClientsMatchSound(data.matchEvent);
   return self.registration.showNotification(title, {
     body: data.body || '',
     icon: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png',
     badge: 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitm0d9.png',
-    vibrate: [300, 100, 300, 100, 300],
+    vibrate: MATCH_EVENT_VIBRATE[data.matchEvent] || [300, 100, 300, 100, 300],
     tag: 'push-' + (data.clickId || data.topicId || Date.now()),
     requireInteraction: false,
     timestamp: Date.now(),
