@@ -12004,6 +12004,24 @@ body.low-perf .alarm-text {
          window.__onGCastApiAvailable otomatik çağrılır (bkz. sohbetInitCastDetection
          yakınındaki gcast init kodu). Script engellenir/yüklenemezse (ağ/adblock)
          cast butonu eski Remote Playback API'ye sessizce geri döner. -->
+    <!-- [fix: "TV İzle'de çalışıyor, sohbette hiç çalışmıyor"] Google'ın
+         kendi dokümantasyonu: "You should ensure that this handler is set
+         on the window BEFORE loading the sender library." SDK bu callback'i
+         indirilir indirilmez (senkron script, <head>'de) çağırıyor — asıl
+         cast mantığı (sohbetGcastReady vb.) dosyanın en altında (~36000.
+         satır) tanımlıydı, SDK çağırdığı anda o kod henüz JS motoruna hiç
+         ulaşmamış oluyordu, çağrı sessizce kayboluyordu. Çözüm: script
+         yüklenmeden ÖNCE burada hafif bir "kuyruk" callback'i tanımlanıyor;
+         SDK bunu çağırınca sonucu window.__gcastPendingResult'a yazıyor.
+         Asıl mantık (aşağıda, sayfanın gövdesinde) yüklenince bu sonucu
+         okuyup işliyor — SDK daha önce çağırmışsa kaçırmamış oluyor. -->
+    <script>
+      window.__gcastPendingResult = null;
+      window['__onGCastApiAvailable'] = function (isLoaded) {
+        window.__gcastPendingResult = isLoaded;
+        if (typeof window.__gcastHandleReady === 'function') window.__gcastHandleReady(isLoaded);
+      };
+    </script>
     <script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
 </head>
 <body>
@@ -36575,44 +36593,53 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
       }
     }
-    /* SDK script'i yüklendiğinde tarayıcı bu global fonksiyonu otomatik çağırır
-       (bkz. <head>'deki cast_sender.js). isLoaded=false ise SDK bu cihazda/
-       tarayıcıda kullanılamıyor demektir — sessizce Remote Playback/AirPlay'e
-       düşülür. window.__onGCastApiAvailable sayfada tek olmalı — eğer TV İzle
-       kodu aynı sayfaya gömülüyse burada değil, orada tanımlanmalı. */
-    if (!window.__onGCastApiAvailable) {
-      window['__onGCastApiAvailable'] = function (isLoaded) {
-        if (!isLoaded) return;
-        try {
-          cast.framework.CastContext.getInstance().setOptions({
-            receiverApplicationId: chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
-            autoJoinPolicy: chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED
+    /* SDK script'i yüklendiğinde tarayıcı window.__onGCastApiAvailable'ı
+       çağırır — ama o callback artık <head>'de, bu koddan ÇOK önce
+       tanımlandı (bkz. Google'ın "handler'ı script'ten önce tanımla"
+       kuralı) ve sonucu window.__gcastPendingResult'a yazıp
+       window.__gcastHandleReady varsa onu çağırıyor. Burada asıl mantığı
+       __gcastHandleReady olarak tanımlıyoruz — hem SDK bundan SONRA
+       çağırırsa (normal akış) hem de bu kod çalışana kadar SDK ZATEN
+       çağırmışsa (pending sonuç varsa) her iki durumda da yakalanıyor. */
+    function sohbetHandleGcastReady(isLoaded) {
+      if (!isLoaded) return;
+      try {
+        cast.framework.CastContext.getInstance().setOptions({
+          receiverApplicationId: chrome.cast.media.DEFAULT_MEDIA_RECEIVER_APP_ID,
+          autoJoinPolicy: chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED
+        });
+        sohbetGcastReady = true;
+        const ctx = cast.framework.CastContext.getInstance();
+        const applyState = (st) => {
+          sohbetGcastAvailable = st && st !== 'NO_DEVICES_AVAILABLE';
+          sohbetUpdateCastBtnVisibility(sohbetGcastAvailable || sohbetCastMode === 'remote' || sohbetCastMode === 'airplay');
+        };
+        applyState(ctx.getCastState());
+        ctx.addEventListener(cast.framework.CastContextEventType.CAST_STATE_CHANGED,
+          (ev) => applyState(ev.castState));
+        ctx.addEventListener(cast.framework.CastContextEventType.SESSION_STATE_CHANGED,
+          (ev) => {
+            const S = cast.framework.SessionState;
+            if (ev.sessionState === S.SESSION_STARTED || ev.sessionState === S.SESSION_RESUMED) {
+              sohbetGcastSession = ctx.getCurrentSession();
+              sohbetCastMode = 'gcast';
+              sohbetUpdateCastBtnActiveState(true);
+              sohbetLoadCurrentIntoCastSession(); // bağlanır bağlanmaz şu an oynayanı gönder
+            } else if (ev.sessionState === S.SESSION_ENDED) {
+              sohbetGcastSession = null;
+              sohbetCastMode = null;
+              sohbetUpdateCastBtnActiveState(false);
+            }
           });
-          sohbetGcastReady = true;
-          const ctx = cast.framework.CastContext.getInstance();
-          const applyState = (st) => {
-            sohbetGcastAvailable = st && st !== 'NO_DEVICES_AVAILABLE';
-            sohbetUpdateCastBtnVisibility(sohbetGcastAvailable || sohbetCastMode === 'remote' || sohbetCastMode === 'airplay');
-          };
-          applyState(ctx.getCastState());
-          ctx.addEventListener(cast.framework.CastContextEventType.CAST_STATE_CHANGED,
-            (ev) => applyState(ev.castState));
-          ctx.addEventListener(cast.framework.CastContextEventType.SESSION_STATE_CHANGED,
-            (ev) => {
-              const S = cast.framework.SessionState;
-              if (ev.sessionState === S.SESSION_STARTED || ev.sessionState === S.SESSION_RESUMED) {
-                sohbetGcastSession = ctx.getCurrentSession();
-                sohbetCastMode = 'gcast';
-                sohbetUpdateCastBtnActiveState(true);
-                sohbetLoadCurrentIntoCastSession(); // bağlanır bağlanmaz şu an oynayanı gönder
-              } else if (ev.sessionState === S.SESSION_ENDED) {
-                sohbetGcastSession = null;
-                sohbetCastMode = null;
-                sohbetUpdateCastBtnActiveState(false);
-              }
-            });
-        } catch (err) { dlog('[Sohbet] Cast SDK init hatası:', err); }
-      };
+      } catch (err) { dlog('[Sohbet] Cast SDK init hatası:', err); }
+    }
+    window.__gcastHandleReady = sohbetHandleGcastReady;
+    // SDK, bu kod çalışana kadar (script indirme/çalıştırma sayfa parse
+    // süresinden daha hızlı bittiyse) callback'i ZATEN çağırmış olabilir —
+    // bu durumda sonuç window.__gcastPendingResult'ta bekliyor demektir,
+    // kaçırmamak için burada da bir kez kontrol ediyoruz.
+    if (window.__gcastPendingResult !== null && window.__gcastPendingResult !== undefined) {
+      sohbetHandleGcastReady(window.__gcastPendingResult);
     }
 
     // ---------- Sohbette anket (bağımsız sistem: sohbetPolls/$pollId) ----------
