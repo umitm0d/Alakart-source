@@ -16787,12 +16787,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // yeniden tetiklenmesini garanti eder. Bunu tek tek yeniden abone
         // olma mantığından ÖNCE çağırıyoruz ki forumPostsRef/sohbetRef gibi
         // referanslar zaten tanımlıysa onlar da bu resetten faydalansın.
+        // [fix: "arkaplandan dönünce sohbet Mesajlar yükleniyor'da takılı
+        // kalıyor + açılış/dönüş ağır oluyor"] Eskiden goOffline()+goOnline()
+        // çağrısıyla AYNI SENKRON BLOKTA (hiç beklemeden) sohbet/forum/bildirim
+        // dinleyicileri yeniden kuruluyordu. goOnline() bağlantıyı ASENKRON
+        // olarak yeniden kurar; hemen ardından yeni .on('value') abonesi
+        // kaydedilirken WebSocket henüz gerçekten hazır olmayabiliyordu. Bunun
+        // üstüne sohbet tarafındaki 8sn'lik bekçi zamanlayıcı da veri gelmediğini
+        // görünce KENDİSİ de goOffline/goOnline + initSohbetListener çağırıyordu
+        // — üst üste binen resetler önce "ağır" bir yeniden bağlanma dizisine,
+        // sonra da (art arda çok hızlı reset'te) spinner'ın hiç veri alamayıp
+        // sonsuza kadar takılı kalmasına yol açabiliyordu. Çözüm: (1) aynı anda
+        // birden fazla foreground-dönüş resetinin üst üste binmesini engelleyen
+        // bir kilit (umitVisibilityResyncInFlight), (2) goOnline() sonrası
+        // dinleyicileri HEMEN değil bağlantının oturması için kısa bir gecikmeyle
+        // (300ms) yeniden kurmak.
+        if (window.umitVisibilityResyncInFlight) return;
+        window.umitVisibilityResyncInFlight = true;
         try {
           if (typeof firebaseDB !== 'undefined' && firebaseDB && typeof firebaseReady !== 'undefined' && firebaseReady) {
             firebaseDB.goOffline();
             firebaseDB.goOnline();
           }
         } catch (e) { console.error('[Update] Firebase bağlantısı sıfırlanamadı:', e); }
+        setTimeout(() => {
+        window.umitVisibilityResyncInFlight = false;
         // Aynı "stale websocket" sorunu mentionFeed/forumFeed gibi bildirim
         // dinleyicilerini de etkiliyordu: sekme arka plandan öne dönünce eski
         // bağlantı üzerindeki .on('value') callback'leri artık tetiklenmiyor,
@@ -16843,6 +16862,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             }
           } catch (e) { console.error('Sohbet/forum dinleyicileri yenilenemedi:', e); }
         }
+        }, 300);
       });
 
       // Bildirim izni + SW kaydı burada tamamlandı — kullanıcı zaten girişliyse
@@ -37480,7 +37500,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (sohbetGotData || sohbetCurrentCat !== cat || document.getElementById('sohbetView')?.style.display === 'none') return;
         console.warn('[Sohbet] 8sn içinde veri gelmedi, bağlantı zorla sıfırlanıyor.');
         try { if (firebaseDB) { firebaseDB.goOffline(); firebaseDB.goOnline(); } } catch (e) {}
-        initSohbetListener(cat);
+        // [fix] goOnline() hemen ardından aynı senkron adımda yeniden abone
+        // olmak, bağlantı henüz oturmadan yeni bir zombi soket üzerinde
+        // dinleyici kurup spinner'ı sonsuza kadar takılı bırakabiliyordu.
+        // Kısa bir gecikmeyle (bağlantının gerçekten kurulmasına fırsat
+        // vererek) yeniden deniyoruz.
+        setTimeout(() => {
+          if (sohbetCurrentCat === cat && document.getElementById('sohbetView')?.style.display !== 'none') {
+            initSohbetListener(cat);
+          }
+        }, 300);
       }, 8000);
       sohbetMessagesRef.on('value', snap => {
         sohbetGotData = true;
