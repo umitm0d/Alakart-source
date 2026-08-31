@@ -31842,9 +31842,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // tarihi gerekiyor. İkisi de yoksa kart tıklanabilir olmaz — kadro
       // dışı ligler/kupalarda fm eşlemesi eksik kalabiliyor.
       const canOpenDetail = !!(m.home?.fm && m.away?.fm && m.kickoff);
-      // Favori anahtarı fikstürle TUTARLI olsun diye home.id/away.id kullanır
-      // (home.fm/away.fm sadece detay panelini açmak için ayrı bir kimlik seti).
-      const canFollow = !!(m.home?.id && m.away?.id && m.kickoff);
+      // Favori/bildirim butonu (zil) yalnızca maç HENÜZ OYNANMAMIŞSA anlamlı
+      // — "bildirim al" demek "bu maç başladığında/bittiğinde haber ver"
+      // demek, ama Sonuçlar sekmesindeki asıl (skoru belli) kartlarda maç
+      // zaten bitmiş, bildirim alınacak bir şey kalmıyor. Bu yüzden zil
+      // yalnızca futbolResultsHTML'in fikstürden eklediği, kickoff'u geçmiş
+      // ama skoru HENÜZ gelmemiş placeholder satırlarda (hg/ag null) 
+      // gösteriliyor; gerçek skoru olan bitmiş maçlarda hiç render edilmiyor.
+      const hasScore = hg != null && ag != null;
+      const canFollow = !hasScore && !!(m.home?.id && m.away?.id && m.kickoff);
       const followed = canFollow && isFutbolMatchFavorited(m.home.id, m.away.id, m.kickoff);
       const clickAttrs = canOpenDetail
         ? ` class="futbol-result-card${followed ? ' futbol-followed' : ''}" data-fm-home="${esc2(m.home.fm)}" data-fm-away="${esc2(m.away.fm)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-home-id="${esc2(m.home?.id || '')}" data-away-id="${esc2(m.away?.id || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer; padding-right:44px;"`
@@ -31920,8 +31926,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (filter === 'xg' && (r.xg != null || r.xG != null)) return r;
       return r;
     }
+    // Ballinc'in build_standings ile birebir aynı sıralama mantığı: puan →
+    // averaj → atılan gol (bkz. ballinc-web-main/pipeline/export.py).
+    function futbolStandingsSortCompare(a, b) {
+      return ((b.points ?? 0) - (a.points ?? 0)) || ((b.gd ?? 0) - (a.gd ?? 0)) || ((b.gf ?? 0) - (a.gf ?? 0));
+    }
     function futbolStandingsHTML(data) {
-      const allRows = (data.standings || []).slice().sort((a, b) => (a.rank || 0) - (b.rank || 0));
+      // DÜZELTME: kaynağın (Ballinc) kendi gönderdiği rank alanına güvenip
+      // yalnızca ona göre sıralıyorduk — ama bazı liglerde bu alan
+      // tutarsız/bozuk geliyor (ör. Premier Lig'de gözlemlendi: 1,2,2,3,3,
+      // 4,6,7... gibi hem tekrar eden hem atlanan sıra numaraları,
+      // puan/averaj sırasıyla uyuşmuyordu). Artık kaynağın rank'ine hiç
+      // güvenmiyoruz — satırları HER ZAMAN puan→averaj→atılan gol
+      // mantığıyla KENDİMİZ sıralayıp rank'i de buna göre 1'den yeniden
+      // numaralandırıyoruz (Genel görünüm dahil). Beraberlik (aynı puan,
+      // averaj, atılan gol) durumunda FotMob/Ballinc'in yaptığı gibi ortak
+      // sıra vermiyoruz, art arda numaralandırıyoruz — istemcinin geri
+      // kalanı zaten tekil # bekliyor.
+      const allRows = (data.standings || []).slice().sort(futbolStandingsSortCompare);
+      allRows.forEach((r, i) => { r.rank = i + 1; });
       if (!allRows.length) {
         return `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Puan durumu bulunamadı.</div>`;
       }
@@ -31932,19 +31955,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         || (futbolStandingsFilter === 'deplasman' && allRows.some(r => r.away))
         || (futbolStandingsFilter === 'xg' && allRows.some(r => r.xg != null || r.xG != null));
       const rows = allRows.map(r => futbolStandingsRowForFilter(r, filterUsable ? futbolStandingsFilter : 'genel'));
-      // DÜZELTME: İç Saha/Deplasman seçilince satırların içeriği (P/O/G/B/M/AV)
-      // doğru değişiyordu ama SIRA hep genel puan durumundaki rank'te
-      // kalıyordu (ör. Deplasman'da 5 puanla en üstte olması gereken takım
-      // genel sıradaki yerinde görünüyordu) — yalnızca xG için "yeniden
-      // sırala" adımı vardı, İç Saha/Deplasman için hiç yazılmamıştı. Şimdi
-      // üçü de (ic_saha/deplasman/xg) kendi metriğine göre yeniden
-      // sıralanıyor ve # sütunu (rank) da bu yeni sıraya göre baştan
-      // numaralandırılıyor — aksi halde rank eski (genel) sıradaki numara
-      // olarak kalır ve "Deplasman"da bile 1,2,3... genel sıradaki takımlara
-      // ait görünürdü.
+      // İç Saha/Deplasman seçilince satırların içeriği (P/O/G/B/M/AV) o
+      // kırılıma göre değişiyor — bu durumda # sütununu da o kırılıma göre
+      // (yine puan→averaj→atılan gol) yeniden numaralandırıyoruz; aksi
+      // halde rank Genel sıradaki numarada kalır (ör. Deplasman'da en çok
+      // deplasman puanı olan takım en üstte görünse bile yanında hâlâ
+      // genel sıradaki eski numarası yazardı).
       if (filterUsable && (futbolStandingsFilter === 'ic_saha' || futbolStandingsFilter === 'deplasman')) {
-        // Ballinc'in build_standings ile aynı sıralama mantığı: puan → averaj → atılan gol
-        rows.sort((a, b) => ((b.points ?? 0) - (a.points ?? 0)) || ((b.gd ?? 0) - (a.gd ?? 0)) || ((b.gf ?? 0) - (a.gf ?? 0)));
+        rows.sort(futbolStandingsSortCompare);
         rows.forEach((r, i) => { r.rank = i + 1; });
       }
       // xG görünümü seçiliyse FotMob'daki gibi xG değerine göre sırala (yüksekten
