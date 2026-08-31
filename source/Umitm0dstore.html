@@ -9296,6 +9296,13 @@ body.low-perf .alarm-text {
       border-color: rgba(0,255,136,0.6);
       color: var(--primary);
     }
+    /* [fix: buton artık her zaman görünür — algılama tamamlanana/başarısız
+       olana kadar soluk gösterilir, tıklanabilirliği engellemez (tıklanırsa
+       sohbetStartCasting() zaten net bir toast ile bilgi verir). */
+    .sohbet-embedded-player-btn.cast-unavailable,
+    .live-player-ctrl-btn.cast-unavailable {
+      opacity: 0.45;
+    }
     /* videoSlot: livePlayerWrap buraya taşınınca 16:9 oranında görünür.
        livePlayerWrap kendi position:relative + yükseklik mantığını
        taşıyor, burada sadece genişliğe göre 16:9 kutu açıyoruz. */
@@ -12755,7 +12762,7 @@ body.low-perf .alarm-text {
           <div class="live-player-scroll-hint left" id="liveCtrlScrollLeft"><i class="fas fa-chevron-left"></i></div>
           <div class="live-player-btn-row" id="livePlayerBtnRow">
           <button class="live-player-ctrl-btn" id="liveFitBtn" title="Ekran Modu"><span class="material-symbols-outlined" id="liveFitIcon" style="font-size:18px;">fit_screen</span></button>
-          <button class="live-player-ctrl-btn" id="liveCastBtn" title="Ekrana yansıt" style="display:none;"><i class="fas fa-tv"></i></button>
+          <button class="live-player-ctrl-btn cast-unavailable" id="liveCastBtn" title="Ekrana yansıt"><i class="fas fa-tv"></i></button>
           <button class="live-player-ctrl-btn" id="liveFullscreenBtn" title="Tam ekran"><i class="fas fa-up-right-and-down-left-from-center"></i></button>
           <div class="live-player-ctrl-btn" id="liveQualityBtn" title="Yayın Kalitesi" style="position:relative;">
             <i class="fas fa-gauge-high"></i><span id="liveQualityLabel" style="font-size:11px; margin-left:3px;">Oto</span>
@@ -13800,7 +13807,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <div class="sohbet-embedded-player-topbar">
         <span class="sohbet-embedded-player-live-tag"><span class="dot"></span>CANLI</span>
         <span class="sohbet-embedded-player-title" id="sohbetEmbeddedPlayerTitle">Canlı Yayın</span>
-        <button type="button" class="sohbet-embedded-player-btn" id="sohbetEmbeddedCastBtn" title="Ekrana yansıt" style="display:none;"><i class="fas fa-tv"></i></button>
+        <button type="button" class="sohbet-embedded-player-btn cast-unavailable" id="sohbetEmbeddedCastBtn" title="Ekrana yansıt"><i class="fas fa-tv"></i></button>
         <button type="button" class="sohbet-embedded-player-btn" id="sohbetEmbeddedFullscreenBtn" title="Tam ekrana aç"><i class="fas fa-up-right-and-down-left-from-center"></i></button>
         <button type="button" class="sohbet-embedded-player-btn" id="sohbetEmbeddedCloseBtn" title="Kapat" aria-label="Yayın kutusunu kapat"><i class="fas fa-xmark"></i></button>
       </div>
@@ -36369,13 +36376,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return document.getElementById('livePlayerVideo');
     }
     function sohbetUpdateCastBtnVisibility(show) {
-      // Aynı cast durumunu hem sohbetteki gömülü player butonuna hem de
-      // tam ekran canlı yayın kontrol barındaki butona uygular — ikisi de
-      // aynı #livePlayerVideo'yu ve aynı Cast oturumunu paylaşıyor.
+      // [fix: "büyüt/kapat yanında cast butonu hiç görünmüyor"] Buton artık
+      // algılama sonucunu beklemeden HER ZAMAN görünür (bkz. HTML'deki
+      // display:none kaldırıldı) — bu fonksiyon geriye dönük uyumluluk için
+      // duruyor ama artık gösterme/gizleme yapmıyor, sadece tıklanabilirlik
+      // durumunu (SDK/yöntem hiç yoksa görsel olarak soluk) yansıtıyor.
+      const anyMethodAvailable = !!show;
       const btn = document.getElementById('sohbetEmbeddedCastBtn');
-      if (btn) btn.style.display = show ? 'flex' : 'none';
+      if (btn) btn.classList.toggle('cast-unavailable', !anyMethodAvailable);
       const liveBtn = document.getElementById('liveCastBtn');
-      if (liveBtn) liveBtn.style.display = show ? '' : 'none';
+      if (liveBtn) liveBtn.classList.toggle('cast-unavailable', !anyMethodAvailable);
     }
     function sohbetUpdateCastBtnActiveState(active) {
       sohbetCastActive = active;
@@ -36461,18 +36471,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       // ── 2. Geri düşüş: tarayıcının yerleşik Remote Playback / AirPlay API'si ──
       const video = sohbetGetEmbeddedVideo();
-      if (!video) return;
+      if (!video) {
+        showToast('Yayın oynatıcı hazır değil, birkaç saniye sonra tekrar dene', 'error');
+        return;
+      }
+      // [fix: "buton her zaman görünüyor ama hiçbir yöntem yoksa tıklayınca
+      // hiç tepki vermiyor"] Ne Cast SDK ne Remote Playback ne de AirPlay
+      // algılanmadıysa (sohbetCastMode hâlâ null) kullanıcıya sessizce
+      // hiçbir şey olmuyormuş hissi vermek yerine net bir toast gösteriyoruz.
+      if (!sohbetCastMode) {
+        showToast('Bu cihaz/tarayıcı ekrana yansıtmayı desteklemiyor', 'error');
+        return;
+      }
       try {
         if (sohbetCastMode === 'remote' && video.remote) {
           await video.remote.prompt();
         } else if (sohbetCastMode === 'airplay' && typeof video.webkitShowPlaybackTargetPicker === 'function') {
           video.webkitShowPlaybackTargetPicker();
+        } else {
+          showToast('Bu cihaz/tarayıcı ekrana yansıtmayı desteklemiyor', 'error');
         }
       } catch (err) {
-        // Kullanıcı seçim penceresini iptal etti ya da tarayıcı reddetti —
-        // sessizce yok say, hata toast'ı yanıltıcı olur (bu kullanıcı hatası
-        // değil, çoğunlukla bilinçli bir iptal).
-        dlog('[Sohbet] Cast başlatılamadı/iptal edildi:', err && err.message);
+        // Kullanıcı seçim penceresini kendi iptal ettiyse (AbortError) toast
+        // gösterme — bu kullanıcı hatası değil, bilinçli bir vazgeçme.
+        // Diğer tüm hatalarda (cihaz bulunamadı, izin reddedildi, akış türü
+        // desteklenmiyor vb.) kullanıcı butona bastığında SESSİZ kalınmasın
+        // diye açık bir toast gösteriyoruz.
+        dlog('[Sohbet] Cast başlatılamadı/iptal edildi:', err && err.name, err && err.message);
+        if (err && err.name !== 'AbortError') {
+          let msg = 'Ekrana yansıtma başlatılamadı';
+          if (err && err.name === 'NotFoundError') msg = 'Yakında yansıtılabilir cihaz bulunamadı';
+          else if (err && (err.name === 'InvalidStateError' || err.name === 'NotSupportedError')) msg = 'Bu yayın türü ekrana yansıtmayı desteklemiyor';
+          else if (err && err.name === 'NotAllowedError') msg = 'Ekrana yansıtma izni reddedildi';
+          showToast(msg, 'error');
+        }
       }
     }
     document.getElementById('sohbetEmbeddedCastBtn')?.addEventListener('click', () => {
