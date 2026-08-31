@@ -32525,10 +32525,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const teaserBtn5 = document.getElementById('umitTeaserBtn');
       if (teaserBtn5) teaserBtn5.style.display = 'none';
       futbolEnsureLoaded();
+      if (typeof futbolStartLivePoll === 'function') futbolStartLivePoll();
     }
     function closeFutbol() {
       document.getElementById('futbolView').style.display = 'none';
       if (typeof futbolCloseMatchDetail === 'function') futbolCloseMatchDetail();
+      if (typeof futbolStopLivePoll === 'function') futbolStopLivePoll();
       document.getElementById('futbolNavBadge')?.classList.remove('active');
       const teaserBtn6 = document.getElementById('umitTeaserBtn');
       if (teaserBtn6) teaserBtn6.style.display = '';
@@ -32653,6 +32655,115 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // futbolCurrentLeague), "Maçlar" sekmesi kendi ayrı önbelleğini kullanır.
     const futbolDayCache = {}; // 'YYYYMMDD' -> proxy yanıtı
     let futbolCurrentDayOffset = 0; // 0=bugün, -1=dün, 1=yarın ...
+    // [fix: "gol olunca toast/ses gelmiyor, dk/skor takılı kalıyor, sayfa
+    // yenilenince düzeliyor"] İki ayrı kök sebep vardı:
+    //  1) futbolLoadDay bir günü BİR KEZ çekip futbolDayCache'e yazıyordu ve
+    //     bir daha asla yenilemiyordu — canlı bir maçın dakikası/skoru proxy'de
+    //     ilerlese bile ekran hep ilk çekilen (bayat) veriyi gösteriyordu.
+    //     Sayfa yenilenince cache sıfırlanıp taze veri geldiği için "düzgün"
+    //     görünüyordu.
+    //  2) Gol toast'ı/sesi SADECE service worker'dan gelen bir push mesajına
+    //     (PLAY_MATCH_SOUND) bağlıydı; push gelmezse (bildirim izni yok,
+    //     push gecikti/kayboldu, arka plan senkronizasyonu başarısız vb.)
+    //     kullanıcı sekme açıkken bile hiçbir toast/ses görmüyordu.
+    // Çözüm: "Maçlar" (fikstür) ekranı açıkken, ekrandaki günün verisini
+    // periyodik olarak (cache'i bypass ederek) yeniden çekip her maçın
+    // skor/dakika/durumunu bir önceki çekişle KIYASLAYAN bir istemci-taraflı
+    // döngü. Skor artışı tespit edilirse (push gelmiş olsa da olmasa da)
+    // aynı toast/ses fonksiyonları (queueMatchToast/playMatchEventSound)
+    // burada da tetiklenir — push artık "bonus", tek kaynak değil.
+    let futbolLivePollTimerId = null;
+    const FUTBOL_LIVE_POLL_MS = 20 * 1000; // her 20 sn — dk/skor güncel kalsın, proxy'yi boğmasın
+    // matchKey -> {homeScore, awayScore, liveMinute, started, finished} — son bilinen durum
+    const futbolLiveKnownState = {};
+    function futbolLiveMatchKey(m) {
+      if (m && m.home?.id && m.away?.id && m.kickoff) return `${m.home.id}-${m.away.id}-${m.kickoff}`;
+      return null;
+    }
+    // Bir günün verisindeki TÜM maçları (takip edilen ligler) dolaşıp önceki
+    // bilinen duruma göre skor artışı tespit eder, varsa toast+ses tetikler;
+    // sonunda güncel durumu belleğe yazar. İlk çekişte (futbolLiveKnownState
+    // boşken) hiçbir toast basılmaz — aksi halde ekran ilk açıldığında o ana
+    // kadarki tüm goller "yeni" sanılıp art arda toast/ses patlardı.
+    function futbolLiveDetectEvents(data, isFirstSnapshot) {
+      const leagues = (data.leagues || []).map(lg => ({ meta: futbolDayLeagueMeta(lg), lg })).filter(x => x.meta);
+      for (const { lg } of leagues) {
+        for (const m of (lg.matches || [])) {
+          const key = futbolLiveMatchKey(m);
+          if (!key) continue;
+          const prev = futbolLiveKnownState[key];
+          const cur = {
+            homeScore: m.homeScore ?? null,
+            awayScore: m.awayScore ?? null,
+            liveMinute: m.liveMinute || null,
+            started: !!m.started,
+            finished: !!m.finished
+          };
+          if (!isFirstSnapshot && prev) {
+            const homeGoal = (cur.homeScore ?? 0) > (prev.homeScore ?? 0);
+            const awayGoal = (cur.awayScore ?? 0) > (prev.awayScore ?? 0);
+            if (homeGoal || awayGoal) {
+              try { playMatchEventSound('goal'); } catch (e) {}
+              try {
+                queueMatchToast({
+                  matchEvent: 'goal',
+                  homeName: m.home?.name || '',
+                  awayName: m.away?.name || '',
+                  homeGoals: cur.homeScore,
+                  awayGoals: cur.awayScore,
+                  minute: cur.liveMinute
+                });
+              } catch (e) {}
+            }
+          }
+          futbolLiveKnownState[key] = cur;
+        }
+      }
+    }
+    // Ekrandaki günün ("Maçlar" sekmesi) verisini cache'i bypass ederek
+    // yeniden çeker, DOM'u günceller ve gol tespiti yapar. Sadece o an
+    // gerçekten görünen gün/sekme için çalışır; arada kullanıcı günü/sekmeyi
+    // değiştirmişse (fetch dönene kadar) sonucu sessizce atar.
+    async function futbolLiveRefreshCurrentDay() {
+      if (futbolCurrentSubTab !== 'fikstur') return;
+      const view = document.getElementById('futbolView');
+      if (!view || view.style.display === 'none') return;
+      const offset = futbolCurrentDayOffset;
+      const dayParam = futbolDayParamFor(offset);
+      try {
+        const res = await fetch(`${FUTBOL_DATA_PROXY_URL}/?date=${encodeURIComponent(dayParam)}`, { cache: 'no-cache' });
+        if (!res.ok) return;
+        const data = await res.json();
+        const isFirst = !futbolDayCache[dayParam];
+        futbolDayCache[dayParam] = data;
+        futbolLiveDetectEvents(data, isFirst);
+        if (futbolCurrentSubTab === 'fikstur' && futbolCurrentDayOffset === offset) {
+          const contentEl = document.getElementById('futbolContent');
+          if (contentEl) contentEl.innerHTML = futbolDayHTML(data);
+        }
+      } catch (e) { /* ağ hatasında sessizce geç, bir sonraki tick'te tekrar denenir */ }
+    }
+    function futbolStartLivePoll() {
+      if (futbolLivePollTimerId) return;
+      futbolLivePollTimerId = setInterval(futbolLiveRefreshCurrentDay, FUTBOL_LIVE_POLL_MS);
+    }
+    function futbolStopLivePoll() {
+      if (futbolLivePollTimerId) { clearInterval(futbolLivePollTimerId); futbolLivePollTimerId = null; }
+    }
+    // Sekme arka plana alındığında (kilit, uygulama değişimi) polling'i
+    // durdurup geri dönüldüğünde hemen bir kez tazeleyip yeniden başlatıyoruz
+    // — pil tasarrufu + arka planda biriken "sahte" gol toast'larının önüne geçer.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        futbolStopLivePoll();
+      } else {
+        const view = document.getElementById('futbolView');
+        if (view && view.style.display !== 'none' && futbolCurrentSubTab === 'fikstur') {
+          futbolLiveRefreshCurrentDay();
+          futbolStartLivePoll();
+        }
+      }
+    });
     // FotMob'un döndürdüğü liglerden yalnızca izlenenleri göstermek için:
     // her lig FotMob tarafında (id, name, ccode) üçlüsüyle geliyor.
     //
@@ -32744,6 +32855,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           futbolCurrentDayOffset = off;
           renderFutbolDayTabs();
           futbolLoadDay(off);
+          if (typeof futbolLiveRefreshCurrentDay === 'function') futbolLiveRefreshCurrentDay();
         });
       });
     }
@@ -32939,6 +33051,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (futbolCurrentSubTab === 'fikstur') {
             renderFutbolDayTabs();
             futbolLoadDay(futbolCurrentDayOffset);
+            if (typeof futbolLiveRefreshCurrentDay === 'function') futbolLiveRefreshCurrentDay();
           } else if (!futbolLoadedOnce) {
             futbolLoadedOnce = true;
             futbolLoadLeague(futbolCurrentLeague);
