@@ -39057,17 +39057,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // görünüyorken doğruluyoruz; silinmişse forumHandleMissingTopic
           // ekranı otomatik olarak listeye geri döndürür.
           openForumTopic(t);
+          // [fix: "konu hâlâ listede görünüyorken açılınca 'silinmiş olabilir'
+          // hatası veriyor"] Bu doğrulama isteğinin hiçbir hata yakalayıcısı
+          // (.catch) yoktu VE ağ/bağlantı sorunu (ör. uygulama arka plandan
+          // öne dönerken WebSocket henüz oturmamışken — bkz. visibilitychange
+          // reconnect mantığı) yüzünden once('value') geçici olarak boş/
+          // reddedilen bir sonuç döndürdüğünde kod bunu "konu gerçekten
+          // silinmiş" ile ayırt edemiyor, cache'ten SİLİYOR ve kullanıcıya
+          // yanlış "silinmiş olabilir" mesajı gösteriyordu — üstelik konu
+          // hâlâ listede görünmeye devam ediyordu çünkü liste ayrı bir
+          // dinleyiciden besleniyor. Çözüm: (1) hata durumunda (.catch)
+          // hiçbir şey yapma — belirsizlikte konuyu "var" say; (2) gerçekten
+          // boş dönen tek bir sonuca hemen güvenmek yerine, KISA bir
+          // gecikmeyle BİR KEZ DAHA doğrula — geçici bağlantı hatasıysa
+          // ikinci deneme genelde başarılı olur, ikisi de boşsa artık
+          // gerçekten silinmiş demektir.
           firebaseDB.ref('forumTopics/' + topicId).once('value').then(snap => {
-            if (!snap.val()) forumHandleMissingTopic(topicId);
-          });
+            if (snap.val()) return; // var, sorun yok
+            setTimeout(() => {
+              firebaseDB.ref('forumTopics/' + topicId).once('value').then(snap2 => {
+                if (!snap2.val()) forumHandleMissingTopic(topicId);
+              }).catch(() => {}); // ikinci deneme de hata verirse sessizce vazgeç, "silinmiş" deme
+            }, 1500);
+          }).catch(() => {}); // ağ/izin hatası — belirsiz durumda konuyu silinmiş sayma
           return;
         }
         // Henüz cache'e düşmediyse doğrudan çek
         firebaseDB.ref('forumTopics/' + topicId).once('value').then(snap => {
           const val = snap.val();
-          if (val) openForumTopic({ id: topicId, ...val });
-          else forumHandleMissingTopic(topicId);
-        });
+          if (val) { openForumTopic({ id: topicId, ...val }); return; }
+          // Aynı sebepten (geçici bağlantı sorunu) burada da hemen "silinmiş"
+          // demiyoruz — kısa bir gecikmeyle bir kez daha deniyoruz.
+          setTimeout(() => {
+            firebaseDB.ref('forumTopics/' + topicId).once('value').then(snap2 => {
+              const val2 = snap2.val();
+              if (val2) openForumTopic({ id: topicId, ...val2 });
+              else forumHandleMissingTopic(topicId);
+            }).catch(() => { showToast('Konu açılamadı, bağlantını kontrol et.', 'error'); });
+          }, 1500);
+        }).catch(() => { showToast('Konu açılamadı, bağlantını kontrol et.', 'error'); });
       };
       if (forumTopicsRef) { doOpen(); }
       else { initForumTopicsListener(); setTimeout(doOpen, 400); }
