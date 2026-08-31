@@ -16688,6 +16688,119 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // ---- Süper Lig canlı skor arka plan bildirim sesleri ----
+    // sw_2_.js'ten postMessage ile gelen matchEvent'e göre çalınır (bkz. aşağıdaki
+    // 'PLAY_MATCH_SOUND' dinleyicisi). Harici ses dosyasına bağımlı kalmamak için
+    // (TVBox/WebView ortamında her zaman ağ garantisi olmayabilir) diğer sesler
+    // gibi (playNotificationAlert, playLiveStartSound) Web Audio API ile anlık
+    // sentezleniyor.
+
+    // Gol sesi: stadyum kornası hissi veren, üst üste iki testere dalgalı ton,
+    // kısa-kısa-uzun 3 vuruş ("dü-dü-düüt" kutlama tınısı).
+    let goalAudioCtx = null;
+    function playGoalSound() {
+      try {
+        if (!goalAudioCtx) {
+          goalAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (goalAudioCtx.state === 'suspended') {
+          goalAudioCtx.resume().catch(() => {});
+        }
+        const ctx = goalAudioCtx;
+        const now = ctx.currentTime;
+        function honk(start, dur) {
+          [233, 294].forEach(freq => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(freq, start);
+            gain.gain.setValueAtTime(0, start);
+            gain.gain.linearRampToValueAtTime(0.3, start + 0.02);
+            gain.gain.setValueAtTime(0.3, start + Math.max(dur - 0.05, 0.02));
+            gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+            osc.connect(gain).connect(ctx.destination);
+            osc.start(start);
+            osc.stop(start + dur + 0.02);
+          });
+        }
+        honk(now, 0.24);
+        honk(now + 0.3, 0.24);
+        honk(now + 0.6, 0.55);
+      } catch (e) {
+        dlog('Gol sesi çalınamadı:', e);
+      }
+      if (navigator.vibrate) navigator.vibrate([200, 80, 200, 80, 400]);
+    }
+
+    // Hakem düdüğü: 'short' = kırmızı kart/penaltı için sert, kısa çift düdük;
+    // 'long' = ilk yarı/maç sonu için tek uzun bitiş düdüğü ("düüüt").
+    // Geleneksel metal düdüklerdeki "pea trill" tremolosu, temel tona yakın
+    // frekanslı ikinci bir osilatör + hızlı bir frekans LFO'suyla taklit edilir.
+    let whistleAudioCtx = null;
+    function playWhistleSound(kind) {
+      try {
+        if (!whistleAudioCtx) {
+          whistleAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (whistleAudioCtx.state === 'suspended') {
+          whistleAudioCtx.resume().catch(() => {});
+        }
+        const ctx = whistleAudioCtx;
+        const now = ctx.currentTime;
+        function blast(start, dur) {
+          const baseFreq = 3000;
+          const osc1 = ctx.createOscillator();
+          const osc2 = ctx.createOscillator();
+          const lfo = ctx.createOscillator();
+          const lfoGain = ctx.createGain();
+          const gain = ctx.createGain();
+
+          osc1.type = 'square';
+          osc2.type = 'square';
+          osc1.frequency.setValueAtTime(baseFreq, start);
+          osc2.frequency.setValueAtTime(baseFreq * 1.02, start);
+
+          lfo.frequency.setValueAtTime(22, start);
+          lfoGain.gain.setValueAtTime(60, start);
+          lfo.connect(lfoGain);
+          lfoGain.connect(osc1.frequency);
+          lfoGain.connect(osc2.frequency);
+
+          gain.gain.setValueAtTime(0, start);
+          gain.gain.linearRampToValueAtTime(0.32, start + 0.015);
+          gain.gain.setValueAtTime(0.32, start + Math.max(dur - 0.04, 0.02));
+          gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+
+          osc1.connect(gain);
+          osc2.connect(gain);
+          gain.connect(ctx.destination);
+
+          lfo.start(start); osc1.start(start); osc2.start(start);
+          lfo.stop(start + dur + 0.02);
+          osc1.stop(start + dur + 0.02);
+          osc2.stop(start + dur + 0.02);
+        }
+        if (kind === 'long') {
+          blast(now, 1.4); // maç sonu / ilk yarı bitişi: uzun tek düdük
+        } else {
+          blast(now, 0.22); // kırmızı kart / penaltı: sert kısa çift düdük
+          blast(now + 0.3, 0.22);
+        }
+      } catch (e) {
+        dlog('Düdük sesi çalınamadı:', e);
+      }
+      if (navigator.vibrate) {
+        navigator.vibrate(kind === 'long' ? [700] : [150, 90, 150, 90, 150]);
+      }
+    }
+
+    // sw_2_.js'ten gelen matchEvent değerini ilgili sese yönlendirir.
+    function playMatchEventSound(matchEvent) {
+      if (matchEvent === 'goal') playGoalSound();
+      else if (matchEvent === 'penalty' || matchEvent === 'redcard') playWhistleSound('short');
+      else if (matchEvent === 'halftime' || matchEvent === 'fulltime') playWhistleSound('long');
+    }
+
     // Canlı yayın geri sayımı 0'a ulaştığında çalan "açılış" sesi:
     // yükselen kısa bir nota dizisi (whoosh + parlak vuruş)
     let liveStartAudioCtx = null;
@@ -17347,6 +17460,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Service Worker'dan gelen mesajları dinle
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', event => {
+        if (event.data.type === 'PLAY_MATCH_SOUND') {
+          // Arka plandan gelen Süper Lig canlı skor push'u (bkz. sw_2_.js
+          // notifyClientsMatchSound) — sayfa hâlâ bellekte çalışıyorsa gerçek
+          // ses burada çalınır, SW tarafında sadece titreşim garanti edilir.
+          playMatchEventSound(event.data.matchEvent);
+        }
         if (event.data.type === 'GET_READ_NOTIFICATIONS') {
           // Service Worker'a okunan bildirimleri gönder
           if (event.ports && event.ports[0]) {
