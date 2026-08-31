@@ -38688,10 +38688,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
     function attachForumTopicsDeltaListeners() {
-      // Sadece son senkronizasyon noktasından SONRA aktivitesi güncellenmiş veya yeni
-      // açılmış konuları hedefleyen sorgu — değişmemiş eski konular bir daha hiç
-      // indirilmez.
-      const deltaQuery = forumTopicsRef.orderByChild('lastActivityAt').startAt(forumTopicsSyncTs + 1);
+      // [fix: "adminde forum konularının bazıları gözükmüyor"] Kök sebep:
+      // forumTopicsSyncTs, ilk once('value') anındaki EN YÜKSEK lastActivityAt/
+      // createdAt değeriydi ve delta sorgusu tam olarak startAt(syncTs + 1) ile
+      // başlıyordu. Eğer bir konu tam o anda (ilk snapshot alınırken ya da
+      // dinleyici henüz bağlanmadan) oluşturulduysa/güncellendiyse ve değeri
+      // syncTs'nin AYNISI ya da altındaysa, bu konu delta sorgusunun asla
+      // görmeyeceği bir "kör noktaya" düşüyor ve o cihazda sonsuza kadar
+      // görünmez kalıyordu (özellikle çok kişinin aynı anda konu açtığı/
+      // etkileşimde bulunduğu yoğun anlarda, örn. admin sürekli farklı
+      // konuları pinleyip düzenlerken). Çözüm: startAt'i syncTs'in birazcık
+      // GERİSİNDEN (30 saniye) başlatan bir güvenlik payı — bu bindirmede
+      // tekrar gelen konular zaten cache'te aynı id ile var olduğu için
+      // mergeForumTopicIntoCache onları sorunsuzca üzerine yazar (yinelenen
+      // kart oluşmaz), ama kör noktaya düşen konular artık yakalanır.
+      const FORUM_DELTA_SAFETY_MARGIN_MS = 30 * 1000;
+      const deltaQuery = forumTopicsRef.orderByChild('lastActivityAt').startAt(Math.max(0, forumTopicsSyncTs - FORUM_DELTA_SAFETY_MARGIN_MS));
       deltaQuery.on('child_added', snap => {
         mergeForumTopicIntoCache(snap.key, snap.val());
         forumTopicsLoaded = true;
@@ -38701,6 +38713,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         mergeForumTopicIntoCache(snap.key, snap.val());
         renderForumTopicsList();
       });
+      // Ek güvence: cache'ten yüklenen (hasCache=true, once('value') hiç
+      // çalışmayan) açılışlarda, IndexedDB'deki liste bir önceki oturumda
+      // yarım kalmış/eksik kaydedilmiş olabilir (ör. uygulama yazma bitmeden
+      // kapandıysa). Delta sorgusu sadece "değişeni" yakaladığı için hiç
+      // değişmemiş ama cache'te hiç olmayan eski bir konu asla gelmez. Bunun
+      // önüne geçmek için, ilk delta bağlantısından hemen sonra bir kerelik
+      // sessiz bir mutabakat (reconciliation) sorgusu atıp sunucudaki toplam
+      // konu ID listesini cache ile kıyaslıyor, eksik olanları tek tek çekiyoruz.
+      forumTopicsRef.once('value').then(snap => {
+        const serverVal = snap.val() || {};
+        const serverIds = Object.keys(serverVal);
+        const cachedIds = new Set(forumTopicsCache.map(t => t.id));
+        const missingIds = serverIds.filter(id => !cachedIds.has(id));
+        if (missingIds.length) {
+          console.warn('[Forum] Mutabakatta ' + missingIds.length + ' eksik konu bulundu, ekleniyor.');
+          missingIds.forEach(id => mergeForumTopicIntoCache(id, serverVal[id]));
+          forumTopicsLoaded = true;
+          renderForumTopicsList();
+        }
+      }).catch(() => {});
     }
 
     // Yeni konular her zaman en üstte: pinned önce, sonra lastActivityAt (son etkileşim) azalan sırada.
