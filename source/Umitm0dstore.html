@@ -11993,6 +11993,30 @@ body.low-perf .alarm-text {
       <div class="splash-loading-bar"></div>
     </div>
   </div>
+  <script>
+    // [fix] Splash (bayrak+küp) ekranı SADECE bu cihazda daha önce en az bir kez
+    // ONAYLANMIŞ bir üye görülmüşse gösterilsin isteniyor. Hiç üye olmamış, üyelik
+    // onayı bekleyen, banlanmış veya kicklenmiş bir kişide (yani "umitmodApprovedSeen"
+    // bayrağı hiç set edilmemişse) sayfa açılır açılmaz DOĞRUDAN login/authGate ekranı
+    // görünmeli — splash hiç boyanmamalı (flash bile etmemeli).
+    // Bu script BİLEREK burada, splash div'inin HEMEN ardından, senkron (defer/async
+    // YOK) olarak duruyor: tarayıcı HTML'i yukarıdan aşağı parse ederken bu satıra
+    // geldiğinde #appSplashScreen zaten DOM'dadır ama sayfanın geri kalanı (authGate
+    // dahil) henüz parse/paint edilmemiştir — yani localStorage okuması ve olası
+    // display:none ataması, kullanıcı splash'i GÖRMEDEN, ilk paint'ten önce olur.
+    // Bayrağın kendisi renderAuthUI() içinde, kullanıcı GERÇEKTEN "Onaylandın!" ekranını
+    // gördüğü an (user && approved dalı) localStorage'a yazılır — bkz. o fonksiyondaki
+    // ilgili not. Okuma/yazma başarısız olursa (localStorage kısıtlı bir WebView vb.)
+    // güvenli tarafta kalıp splash'i normal şekilde göstermeye devam ediyoruz; bu script
+    // sadece açıkça "1" değeri okunduğunda splash'i atlıyor, aksi hiçbir durumda
+    // (okunamadı/yok/başka değer) davranışı DEĞİŞTİRMİYOR.
+    try {
+      if (localStorage.getItem('umitmodApprovedSeen') !== '1') {
+        var earlySplash = document.getElementById('appSplashScreen');
+        if (earlySplash) earlySplash.style.display = 'none';
+      }
+    } catch (e) { /* localStorage yoksa/erişilemezse splash normal akışta kalır */ }
+  </script>
 
   <!-- Otomatik kurulum bilgilendirme banner'ı (native kurulum istemi vermeyen tarayıcılar için) -->
   <div class="auto-install-banner" id="autoInstallBanner">
@@ -15042,6 +15066,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // bir anlığına görünüyordu, onaylı kullanıcıda bile. authFirstRenderPromise,
       // renderAuthUI'nin approved/banned/kicked gibi GERÇEK bir durumla ilk kez
       // çalıştığı anı bekliyor — bu olmadan authGate'in İÇERİĞİ henüz doğru değildir.
+      // NOT: Hiç üye olmamış/onaylanmamış/onay bekleyen/banlı/kicklenmiş ziyaretçide
+      // splash zaten hiç görünmeden kaldırılmış olacak — bkz. #appSplashScreen'in hemen
+      // altındaki senkron inline script (umitmodApprovedSeen bayrağı). Bu noktaya kadar
+      // splash hâlâ görünürse, bu cihaz daha önce en az bir kez ONAYLANMIŞ bir üye
+      // görmüştür — o durumda splash'i markalı geçiş ekranı olarak göstermeye devam
+      // ediyoruz, gerçek onay/durum bilgisi gelene kadar (aşağıdaki bekleme).
       // 4 saniyelik üst sınır: Firebase hiç yanıt vermezse (network sorunu) splash
       // sonsuza dek takılı kalmasın diye. NOT: watchUserStatus artık
       // activateVerifiedUser'ın EN BAŞINDA, diğer her şeyle paralel çağrılıyor
@@ -18283,8 +18313,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               const gateEarly = document.getElementById('authGate');
               const gateSignInBtnEarly = document.getElementById('authGateSignInBtn');
               const gateLoadingEarly = document.getElementById('authGateLoading');
+              // [fix] enableAuthGateButtons() sayfa açılışında (redirect dönüşü veya
+              // sessionStorage'daki eski keşif cevabı yüzünden) bu "erken" bloktan ÖNCE
+              // çalışmış olabiliyordu ve authGateEmailToggleBtn ("Mail ile Giriş Yap") ile
+              // authGateCodeToggleBtn ("Kod ile Giriş Yap") butonlarını aktif/görünür hale
+              // getiriyordu. Bu blok eskiden SADECE authGateSignInBtn'i (Google) gizliyordu —
+              // diğer iki buton disabled olmasa da görsel olarak "Kontrol ediliyor..."
+              // yazısıyla birlikte ekranda kalıyor, onaylı bir üyede bile login formunun
+              // görünmesine sebep oluyordu. Artık bilinen-oturum ara ekranında üçü de gizleniyor.
+              const gateEmailToggleEarly = document.getElementById('authGateEmailToggleBtn');
+              const gateCodeToggleEarly = document.getElementById('authGateCodeToggleBtn');
               if (gateEarly) { gateEarly.style.display = 'flex'; gateEarly.classList.remove('authGateClosed'); }
               if (gateSignInBtnEarly) gateSignInBtnEarly.style.display = 'none';
+              if (gateEmailToggleEarly) gateEmailToggleEarly.style.display = 'none';
+              if (gateCodeToggleEarly) gateCodeToggleEarly.style.display = 'none';
               if (gateLoadingEarly) gateLoadingEarly.style.display = 'block';
               await activateVerifiedUser(user);
               // Telefonda uygulama zaten girişliyken TV'nin QR'ı okutulduysa (URL'de
@@ -19235,10 +19277,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const gateLoading = document.getElementById('authGateLoading');
       const gateVerifyEmail = document.getElementById('authGateVerifyEmail');
       const gatePending = document.getElementById('authGatePending');
+      // [fix] renderAuthUI'deki aynı düzeltmeyle tutarlı olsun diye: bu geçiş ekranı
+      // da (QR/kod ile TV girişinde token doğrulanır doğrulanmaz çağrılır) Mail/Kod
+      // toggle butonlarını gizlemiyordu — normalde TV'de CSS zaten bunları
+      // display:none!important yapıyor, ama tutarlılık ve ileride TV-dışı bir
+      // çağrı yolu açılırsa aynı sızıntının tekrarlanmaması için burada da gizliyoruz.
+      const gateEmailToggleBtn = document.getElementById('authGateEmailToggleBtn');
+      const gateCodeToggleBtn = document.getElementById('authGateCodeToggleBtn');
       if (content) content.style.display = 'none';
       if (gate) { gate.style.display = 'flex'; gate.classList.remove('authGateClosed'); }
       if (codeForm) codeForm.style.display = 'none';
       if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+      if (gateEmailToggleBtn) gateEmailToggleBtn.style.display = 'none';
+      if (gateCodeToggleBtn) gateCodeToggleBtn.style.display = 'none';
       if (gateError) gateError.style.display = 'none';
       if (gateLoading) gateLoading.style.display = 'none';
       if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
@@ -19273,9 +19324,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const gateSignInBtn = document.getElementById('authGateSignInBtn');
       const gatePending = document.getElementById('authGatePending');
       const gateVerifyEmail = document.getElementById('authGateVerifyEmail');
+      const gateEmailToggleBtn = document.getElementById('authGateEmailToggleBtn');
+      const gateCodeToggleBtn = document.getElementById('authGateCodeToggleBtn');
 
       if (gateLoading) gateLoading.style.display = 'none';
       if (gateError) gateError.style.display = 'none';
+      // [fix] Bu iki buton (Mail / Kod ile giriş) enableAuthGateButtons() tarafından
+      // sayfa açılışında (redirect dönüşü veya sessionStorage'daki eski keşif cevabı
+      // yüzünden) authGateSignInBtn ile BİRLİKTE aktif/görünür hale getirilebiliyor —
+      // ama aşağıdaki dalların hiçbiri (banned/kicked/onay bekliyor/onaylı) bunları
+      // authGateSignInBtn gibi ayrıca gizlemiyordu. Sonuç: giriş yapılmış, hatta
+      // onaylanmış bir kullanıcıda bile "Mail ile Giriş Yap"/"Kod ile Giriş Yap"
+      // butonları arka planda görünür/tıklanabilir kalmaya devam ediyordu (banlı/kicked/
+      // onay bekleyen ekranlarında da aynı sızıntı geçerliydi). Her renderAuthUI
+      // çağrısında varsayılan olarak gizleyip, SADECE gerçekten "hiç giriş yapılmamış"
+      // dalında (aşağıdaki en son else) tekrar açıyoruz — diğer tüm dallar (kicked,
+      // banned, e-posta doğrulama, onay bekliyor, onaylı) artık bu iki butona hiç
+      // dokunmadan kapalı bırakabiliyor, çünkü varsayılan hal zaten "gizli".
+      if (gateEmailToggleBtn) gateEmailToggleBtn.style.display = 'none';
+      if (gateCodeToggleBtn) gateCodeToggleBtn.style.display = 'none';
 
       if (user && banned) {
         // Kullanıcı banlanmış: hiçbir şeye erişemesin. content'i gizlemek video/canlı
@@ -19370,6 +19437,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // hemen kapatmadan önce kısa bir "Ümit, girişinizi onaylıyor..." geçiş
         // ekranı gösteriyoruz — sadece gate GERÇEKTEN görünürken (ilk onay anında).
         stopEmailVerifyPolling();
+        // [fix] Bu cihazda ONAYLI bir üye gerçekten görüldü: bir sonraki açılışta
+        // splash (bayrak+küp) ekranının gösterilebilmesi için genel bayrağı set
+        // ediyoruz (bkz. #appSplashScreen'in hemen altındaki senkron inline script).
+        // Bilerek bu dalın en başında, alt-durumdan (ilk onay/tekrar giriş/geçiş
+        // ekranı) bağımsız — approved===true olan HER render bu bayrağı garantilesin.
+        try { localStorage.setItem('umitmodApprovedSeen', '1'); } catch (e) {}
         if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         // "Onaylandın, hoşgeldin ..." ekranı: profil foto/nick DB'den (dbName/dbPhoto) ya da
         // Auth nesnesinden (user.displayName/user.photoURL) — hangisi doluysa ondan kurulur.
@@ -19461,6 +19534,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (gate) { gate.style.display = 'flex'; gate.classList.remove('authGateClosed'); }
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'flex';
+        // [fix] Mail/Kod toggle butonlarını yukarıda tüm dallar için 'none' yapan
+        // reset'i burada, tek meşru gösterim yerinde geri açıyoruz. 'flex' yerine
+        // boş string ('') bırakıyoruz ki TV/embedded-auth-only ortamlarındaki
+        // display:none!important CSS kuralları (bkz. html.tv-device / 
+        // html.embedded-auth-only seçicileri) geçersiz kılınmasın — inline stili
+        // silmek, o cihazlarda görünmemeleri gereken butonları zorla göstermez.
+        if (gateEmailToggleBtn) gateEmailToggleBtn.style.display = '';
+        if (gateCodeToggleBtn) gateCodeToggleBtn.style.display = '';
         if (gatePending) gatePending.style.display = 'none';
         // Keşif sorusu daha önce cevaplandıysa (ör. Google girişi geri tuşuyla iptal edilip
         // bu ekrana dönüldüyse) butonların soluk/disabled takılı kalmadığından emin ol.
