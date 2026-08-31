@@ -2883,7 +2883,7 @@
     #appSplashScreen {
       position: fixed;
       inset: 0;
-      z-index: 9999999;
+      z-index: 99999;
       background: radial-gradient(circle at 50% 40%, #14141c 0%, #0a0a0f 70%);
       display: flex;
       flex-direction: column;
@@ -11856,6 +11856,39 @@ body.low-perf .alarm-text {
     <div id="authGateLoading" style="display:none; color:var(--text-secondary); font-size:12.5px;">
       <i class="fas fa-spinner fa-spin"></i> Kontrol ediliyor...
     </div>
+    <div id="authGateEarlyCheck" style="display:none; position:absolute; inset:0; z-index:5; background:var(--bg,#0a0a0f); align-items:center; justify-content:center; flex-direction:column; gap:14px;">
+      <img src="" alt="" style="width:64px; height:64px; border-radius:16px; object-fit:cover; opacity:0.9;" onerror="this.style.display='none';" id="authGateEarlyCheckLogo">
+      <div style="color:var(--text-secondary); font-size:12.5px; display:flex; align-items:center; gap:8px;">
+        <i class="fas fa-spinner fa-spin"></i> Girişin kontrol ediliyor...
+      </div>
+    </div>
+    <script>
+      // ERKEN TESPİT: Firebase SDK'ları henüz yüklenmeden/auth durumu netleşmeden,
+      // bu cihazda DAHA ÖNCE onaylanmış bir kullanıcı görülüp görülmediğine
+      // localStorage'dan bakıp login formunun ÜZERİNE ayrı, bağımsız bir "kontrol
+      // ediliyor" katmanı koyuyoruz — mevcut login butonlarının/dividerlarının
+      // kendi display state'lerine hiç dokunmuyoruz, bu yüzden renderAuthUI'nin
+      // normal akışını bozma riski yok. Firebase yükleyip onAuthStateChanged ilk
+      // tetiklendiğinde (renderAuthUI ilk çağrıldığında) bu katmanı kaldırıyoruz;
+      // bu noktadan sonra normal akış (welcome ekranı / anında açılış, localStorage
+      // umitWelcomeSeen_* bayrağına göre) olduğu gibi devam ediyor.
+      (function() {
+        try {
+          var hasPriorSession = false;
+          for (var i = 0; i < localStorage.length; i++) {
+            var k = localStorage.key(i);
+            if (k && k.indexOf('umitWelcomeSeen_') === 0) { hasPriorSession = true; break; }
+          }
+          if (!hasPriorSession) return;
+          var layer = document.getElementById('authGateEarlyCheck');
+          if (!layer) return;
+          var logoImg = document.getElementById('authGateEarlyCheckLogo');
+          if (logoImg) logoImg.src = 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png';
+          layer.style.display = 'flex';
+          window.__umitEarlyCheckActive = true;
+        } catch (e) {}
+      })();
+    </script>
     <div class="telegram-section">
       <a href="https://t.me/umitmod" class="telegram-link" target="_blank" rel="noopener">
         <div class="telegram-icon">
@@ -14738,21 +14771,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       loadStaticAssets();
       // Sonra tüm verileri yükle
       await initializeApp();
-      // Uygulama hazır: açılış logosunu kapat. ÖNEMLİ: authReadyPromise tek başına
-      // yetmiyordu — o sadece Firebase Auth SDK'nın "user var/yok" dediği anı
-      // işaretliyor, ama bu noktada activateVerifiedUser/watchUserStatus (onay/ban
-      // durumunu RTDB'den okuyan asıl zincir) henüz bitmemiş olabiliyordu. Splash
-      // authReadyPromise'a bağlıyken, splash kapanıp henüz varsayılan haldeki
-      // (approved bilgisi gelmemiş) authGate — yani "Google ile giriş yap" formu —
-      // bir anlığına görünüyordu, onaylı kullanıcıda bile. authFirstRenderPromise,
-      // renderAuthUI'nin approved/banned/kicked gibi GERÇEK bir durumla ilk kez
-      // çalıştığı anı bekliyor — bu olmadan authGate'in İÇERİĞİ henüz doğru değildir.
-      // 4 saniyelik üst sınır: Firebase hiç yanıt vermezse (network sorunu) splash
-      // sonsuza dek takılı kalmasın diye.
-      await Promise.race([
-        authFirstRenderPromise,
-        new Promise(resolve => setTimeout(resolve, 4000))
-      ]);
+      // Uygulama hazır: açılış logosunu kapat
       hideAppSplashScreen();
     });
     
@@ -17644,18 +17663,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // bunu awaitliyor.
     let authReadyResolve = null;
     const authReadyPromise = new Promise(resolve => { authReadyResolve = resolve; });
-    // authReadyPromise sadece onAuthStateChanged'in İLK tetiklenişini (currentUser
-    // set edildiği an) işaretler — ama bu noktada activateVerifiedUser/watchUserStatus
-    // henüz çalışmamış olabilir, yani renderAuthUI henüz kullanıcının GERÇEK onay/ban
-    // durumuyla çağrılmamıştır. Splash ekranını sadece authReadyPromise'a bağlamak,
-    // splash'ı auth SDK "user var" dediği an kapatıp arkasında hâlâ varsayılan
-    // (giriş formu) haldeki authGate'i göstermeye devam ediyordu — onaylı kullanıcı
-    // olsa bile splash kapanır kapanmaz "Google ile giriş yap" ekranı bir anlığına
-    // görünüyordu. authFirstRenderPromise, renderAuthUI'nin approved/banned/kicked
-    // gibi GERÇEK bir durumla ilk kez çağrıldığı anı işaretler (bkz. renderAuthUI
-    // içindeki resolve çağrısı) — splash artık bunu bekliyor.
-    let authFirstRenderResolve = null;
-    const authFirstRenderPromise = new Promise(resolve => { authFirstRenderResolve = resolve; });
     // Kullanıcının kayıt olma zamanı (users/{uid}/requestedAt) — yeni üyelere kayıttan
     // ÖNCE oluşmuş bildirimlerin (yorum/puan/forum/canlı yayın vb.) gösterilmemesi için
     // getAllNotificationItems() içinde timestamp karşılaştırmasında kullanılır.
@@ -18661,7 +18668,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Header'daki giriş/çıkış alanını ve gate durumunu günceller
     function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto) {
-      if (authFirstRenderResolve) { authFirstRenderResolve(); authFirstRenderResolve = null; }
+      // Firebase auth durumu netleşti (bu fonksiyon ilk kez çağrıldı) — sayfa
+      // açılışında gösterilmiş olabilecek erken "kontrol ediliyor" katmanını
+      // (bkz. authGateEarlyCheck script'i) artık kaldırıyoruz; normal
+      // gate/appContent mantığı aşağıda olduğu gibi devam eder.
+      if (window.__umitEarlyCheckActive) {
+        window.__umitEarlyCheckActive = false;
+        const earlyLayer = document.getElementById('authGateEarlyCheck');
+        if (earlyLayer) earlyLayer.style.display = 'none';
+      }
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
       const gateLoading = document.getElementById('authGateLoading');
@@ -18674,23 +18689,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (gateError) gateError.style.display = 'none';
 
       if (user && banned) {
-        // Kullanıcı banlanmış: hiçbir şeye erişemesin. content'i gizlemek video/canlı
-        // yayın gibi appContent DIŞINDA ayrı bir overlay olarak render edilen ekranları
-        // (liveWatchOverlay, sohbetView vb.) KAPATMAZ — bu yüzden "banlandın" ekranı
-        // görünse bile arkada video/sohbet bir süre daha oynamaya/görünmeye devam
-        // edebiliyordu. Ban tespit edilir edilmez bunları da açıkça kapatıyoruz.
+        // Kullanıcı banlanmış: hiçbir şeye erişemesin
         stopEmailVerifyPolling();
         if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         if (gate) { gate.style.display = 'flex'; gate.classList.remove('authGateClosed'); }
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'none';
-        if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') {
-          liveCloseWatch();
-        }
-        if (typeof closeSohbet === 'function') {
-          const sohbetViewEl = document.getElementById('sohbetView');
-          if (sohbetViewEl && sohbetViewEl.style.display !== 'none') closeSohbet();
-        }
         if (gatePending) {
           gatePending.style.display = 'block';
           gatePending.innerHTML = `
@@ -18711,13 +18715,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (gate) { gate.style.display = 'flex'; gate.classList.remove('authGateClosed'); }
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'none';
-        if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') {
-          liveCloseWatch();
-        }
-        if (typeof closeSohbet === 'function') {
-          const sohbetViewEl2 = document.getElementById('sohbetView');
-          if (sohbetViewEl2 && sohbetViewEl2.style.display !== 'none') closeSohbet();
-        }
         if (gatePending) {
           gatePending.style.display = 'block';
           const remainingMs = Math.max(0, (kickedUntil || 0) - Date.now());
