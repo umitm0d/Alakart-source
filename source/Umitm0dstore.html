@@ -13080,6 +13080,134 @@ body.low-perf .alarm-text {
         el.style.pointerEvents = enabled ? 'none' : 'auto';
       });
     }
+    // ==== UYGULAMA AÇILIŞ SESİ (marka/UI chime) ====
+    // Web Audio API ile sentezlenmiş, dosya indirmeye gerek kalmadan çalan
+    // kısa ve profesyonel bir açılış sesi. İki nota (yükselen, "başarı/hoş
+    // geldin" hissi veren bir aralık) + hafif parlama (shimmer) katmanından
+    // oluşuyor; agresif/oyuncu bildirim sesi gibi değil, sakin bir marka
+    // sesi olacak şekilde ayarlandı.
+    //
+    // Tarayıcı autoplay-ses kısıtı: mobil Chrome/Safari, kullanıcı sayfayla
+    // hiç etkileşime girmeden sesli içerik çalınmasına izin vermez. Bu
+    // yüzden: (1) sayfa zaten bir kullanıcı jestinden geldiyse (ör. PWA
+    // ana-ekran ikonuna dokunuldu) AudioContext bazı cihazlarda "running"
+    // durumda başlayabilir, bu durumda hemen çalıyoruz; (2) engellenirse,
+    // kullanıcının SAYFA İÇİNDEKİ ilk dokunuşunda/tıklamasında bir kerelik
+    // tetikleyip dinleyicileri kaldırıyoruz — böylece geç de olsa ses hâlâ
+    // "açılış" hissi verir, sayfa çökmez/hata basmaz.
+    (function umitPlayAppStartupSound() {
+      const PREF_KEY = 'umitStartupSoundPlayedThisLoad';
+      if (window[PREF_KEY]) return; // aynı sayfa yaşam döngüsünde iki kez çalmasın
+      let played = false;
+
+      function synthesizeAndPlay() {
+        if (played) return;
+        played = true;
+        window[PREF_KEY] = true;
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          const ctx = new Ctx();
+          const now = ctx.currentTime;
+          const master = ctx.createGain();
+          master.gain.setValueAtTime(0, now);
+          master.connect(ctx.destination);
+
+          // Hafif oda/parlaklık hissi için kısa bir convolver reverb
+          // (sentetik impulse response — dış dosyaya ihtiyaç yok).
+          function makeImpulse(duration, decay) {
+            const rate = ctx.sampleRate;
+            const length = Math.max(1, Math.floor(rate * duration));
+            const impulse = ctx.createBuffer(2, length, rate);
+            for (let ch = 0; ch < 2; ch++) {
+              const data = impulse.getChannelData(ch);
+              for (let i = 0; i < length; i++) {
+                data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, decay);
+              }
+            }
+            return impulse;
+          }
+          const convolver = ctx.createConvolver();
+          convolver.buffer = makeImpulse(1.4, 2.8);
+          const reverbGain = ctx.createGain();
+          reverbGain.gain.value = 0.22;
+          convolver.connect(reverbGain);
+          reverbGain.connect(master);
+
+          const dryGain = ctx.createGain();
+          dryGain.gain.value = 1;
+          dryGain.connect(master);
+
+          // İki notalık yükselen aralık (perfect fifth hissi: ör. ~F5 → ~C6),
+          // sıcak bir sine+triangle karışımı ile; her nota kendi zarfıyla
+          // (attack/decay) yumuşak biter, üst üste hafif binerek akıcı bir
+          // "ding-ding" yerine tek bir "şık" cümle gibi duyulur.
+          function playNote(freq, startOffset, duration, gainPeak) {
+            const start = now + startOffset;
+            const end = start + duration;
+
+            const osc1 = ctx.createOscillator();
+            osc1.type = 'sine';
+            osc1.frequency.setValueAtTime(freq, start);
+
+            const osc2 = ctx.createOscillator();
+            osc2.type = 'triangle';
+            osc2.frequency.setValueAtTime(freq * 2, start); // bir oktav üstte ince parlaklık
+            const osc2Gain = ctx.createGain();
+            osc2Gain.gain.value = 0.12;
+
+            const noteGain = ctx.createGain();
+            noteGain.gain.setValueAtTime(0, start);
+            noteGain.gain.linearRampToValueAtTime(gainPeak, start + 0.03); // hızlı, yumuşak attack
+            noteGain.gain.exponentialRampToValueAtTime(Math.max(gainPeak * 0.001, 0.0001), end);
+
+            osc1.connect(noteGain);
+            osc2.connect(osc2Gain);
+            osc2Gain.connect(noteGain);
+            noteGain.connect(dryGain);
+            noteGain.connect(convolver);
+
+            osc1.start(start);
+            osc2.start(start);
+            osc1.stop(end + 0.05);
+            osc2.stop(end + 0.05);
+          }
+
+          // F5 (~698Hz) → C6 (~1047Hz): temiz, "olumlu" bir beşli aralık.
+          playNote(698.46, 0.00, 0.55, 0.16);
+          playNote(1046.5, 0.12, 0.70, 0.14);
+
+          // Genel ses seviyesi zarfı: sessizlikten yumuşak yükseliş, sonra
+          // doğal sönüş — ani/rahatsız edici bir başlangıç/bitiş olmasın.
+          master.gain.linearRampToValueAtTime(0.9, now + 0.05);
+          master.gain.setValueAtTime(0.9, now + 0.75);
+          master.gain.exponentialRampToValueAtTime(0.0001, now + 1.6);
+
+          // İş bitince AudioContext'i kapatıp kaynakları serbest bırak.
+          setTimeout(() => { try { ctx.close(); } catch (e) {} }, 2200);
+        } catch (e) {
+          // Ses senteziyle ilgili herhangi bir hata sessizce yutulur —
+          // açılış sesi bir "nice to have", sayfanın çalışmasını asla
+          // engellememeli.
+        }
+      }
+
+      // 1) Doğrudan dene (bazı cihazlarda/PWA'larda kullanıcı jesti sayılan
+      // bir açılıştan geliniyorsa hemen çalar).
+      synthesizeAndPlay();
+
+      // 2) Engellenmiş olabilir ihtimaline karşı, sayfadaki İLK dokunuş/tık/
+      // tuş etkileşiminde bir kez daha dene (tarayıcı kuralına uygun, kesin
+      // çalışır) — sonra dinleyicileri temizle.
+      const retryEvents = ['pointerdown', 'touchstart', 'click', 'keydown'];
+      function retryOnce() {
+        synthesizeAndPlay();
+        retryEvents.forEach(evt => document.removeEventListener(evt, retryOnce));
+      }
+      retryEvents.forEach(evt => document.addEventListener(evt, retryOnce, { once: true, passive: true }));
+    })();
+
+
     document.addEventListener('DOMContentLoaded', function() {
       umitApplyThemeUI(document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
       const btn = document.getElementById('themeToggleBtn');
@@ -24997,9 +25125,94 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (hour >= 18 && hour < 22) return 'İyi akşamlar';
       return 'İyi geceler';
     }
+    // ==== Hoşgeldin banner'ı için sesli karşılama (Text-to-Speech) ====
+    // Tarayıcının yerleşik SpeechSynthesis API'si ile "Günaydın/İyi günler/
+    // İyi akşamlar/İyi geceler, {isim}!" cümlesini gerçek zamanlı sese
+    // çeviriyoruz — dış bir servise/API anahtarına ihtiyaç yok, tamamen
+    // cihaz üzerinde çalışır. Türkçe ses paketi varsa (çoğu Android/Chrome
+    // cihazında Google TTS Türkçe kurulu gelir) otomatik seçilir; en doğal/
+    // kaliteli sesi bulmak için basit bir puanlama kullanılıyor.
+    let __umitTtsVoicesReady = false;
+    let __umitTtsVoices = [];
+    function __umitPrimeTtsVoices() {
+      try {
+        if (!('speechSynthesis' in window)) return;
+        __umitTtsVoices = window.speechSynthesis.getVoices() || [];
+        if (__umitTtsVoices.length) __umitTtsVoicesReady = true;
+      } catch (e) {}
+    }
+    if ('speechSynthesis' in window) {
+      __umitPrimeTtsVoices();
+      window.speechSynthesis.onvoiceschanged = __umitPrimeTtsVoices;
+    }
+    function __umitPickBestTurkishVoice() {
+      if (!__umitTtsVoices.length) __umitPrimeTtsVoices();
+      const trVoices = __umitTtsVoices.filter(v => /^tr(-|_|$)/i.test(v.lang || ''));
+      if (!trVoices.length) return null;
+      // Google/Microsoft/Apple doğal seslerini önceliklendir (genelde daha
+      // az robotik) — isim içinde "Google", "Natural", "Online" gibi
+      // ifadeler geçen sesler mevcutsa onları tercih ediyoruz.
+      const scored = trVoices.map(v => {
+        let score = 0;
+        if (/google/i.test(v.name)) score += 3;
+        if (/natural|online|neural/i.test(v.name)) score += 2;
+        if (v.localService === false) score += 1; // genelde bulut tabanlı = daha kaliteli
+        return { v, score };
+      }).sort((a, b) => b.score - a.score);
+      return scored[0].v;
+    }
+    function umitSpeakWelcomeGreeting(greetingText) {
+      try {
+        if (!('speechSynthesis' in window) || !greetingText) return;
+        // Kullanıcı ses ayarından kapatmışsa (bkz. aşağıdaki tercih) konuşma.
+        let voiceEnabled = true;
+        try { voiceEnabled = localStorage.getItem('umitWelcomeVoiceEnabled') !== '0'; } catch (e) {}
+        if (!voiceEnabled) return;
+        function speakNow() {
+          try {
+            window.speechSynthesis.cancel(); // önceki yarım kalmış konuşmayı temizle
+            const utter = new SpeechSynthesisUtterance(greetingText);
+            utter.lang = 'tr-TR';
+            const bestVoice = __umitPickBestTurkishVoice();
+            if (bestVoice) utter.voice = bestVoice;
+            // Doğal/profesyonel bir karşılama hissi için hafif yavaş ve sıcak ton.
+            utter.rate = 0.98;
+            utter.pitch = 1.02;
+            utter.volume = 0.95;
+            window.speechSynthesis.speak(utter);
+          } catch (e) {}
+        }
+        speakNow();
+        // Mobil tarayıcılar (özellikle Chrome/Android), sayfa kullanıcı
+        // jestinden geçmeden speechSynthesis.speak()'i sessizce yok
+        // sayabiliyor. Bu durumda sayfadaki İLK dokunuş/tıklamada bir kez
+        // daha deniyoruz — banner görsel olarak hâlâ ekranda olabileceği
+        // için ses "geç ama tutarlı" gelir, tamamen kaybolmaz.
+        let spokenViaGesture = false;
+        const gestureEvents = ['pointerdown', 'touchstart', 'click'];
+        function retryOnGesture() {
+          if (spokenViaGesture) return;
+          spokenViaGesture = true;
+          speakNow();
+          gestureEvents.forEach(evt => document.removeEventListener(evt, retryOnGesture));
+        }
+        gestureEvents.forEach(evt => document.addEventListener(evt, retryOnGesture, { once: true, passive: true }));
+        // 4 saniye içinde konuşma gerçekten başlamışsa (speaking===true)
+        // jest-tabanlı yeniden denemeyi iptal et — çift seslendirme olmasın.
+        setTimeout(() => {
+          if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+            spokenViaGesture = true;
+            gestureEvents.forEach(evt => document.removeEventListener(evt, retryOnGesture));
+          }
+        }, 600);
+      } catch (e) {
+        // TTS desteklenmiyorsa veya engellendiyse sessizce geç — banner
+        // görsel olarak zaten gösteriliyor, ses bir ek katman.
+      }
+    }
+
     function showWelcomeBanner(name, photoURL) {
       try {
-        if (sessionStorage.getItem('umitmodWelcomeShown') === '1') return;
         sessionStorage.setItem('umitmodWelcomeShown', '1');
       } catch (e) { /* sessionStorage yoksa yine de göster, sadece tekrar-önleme çalışmaz */ }
       const banner = document.getElementById('welcomeBanner');
@@ -25009,8 +25222,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!banner || !greetingEl) return;
       const cleanName = String(name || '').trim();
       const greeting = getTimeBasedGreeting();
-      greetingEl.textContent = cleanName ? `${greeting}, ${cleanName}!` : `${greeting}!`;
+      const greetingFullText = cleanName ? `${greeting}, ${cleanName}!` : `${greeting}!`;
+      greetingEl.textContent = greetingFullText;
       if (subEl) subEl.textContent = 'ÜmitMod Dünyasına hoşgeldiniz';
+      // Görsel banner ile eş zamanlı, sesli karşılama (bkz. umitSpeakWelcomeGreeting).
+      // Mobil tarayıcılarda kullanıcı etkileşimi olmadan ses/TTS engellenebiliyor;
+      // bu durumda hata fırlatmadan sessizce atlanır (fonksiyon içinde try/catch var).
+      umitSpeakWelcomeGreeting(greetingFullText);
       if (avatarEl) {
         if (photoURL) {
           avatarEl.src = photoURL;
@@ -27277,6 +27495,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         document.getElementById('sohbetEmbeddedPlayer').style.display = 'none';
       }
       liveIsWatchOpen = true;
+      // Kullanıcı istemeden (Chrome'un kendi otomatik video büyütme
+      // sezgisiyle) izleme ekranı açılır açılmaz tarayıcı fullscreen'e
+      // geçmiş olabilir — istenmeyen bu otomatik büyümeyi anında iptal
+      // ediyoruz; video küçük/kontrol barlı normal görünümde kalsın.
+      // Kullanıcı manuel olarak (buton/çift dokunma) büyütmek isterse o
+      // akış (liveToggleFullscreen) buradan etkilenmez, çünkü sadece
+      // İZLEME EKRANI AÇILDIĞI ANDA zaten aktif olan fullscreen'i kapatıyoruz.
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        (document.exitFullscreen ? document.exitFullscreen() : (document.webkitExitFullscreen && document.webkitExitFullscreen()))?.catch?.(() => {});
+      }
+      // Chrome (Android) bazı cihazlarda izleme ekranı tam ekrana yakın bir
+      // overlay olarak açıldığı anda -- Fullscreen API hiç çağrılmasa bile --
+      // geniş formatlı <video>'yu görünce ekranı otomatik yataya
+      // döndürebiliyor (Samsung Internet'te bu sezgisel davranış yok). Buna
+      // karşı overlay her açıldığında dikey kilidi zorluyoruz; tek seferlik
+      // çağrı Chrome'da bazen "orientationchange" olayından hemen sonra
+      // ezildiği için birkaç kez tekrarlıyoruz.
+      (function umitForcePortraitOnWatchOpen() {
+        if (document.documentElement.classList.contains('tv-device')) return;
+        function tryLock() {
+          try {
+            if (screen.orientation && typeof screen.orientation.lock === 'function') {
+              screen.orientation.lock('portrait').catch(function () {});
+            }
+          } catch (e) {}
+        }
+        tryLock();
+        setTimeout(tryLock, 50);
+        setTimeout(tryLock, 300);
+        setTimeout(tryLock, 800);
+        setTimeout(tryLock, 1500);
+      })();
       umitPauseBackgroundForLive(); // TVBox'ta kasmayı azaltmak için arka planı geçici durdur
       // Arka plandaki anasayfa/body kaymasın ve "yukarı kaydırınca sayfayı
       // yenile" (pull-to-refresh) tetiklenmesin diye diğer modallerle aynı
@@ -29602,6 +29852,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.addEventListener('fullscreenchange', __onFullscreenChange);
     document.addEventListener('webkitfullscreenchange', __onFullscreenChange);
 
+    // Chrome (Android) bazı cihazlarda izleme ekranı açıkken sistem/tarayıcı
+    // kendiliğinden yataya döndürebiliyor (screen.orientation.lock çağrısını
+    // görmezden gelerek) — Samsung Internet'te bu olmuyor. Bu olmasın diye,
+    // izleme ekranı açıkken (TV cihazı hariç) her orientationchange'de
+    // dikeye geri zorluyoruz; kullanıcı isterse kendi cihaz döndürme
+    // ayarından/otomatik döndürmeyi kapatarak yine de yatay izleyebilir,
+    // burada engellenen sadece istemsiz otomatik dönüş.
+    window.addEventListener('orientationchange', function () {
+      if (!liveIsWatchOpen) return;
+      if (document.documentElement.classList.contains('tv-device')) return;
+      try {
+        if (screen.orientation && typeof screen.orientation.lock === 'function') {
+          screen.orientation.lock('portrait').catch(function () {});
+        }
+      } catch (e) {}
+    });
+
     // Videoya çift tıklama/çift dokunma: tam ekrana geç, tekrar çift
     // tıklanınca/dokununca normale dön. dblclick masaüstü fare için,
     // touchend tabanlı manuel çift-dokunma algılaması mobil dokunmatik
@@ -30476,7 +30743,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // tepki emojileri geliyor.
     const LIVE_CHAT_EMOJI_GROUPS = [
       { label: 'Spor', emojis: ['⚽','🏆','🥅','🟥','🟨','🚩','⏱️','🔥','👟','🧤','🏟️','📣','🎯','💪','🥇','🎽','🟢','🔴','🆚','⚡'] },
-      { label: 'İfadeler', emojis: ['😂','🤣','😍','😘','😱','😢','😭','😡','🤬','🥳','😴','🤯','🤔','😏','😎','🥶','🤗','😬','🙄','😅','🤩','😤','🥱','🤤','😇'] },
+      { label: 'İfadeler', emojis: ['😂','??','😍','😘','😱','😢','😭','😡','🤬','🥳','😴','🤯','🤔','😏','😎','🥶','🤗','😬','🙄','😅','🤩','😤','🥱','🤤','😇'] },
       { label: 'Tepkiler', emojis: ['👏','👍','👎','🙌','🤝','💯','🙏','❤️','💔','💚','⭐','✅','❌','😢','🎉','🔥','⚡','😅','🙏','💀'] }
     ];
     let liveChatEmojiPanelBuilt = false;
@@ -44630,4 +44897,4 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     })();
   </script>
 </body>
-</html>
+</html> 
