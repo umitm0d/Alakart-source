@@ -14617,21 +14617,66 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // git history'sinde link hiçbir zaman düz/kodlu olarak bulunmaz.
     const ASSET_TEASER_VIDEO_URL = '__TEASER_VIDEO_URL__';
 
+    // AppCreator24/okhttp tabanlı WebView sarmalayıcılarda (bkz. dosyanın başındaki
+    // TV/TVBox WebView notları) raw.githubusercontent.com'a giden istek, aynı link
+    // normal Chrome'da (hatta aynı cihazda) sorunsuz açılırken, sessizce başarısız
+    // olabiliyor — resim yerine kırık ikon + alt metin ("ÜmitMod Logo") görünüyordu.
+    // Repo/URL'in kendisi sağlam (Chrome'da doğrulandı), bu yüzden URL'i değiştirmek
+    // yerine, birincil kaynak başarısız olursa otomatik olarak farklı bir CDN
+    // üzerinden aynı dosyayı çeken bir fallback zinciri ekliyoruz. jsDelivr aynı
+    // GitHub dosyasını farklı bir altyapıdan (Cloudflare) servis ettiği için,
+    // WebView'in raw.githubusercontent.com ile yaşadığı bir handshake/DNS sorunu
+    // genelde bu ikinci kaynakta yaşanmıyor.
+    function githubRawToJsDelivr(rawUrl) {
+      // https://raw.githubusercontent.com/{user}/{repo}/{branch-or-refs/heads/branch}/{path}
+      // -> https://cdn.jsdelivr.net/gh/{user}/{repo}@{branch}/{path}
+      const m = rawUrl.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?([^/]+)\/(.+)$/);
+      if (!m) return null;
+      const [, user, repo, branch, path] = m;
+      return `https://cdn.jsdelivr.net/gh/${user}/${repo}@${branch}/${path}`;
+    }
+
+    // Bir <img> öğesine, birincil kaynak yüklenemezse jsDelivr'a, o da başarısız
+    // olursa (çok nadir) tekrar orijinal kaynağa (bir kerelik, ağ geçici
+    // takılmış olabilir ihtimaline karşı) düşen bir yükleme zinciri kurar.
+    // Sonsuz onerror döngüsüne girmemek için her adım dataset bayrağıyla işaretlenir.
+    function loadImageWithFallback(imgEl, primaryUrl) {
+      if (!imgEl) return;
+      const fallbackUrl = githubRawToJsDelivr(primaryUrl);
+      imgEl.dataset.assetFallbackStage = '0';
+      imgEl.onerror = function () {
+        const stage = imgEl.dataset.assetFallbackStage;
+        if (stage === '0' && fallbackUrl) {
+          imgEl.dataset.assetFallbackStage = '1';
+          imgEl.src = fallbackUrl;
+        } else if (stage === '1') {
+          // jsDelivr da başarısız oldu — bir kerelik cache-busting ile orijinali
+          // tekrar dene (bazı WebView'lerde ilk deneme yarım kalmış TLS oturumu
+          // kaynaklı olabiliyor, taze bir istek bazen çözüyor).
+          imgEl.dataset.assetFallbackStage = '2';
+          imgEl.src = primaryUrl + (primaryUrl.includes('?') ? '&' : '?') + '_retry=1';
+        }
+        // stage === '2' sonrası: elimizden gelen tüm kaynaklar denendi, tarayıcının
+        // varsayılan kırık-resim/alt-metin gösterimi kalır — sonsuz döngü kurulmaz.
+      };
+      imgEl.src = primaryUrl;
+    }
+
     function loadStaticAssets() {
       const logoImg = document.getElementById('logoImg');
-      if (logoImg) logoImg.src = ASSET_LOGO_URL;
+      loadImageWithFallback(logoImg, ASSET_LOGO_URL);
 
       const splashLogoImg = document.getElementById('splashLogoImg');
-      if (splashLogoImg) splashLogoImg.src = ASSET_LOGO_URL;
+      loadImageWithFallback(splashLogoImg, ASSET_LOGO_URL);
 
       const authGateLogo = document.getElementById('authGateLogo');
       if (authGateLogo) {
-        authGateLogo.src = ASSET_LOGO_URL;
+        loadImageWithFallback(authGateLogo, ASSET_LOGO_URL);
         authGateLogo.style.display = 'block';
       }
 
       const teaserImg = document.getElementById('teaserImg');
-      if (teaserImg) teaserImg.src = ASSET_TEASER_ICON_URL;
+      loadImageWithFallback(teaserImg, ASSET_TEASER_ICON_URL);
 
       const video = document.getElementById('umitVideoPlayer');
       if (video) {
