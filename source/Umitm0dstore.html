@@ -9287,6 +9287,15 @@ body.low-perf .alarm-text {
       cursor: pointer;
     }
     .sohbet-embedded-player-btn:active { transform: scale(0.92); }
+    /* Ekrana yansıtma butonu: yakında yansıtılabilir bir cihaz (Chromecast/
+       AirPlay) tespit edildiğinde belirir (bkz. sohbetInitCastDetection).
+       Yansıtma aktifken yeşile döner ki kullanıcı hangi kutunun "açık"
+       olduğunu görsün. */
+    .sohbet-embedded-player-btn.cast-active {
+      background: rgba(0,255,136,0.22);
+      border-color: rgba(0,255,136,0.6);
+      color: var(--primary);
+    }
     /* videoSlot: livePlayerWrap buraya taşınınca 16:9 oranında görünür.
        livePlayerWrap kendi position:relative + yükseklik mantığını
        taşıyor, burada sadece genişliğe göre 16:9 kutu açıyoruz. */
@@ -13783,6 +13792,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <div class="sohbet-embedded-player-topbar">
         <span class="sohbet-embedded-player-live-tag"><span class="dot"></span>CANLI</span>
         <span class="sohbet-embedded-player-title" id="sohbetEmbeddedPlayerTitle">Canlı Yayın</span>
+        <button type="button" class="sohbet-embedded-player-btn" id="sohbetEmbeddedCastBtn" title="Ekrana yansıt" style="display:none;"><i class="fas fa-tv"></i></button>
         <button type="button" class="sohbet-embedded-player-btn" id="sohbetEmbeddedFullscreenBtn" title="Tam ekrana aç"><i class="fas fa-up-right-and-down-left-from-center"></i></button>
         <button type="button" class="sohbet-embedded-player-btn" id="sohbetEmbeddedCloseBtn" title="Kapat" aria-label="Yayın kutusunu kapat"><i class="fas fa-xmark"></i></button>
       </div>
@@ -36208,6 +36218,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       if (typeof liveJoinViewerPresence === 'function') liveJoinViewerPresence();
       sohbetRenderPoll();
+      // Ekrana yansıtma (Cast/AirPlay) tespiti: video elementi artık DOM'da
+      // ve görünür olduğu için burada kuruluyor. sohbetCastDetectionInitialized
+      // bayrağı sayesinde ikinci/üçüncü embedded açılışta tekrar kurulmaz.
+      if (typeof sohbetInitCastDetection === 'function') sohbetInitCastDetection();
     }
     // [fix: Samsung'da "büyüt" basınca uygulama çöküyormuş gibi davranıyor]
     // livePlayerWrap'i orijinal konumuna geri koyarken kullanılan ortak,
@@ -36268,6 +36282,132 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     document.getElementById('sohbetEmbeddedCloseBtn')?.addEventListener('click', () => sohbetExitEmbeddedPlayer(false));
     document.getElementById('sohbetEmbeddedFullscreenBtn')?.addEventListener('click', () => sohbetExitEmbeddedPlayer(true));
+
+    // ---------- Sohbette gömülü player: ekrana yansıtma (Cast/AirPlay) ----------
+    // İki standart web API'sini destekler:
+    //  - Remote Playback API (video.remote): Chrome/Android, Chromecast dahil
+    //    çoğu "cast" hedefini kapsar. watchAvailability ile bir hedef cihaz
+    //    açılıp kapanınca canlı olarak haber verir.
+    //  - AirPlay (webkitShowPlaybackTargetPicker): Safari/iOS'a özel; hedef
+    //    kullanılabilirliği webkitplaybacktargetavailabilitychanged event'i
+    //    ile bildirilir.
+    // İkisi de yoksa (API desteklenmiyor) buton hiç gösterilmez — cihaz var
+    // mı yok mu bilinmediği için "belki vardır" diye buton eklemek yanıltıcı
+    // olur. Kullanıcı "Hayır" derse (modalde reddederse) buton GİZLENMEZ,
+    // sohbetCastDismissed=true olur ve sonraki otomatik modal tetiklenmez —
+    // ama buton yerinde kalır, istediği an elle tıklayıp açabilir.
+    let sohbetCastAvailabilityId = null; // Remote Playback watchAvailability id'si
+    let sohbetCastMode = null; // 'remote' | 'airplay' | null
+    let sohbetCastDismissed = false; // kullanıcı "Hayır" dedi mi (oturum başına bir kez otomatik sorar)
+    let sohbetCastActive = false;
+    function sohbetGetEmbeddedVideo() {
+      // Video her zaman #livePlayerVideo — sohbetEnterEmbeddedPlayer onu
+      // #sohbetEmbeddedPlayerSlot içine taşıyor, ID değişmiyor.
+      return document.getElementById('livePlayerVideo');
+    }
+    function sohbetUpdateCastBtnVisibility(show) {
+      const btn = document.getElementById('sohbetEmbeddedCastBtn');
+      if (btn) btn.style.display = show ? 'flex' : 'none';
+    }
+    function sohbetUpdateCastBtnActiveState(active) {
+      sohbetCastActive = active;
+      const btn = document.getElementById('sohbetEmbeddedCastBtn');
+      if (!btn) return;
+      btn.classList.toggle('cast-active', active);
+      btn.title = active ? 'Yansıtmayı durdur' : 'Ekrana yansıt';
+    }
+    async function sohbetPromptCastIfNeeded() {
+      if (sohbetCastDismissed || sohbetCastActive) return;
+      const proceed = await customConfirm({
+        title: 'Ekrana yansıt',
+        message: 'Yakında yansıtılabilir bir cihaz bulundu. Yayını o cihaza yansıtmak ister misin?',
+        icon: 'fa-tv',
+        confirmText: 'Evet, yansıt',
+        cancelText: 'Hayır'
+      });
+      if (proceed) {
+        sohbetStartCasting();
+      } else {
+        // Buton yerinde kalır — sadece bu oturumda tekrar otomatik sorulmaz.
+        sohbetCastDismissed = true;
+      }
+    }
+    async function sohbetStartCasting() {
+      const video = sohbetGetEmbeddedVideo();
+      if (!video) return;
+      try {
+        if (sohbetCastMode === 'remote' && video.remote) {
+          await video.remote.prompt();
+        } else if (sohbetCastMode === 'airplay' && typeof video.webkitShowPlaybackTargetPicker === 'function') {
+          video.webkitShowPlaybackTargetPicker();
+        }
+      } catch (err) {
+        // Kullanıcı seçim penceresini iptal etti ya da tarayıcı reddetti —
+        // sessizce yok say, hata toast'ı yanıltıcı olur (bu kullanıcı hatası
+        // değil, çoğunlukla bilinçli bir iptal).
+        dlog('[Sohbet] Cast başlatılamadı/iptal edildi:', err && err.message);
+      }
+    }
+    document.getElementById('sohbetEmbeddedCastBtn')?.addEventListener('click', () => {
+      if (sohbetCastActive) {
+        // Zaten yansıtılıyorsa buton "durdur" işlevi görür — Remote Playback
+        // API'de kesin bir "disconnect" metodu yok, kullanıcıyı seçim
+        // penceresine geri götürüp oradan bağlantıyı kesmesini sağlıyoruz.
+        sohbetStartCasting();
+        return;
+      }
+      sohbetStartCasting();
+    });
+    // Embedded player her açıldığında (sohbetEnterEmbeddedPlayer) video
+    // elementi hazır olduğunda cast tespitini kur. Video elementi DOM'da
+    // kalıcı olduğu için (taşınıyor, yeniden oluşturulmuyor) bu kurulum
+    // sayfa başına bir kez yeterli — video her embedded açılışta aynı kalır.
+    let sohbetCastDetectionInitialized = false;
+    function sohbetInitCastDetection() {
+      if (sohbetCastDetectionInitialized) return;
+      const video = sohbetGetEmbeddedVideo();
+      if (!video) return;
+      sohbetCastDetectionInitialized = true;
+      // ---- Remote Playback API (Chrome/Android, Chromecast vb.) ----
+      if ('remote' in video && typeof video.remote.watchAvailability === 'function') {
+        video.remote.watchAvailability(available => {
+          if (available) {
+            sohbetCastMode = 'remote';
+            sohbetUpdateCastBtnVisibility(true);
+            if (document.getElementById('sohbetEmbeddedPlayer')?.style.display !== 'none') {
+              sohbetPromptCastIfNeeded();
+            }
+          } else if (sohbetCastMode === 'remote') {
+            sohbetCastMode = null;
+            sohbetUpdateCastBtnVisibility(false);
+          }
+        }).catch(err => {
+          // Bazı tarayıcılar (ör. mobil Chrome bazı sürümlerde) watchAvailability'yi
+          // "not supported" diye reddedebiliyor — bu durumda buton hiç gösterilmez.
+          dlog('[Sohbet] Remote Playback watchAvailability desteklenmiyor:', err && err.message);
+        });
+        video.remote.addEventListener('connect', () => sohbetUpdateCastBtnActiveState(true));
+        video.remote.addEventListener('disconnect', () => sohbetUpdateCastBtnActiveState(false));
+      }
+      // ---- AirPlay (Safari/iOS) ----
+      if (typeof video.webkitShowPlaybackTargetPicker === 'function') {
+        video.addEventListener('webkitplaybacktargetavailabilitychanged', (e) => {
+          if (e.availability === 'available') {
+            sohbetCastMode = 'airplay';
+            sohbetUpdateCastBtnVisibility(true);
+            if (document.getElementById('sohbetEmbeddedPlayer')?.style.display !== 'none') {
+              sohbetPromptCastIfNeeded();
+            }
+          } else if (sohbetCastMode === 'airplay') {
+            sohbetCastMode = null;
+            sohbetUpdateCastBtnVisibility(false);
+          }
+        });
+        video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', () => {
+          sohbetUpdateCastBtnActiveState(!!video.webkitCurrentPlaybackTargetIsWireless);
+        });
+      }
+    }
 
     // ---------- Sohbette anket (bağımsız sistem: sohbetPolls/$pollId) ----------
     // Anket başlatma/iptal yetkisi liveCanManage() ile aynı (admin/moderatör/
