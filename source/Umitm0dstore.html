@@ -31959,11 +31959,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Tek bir "Maçlar" (fikstür) kartını üretir — hem lig gruplarında hem
     // üstteki "Takip ettiklerin" özetinde aynı görünüm kullanılsın diye
     // futbolDayHTML'den ayrıştırıldı.
-    function futbolDayMatchCardHTML(m) {
+    // DÜZELTME: "Maçlar" (gün şeridi) sekmesi bir günün TÜM takip edilen
+    // liglerindeki maçlarını aynı anda listeliyor — kartın ait olduğu ligi
+    // (leagueCode) artık data-league-code olarak karta basıyoruz. Bu olmadan
+    // maç detayındaki "Tablo" sekmesi hangi ligin puan durumunu göstereceğini
+    // bilemiyor, kart tıklamasında değil global futbolCurrentLeague'e (en son
+    // Fikstür/Puan Durumu/Sonuçlar sekmesinde açık olan lig) düşüyordu — bu
+    // yüzden ör. TSL'den bir maç açılıp Tablo'ya geçilince önceden bakılan
+    // başka bir ligin (La Liga gibi) tablosu görünüyordu.
+    function futbolDayMatchCardHTML(m, leagueCode) {
       const canOpenDetail = !!(m.home?.id && m.away?.id && m.kickoff);
       const followed = canOpenDetail && isFutbolMatchFavorited(m.home.id, m.away.id, m.kickoff);
       const clickAttrs = canOpenDetail
-        ? ` class="futbol-result-card${followed ? ' futbol-followed' : ''}" data-fm-home="${esc2(m.home.id)}" data-fm-away="${esc2(m.away.id)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer; padding-right:44px;"`
+        ? ` class="futbol-result-card${followed ? ' futbol-followed' : ''}" data-fm-home="${esc2(m.home.id)}" data-fm-away="${esc2(m.away.id)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-league-code="${esc2(leagueCode || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer; padding-right:44px;"`
         : ` style="${FUTBOL_CARD_STYLE}"`;
       return `
         <div${clickAttrs}>
@@ -31998,17 +32006,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // tek fark: üstte bir kez daha, hepsi bir arada görünürler.
       let followedHtml = '';
       const followedMatches = [];
-      for (const { lg } of leagues) {
+      for (const { meta, lg } of leagues) {
         for (const m of (lg.matches || [])) {
           if (m.home?.id && m.away?.id && m.kickoff && isFutbolMatchFavorited(m.home.id, m.away.id, m.kickoff)) {
-            followedMatches.push(m);
+            followedMatches.push({ m, leagueCode: meta.code });
           }
         }
       }
       if (followedMatches.length) {
-        followedMatches.sort((a, b) => (a.kickoff || '').localeCompare(b.kickoff || ''));
+        followedMatches.sort((a, b) => (a.m.kickoff || '').localeCompare(b.m.kickoff || ''));
         followedHtml = `<div class="futbol-followed-divider"><i class="fas fa-bell"></i> Takip ettiklerin<span class="line"></span></div>`
-          + followedMatches.map(futbolDayMatchCardHTML).join('');
+          + followedMatches.map(({ m, leagueCode }) => futbolDayMatchCardHTML(m, leagueCode)).join('');
       }
       let html = '';
       for (const { meta, lg } of leagues) {
@@ -32019,7 +32027,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <img src="${futbolLeagueLogo(meta.code)}" alt="" loading="lazy" style="width:18px; height:18px; object-fit:contain;" onerror="this.style.visibility='hidden';">
             <span style="color:var(--text); font-size:13px; font-weight:800;">${esc2(meta.label)}</span>
           </div>`;
-        for (const m of matches) html += futbolDayMatchCardHTML(m);
+        for (const m of matches) html += futbolDayMatchCardHTML(m, meta.code);
       }
       if (!html && !followedHtml) {
         return `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu tarihte takip edilen liglerde maç yok.</div>`;
@@ -32111,6 +32119,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
+    // Maç detayındaki "Tablo" sekmesi, maçın kendi ligi futbolDataCache'te
+    // henüz yokken (kullanıcı o ligin ana sekmesini hiç açmamışsa) burada
+    // devreye giriyor — futbolLoadLeague'i sessizce tetikleyip veri gelince
+    // (hâlâ Tablo sekmesindeysek) içeriği yeniden çiziyor. Aynı lig için
+    // aynı anda birden fazla istek atmamak için basit bir in-flight seti.
+    const futbolTabloLoadingLeagues = new Set();
+    function futbolEnsureLeagueDataForTablo(code) {
+      if (!code || futbolDataCache[code] || futbolTabloLoadingLeagues.has(code)) return;
+      futbolTabloLoadingLeagues.add(code);
+      fetch(`${FUTBOL_DATA_PROXY_URL}/?league=${encodeURIComponent(code)}`, { cache: 'no-cache' })
+        .then((res) => { if (!res.ok) throw new Error('HTTP ' + res.status); return res.json(); })
+        .then((data) => {
+          futbolDataCache[code] = data;
+          futbolTabloLoadingLeagues.delete(code);
+          if (futbolMatchDetailCurrentTab === 'tablo' && futbolMatchDetailLastM?.leagueCode === code) {
+            futbolRenderCurrentMatchDetailTab();
+          }
+        })
+        .catch(() => { futbolTabloLoadingLeagues.delete(code); });
+    }
     async function futbolLoadLeague(code) {
       const loadingEl = document.getElementById('futbolLoading');
       const errorEl = document.getElementById('futbolError');
@@ -32187,7 +32215,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         homeName: card.getAttribute('data-home-name'),
         awayName: card.getAttribute('data-away-name'),
         homeId: card.getAttribute('data-home-id'),
-        awayId: card.getAttribute('data-away-id')
+        awayId: card.getAttribute('data-away-id'),
+        // DÜZELTME: kartın ait olduğu ligi (bkz. data-league-code, "Maçlar"
+        // gün şeridinde her kart farklı ligden olabiliyor) maç objesine
+        // taşıyoruz — "Tablo" sekmesi artık global futbolCurrentLeague yerine
+        // bunu kullanıyor (bkz. futbolMatchDetailHTML tablo case'i).
+        leagueCode: card.getAttribute('data-league-code') || null
       });
     });
 
@@ -32244,7 +32277,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // maçlarda da kadro (lineup) ve önizleme verisi gelebiliyor.
           const canOpenDetail = !!(m.home?.fm && m.away?.fm && m.kickoff);
           const clickAttrs = canOpenDetail
-            ? ` class="futbol-result-card" data-fm-home="${esc2(m.home.fm)}" data-fm-away="${esc2(m.away.fm)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-home-id="${esc2(m.home?.id || '')}" data-away-id="${esc2(m.away?.id || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer;"`
+            ? ` class="futbol-result-card" data-fm-home="${esc2(m.home.fm)}" data-fm-away="${esc2(m.away.fm)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-home-id="${esc2(m.home?.id || '')}" data-away-id="${esc2(m.away?.id || '')}" data-league-code="${esc2(futbolCurrentLeague)}" style="${FUTBOL_CARD_STYLE} cursor:pointer;"`
             : ` style="${FUTBOL_CARD_STYLE}"`;
           html += `
             <div${clickAttrs}>
@@ -32297,7 +32330,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const canFollow = !hasScore && !!(m.home?.id && m.away?.id && m.kickoff);
       const followed = canFollow && isFutbolMatchFavorited(m.home.id, m.away.id, m.kickoff);
       const clickAttrs = canOpenDetail
-        ? ` class="futbol-result-card${followed ? ' futbol-followed' : ''}" data-fm-home="${esc2(m.home.fm)}" data-fm-away="${esc2(m.away.fm)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-home-id="${esc2(m.home?.id || '')}" data-away-id="${esc2(m.away?.id || '')}" style="${FUTBOL_CARD_STYLE} cursor:pointer; padding-right:44px;"`
+        ? ` class="futbol-result-card${followed ? ' futbol-followed' : ''}" data-fm-home="${esc2(m.home.fm)}" data-fm-away="${esc2(m.away.fm)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-home-id="${esc2(m.home?.id || '')}" data-away-id="${esc2(m.away?.id || '')}" data-league-code="${esc2(futbolCurrentLeague)}" style="${FUTBOL_CARD_STYLE} cursor:pointer; padding-right:44px;"`
         : ` style="${FUTBOL_CARD_STYLE}${canFollow ? ' padding-right:44px;' : ''}"`;
       return `
         <div${clickAttrs}>
@@ -32905,8 +32938,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return futbolLineupHTML(payload?.lineup, m) || `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu maç için kadro bilgisi bulunamadı.</div>`;
       }
       if (futbolMatchDetailCurrentTab === 'tablo') {
-        const leagueData = futbolDataCache[futbolCurrentLeague];
-        return leagueData ? futbolStandingsHTML(leagueData) : `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Puan durumu yüklenemedi.</div>`;
+        // DÜZELTME: önceden HER ZAMAN global futbolCurrentLeague (en son
+        // Fikstür/Puan Durumu/Sonuçlar sekmesinde açık kalan lig) kullanılıyordu
+        // — "Maçlar" (gün şeridi) sekmesinden farklı bir ligin maçı açıldığında
+        // (ör. TSL maçı, ama futbolCurrentLeague hâlâ La_Liga'daysa) burada
+        // yanlış ligin tablosu görünüyordu. Artık maçın kendi ligini (bkz.
+        // m.leagueCode, futbolOpenMatchDetail'e data-league-code'dan taşınıyor)
+        // kullanıyoruz; yalnızca hiç bilinmiyorsa (eski/olası kenar durum)
+        // futbolCurrentLeague'e düşüyoruz.
+        const leagueCode = m.leagueCode || futbolCurrentLeague;
+        const leagueData = futbolDataCache[leagueCode];
+        if (leagueData) return futbolStandingsHTML(leagueData);
+        // Bu lig henüz hiç yüklenmediyse (kullanıcı o ligin sekmesini hiç
+        // açmadıysa) arka planda çekip geldiğinde, hâlâ Tablo sekmesindeysek
+        // yeniden çiziyoruz — futbolLoadLeague zaten futbolDataCache'e yazıyor.
+        futbolEnsureLeagueDataForTablo(leagueCode);
+        return `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;"><i class="fas fa-spinner fa-spin"></i> Puan durumu yükleniyor...</div>`;
       }
       if (futbolMatchDetailCurrentTab === 'istatistikler') {
         const teamStats = futbolStatsHTML(payload?.stats);
