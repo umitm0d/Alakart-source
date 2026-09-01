@@ -19744,7 +19744,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // nesnesinin displayName/photoURL'i boş olabilir (custom token bunları taşımaz),
         // ama kullanıcı DB'de zaten bir nick/foto belirlemişse onay ekranında "hoşgeldin"
         // mesajında ve avatarda gerçek profili göstermek için asıl kaynak burasıdır.
-        renderAuthUI(user, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '');
+        renderAuthUI(user, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '', val.banReason || '');
         if (kicked) scheduleKickExpiryRecheck(user, kickedUntil);
         // İsim/foto zorunluluğu admin onayından bağımsız çalışmalı: aksi halde bir kullanıcı
         // hiç isim/foto belirlemeden kayıt olup "Bekliyor" ekranında takılı kalabiliyor ve
@@ -19839,7 +19839,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const banned = val.banned === true;
           const stillUntil = Number(val.kickedUntil || 0);
           const stillKicked = stillUntil > Date.now();
-          renderAuthUI(user, approved, banned, stillKicked, stillUntil, val.kickReason || '');
+          renderAuthUI(user, approved, banned, stillKicked, stillUntil, val.kickReason || '', undefined, undefined, val.banReason || '');
           if (!banned && !stillKicked) {
             checkForceNickname(user, val);
           }
@@ -20322,7 +20322,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Header'daki giriş/çıkış alanını ve gate durumunu günceller
-    function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto) {
+    // Ban ekranı açıldığında BİR KEZ çalan kısa, net alarm bipi. Dosya gerektirmez
+    // (Web Audio API ile üretilir). Döngüye girmez, sürekli çalmaz — kullanıcıyı
+    // rahatsız etmek için değil, ban ekranının fark edilmesi/ciddiyeti içindir.
+    // Aynı oturumda tekrar renderAuthUI çağrılırsa (ör. state re-render) ikinci kez
+    // çalmasın diye bayrak kullanılır.
+    let __banAlertPlayed = false;
+    function playBanAlertSound() {
+      if (__banAlertPlayed) return;
+      __banAlertPlayed = true;
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        const ctx = new Ctx();
+        const now = ctx.currentTime;
+        // İki kısa "bip-bip" darbesi, alarm hissi verir ama toplam ~0.5sn sürer.
+        [0, 0.22].forEach(offset => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'square';
+          osc.frequency.setValueAtTime(880, now + offset);
+          gain.gain.setValueAtTime(0, now + offset);
+          gain.gain.linearRampToValueAtTime(0.15, now + offset + 0.02);
+          gain.gain.linearRampToValueAtTime(0, now + offset + 0.16);
+          osc.connect(gain).connect(ctx.destination);
+          osc.start(now + offset);
+          osc.stop(now + offset + 0.18);
+        });
+        setTimeout(() => ctx.close().catch(() => {}), 900);
+      } catch (e) {
+        // Sessiz geç — bazı tarayıcılar kullanıcı etkileşimi olmadan AudioContext'e izin vermez.
+      }
+    }
+
+    function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto, banReason) {
       if (authFirstRenderResolve) { authFirstRenderResolve(); authFirstRenderResolve = null; }
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
@@ -20371,14 +20404,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         if (gatePending) {
           gatePending.style.display = 'block';
+          const safeBanReason = banReason ? escapeHtml(banReason) : 'Belirtilmedi';
           gatePending.innerHTML = `
-            <i class="fas fa-ban" style="color:#ff5b5b; font-size:22px; margin-bottom:8px; display:block;"></i>
-            Hesabın engellendi.<br>
-            <span style="color:#6a6a78; font-size:11.5px;">${escapeHtml(user.email || '')}</span><br>
-            Bu hesapla ÜmitMod Store'a erişemezsin.
+            <div style="background:rgba(255,40,40,0.10); border:1px solid rgba(255,60,60,0.35); border-radius:16px; padding:22px 16px; text-align:center;">
+              <i class="fas fa-ban" style="color:#ff2d2d; font-size:56px; margin-bottom:12px; display:block; text-shadow:0 0 18px rgba(255,45,45,0.55);"></i>
+              <div style="color:#ff2d2d; font-size:20px; font-weight:800; letter-spacing:0.5px; margin-bottom:10px;">HESABIN ENGELLENDİ</div>
+              <span style="color:#8a8a98; font-size:12px;">${escapeHtml(user.email || '')}</span>
+              <div style="margin-top:14px; background:rgba(0,0,0,0.25); border-radius:10px; padding:10px 12px; text-align:left;">
+                <div style="color:#ffb0b0; font-size:11px; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:4px;">Gerekçe</div>
+                <div style="color:var(--text); font-size:13.5px; line-height:1.4;">${safeBanReason}</div>
+              </div>
+              <div style="color:#8a8a98; font-size:12px; margin-top:14px;">Bu hesapla ÜmitMod Store'a erişemezsin.</div>
+            </div>
             <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
           `;
           document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
+          playBanAlertSound();
         }
       } else if (user && kicked) {
         // Kullanıcı admin tarafından geçici olarak atılmış: süre dolana kadar erişemesin.
@@ -20912,7 +20953,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                     <button data-uid="${uid}" data-action="${approved ? 'revoke' : 'approve'}" class="adminActionBtn" ${(!approved && noIdentity) ? 'disabled title="İsimsiz ve profil fotoğrafsız kullanıcılar onaylanamaz"' : ''} style="background:${approved ? 'rgba(255,80,80,0.12)' : (noIdentity ? 'rgba(255,255,255,0.06)' : 'rgba(0,255,136,0.15)')}; border:none; color:${approved ? '#ff6b6b' : (noIdentity ? '#5a5a68' : '#00ff88')}; border-radius:8px; padding:6px 10px; font-size:11.5px; ${(!approved && noIdentity) ? 'cursor:not-allowed; opacity:0.6;' : 'cursor:pointer;'} white-space:nowrap;">
                       ${approved ? 'Kaldır' : 'Onayla'}
                     </button>
-                    <button data-uid="${uid}" data-ban-action="${banned ? 'unban' : 'ban'}" class="adminBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11.5px; cursor:pointer; white-space:nowrap;">
+                    <button data-uid="${uid}" data-name="${safeUserName}" data-ban-action="${banned ? 'unban' : 'ban'}" class="adminBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11.5px; cursor:pointer; white-space:nowrap;">
                       ${banned ? 'Affet' : 'Yasakla'}
                     </button>
                     <button data-uid="${uid}" class="adminDeleteBtn" title="Kullanıcıyı kalıcı olarak sil" style="background:rgba(255,80,80,0.12); border:none; color:#ff5b5b; border-radius:8px; padding:6px 10px; font-size:11.5px; cursor:pointer; white-space:nowrap;">
@@ -20958,11 +20999,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           btn.addEventListener('click', async () => {
             const uid = btn.getAttribute('data-uid');
             const banAction = btn.getAttribute('data-ban-action');
+            let banReason = null;
+            if (banAction === 'ban') {
+              banReason = customBanPrompt(btn.getAttribute('data-name') || '');
+              if (banReason === null) return; // admin iptal etti
+            }
             try {
-              await firebaseDB.ref('users/' + uid + '/banned').set(banAction === 'ban');
               if (banAction === 'ban') {
+                await firebaseDB.ref('users/' + uid).update({
+                  banned: true,
+                  banReason: banReason,
+                  bannedBy: currentUser ? currentUser.uid : null,
+                  bannedAt: Date.now()
+                });
                 await firebaseDB.ref('presence/' + uid).remove().catch(() => {});
                 await resetUserPointsAndRank(uid);
+              } else {
+                await firebaseDB.ref('users/' + uid).update({ banned: false, banReason: null });
               }
               loadAdminPanel();
             } catch (e) {
@@ -24201,7 +24254,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 <button data-uid="${u.uid}" data-action="${approved ? 'revoke' : 'approve'}" class="presenceActionBtn" ${(!approved && noIdentity) ? 'disabled title="İsimsiz kullanıcılar onaylanamaz"' : ''} style="background:${approved ? 'rgba(255,80,80,0.12)' : (noIdentity ? 'rgba(255,255,255,0.06)' : 'rgba(0,255,136,0.15)')}; border:none; color:${approved ? '#ff6b6b' : (noIdentity ? '#5a5a68' : '#00ff88')}; border-radius:8px; padding:6px 10px; font-size:11px; ${(!approved && noIdentity) ? 'cursor:not-allowed; opacity:0.6;' : 'cursor:pointer;'} white-space:nowrap;">
                   ${approved ? 'Kaldır' : 'Onayla'}
                 </button>
-                <button data-uid="${u.uid}" data-ban-action="${banned ? 'unban' : 'ban'}" class="presenceBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
+                <button data-uid="${u.uid}" data-name="${escapeHtml(u.name || '')}" data-ban-action="${banned ? 'unban' : 'ban'}" class="presenceBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
                   ${banned ? 'Affet' : 'Yasakla'}
                 </button>
                 <button data-uid="${u.uid}" data-name="${safeName}" data-kick-action="${isKicked ? 'unkick' : 'kick'}" class="presenceKickBtn" style="background:${isKicked ? 'rgba(0,255,136,0.15)' : 'rgba(255,176,32,0.12)'}; border:none; color:${isKicked ? '#00ff88' : '#ffb020'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
@@ -24291,11 +24344,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           btn.addEventListener('click', async () => {
             const uid = btn.getAttribute('data-uid');
             const banAction = btn.getAttribute('data-ban-action');
+            let banReason = null;
+            if (banAction === 'ban') {
+              banReason = customBanPrompt(btn.getAttribute('data-name') || '');
+              if (banReason === null) return; // admin iptal etti
+            }
             try {
-              await firebaseDB.ref('users/' + uid + '/banned').set(banAction === 'ban');
               if (banAction === 'ban') {
+                await firebaseDB.ref('users/' + uid).update({
+                  banned: true,
+                  banReason: banReason,
+                  bannedBy: currentUser ? currentUser.uid : null,
+                  bannedAt: Date.now()
+                });
                 await firebaseDB.ref('presence/' + uid).remove().catch(() => {});
                 await resetUserPointsAndRank(uid);
+              } else {
+                await firebaseDB.ref('users/' + uid).update({ banned: false, banReason: null });
               }
               loadAdminUsersPresence();
             } catch (e) {
@@ -43859,6 +43924,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // customKickPrompt(targetName) -> Promise<{minutes, reason} | null>
     // Kick için özel, tek ekranda süre (preset + özel dakika) ve gerekçe alan modern pencere.
+    // Ban uygulanırken admin'e gerekçe soran basit prompt. Ban ekranında
+    // kullanıcıya gösterilir (renderAuthUI -> banReason), bu yüzden ban
+    // öncesi boş bırakılması istenmez ama zorunlu da değildir (iptal edilirse
+    // ban uygulanmaz).
+    function customBanPrompt(targetName) {
+      const label = targetName
+        ? `${targetName} adlı kullanıcıyı neden banlıyorsun?`
+        : 'Bu kullanıcıyı neden banlıyorsun?';
+      const reason = window.prompt(label + '\n(Örn: Sahte/geçici e-posta ile kayıt)', '');
+      if (reason === null) return null; // iptal
+      return reason.trim().slice(0, 200);
+    }
+
     function customKickPrompt(targetName) {
       return new Promise(resolve => {
         const overlay = document.getElementById('cmKickOverlay');
