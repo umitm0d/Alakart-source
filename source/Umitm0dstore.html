@@ -937,6 +937,43 @@
       user-select: none;
       opacity: 0.9;
     }
+    /* ==================== ÖZET KLİP GEÇİŞİ (store sayfa geçişiyle aynı dil) ====================
+       Canlı yayından özet klibine geçerken önceden hiç animasyon yoktu,
+       overlay anında (display:none -> flex) beliriyordu. Store'un sayfalar
+       arası geçişinde kullanılan sade slide+fade+scale dili burada da
+       kullanılıyor (bkz. .apps-grid.page-exit/page-enter, pageSlideOut/In
+       ve #sohbetView.sohbet-page-enter/exit ile birebir aynı eğri/süre:
+       0.4s ease-in-out, ±100px translateX, scale 0.95). Overlay normalde
+       display:none olduğu için (sohbetView'in aksine) kalıcı bir
+       opacity:0 taban stiline gerek yok — @keyframes zaten 0%'da
+       opacity:0 ile başlıyor. */
+    .live-summary-clip-overlay.clip-page-enter {
+      animation: liveSummaryClipSlideIn 0.4s ease-in-out forwards;
+    }
+    .live-summary-clip-overlay.clip-page-exit {
+      animation: liveSummaryClipSlideOut 0.4s ease-in-out forwards;
+    }
+    @keyframes liveSummaryClipSlideIn {
+      0% { opacity: 0; transform: translateX(100px) scale(0.95); }
+      100% { opacity: 1; transform: translateX(0) scale(1); }
+    }
+    @keyframes liveSummaryClipSlideOut {
+      0% { opacity: 1; transform: translateX(0) scale(1); }
+      100% { opacity: 0; transform: translateX(-100px) scale(0.95); }
+    }
+    /* Düşük performans/TVBox modunda diğer sayfa geçişleri gibi (bkz.
+       #sohbetView low-perf kuralı) animasyonu tamamen kapatıp anlık
+       göster/gizle'ye düşür — aksi halde body.low-perf'teki genel
+       "animasyon/transform kapat" kuralı bu geçişi yarım bırakabilir. */
+    body.low-perf .live-summary-clip-overlay.clip-page-enter,
+    html.tv-device .live-summary-clip-overlay.clip-page-enter,
+    body.low-perf .live-summary-clip-overlay.clip-page-exit,
+    html.tv-device .live-summary-clip-overlay.clip-page-exit {
+      animation: none !important;
+      opacity: 1 !important;
+      transform: none !important;
+    }
+
     /* Özet klip player'ının imzası: aynı el yazısı temasına ek olarak,
        metnin üzerinden sağa doğru kayan parlak bir "lazer" ışık huzmesi
        geçer — background-clip: text ile metin şeklinde maskelenmiş bir
@@ -30158,6 +30195,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (liveMiniActive) return;
       const controls = document.getElementById('livePlayerControls');
       const topbar = document.getElementById('liveWatchTopbar');
+      const summaryTab = document.getElementById('liveSummaryTab');
       if (!controls) return;
       if (controls.classList.contains('hidden-controls')) {
         liveShowControls();
@@ -30165,6 +30203,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (liveControlsHideTimeoutId) clearTimeout(liveControlsHideTimeoutId);
         controls.classList.add('hidden-controls');
         topbar?.classList.add('hidden-controls');
+        // [fix] Yeşil özet kulpu (liveSummaryTab) artık üst bar ve alt
+        // kontrol butonlarıyla TAM AYNI ANDA gizlensin — eskiden sadece
+        // 5 sn'lik otomatik gizlenmede (bkz. liveShowControls içindeki
+        // setTimeout) gizleniyordu, tek dokunuşla ANINDA gizlemede
+        // unutulmuştu ve top ekranda asılı kalıyordu. Özet paneli açıkken
+        // yine gizlenmesin (kullanıcı panelle etkileşimde).
+        if (!window.liveSummaryPanelOpen) summaryTab?.classList.add('hidden-controls');
       }
     });
 
@@ -46330,6 +46375,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // kullanıcı klibi açmadan önce canlıyı zaten kendi isteğiyle durdurmuşsa
       // (örn. duraklat butonuyla) o tercihini bozmuyoruz.
       let liveWasPlayingBeforeSummaryClip = false;
+
+      // ---- Özet listesi panelini klip içine taşı/geri getir ----
+      // liveSummaryPanel normalde canlı yayın katmanının (liveWatchOverlay,
+      // z-index:100050) İÇİNDE, z-index:19 ile duruyor. Klip overlay'i ise
+      // ondan TAMAMEN AYRI bir katman, z-index:100055 — yani panel kendi
+      // z-index'i ne olursa olsun klibin ÜSTÜNE asla çıkamaz (ayrı stacking
+      // context). Kullanıcı klip oynarken "Kanal Listesi" (aslında Maç
+      // Özetleri) butonuna basınca panel'i görünür ve tıklanabilir kılmak
+      // için DOM'da geçici olarak klip overlay'inin içine taşıyoruz; panel
+      // kapanınca veya klip kapanınca eski yerine (canlı yayın katmanına)
+      // geri koyuyoruz. Panel'in kendi CSS'i (position:absolute; inset
+      // dolayında sabit köşeler) her iki ana-katman da tam ekran (inset:0)
+      // olduğu için değişmeden aynı görünümü verir.
+      const __summaryPanelHome = { parent: null, next: null };
+      function __liveSummaryPanelMoveIntoClip() {
+        const panel = document.getElementById('liveSummaryPanel');
+        const clipOverlay = document.getElementById('liveSummaryClipOverlay');
+        if (!panel || !clipOverlay || panel.parentElement === clipOverlay) return;
+        __summaryPanelHome.parent = panel.parentElement;
+        __summaryPanelHome.next = panel.nextSibling;
+        clipOverlay.appendChild(panel);
+      }
+      function __liveSummaryPanelMoveHome() {
+        const panel = document.getElementById('liveSummaryPanel');
+        if (!panel || !__summaryPanelHome.parent || panel.parentElement === __summaryPanelHome.parent) return;
+        if (__summaryPanelHome.next && __summaryPanelHome.next.parentNode === __summaryPanelHome.parent) {
+          __summaryPanelHome.parent.insertBefore(panel, __summaryPanelHome.next);
+        } else {
+          __summaryPanelHome.parent.appendChild(panel);
+        }
+      }
       // Özet klibi kendi <video> elementinde oynuyor; ama kaynak linki de
       // canlı yayın gibi .m3u8 (HLS) formatında geliyor. Chrome/Android gibi
       // tarayıcılar HLS'i native oynatamaz (sadece Safari/iOS oynatabilir),
@@ -46641,13 +46717,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       // -- Kanal Listesi butonu: ana player'da yedek linkler arasında geçiş
       // yapar, klip player'da İSE TEK FARK OLARAK maç özetleri panelini açar.
-      // NOT: liveSummaryPanel, liveWatchOverlay içinde position:absolute ile
-      // konumlanıyor (z-index:19) — klip overlay'i (z-index:100055, fixed) bu
-      // panelin ÜSTÜNDE kalıp onu görünmez kılardı. Bu yüzden önce klibi
-      // kapatıp (canlı otomatik devam eder), sonra panel açılır. --
+      // [fix] Eskiden önce klibi kapatıp canlıya dönüyordu, sonra panel
+      // açılıyordu — kullanıcı özet izlerken listeye bakmak istediğinde
+      // istemeden canlı yayına geçilmiş oluyordu. Artık klip KAPANMIYOR,
+      // oynamaya devam ediyor; panel'i (normalde liveWatchOverlay altında,
+      // klibin ALTINDA kalan z-index:19) geçici olarak klip katmanının
+      // İÇİNE taşıyoruz (bkz. __liveSummaryPanelMoveIntoClip) ki üstünde
+      // görünüp tıklanabilsin. --
       document.getElementById('liveSummaryClipChannelListBtn')?.addEventListener('click', function (e) {
         e.stopPropagation();
-        closeSummaryClip();
+        __liveSummaryPanelMoveIntoClip();
         if (typeof window.liveOpenSummaryPanel === 'function') window.liveOpenSummaryPanel();
       });
 
@@ -46658,20 +46737,52 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         closeSummaryClip();
       });
 
+      // Store sayfa geçişiyle aynı süre (0.4s, bkz. yukarıdaki
+      // liveSummaryClipSlideIn/Out keyframes). Düşük performans/TVBox'ta
+      // CSS animasyonu zaten anlık hale getiriyor, bekleme süresini de
+      // buna göre sıfıra indiriyoruz ki overlay gereksiz yere "kapanıyor"
+      // sayılan bir ara durumda takılı kalmasın.
+      const SUMMARY_CLIP_TRANSITION_MS = 400;
+      function summaryClipGetTransitionMs() {
+        const lp = document.body.classList.contains('low-perf') || document.documentElement.classList.contains('tv-device');
+        return lp ? 0 : SUMMARY_CLIP_TRANSITION_MS;
+      }
+      let summaryClipCloseTimeoutId = null;
       function openSummaryClip(item) {
         const overlay = document.getElementById('liveSummaryClipOverlay');
         const video = document.getElementById('liveSummaryClipVideo');
         const titleEl = document.getElementById('liveSummaryClipTitle');
         if (!overlay || !video) return;
 
-        // Canlı yayını kes: özet klibi oynarken canlının sesi/görüntüsü
-        // arkada karışmasın diye duraklatıyoruz.
-        const liveVideo = document.getElementById('livePlayerVideo');
-        liveWasPlayingBeforeSummaryClip = !!(liveVideo && !liveVideo.paused && !liveVideo.ended);
-        if (liveVideo) { try { liveVideo.pause(); } catch (e) {} }
+        // Panel üzerinden (Kanal Listesi ile) klip AÇIKKEN başka bir özete
+        // geçiliyor olabilir — bu durumda overlay zaten görünür, tekrar
+        // slide-in oynatıp canlının duraklatma bayrağını (liveWasPlaying...)
+        // bozmuyoruz, sadece video kaynağını değiştiriyoruz.
+        const wasAlreadyOpen = overlay.style.display === 'flex';
+        if (summaryClipCloseTimeoutId) { clearTimeout(summaryClipCloseTimeoutId); summaryClipCloseTimeoutId = null; }
+
+        if (!wasAlreadyOpen) {
+          // Canlı yayını kes: özet klibi oynarken canlının sesi/görüntüsü
+          // arkada karışmasın diye duraklatıyoruz.
+          const liveVideo = document.getElementById('livePlayerVideo');
+          liveWasPlayingBeforeSummaryClip = !!(liveVideo && !liveVideo.paused && !liveVideo.ended);
+          if (liveVideo) { try { liveVideo.pause(); } catch (e) {} }
+        }
 
         titleEl && (titleEl.textContent = item.title);
-        overlay.style.display = 'flex';
+        if (wasAlreadyOpen) {
+          overlay.classList.remove('clip-page-exit');
+          overlay.style.display = 'flex';
+        } else {
+          // Store sayfa geçişiyle aynı slide+fade+scale dili: bir sonraki
+          // frame'e erteleyerek class ekleme + animasyon başlangıcının aynı
+          // frame'e denk gelip "atlanmasını" önlüyoruz (bkz. sohbetFlipIn).
+          overlay.classList.remove('clip-page-exit');
+          overlay.style.display = 'flex';
+          requestAnimationFrame(function () {
+            overlay.classList.add('clip-page-enter');
+          });
+        }
         summaryClipUpdateProgressUI(0);
         const curEl = document.getElementById('liveSummaryClipTimeCurrent');
         const durEl = document.getElementById('liveSummaryClipTimeDuration');
@@ -46686,18 +46797,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!overlay || !video) return;
         if (summaryClipControlsHideTimeoutId) { clearTimeout(summaryClipControlsHideTimeoutId); summaryClipControlsHideTimeoutId = null; }
         summaryClipSeeking = false;
-        destroySummaryClipHls();
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-        overlay.style.display = 'none';
 
-        // Özet modalı kapanınca otomatik olarak canlı yayına (kaldığı yerden) dön.
-        if (liveWasPlayingBeforeSummaryClip) {
-          const liveVideo = document.getElementById('livePlayerVideo');
-          if (liveVideo) { liveVideo.play().catch(function () {}); }
+        // Panel, "Kanal Listesi" ile klip içine taşınmış olabilir (bkz.
+        // __liveSummaryPanelMoveIntoClip) — klip kapanmadan önce onu eski
+        // yerine (canlı yayın katmanına) geri koy, aksi halde görünmez bir
+        // şekilde kapanan klibin içinde kilitli kalır.
+        __liveSummaryPanelMoveHome();
+
+        // Store sayfa geçişiyle aynı dil: önce sola kayarak+solarak kapan,
+        // video/HLS temizliğini VE display:none'ı animasyon bittikten SONRA
+        // yap — aksi halde video anında siyaha döner ve geçişi bozar.
+        overlay.classList.remove('clip-page-enter');
+        overlay.classList.add('clip-page-exit');
+
+        function finishClose() {
+          destroySummaryClipHls();
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+          overlay.style.display = 'none';
+          overlay.classList.remove('clip-page-exit');
+
+          // Özet modalı kapanınca otomatik olarak canlı yayına (kaldığı yerden) dön.
+          if (liveWasPlayingBeforeSummaryClip) {
+            const liveVideo = document.getElementById('livePlayerVideo');
+            if (liveVideo) { liveVideo.play().catch(function () {}); }
+          }
+          liveWasPlayingBeforeSummaryClip = false;
         }
-        liveWasPlayingBeforeSummaryClip = false;
+        const ms = summaryClipGetTransitionMs();
+        if (summaryClipCloseTimeoutId) clearTimeout(summaryClipCloseTimeoutId);
+        if (ms > 0) { summaryClipCloseTimeoutId = setTimeout(finishClose, ms); } else { finishClose(); }
       }
       // Sayfa genelindeki popstate/geri-tuşu handler'ı (initPwaBackButtonHandler)
       // bu fonksiyonu dışarıdan çağırabilsin diye global'e açıyoruz.
@@ -46739,6 +46869,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         panel.classList.remove('show');
         liveSummaryPanelOpen = false;
         window.liveSummaryPanelOpen = false;
+        // Panel klip içine taşınmışsa (Kanal Listesi ile açılmışsa), eski
+        // yerine (canlı yayın katmanına) geri koy — klip oynamaya devam
+        // ediyor, sadece panel kapanıyor.
+        __liveSummaryPanelMoveHome();
         if (typeof liveShowControls === 'function') liveShowControls();
         else tab?.classList.remove('hidden-controls');
       };
