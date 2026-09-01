@@ -24500,8 +24500,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const trimmed = newName.trim();
             if (trimmed === currentName) return; // değişiklik yok
             try {
-              await firebaseDB.ref('users/' + uid + '/name').set(trimmed);
-              showToast('Kullanıcı adı güncellendi.', 'success');
+              await adminRenameUserEverywhere(uid, trimmed);
               loadAdminUsersPresence();
             } catch (e) {
               console.error('Kullanıcı adı güncellenemedi:', e);
@@ -33333,6 +33332,100 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Rütbe ayrı bir alan olarak saklanmıyor, forumGetRank(points) ile puandan anlık
     // hesaplanıyor — bu yüzden sadece userPoints/{uid} sıfırlamak rütbeyi de otomatik
     // "Üye" seviyesine düşürüyor.
+    // Admin bir kullanıcının adını değiştirdiğinde SADECE users/{uid}/name güncellenmesi
+    // yetmiyor: sohbet mesajları (chatMessages), forum konuları (forumTopics) ve forum
+    // cevapları (forumPosts), gönderildikleri andaki ismi kendi içlerine KOPYALAYIP
+    // saklıyor (donmuş kayıt — performans için, her render'da ayrı sorgu atmamak amacıyla).
+    // forumUserIndex/{uid} zaten "canlı isim" kaynağı olarak forum konu listesinde ve
+    // cevap yazarı satırında forumGetLiveName() ile kullanılıyor, o yüzden onu güncellemek
+    // konu listesini/cevap üst satırını otomatik düzeltir. Ama sohbet ekranı ve forum
+    // konusundaki alıntı-dışı ham userName alanları canlı çekilmiyor — bu yüzden geçmiş
+    // kayıtları tek tek tarayıp güncelliyoruz. Büyük veri setlerinde (çok mesajlı/çok
+    // konulu kullanıcılar) bu biraz sürebilir, admin'e ilerleme toast'ı gösteriyoruz.
+    async function adminRenameUserEverywhere(uid, newName) {
+      if (!uid || !newName || !firebaseReady) return;
+      showToast('İsim güncelleniyor, geçmiş mesajlar taranıyor…', 'success');
+
+      // 1) Kaynak kayıt: users/{uid}/name
+      await firebaseDB.ref('users/' + uid + '/name').set(newName);
+
+      // 2) Herkese açık canlı isim index'i: forum listelerinde/cevap başlıklarında
+      //    forumGetLiveName() bunu okuyor, güncellenince otomatik yansır.
+      try {
+        await firebaseDB.ref('forumUserIndex/' + uid + '/name').set(newName);
+      } catch (e) {
+        console.error('forumUserIndex ismi güncellenemedi:', e);
+      }
+      delete forumUserNameCache[uid]; // yerel cache'i de temizle, bir sonraki okumada taze gelsin
+
+      // 3) Geçmiş sohbet mesajları (chatMessages/genel/{msgId}/userName)
+      try {
+        const chatSnap = await firebaseDB.ref('chatMessages/genel')
+          .orderByChild('uid').equalTo(uid).once('value');
+        const chatVal = chatSnap.val() || {};
+        const chatUpdates = {};
+        Object.keys(chatVal).forEach(msgId => {
+          chatUpdates['chatMessages/genel/' + msgId + '/userName'] = newName;
+        });
+        if (Object.keys(chatUpdates).length) {
+          await firebaseDB.ref().update(chatUpdates);
+        }
+      } catch (e) {
+        console.error('Sohbet geçmişindeki isim güncellenemedi:', e);
+      }
+
+      // 4) Geçmiş forum konu başlıkları (forumTopics/{topicId}/userName)
+      try {
+        const topicsSnap = await firebaseDB.ref('forumTopics')
+          .orderByChild('uid').equalTo(uid).once('value');
+        const topicsVal = topicsSnap.val() || {};
+        const topicUpdates = {};
+        Object.keys(topicsVal).forEach(topicId => {
+          topicUpdates['forumTopics/' + topicId + '/userName'] = newName;
+        });
+        if (Object.keys(topicUpdates).length) {
+          await firebaseDB.ref().update(topicUpdates);
+        }
+
+        // 5) Geçmiş forum cevapları — forumPosts/{topicId}/{postId}/userName.
+        //    forumPosts, uid'e göre indekslenmediği ve konudan konuya ayrı bir alt
+        //    ağaç olduğu için, kullanıcının konu açtığı VEYA cevap yazdığı olası
+        //    konuları taramamız gerekiyor. Kullanıcının yazdığı tüm konuları zaten
+        //    yukarıda bulduk (kendi açtığı konular); ama başkasının açtığı konuya
+        //    yazdığı cevaplar farklı topicId'lerde olabilir. Bunun için tüm forum
+        //    konularını tek seferlik çekip (forumTopics zaten hafif: başlık+meta),
+        //    her birinin forumPosts alt ağacında bu uid'e ait cevap var mı diye
+        //    bakıyoruz. Forum çok büyürse bu maliyetli olabilir; admin panelinde
+        //    nadiren kullanılan bir işlem olduğu için kabul edilebilir.
+        const allTopicsSnap = await firebaseDB.ref('forumTopics').once('value');
+        const allTopicsVal = allTopicsSnap.val() || {};
+        const topicIds = Object.keys(allTopicsVal);
+        let updatedPostCount = 0;
+        for (const topicId of topicIds) {
+          try {
+            const postsSnap = await firebaseDB.ref('forumPosts/' + topicId)
+              .orderByChild('uid').equalTo(uid).once('value');
+            const postsVal = postsSnap.val() || {};
+            const postIds = Object.keys(postsVal);
+            if (!postIds.length) continue;
+            const postUpdates = {};
+            postIds.forEach(postId => {
+              postUpdates['forumPosts/' + topicId + '/' + postId + '/userName'] = newName;
+            });
+            await firebaseDB.ref().update(postUpdates);
+            updatedPostCount += postIds.length;
+          } catch (innerErr) {
+            console.error('forumPosts/' + topicId + ' taranırken hata:', innerErr);
+          }
+        }
+        dlog('adminRenameUserEverywhere: güncellenen cevap sayısı =', updatedPostCount);
+      } catch (e) {
+        console.error('Forum geçmişindeki isim güncellenemedi:', e);
+      }
+
+      showToast('Kullanıcı adı ve geçmiş kayıtlar güncellendi.', 'success');
+    }
+
     async function resetUserPointsAndRank(uid) {
       if (!uid || !firebaseReady) return;
       try {
