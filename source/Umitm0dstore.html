@@ -18654,10 +18654,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let debugLogBuffer = []; // firebase henüz hazır değilken (auth/init öncesi) biriken loglar
     const debugLogSeenCounts = new Map(); // aynı mesajın tekrar tekrar yazılmasını engeller
     let debugLogWriteTimestamps = []; // son 10 saniyede en fazla 15 yazım — spam/loop koruması
+    let debugLogHighPriorityTimestamps = []; // yüksek öncelikli (teşhis) loglar için ayrı, daha gevşek limit
 
-    function debugLogShouldThrottle(key) {
+    function debugLogShouldThrottle(key, highPriority) {
       const now = Date.now();
       debugLogWriteTimestamps = debugLogWriteTimestamps.filter(t => now - t < 10000);
+      // [fix] "Geri tuşu tepkisiz" teşhis logları (initPwaBackButtonHandler
+      // başladı, [geri-tuşu-teşhis]) tam da modal aç/kapa loglarının en
+      // yoğun olduğu anlarda üretiliyor — genel 15/10sn limiti dolduğu için
+      // BU KRİTİK loglar sessizce atılıyor ve admin panelinde hiç
+      // görünmüyorlardı (asıl teşhis etmemiz gereken şey kaybolmuş oluyordu).
+      // Yüksek öncelikli loglar için AYRI ve daha gevşek bir limit kullanıyoruz
+      // (10sn'de en fazla 8 tanesi) — genel spam korumasından bağımsız çalışır,
+      // yine de sonsuz döngüye karşı üst sınırlı.
+      if (highPriority) {
+        debugLogHighPriorityTimestamps = debugLogHighPriorityTimestamps.filter(t => now - t < 10000);
+        if (debugLogHighPriorityTimestamps.length >= 8) return true;
+        const seenHp = debugLogSeenCounts.get(key) || 0;
+        if (seenHp >= 20) return true;
+        debugLogSeenCounts.set(key, seenHp + 1);
+        debugLogHighPriorityTimestamps.push(now);
+        return false;
+      }
       if (debugLogWriteTimestamps.length >= 15) return true;
       const seen = debugLogSeenCounts.get(key) || 0;
       if (seen >= 20) return true;
@@ -18680,17 +18698,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           maxTouchPoints: navigator.maxTouchPoints || 0,
           isOkhttp: /okhttp/i.test(navigator.userAgent || ''),
           coarsePointer: (typeof matchMedia === 'function') ? matchMedia('(hover: none) and (pointer: coarse)').matches : null,
-          liveIsTv: (typeof liveIsTvDevice === 'function') ? liveIsTvDevice() : null
+          liveIsTv: (typeof liveIsTvDevice === 'function') ? liveIsTvDevice() : null,
+          // [fix] Geri tuşu teşhisi: initPwaBackButtonHandler IIFE'si bu log
+          // anına kadar çalışmış mı? null ise IIFE HENÜZ ÇALIŞMAMIŞ demektir —
+          // bu, "popstate(ana) hiç loglanmıyor" bulmacasının bir diğer olası
+          // açıklaması (IIFE'nin script sırası içinde geç çalışması ya da hiç
+          // çalışmaması) admin panelinden doğrudan görülebilir hale gelir.
+          pwaBackHandlerInitAt: (typeof window !== 'undefined' && window.__umitPwaBackHandlerInitAt) || null
         };
       } catch (e) { return null; }
     }
 
-    function pushDebugLog(type, message, stack) {
+    function pushDebugLog(type, message, stack, highPriority) {
       try {
         message = String(message == null ? '' : message).slice(0, 800);
         stack = stack ? String(stack).slice(0, 2000) : '';
         const key = type + '|' + message.slice(0, 200);
-        if (debugLogShouldThrottle(key)) return;
+        if (debugLogShouldThrottle(key, highPriority)) return;
         const entry = {
           type: type,
           message: message,
@@ -45251,7 +45275,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // zorunluluğu, PWA yükleme uyarısı) bu listeye bilerek DAHİL EDİLMEDİ.
     // ========================================================================
     (function initPwaBackButtonHandler() {
-      pushDebugLog('info', 'initPwaBackButtonHandler başladı (teşhis logu), historyLen(ilk)=' + history.length);
+      // [fix] "initPwaBackButtonHandler başladı" logu admin panelinde HİÇ
+      // görünmüyordu — throttle limitine takılmış olabileceği ihtimaline
+      // karşı (bkz. debugLogShouldThrottle highPriority parametresi), bu
+      // IIFE'nin gerçekten çalıştığını throttle'dan TAMAMEN bağımsız iki
+      // yolla da işaretliyoruz: console.log (admin panelinden ayrı, doğrudan
+      // tarayıcı konsoluna yazar, hiçbir rate-limit'e tabi değil) ve DOM'a
+      // yazılan bir flag (window.__umitPwaBackHandlerInitAt) — Debug panelinden
+      // "Cihaz Bilgimi Gönder" gibi bir akışla ileride kontrol edilebilir.
+      console.log('[UmitMod] initPwaBackButtonHandler çalıştı, t=' + Date.now());
+      window.__umitPwaBackHandlerInitAt = Date.now();
+      pushDebugLog('info', 'initPwaBackButtonHandler başladı (teşhis logu), historyLen(ilk)=' + history.length, null, true);
 
       // ----------------------------------------------------------------------
       // [fix] "historyLen=50 ile başlıyor" teşhisi: bazı Android/Chrome PWA
@@ -45271,7 +45305,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         if (history.state && history.state.umitModalGuard) {
           history.replaceState(null, '');
-          pushDebugLog('info', 'initPwaBackButtonHandler: sayfa açılışında eski umitModalGuard state bulundu ve temizlendi (replaceState)');
+          pushDebugLog('info', 'initPwaBackButtonHandler: sayfa açılışında eski umitModalGuard state bulundu ve temizlendi (replaceState)', null, true);
         }
       } catch (e) {
         pushDebugLog('error', 'initPwaBackButtonHandler: açılış replaceState BAŞARISIZ: ' + (e && e.message), e && e.stack);
@@ -45314,7 +45348,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // Sadece anlamlı olduğunda logla: guard bekliyorduk ama son 1200ms'de
           // hiç popstate görmedik.
           if ((anyModal || hasGuardState) && sinceLastPopstate > 1200) {
-            pushDebugLog('warn', '[geri-tuşu-teşhis] ' + reasonLabel + ': popstate son ' + sinceLastPopstate + 'ms içinde HİÇ tetiklenmedi (guardState=' + hasGuardState + ', anyModal=' + anyModal + ', historyLen=' + history.length + ') — platform geri tuşunu JS\'e iletmeden doğrudan işliyor olabilir.');
+            pushDebugLog('warn', '[geri-tuşu-teşhis] ' + reasonLabel + ': popstate son ' + sinceLastPopstate + 'ms içinde HİÇ tetiklenmedi (guardState=' + hasGuardState + ', anyModal=' + anyModal + ', historyLen=' + history.length + ') — platform geri tuşunu JS\'e iletmeden doğrudan işliyor olabilir.', null, true);
           }
         } catch (e) { /* teşhis kendi hatasında sessiz kalmalı */ }
       }
@@ -45337,7 +45371,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const hasGuardState = !!(history.state && history.state.umitModalGuard);
             const needsGuard = !!findVisibleBackClosable() || isAuthGateVisible();
             if (needsGuard && !hasGuardState) {
-              pushDebugLog('warn', '[geri-tuşu-teşhis] visibilitychange:visible — modal/authGate açıkken guard state kayıp bulundu, yeniden kuruluyor (historyLen=' + history.length + ')');
+              pushDebugLog('warn', '[geri-tuşu-teşhis] visibilitychange:visible — modal/authGate açıkken guard state kayıp bulundu, yeniden kuruluyor (historyLen=' + history.length + ')', null, true);
               pwaBackGuardPushed = false; // yeniden push edilebilsin diye
               pushBackGuardState();
             }
@@ -45562,7 +45596,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // sayfadan/uygulamadan ÇIKMA. Modal yoksa varsayılan davranışa (geri
       // gitme / uygulamadan çıkma) izin ver.
       window.addEventListener('popstate', (e) => {
-        pushDebugLog('info', 'popstate(ana) tetiklendi, state=' + JSON.stringify(e.state) + ', historyLen=' + history.length);
+        pushDebugLog('info', 'popstate(ana) tetiklendi, state=' + JSON.stringify(e.state) + ', historyLen=' + history.length, null, true);
         // Tarayıcı geri tuşu bir history entry'sini tükettiği için, bizim
         // eklediğimiz guard da (varsa) artık tarayıcı geçmişinden düşmüş
         // sayılır — bayrağı burada sıfırlıyoruz. Aşağıda hâlâ açık bir
