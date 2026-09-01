@@ -21100,7 +21100,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const banAction = btn.getAttribute('data-ban-action');
             let banReason = null;
             if (banAction === 'ban') {
-              banReason = customBanPrompt(btn.getAttribute('data-name') || '');
+              banReason = await customBanPrompt(btn.getAttribute('data-name') || '');
               if (banReason === null) return; // admin iptal etti
             }
             try {
@@ -24356,6 +24356,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 <button data-uid="${u.uid}" data-name="${escapeHtml(u.name || '')}" data-ban-action="${banned ? 'unban' : 'ban'}" class="presenceBanBtn" style="background:${banned ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:none; color:${banned ? '#00ff88' : '#ff5b5b'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
                   ${banned ? 'Affet' : 'Yasakla'}
                 </button>
+                <button data-uid="${u.uid}" data-name="${escapeHtml(u.name || '')}" class="presenceEditNameBtn" style="background:rgba(79,168,255,0.15); border:none; color:#4fa8ff; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
+                  <i class="fas fa-pen"></i> İsim Değiştir
+                </button>
                 <button data-uid="${u.uid}" data-name="${safeName}" data-kick-action="${isKicked ? 'unkick' : 'kick'}" class="presenceKickBtn" style="background:${isKicked ? 'rgba(0,255,136,0.15)' : 'rgba(255,176,32,0.12)'}; border:none; color:${isKicked ? '#00ff88' : '#ffb020'}; border-radius:8px; padding:6px 10px; font-size:11px; cursor:pointer; white-space:nowrap;">
                   <i class="fas fa-user-clock"></i> ${isKicked ? 'Kicki Kaldır' : 'At'}
                 </button>
@@ -24445,7 +24448,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const banAction = btn.getAttribute('data-ban-action');
             let banReason = null;
             if (banAction === 'ban') {
-              banReason = customBanPrompt(btn.getAttribute('data-name') || '');
+              banReason = await customBanPrompt(btn.getAttribute('data-name') || '');
               if (banReason === null) return; // admin iptal etti
             }
             try {
@@ -24464,6 +24467,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               loadAdminUsersPresence();
             } catch (e) {
               console.error('Ban durumu güncellenemedi:', e);
+            }
+          });
+        });
+
+        // Admin, kullanıcı adını doğrudan değiştirebilir (ör. uygunsuz/taciz edici
+        // isimler, taklit hesap adları). Kullanıcının kendi isim hakkını (nameChanged)
+        // hiçe saymıyoruz — admin müdahalesi ayrı bir yetki, bu yüzden nameChanged'a
+        // dokunmuyoruz; kullanıcı sonradan profilinden tekrar değiştirmeye çalışırsa
+        // mevcut nameChanged kilidi (varsa) olduğu gibi geçerliliğini korur.
+        list.querySelectorAll('.presenceEditNameBtn').forEach(btn => {
+          btn.addEventListener('click', async () => {
+            const uid = btn.getAttribute('data-uid');
+            const currentName = btn.getAttribute('data-name') || '';
+            const newName = await customPrompt({
+              title: 'Kullanıcı Adını Değiştir',
+              message: 'Yeni kullanıcı adını gir:',
+              defaultValue: currentName,
+              placeholder: 'Kullanıcı adı',
+              confirmText: 'Kaydet',
+              cancelText: 'Vazgeç',
+              icon: 'fa-pen',
+              maxLength: 40,
+              validate: (val) => {
+                const trimmed = (val || '').trim();
+                if (!trimmed) return 'Kullanıcı adı boş olamaz.';
+                if (trimmed.length < 2) return 'Kullanıcı adı en az 2 karakter olmalı.';
+                return '';
+              }
+            });
+            if (newName === null) return; // admin iptal etti
+            const trimmed = newName.trim();
+            if (trimmed === currentName) return; // değişiklik yok
+            try {
+              await firebaseDB.ref('users/' + uid + '/name').set(trimmed);
+              showToast('Kullanıcı adı güncellendi.', 'success');
+              loadAdminUsersPresence();
+            } catch (e) {
+              console.error('Kullanıcı adı güncellenemedi:', e);
+              showToast('Kullanıcı adı güncellenemedi.', 'error');
             }
           });
         });
@@ -43978,18 +44020,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return new Promise(resolve => {
         const overlay = document.getElementById('cmPromptOverlay');
         if (!overlay) { resolve(window.prompt(o.message || '', o.defaultValue || '')); return; }
+        const box = overlay.querySelector('.cm-box');
         document.getElementById('cmPromptTitle').textContent = o.title || 'Bilgi gir';
         document.getElementById('cmPromptMessage').textContent = o.message || '';
         const input = document.getElementById('cmPromptInput');
         const errEl = document.getElementById('cmPromptError');
         const okBtn = document.getElementById('cmPromptOkBtn');
         const cancelBtn = document.getElementById('cmPromptCancelBtn');
+        const iconEl = document.getElementById('cmPromptIconEl');
         input.type = o.inputType || 'text';
         input.value = o.defaultValue || '';
         input.placeholder = o.placeholder || '';
+        if (o.maxLength) input.maxLength = o.maxLength; else input.removeAttribute('maxlength');
         errEl.textContent = '';
         okBtn.textContent = o.confirmText || 'Tamam';
         cancelBtn.textContent = o.cancelText || 'Vazgeç';
+        if (box) box.classList.toggle('cm-danger', !!o.danger);
+        if (iconEl) iconEl.className = 'fas ' + (o.icon || 'fa-keyboard');
         let done = false;
         const finish = (val) => {
           if (done) return; done = true;
@@ -44027,11 +44074,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // kullanıcıya gösterilir (renderAuthUI -> banReason), bu yüzden ban
     // öncesi boş bırakılması istenmez ama zorunlu da değildir (iptal edilirse
     // ban uygulanmaz).
-    function customBanPrompt(targetName) {
+    async function customBanPrompt(targetName) {
       const label = targetName
         ? `${targetName} adlı kullanıcıyı neden banlıyorsun?`
         : 'Bu kullanıcıyı neden banlıyorsun?';
-      const reason = window.prompt(label + '\n(Örn: Sahte/geçici e-posta ile kayıt)', '');
+      const reason = await customPrompt({
+        title: 'Kullanıcıyı Banla',
+        message: label,
+        placeholder: 'Örn: Sahte/geçici e-posta ile kayıt',
+        confirmText: 'Banla',
+        cancelText: 'Vazgeç',
+        icon: 'fa-user-slash',
+        maxLength: 200,
+        danger: true
+      });
       if (reason === null) return null; // iptal
       return reason.trim().slice(0, 200);
     }
