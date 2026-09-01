@@ -19190,8 +19190,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Aralarında gerçek bir veri bağımlılığı yok (hepsi aynı user.uid üzerinde bağımsız
       // okuma/yazma), bu yüzden aşağıda paralel çalıştırıyoruz — toplam süre artık en yavaş
       // tekil adım kadar oluyor, TOPLAMLARI kadar değil.
-      const existingSnap = await firebaseDB.ref('users/' + user.uid).once('value').catch(() => null);
-      const existing = existingSnap ? existingSnap.val() : null;
+      // [perf-fix] users/{uid} artık İKİNCİ KEZ ayrı bir .once('value') ile
+      // okunmuyor — watchUserStatus'un az önce kurduğu dinleyicinin İLK
+      // snapshot'ını (userStatusFirstSnapPromise) bekleyip paylaşıyoruz.
+      const existing = await userStatusFirstSnapPromise.catch(() => null);
       const isNew = !existing;
       // Normal akışta keşif sorusu sayfa açılır açılmaz (oturum yokken) sorulup pendingDiscoveryInfo'da
       // bekliyor olur. Ama kullanıcının tarayıcısında zaten AKTİF bir Firebase Auth oturumu varsa
@@ -19521,12 +19523,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Kullanıcının approved ve banned alanlarını canlı dinler, herhangi biri değişince ekranı günceller
     let userStatusRef = null;
+    // [perf-fix] activateVerifiedUser eskiden users/{uid}'yi watchUserStatus'un
+    // .on('value') dinleyicisinden BAĞIMSIZ, ikinci bir .once('value') ile tekrar
+    // okuyordu (login açılışında gereksiz bir ekstra RTDB round-trip — yavaş
+    // bağlantıda 100-300ms fazladan gecikme). watchUserStatus artık ilk gelen
+    // snapshot'ı burada saklayıp bekleyen tarafa (bkz. activateVerifiedUser)
+    // veriyor; aynı veri iki kez ağdan çekilmiyor.
+    let userStatusFirstSnapResolve = null;
+    let userStatusFirstSnapPromise = null;
     function watchUserStatus(user, retryCount) {
       if (!firebaseReady || !user) return;
       retryCount = retryCount || 0;
       if (userStatusRef) userStatusRef.off();
       userStatusRef = firebaseDB.ref('users/' + user.uid);
+      userStatusFirstSnapPromise = new Promise(resolve => { userStatusFirstSnapResolve = resolve; });
       userStatusRef.on('value', snap => {
+        if (userStatusFirstSnapResolve) { userStatusFirstSnapResolve(snap.val()); userStatusFirstSnapResolve = null; }
         const val = snap.val() || {};
         const approved = val.approved === true;
         const banned = val.banned === true;
