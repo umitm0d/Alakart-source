@@ -1639,8 +1639,12 @@
       pointer-events: none;
     }
     .live-summary-panel.show { transform: translateY(0); pointer-events: auto; }
-    body.low-perf .live-summary-panel,
-    body.low-perf .live-summary-tab {
+    /* [fix] Maç Özetleri artık low-perf modunda GİZLENMİYOR — sadece TV
+       cihazlarında (html.tv-device) kapalı kalıyor. Kullanıcı isteği üzerine
+       low-perf kısıtlaması kaldırıldı; TV kısıtlaması bilinçli olarak korundu
+       (uzaktan kumanda/D-pad odaklı TV arayüzünde bu panel zaten tasarlanmamış). */
+    html.tv-device .live-summary-panel,
+    html.tv-device .live-summary-tab {
       display: none !important;
     }
     .live-summary-panel-head {
@@ -45211,7 +45215,99 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // zorunluluğu, PWA yükleme uyarısı) bu listeye bilerek DAHİL EDİLMEDİ.
     // ========================================================================
     (function initPwaBackButtonHandler() {
-      pushDebugLog('info', 'initPwaBackButtonHandler başladı (teşhis logu)');
+      pushDebugLog('info', 'initPwaBackButtonHandler başladı (teşhis logu), historyLen(ilk)=' + history.length);
+
+      // ----------------------------------------------------------------------
+      // [fix] "historyLen=50 ile başlıyor" teşhisi: bazı Android/Chrome PWA
+      // (standalone/WebAPK) kurulumlarında history.length, uygulamayı kapatıp
+      // yeniden açsan bile o profildeki eski oturumlardan kalma yüksek bir
+      // sayıdan başlayabiliyor. Bizim guard mantığımız (pwaBackGuardPushed)
+      // buna karşı zaten dayanıklı — kendi state'ini sayar, history.length'e
+      // güvenmez. Ama eğer sayfa DAHA ÖNCE bizim eklediğimiz bir
+      // umitModalGuard state'i ÜZERİNDEYKEN yenilendiyse (ör. Chrome'un
+      // sekmeyi öldürüp geri getirmesi), o eski guard hâlâ history stack'inde
+      // durur ve bizim yeni pwaBackGuardPushed=false varsayımımızla çelişip
+      // "bir geri tuşu tüketiliyor ama JS hiçbir şey yapmıyor" hissine yol
+      // açabilir. Sayfa ilk yüklendiğinde, üzerinde durduğumuz state bizim
+      // guard'ımızsa onu temiz bir (guard olmayan) state ile DEĞİŞTİRİYORUZ
+      // (replaceState — yeni bir entry EKLEMİYORUZ) ki baştan bilinen/temiz
+      // bir zeminde başlayalım.
+      try {
+        if (history.state && history.state.umitModalGuard) {
+          history.replaceState(null, '');
+          pushDebugLog('info', 'initPwaBackButtonHandler: sayfa açılışında eski umitModalGuard state bulundu ve temizlendi (replaceState)');
+        }
+      } catch (e) {
+        pushDebugLog('error', 'initPwaBackButtonHandler: açılış replaceState BAŞARISIZ: ' + (e && e.message), e && e.stack);
+      }
+
+      // ----------------------------------------------------------------------
+      // [fix] "Geri tuşu hiçbir zaman ilk basışta tepki vermiyor, birkaç
+      // basıştan sonra uygulama direkt kapanıyor" — ana teşhis: bazı Chrome/
+      // WebAPK standalone ortamlarında donanım/gesture geri tuşu, JS'e HİÇ
+      // 'popstate' olayı olarak ulaşmadan doğrudan platformun kendi
+      // "uygulamayı arka plana at / son görevden çıkar" davranışını
+      // tetikliyor. Bu durumda history.pushState ile eklediğimiz guard'lar
+      // teknik olarak stack'te kalır ama popstate hiç ateşlenmediği için
+      // closeBackClosableModal/umitTryCloseApp mantığımıza hiç sıra gelmez;
+      // kullanıcı sadece "tepki yok" görür, birkaç basıştan sonra da
+      // (platform kendi geçmişini tükettiğinde) uygulama gerçekten kapanır.
+      //
+      // Bunu ayırt etmek (ve mümkün olduğunca telafi etmek) için:
+      //  1) Her popstate'te bir "son popstate zamanı" damgalıyoruz.
+      //  2) pagehide/visibilitychange (gizlenme) olayında, hemen öncesinde
+      //     (kısa bir pencere içinde) bir popstate GELMEMİŞSE ve o an
+      //     kapatılabilir bir modal/guard durumu varsa, bunu ayrı bir
+      //     teşhis logu olarak işaretliyoruz — "popstate tetiklenmedi,
+      //     doğrudan gizlenme/kapanma oldu" sinyali. Bu, sorunun popstate
+      //     mimarimizde değil, tarayıcının olayı hiç göndermemesinde
+      //     olduğunu kanıtlar/çürütür.
+      //  3) Sayfa tekrar görünür olduğunda (öne geldiğinde) hâlâ bir guard
+      //     state'i üzerinde değilsek ama görünür bir modal/authGate varsa,
+      //     guard'ı sessizce yeniden kuruyoruz — böylece bir sonraki geri
+      //     tuşu denemesi en azından state'i doğru bulur.
+      // ----------------------------------------------------------------------
+      let pwaLastPopstateAt = 0;
+      window.addEventListener('popstate', () => { pwaLastPopstateAt = Date.now(); }, { capture: true });
+
+      function pwaDiagnoseSilentBackButton(reasonLabel) {
+        try {
+          const sinceLastPopstate = Date.now() - pwaLastPopstateAt;
+          const hasGuardState = !!(history.state && history.state.umitModalGuard);
+          const anyModal = !!findVisibleBackClosable();
+          // Sadece anlamlı olduğunda logla: guard bekliyorduk ama son 1200ms'de
+          // hiç popstate görmedik.
+          if ((anyModal || hasGuardState) && sinceLastPopstate > 1200) {
+            pushDebugLog('warn', '[geri-tuşu-teşhis] ' + reasonLabel + ': popstate son ' + sinceLastPopstate + 'ms içinde HİÇ tetiklenmedi (guardState=' + hasGuardState + ', anyModal=' + anyModal + ', historyLen=' + history.length + ') — platform geri tuşunu JS\'e iletmeden doğrudan işliyor olabilir.');
+          }
+        } catch (e) { /* teşhis kendi hatasında sessiz kalmalı */ }
+      }
+
+      // pagehide: sayfa/uygulama gerçekten kapanmaya ya da arka plana (bfcache
+      // dahil) gitmeye başladığında tetiklenir. Bunu popstate ile karşılaştırarak
+      // "geri tuşu JS'e hiç uğramadan kapanışa gitti mi" sorusuna kanıt topluyoruz.
+      window.addEventListener('pagehide', () => { pwaDiagnoseSilentBackButton('pagehide'); });
+      // visibilitychange (hidden): bazı WebAPK sürümlerinde pagehide yerine/ek
+      // olarak bunu kullanır (minimize/son-görevler ekranına atma).
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+          pwaDiagnoseSilentBackButton('visibilitychange:hidden');
+        } else if (document.visibilityState === 'visible') {
+          // Uygulama öne döndü: hâlâ görünür bir modal/authGate varken guard
+          // state'i düşmüşse (ör. platform popstate'i JS'e iletmeden state'i
+          // tükettiyse), bir sonraki geri tuşu en azından bizim popstate
+          // dinleyicimize düşsün diye guard'ı sessizce yeniden kuruyoruz.
+          try {
+            const hasGuardState = !!(history.state && history.state.umitModalGuard);
+            const needsGuard = !!findVisibleBackClosable() || isAuthGateVisible();
+            if (needsGuard && !hasGuardState) {
+              pushDebugLog('warn', '[geri-tuşu-teşhis] visibilitychange:visible — modal/authGate açıkken guard state kayıp bulundu, yeniden kuruluyor (historyLen=' + history.length + ')');
+              pwaBackGuardPushed = false; // yeniden push edilebilsin diye
+              pushBackGuardState();
+            }
+          } catch (e) { /* sessiz geç */ }
+        }
+      });
       // Kapatılabilir modal/overlay id'leri — her biri için "bu modalı kapat" butonunu
       // ya da fonksiyonunu bulup çağırıyoruz. Liste, en dışta/üstte olması muhtemel
       // olanlardan içeriye doğru öncelik sırasına göre DEĞİL, hepsi eşit kontrol edilir;
@@ -46972,10 +47068,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const panel = document.getElementById('liveSummaryPanel');
         const tab = document.getElementById('liveSummaryTab');
         if (!panel) return;
-        const isLowPerfOrTv = document.documentElement.classList.contains('tv-device')
-          || document.body.classList.contains('low-perf');
-        if (isLowPerfOrTv) {
-          if (typeof showToast === 'function') showToast('Maç özetleri düşük performans modunda kapalı', 'info');
+        // [fix] Kullanıcı isteği üzerine: Maç Özetleri artık low-perf modunda
+        // AÇIK. Sadece TV cihazlarında (tv-device) kapalı tutuluyor.
+        const isTv = document.documentElement.classList.contains('tv-device');
+        if (isTv) {
+          if (typeof showToast === 'function') showToast('Maç özetleri TV modunda kapalı', 'info');
           return;
         }
         panel.classList.add('show');
