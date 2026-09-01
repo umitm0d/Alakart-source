@@ -15362,8 +15362,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // [fix: "güncelleme yaparken 2 kez güncelliyor, çakışma var"] checkForAppUpdate
+    // iki ayrı yerden tetiklenebiliyor: 15sn'lik fallback polling (her zaman aktif)
+    // ve Firebase RTDB canlı dinleyicisi (deploy anında anında tetiklenir). Bu ikisi
+    // birbirine yakın zamanda (ör. polling tam RTDB event'iyle aynı ana denk gelirse)
+    // ÜST ÜSTE/PARALEL çalışabiliyordu: her iki çağrı da kendi fetch()'ini başlatıp
+    // "sürüm farklı" sonucuna ayrı ayrı ulaşıyor ve announceAppUpdate()'i sessionStorage
+    // guard'ı henüz devreye girmeden (ilk çağrının setItem'ı ikincinin getItem'ından
+    // ÖNCE tamamlanmamışsa) İKİ KEZ çağırabiliyordu — bu da "uygulama 2 kez
+    // güncelleniyor" belirtisinin asıl kaynağıydı. Basit bir in-flight bayrağı ile
+    // aynı anda sadece bir checkForAppUpdate() çalışmasına izin veriyoruz; ikinci
+    // çağrı ilk bitene kadar sessizce atlanır (15sn'de bir zaten tekrar denenecek).
+    let __appUpdateCheckInFlight = false;
     async function checkForAppUpdate() {
       if (window.__umitAppClosing) return;
+      if (__appUpdateCheckInFlight) {
+        dlog('[Update] checkForAppUpdate zaten çalışıyor, bu çağrı atlanıyor (çakışma önleniyor).');
+        return;
+      }
+      __appUpdateCheckInFlight = true;
+      try {
+        await __checkForAppUpdateInner();
+      } finally {
+        __appUpdateCheckInFlight = false;
+      }
+    }
+    async function __checkForAppUpdateInner() {
       const versionLooksUnset = !APP_BUILD_VERSION || APP_BUILD_VERSION.indexOf('__') === 0 || APP_BUILD_VERSION.indexOf('APP_BUILD') !== -1;
       dlog('[Update] checkForAppUpdate çalıştı, localVersion=' + APP_BUILD_VERSION + ', versionLooksUnset=' + versionLooksUnset);
       if (!versionLooksUnset) {
