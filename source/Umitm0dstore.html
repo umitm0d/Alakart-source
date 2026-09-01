@@ -45306,37 +45306,65 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         el.classList.remove('show', 'visible', 'open');
       }
 
-      let pwaBackStackDepth = 0;
+      // [fix] ESKİ MİMARİ: her modal görünür olduğunda pwaBackStackDepth'i
+      // SONSUZA KADAR artırıp yeni bir history.pushState ekliyordu. İç içe
+      // modaller (ör. canlı yayın açıkken sohbet paneli, üstüne admin paneli)
+      // her biri ayrı bir push yaptığı için history stack'i zamanla onlarca
+      // girişe kadar şişiyordu (log'larda historyLen=48 gibi). Bazı Chrome/
+      // Android PWA (standalone) ortamlarında stack çok şiştiğinde geri tuşu
+      // JS'e hiç popstate olarak ulaşmadan doğrudan uygulamayı arka plana
+      // atıyor/kapatıyor — "geri tuşu hiçbir tepki vermiyor" bug'ının asıl
+      // sebebi buydu.
+      //
+      // YENİ MİMARİ: derinlik SAYMIYORUZ, sadece "en az bir kapatılabilir
+      // modal/panel görünür mü" (true/false) durumuna bakıyoruz. 0'dan 1'e
+      // geçişte TEK bir pushState ekleniyor; 1'den 2'ye, 3'e... geçişlerde
+      // (yani zaten açık bir modalın üstüne yenisi açıldığında) YENİ push
+      // YAPILMIYOR — çünkü kapatma zaten popstate başına tek modal kapatıyor,
+      // bir sonraki geri tuşu aynı guard state'e tekrar düşüp bir sonraki
+      // modalı kapatabiliyor (findVisibleBackClosable her seferinde en
+      // uygun görünürü tekrar bulur). Sadece "en az bir modal açık" durumu
+      // tamamen kapandığında (0'a dönüldüğünde) guard tüketilmiş sayılır ve
+      // pwaBackGuardPushed sıfırlanır — bir sonraki modal açılışında tekrar
+      // tek bir push yapılabilsin diye.
+      let pwaBackGuardPushed = false;
 
-      // Bir modal açıldığında history'ye sahte bir giriş ekle (geri tuşunun
-      // "yakalayacağı" bir şey olsun diye). Zaten bizim eklediğimiz bir state'in
-      // üstüne tekrar eklemiyoruz (art arda modal açılışlarında da çalışır).
       function pushBackGuardState() {
-        pwaBackStackDepth++;
+        if (pwaBackGuardPushed) return; // zaten bir guard var, üstüne ekleme (stack şişmesin)
+        pwaBackGuardPushed = true;
         try {
-          history.pushState({ umitModalGuard: true, depth: pwaBackStackDepth }, '');
-          pushDebugLog('info', 'pushBackGuardState: history girişi eklendi, depth=' + pwaBackStackDepth + ', historyLen=' + history.length);
+          history.pushState({ umitModalGuard: true }, '');
+          pushDebugLog('info', 'pushBackGuardState: history girişi eklendi, historyLen=' + history.length);
         } catch (e) {
           dlog('history.pushState başarısız:', e);
           pushDebugLog('error', 'pushBackGuardState: pushState BAŞARISIZ: ' + (e && e.message), e && e.stack);
+          pwaBackGuardPushed = false;
         }
       }
 
-      // Tüm kapatılabilir modalları izleyip görünür hale geldiklerinde
-      // history guard'ı ekliyoruz.
+      // Tüm kapatılabilir modalları izleyip, "en az bir tanesi görünür mü"
+      // durumu 0'dan 1'e her geçtiğinde TEK bir history guard'ı ekliyoruz.
+      // (Yukarıdaki not: derinlik artık tutulmuyor, bkz. pushBackGuardState.)
+      let pwaAnyModalWasVisible = false;
+      function pwaRecomputeModalVisibility() {
+        const anyVisible = !!findVisibleBackClosable();
+        if (anyVisible && !pwaAnyModalWasVisible) {
+          pushBackGuardState();
+        } else if (!anyVisible && pwaAnyModalWasVisible) {
+          // Son modal da kapandı: guard'ı tükettik sayıyoruz, bir sonraki
+          // modal açılışında tekrar tek bir push yapılabilsin.
+          pwaBackGuardPushed = false;
+        }
+        pwaAnyModalWasVisible = anyVisible;
+      }
       BACK_CLOSABLE_IDS.forEach(id => {
         const el = document.getElementById(id);
         if (!el) return;
-        let wasVisible = isElementVisible(el);
-        const mo = new MutationObserver(() => {
-          const nowVisible = isElementVisible(el);
-          if (nowVisible && !wasVisible) {
-            pushBackGuardState();
-          }
-          wasVisible = nowVisible;
-        });
+        const mo = new MutationObserver(pwaRecomputeModalVisibility);
         mo.observe(el, { attributes: true, attributeFilter: ['class', 'style'] });
       });
+      // İlk yüklemede (ör. sayfa bir modal açıkken yenilendiyse) durumu senkronize et.
+      pwaRecomputeModalVisibility();
 
       // ------------------------------------------------------------------------
       // FORUM İÇİ NAVİGASYON (mağaza -> forum listesi -> konu detayı)
@@ -45348,6 +45376,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       //   2 = forum konu detayı (forumView açık, forumTopicScreen görünür)
       // Her ileri gidişte (0->1, 1->2) bir history girişi ekleniyor; geri tuşu
       // bir kademe geriye indiriyor, modallar gibi uygulamadan çıkmıyor.
+      // [fix] Forum'un kendi ayrı bir guard sayacı var (modallerden bağımsız)
+      // çünkü burada GERÇEK bir derinlik (0/1/2) izlenmesi gerekiyor — tek
+      // guard mantığı burada kullanılırsa liste->konu geçişinde ikinci push
+      // atlanır ve konu detayından geri tuşuyla listeye dönülemez. Yine de
+      // en fazla 2 seviye olduğu için (0/1/2) bu asla modallerdeki gibi
+      // sınırsız birikmiyor, güvenli.
+      let pwaForumGuardCount = 0;
+      function pushBackGuardStateForForumLevel() {
+        pwaForumGuardCount++;
+        try {
+          history.pushState({ umitModalGuard: true, forumLevel: pwaForumGuardCount }, '');
+          pushDebugLog('info', 'pushBackGuardStateForForumLevel: history girişi eklendi, forumLevel=' + pwaForumGuardCount + ', historyLen=' + history.length);
+        } catch (e) {
+          dlog('history.pushState başarısız:', e);
+          pushDebugLog('error', 'pushBackGuardStateForForumLevel: pushState BAŞARISIZ: ' + (e && e.message), e && e.stack);
+          pwaForumGuardCount--;
+        }
+      }
       function getForumNavLevel() {
         const forumView = document.getElementById('forumView');
         if (!forumView || getComputedStyle(forumView).display === 'none') return 0;
@@ -45366,7 +45412,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (level > lastForumNavLevel) {
             // İleri gidildi (mağaza->liste veya liste->konu): geri tuşunun
             // yakalayacağı bir geçmiş girişi ekle.
-            pushBackGuardState();
+            pushBackGuardStateForForumLevel();
+          } else if (level < lastForumNavLevel) {
+            // Geri gidildi (konu->liste veya liste->mağaza): sayacı da geri al,
+            // aksi halde tekrar ileri gidince guard sayısı gerçek seviyeyle
+            // uyumsuz kalıp popstate'lerin fazladan/eksik tüketilmesine yol açar.
+            pwaForumGuardCount = Math.max(0, pwaForumGuardCount - (lastForumNavLevel - level));
           }
           lastForumNavLevel = level;
         });
@@ -45378,12 +45429,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // gitme / uygulamadan çıkma) izin ver.
       window.addEventListener('popstate', (e) => {
         pushDebugLog('info', 'popstate(ana) tetiklendi, state=' + JSON.stringify(e.state) + ', historyLen=' + history.length);
+        // Tarayıcı geri tuşu bir history entry'sini tükettiği için, bizim
+        // eklediğimiz guard da (varsa) artık tarayıcı geçmişinden düşmüş
+        // sayılır — bayrağı burada sıfırlıyoruz. Aşağıda hâlâ açık bir
+        // modal kalmışsa (iç içe modaller) pwaRecomputeModalVisibility
+        // yeni bir guard ekleyecek, kalmadıysa hiçbir şey eklemeyecek.
+        pwaBackGuardPushed = false;
         const openModal = findVisibleBackClosable();
         if (openModal) {
           pushDebugLog('info', 'popstate(ana): kapatılacak modal bulundu -> #' + openModal.id);
           closeBackClosableModal(openModal);
-          // Modalı kapattık; kullanıcı tekrar geri tuşuna basarsa uygulamadan
-          // çıkabilsin diye burada tekrar pushState YAPMIYORUZ.
+          // Modalı kapattık; hâlâ açık bir modal kaldıysa (iç içe modaller)
+          // tekrar geri tuşuna basılabilsin diye yeni bir guard ekle.
+          pwaRecomputeModalVisibility();
           return;
         }
         // Modal yoksa forum navigasyonunu bir kademe geri al.
