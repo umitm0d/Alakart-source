@@ -15840,8 +15840,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       await checkDevicePerformance();
       // Statik görsel/video kaynaklarını hemen ata
       loadStaticAssets();
-      // Sonra tüm verileri yükle
-      await initializeApp();
+      // [perf-fix] ÖNCEDEN: `await initializeApp()` burada TAM bitene kadar
+      // splash-kapatma race'i (authFirstRenderPromise vs.) hiç başlamıyordu.
+      // initializeApp() içinde auth zaten en ilk satırda (initFirebase→initAuth)
+      // tetikleniyor olsa da, fonksiyonun geri kalanı — 12 IndexedDB init,
+      // initOnboarding, initInstallPromptModal, fetchApps, initPushNotifications
+      // vb. — auth/onay durumuyla TAMAMEN ilgisiz ve bunlar bitmeden splash
+      // kapanamıyordu. Yani onaylı bir hesapta bile auth birkaç yüz ms'de
+      // hazır olsa, splash sadece bu alakasız işler yüzünden saniyelerce
+      // ekranda asılı kalabiliyordu. Çözüm: initializeApp()'i başlat ama
+      // ONU beklemeden, auth-race'i PARALEL çalıştır — hangisi olursa olsun
+      // (initializeApp bitmesi gerekmiyor) sadece authFirstRenderPromise
+      // (veya 4sn üst sınır) splash'i kapatır; initializeApp arka planda
+      // kendi hızında bitmeye devam eder.
+      const appInitPromise = initializeApp();
       // Uygulama hazır: açılış logosunu kapat. ÖNEMLİ: authReadyPromise tek başına
       // yetmiyordu — o sadece Firebase Auth SDK'nın "user var/yok" dediği anı
       // işaretliyor, ama bu noktada activateVerifiedUser/watchUserStatus (onay/ban
@@ -15871,6 +15883,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         new Promise(resolve => setTimeout(resolve, 4000))
       ]);
       hideAppSplashScreen();
+      // initializeApp()'in geri kalanı (bildirimler, install modal, fetchApps vb.)
+      // splash kapandıktan sonra da arka planda bitmeye devam etsin; burada
+      // sadece olası bir hatayı yutmadan loglamak için bekliyoruz, splash'i
+      // etkilemiyor.
+      appInitPromise.catch(e => console.error('initializeApp arka plan hatası:', e));
     });
     
     // Ana başlatma fonksiyonu
