@@ -20079,8 +20079,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // GERÇEKTEN yeni/dolu bir değer geldiyse üzerine yazıyoruz; aksi halde (TV/QR girişi
         // gibi) var olan DB kaydındaki değeri koruyoruz. Hiç kayıt yoksa (gerçekten yeni
         // kullanıcı) boş string ile başlatılır, forceNickname akışı normal şekilde devreye girer.
-        if (user.displayName) updates.name = user.displayName;
-        else if (!existing) updates.name = '';
+        // [fix: "kullanıcı adımı değiştiriyorum ama tekrar eskisi geliyor"] Kullanıcı
+        // renameCurrentUser() ile tek seferlik isim hakkını kullanıp DB'deki name'i
+        // özelleştirdiğinde (nameChanged=true), bu fonksiyon HER girişte/oturum
+        // yenilemesinde tekrar çalışıyor ve user.displayName (Google hesabındaki
+        // DEĞİŞMEYEN gerçek isim) burada koşulsuz üzerine yazıyordu — kullanıcının
+        // seçtiği isim bir sonraki girişte sessizce Google ismine dönüyordu. Artık
+        // isim hakkı kullanılmışsa (existing.nameChanged === true) name alanına hiç
+        // dokunmuyoruz; DB'deki özel isim olduğu gibi korunuyor.
+        const nameLockedByUser = !!(existing && existing.nameChanged === true);
+        if (!nameLockedByUser) {
+          if (user.displayName) updates.name = user.displayName;
+          else if (!existing) updates.name = '';
+        }
         if (user.photoURL) updates.photoURL = user.photoURL;
         else if (!existing) updates.photoURL = '';
         if (!existing) {
@@ -20153,7 +20164,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // ve users herkese açık okunamadığı için (admin-only) M3U liste/forum gibi ekranlarda başka
         // üyelerin avatarı hiç yüklenemiyordu (sessiz PERMISSION_DENIED), sadece admin hesabında görünüyordu.
         try {
-          const indexUpdates = { name: updates.name };
+          const indexUpdates = {};
+          // updates.name artık isim hakkı kullanılmışsa (nameLockedByUser) tanımsız
+          // kalabiliyor — o durumda forumUserIndex'teki mevcut (kullanıcının seçtiği)
+          // ismi EZMEMEK için alanı hiç eklemiyoruz (Firebase zaten undefined değerli
+          // bir alanı kabul etmez).
+          if (updates.name !== undefined) indexUpdates.name = updates.name;
           // updates.photoURL sadece Auth'tan gerçek bir değer geldiğinde set edilir (yukarıdaki
           // nota bakınız: TV/QR girişinde boş gelip mevcut fotoğrafı SİLMESİN diye tanımsız
           // bırakılabiliyor) — o durumda forumUserIndex'teki mevcut fotoğrafı da EZMEMEK için
@@ -44487,7 +44503,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       `;
       textView.insertAdjacentElement('afterend', box);
       const editable = box.querySelector('.forum-post-edit-textarea');
-      editable.innerHTML = post.text || '';
+      // GÜVENLİK: DB'deki text alanı sunucu tarafında (Firebase rules) sadece
+      // uzunluk/tip olarak doğrulanıyor, HTML whitelist'i sunucuda uygulanmıyor.
+      // Uygulamayı bypass eden bir istemci (doğrudan REST API ile) buraya kirli
+      // HTML yazabileceğinden, düzenleme kutusuna yüklemeden önce burada da
+      // forumSanitizeHtml'den geçiriyoruz — "DB'deki veri zaten temiz" varsayımına
+      // güvenmiyoruz.
+      editable.innerHTML = forumSanitizeHtml(post.text || '');
       editable.focus();
       box.querySelector('.forum-post-edit-cancel').addEventListener('click', () => {
         box.remove();
