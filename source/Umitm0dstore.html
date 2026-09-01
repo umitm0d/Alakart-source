@@ -45366,6 +45366,55 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // dahil) gitmeye başladığında tetiklenir. Bunu popstate ile karşılaştırarak
       // "geri tuşu JS'e hiç uğramadan kapanışa gitti mi" sorusuna kanıt topluyoruz.
       window.addEventListener('pagehide', () => { pwaDiagnoseSilentBackButton('pagehide'); });
+
+      // ----------------------------------------------------------------------
+      // [fix] KRİTİK EK TEŞHİS: yukarıdaki pagehide/visibilitychange yalnızca
+      // uygulama GERÇEKTEN arka plana gidince/gizlenince çalışıyordu. Ama
+      // kullanıcı raporu şuydu: "geri tuşuna bastım, HİÇBİR ŞEY olmadı, ekran
+      // aynı kaldı, uygulama arka plana da gitmedi" — yani ne pagehide ne de
+      // visibilitychange:hidden hiç tetiklenmiyor, dolayısıyla eski teşhis
+      // mekanizmamız da SESSİZ kalıyordu (biz de "neden log yok" bilmiyorduk).
+      // Bu senaryoyu yakalamak için: guard state push edildikten sonra periyodik
+      // olarak (sayfa görünürken de) "hâlâ guard state üzerinde miyiz VE hâlâ
+      // aynı history.length'te miyiz" kontrolü yapan bir nabız (heartbeat)
+      // ekliyoruz. Eğer guard push edildikten makul bir süre sonra (kullanıcının
+      // muhtemelen geri tuşuna basmış olacağı bir pencerede) hem state hem
+      // length hiç değişmemişse VE sayfa hâlâ görünürse, bu "geri tuşuna
+      // basıldı ama popstate hiç gelmedi, uygulama da kapanmadı/gizlenmedi"
+      // durumunun doğrudan kanıtıdır.
+      // ----------------------------------------------------------------------
+      let pwaGuardWatchdogState = null; // { historyLen, historyStateJson, prevPopstateAt, startedAt, lastWarnedAt }
+      function pwaStartGuardWatchdog() {
+        try {
+          pwaGuardWatchdogState = {
+            historyLen: history.length,
+            historyStateJson: JSON.stringify(history.state),
+            prevPopstateAt: pwaLastPopstateAt,
+            startedAt: Date.now(),
+            lastWarnedAt: 0
+          };
+        } catch (e) { pwaGuardWatchdogState = null; }
+      }
+      setInterval(() => {
+        if (!pwaGuardWatchdogState) return;
+        if (document.visibilityState === 'hidden') return; // ayrı yoldan zaten teşhis ediliyor
+        try {
+          const st = pwaGuardWatchdogState;
+          const unchanged = history.length === st.historyLen
+            && JSON.stringify(history.state) === st.historyStateJson
+            && pwaLastPopstateAt === st.prevPopstateAt; // aradan hiç popstate geçmemiş
+          const elapsed = Date.now() - st.startedAt;
+          // [fix] Tek seferlik dar pencere yerine: 4sn'den itibaren, en son
+          // uyarıdan bu yana en az 4sn geçtiyse tekrar uyar. Böylece kullanıcı
+          // guard açıldıktan hemen sonra değil, birkaç saniye sonra (ör. 7-8sn)
+          // geri tuşuna basarsa da yakalanır, ayrıca uzun süre aynı ekranda
+          // kalınırsa spam yapmadan (4sn aralıkla) tekrarlar.
+          if (unchanged && elapsed > 4000 && (Date.now() - st.lastWarnedAt) > 4000) {
+            st.lastWarnedAt = Date.now();
+            pushDebugLog('warn', '[geri-tuşu-teşhis] heartbeat: guard state ' + elapsed + 'ms\'dir DEĞİŞMEDİ, sayfa hâlâ görünür, aradan hiç popstate geçmedi (historyLen=' + history.length + ', state=' + JSON.stringify(history.state) + ') — geri tuşuna basılmış olsa bile olay JS\'e hiç ulaşmamış olabilir.', null, true);
+          }
+        } catch (e) { /* sessiz geç */ }
+      }, 800);
       // visibilitychange (hidden): bazı WebAPK sürümlerinde pagehide yerine/ek
       // olarak bunu kullanır (minimize/son-görevler ekranına atma).
       document.addEventListener('visibilitychange', () => {
@@ -45512,6 +45561,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try {
           history.pushState({ umitModalGuard: true }, '');
           pushDebugLog('info', 'pushBackGuardState: history girişi eklendi, historyLen=' + history.length);
+          // [fix] Guard başarıyla push edildi: "sessiz geri tuşu" heartbeat'ini
+          // bu andan itibaren başlat (bkz. pwaStartGuardWatchdog tanımı yukarıda).
+          if (typeof pwaStartGuardWatchdog === 'function') pwaStartGuardWatchdog();
         } catch (e) {
           dlog('history.pushState başarısız:', e);
           pushDebugLog('error', 'pushBackGuardState: pushState BAŞARISIZ: ' + (e && e.message), e && e.stack);
@@ -45531,6 +45583,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // Son modal da kapandı: guard'ı tükettik sayıyoruz, bir sonraki
           // modal açılışında tekrar tek bir push yapılabilsin.
           pwaBackGuardPushed = false;
+          // [fix] Modal içeriden (X butonu vb.) kapatıldı, geri tuşuyla değil —
+          // heartbeat'in "sessiz kaldı" alarmı bu durumda anlamsız, durduruyoruz.
+          pwaGuardWatchdogState = null;
         }
         pwaAnyModalWasVisible = anyVisible;
       }
@@ -45606,6 +45661,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // gitme / uygulamadan çıkma) izin ver.
       window.addEventListener('popstate', (e) => {
         pushDebugLog('info', 'popstate(ana) tetiklendi, state=' + JSON.stringify(e.state) + ', historyLen=' + history.length, null, true);
+        // [fix] popstate gerçekten geldi: heartbeat'in "sessiz kaldı" alarmı
+        // artık geçersiz, durduruyoruz.
+        pwaGuardWatchdogState = null;
         // Tarayıcı geri tuşu bir history entry'sini tükettiği için, bizim
         // eklediğimiz guard da (varsa) artık tarayıcı geçmişinden düşmüş
         // sayılır — bayrağı burada sıfırlıyoruz. Aşağıda hâlâ açık bir
