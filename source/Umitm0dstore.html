@@ -25813,8 +25813,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // devreye girer.
       const AUTO_FS_SESSION_KEY = 'umitAutoFullscreenTried';
 
-      function autoFullscreenOnFirstInteraction() {
+      // [fix: "tam ekranda bildirimler açarken siyah ekran oluyor"] KÖK NEDEN:
+      // Bu dinleyici document üzerinde capture:true ile duruyordu, yani sayfaya
+      // yapılan HER İLK dokunuş — nereye dokunulursa dokunulsun (bildirim çanı,
+      // bir buton, bir link fark etmeksizin) — asıl hedefe ulaşmadan ÖNCE
+      // requestFullscreen()'i tetikliyordu. Kullanıcı bildirim çanına dokunduğunda
+      // aynı anda hem "tüm sayfayı tam ekrana al" isteği hem de "bildirim panelini
+      // aç" isteği aynı tıklamadan doğuyor, ikisi çakışıyordu. Bazı WebView'larda
+      // (AppCreator24/okhttp tabanlı sarmalayıcılar gibi) fullscreen geçişi
+      // sırasında bu ikinci UI güncellemesi (panel açılışı) yarıda kalıp ekran
+      // siyah donuk kalabiliyordu.
+      // ÇÖZÜM: Dokunulan hedef; bir buton, link, input, [role="button"] gibi
+      // interaktif bir kontrol İSE ya da bildirim çanı/panelinin İÇİNDE ise,
+      // otomatik tam ekrana hiç girmiyoruz — kullanıcı zaten bir şeyle etkileşime
+      // geçmek istiyordur, tam ekran isteği o etkileşimi bozmasın. Otomatik tam
+      // ekran sadece sayfanın "boş" alanlarına yapılan ilk dokunuşta devreye girer.
+      function isInteractiveTarget(el) {
+        if (!el || !el.closest) return false;
+        return !!el.closest(
+          'button, a, input, textarea, select, label, [role="button"], [tabindex], ' +
+          '.notification-bell, .notification-panel, #notificationBell, #notificationPanel'
+        );
+      }
+
+      function autoFullscreenOnFirstInteraction(e) {
         if (isFs()) return;
+        if (isInteractiveTarget(e.target)) return; // bu tıklama zaten bir kontrolü hedefliyor, tam ekranı zorlama
         try {
           if (sessionStorage.getItem(AUTO_FS_SESSION_KEY)) return;
           sessionStorage.setItem(AUTO_FS_SESSION_KEY, '1');
@@ -25823,7 +25847,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       ['click', 'touchend', 'keydown'].forEach(evt => {
-        document.addEventListener(evt, autoFullscreenOnFirstInteraction, { once: true, capture: true });
+        document.addEventListener(evt, autoFullscreenOnFirstInteraction, { capture: true });
       });
     })();
 
@@ -33355,12 +33379,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // ---------- Küfür / argo kelime filtresi ----------
+    // [fix: "argo olmayan mesajlar argoymuş gibi gözüküyor / mesaj gönderilmiyor"]
+    // KÖK NEDEN: Aşağıdaki iki grup masum kelimeleri yanlışlıkla yakalıyordu:
+    //  1) Kısa kökler ("oc", "o.ç", "am ", "göt", "got") tam kelime olarak bile
+    //     gerçek argo değil — "oc" tek başına anlamsız, "o.ç" noktalar silinince
+    //     "oç" olup normal "koç" kelimesindeki gibi metinlerde tetiklenebiliyordu;
+    //     "göt/got" ise "götürmek", "götür", "götüre" gibi tamamen masum ve son
+    //     derece sık kullanılan fiillerin kökü olduğu için TAM KELİME eşleşmesinde
+    //     bile arada "göt" diye yazan kimse olmasa dahi listede tutmanın faydası
+    //     yok, riski var.
+    //  2) "kelime içinde ara" moduna giren (>4 harf) bazı kökler gerçek hayatta çok
+    //     sık geçen masum kelimelerin İÇİNDE substring olarak buluyordu:
+    //     - 'ananı'/'anani'  -> "Adananın", "kahramananın" vb. büyük şehir/özel adı
+    //       türevlerinde geçebiliyordu
+    //     - 'bacını'/'bacini' -> "Bacınız" (saygılı hitap) gibi tamamen normal
+    //       kullanımı yakalıyordu (ekran görüntüsündeki şikayetin asıl kaynağı)
+    //     - 'avradını'/'avradini', 'kancık'/'kancik' -> soyadı/lakap içinde
+    //       (ör. "Kancıkoğlu" gibi) tetiklenebiliyordu
+    //     Bu ikisi kaldırılmadı, sadece TAM KELİME moduna alındı (aşağıdaki
+    //     FORUM_BANNED_WORDS_WHOLE listesi) — böylece "avradını" kelimesinin
+    //     TAMAMI ayrı bir token olarak geçmedikçe artık yakalanmıyor, ama gerçek
+    //     küfür hâlâ engelleniyor.
+    // Kalan listede yalnızca gerçekten tek/az anlamlı, argo dışı bir kullanımı
+    // pratikte neredeyse hiç olmayan kökler bırakıldı.
     const FORUM_BANNED_WORDS = [
-      'amk','amq','a.m.k','aq','oç','o.ç','oc','orospu','piç','pic','yarrak','yarak','yarrak',
-      'siktir','sikerim','sikeyim','sik','götveren','gotveren','ibne','pezevenk','kaltak',
-      'şerefsiz','serefsiz','şrefsiz','kancık','kancik','sürtük','surtuk','döl','ananı','anani',
-      'bacını','bacini','avradını','avradini','yavşak','yavsak','puşt','pust','göt','got',
-      'am ', 'amcık', 'amcik','taşşak','tasak','taşak','sikik','sıkeyim','ipne'
+      'amk','amq','a.m.k','orospu','piç','pic','yarrak','yarak',
+      'siktir','sikerim','sikeyim','götveren','gotveren','ibne','pezevenk','kaltak',
+      'şerefsiz','serefsiz','şrefsiz','sürtük','surtuk',
+      'yavşak','yavsak','puşt','pust',
+      'amcık','amcik','taşşak','sikik','sıkeyim','ipne'
+    ];
+    // Bu kelimeler yalnızca TAM KELİME (token) olarak metinde ayrı ayrı
+    // geçtiklerinde engellenir — bir başka kelimenin köküne ek almış hâli ya da
+    // özel isim/lakap içinde geçen alt-dizisi olarak DEĞİL. "sik", "aq", "oc",
+    // "am" gibi çok kısa/çok genel kökler de buraya alındı; kelime içinde arama
+    // yapılmıyor, sadece ayrı bir kelime olarak yazılmışsa yakalanıyor.
+    const FORUM_BANNED_WORDS_WHOLE = [
+      'aq','sik','am','ananı','anani','bacını','bacini','avradını','avradini',
+      'kancık','kancik','döl','tasak','taşak','göt','got','oç','oc'
     ];
     function forumNormalizeForFilter(str) {
       return String(str || '')
@@ -33373,7 +33429,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const plain = forumHtmlToPlainText(html || '');
       const normalized = forumNormalizeForFilter(plain);
       const tokens = normalized.split(' ').filter(Boolean);
-      return FORUM_BANNED_WORDS.some(w => {
+      const hitsSubstring = FORUM_BANNED_WORDS.some(w => {
         const nw = forumNormalizeForFilter(w).trim();
         if (!nw) return false;
         if (nw.includes(' ')) {
@@ -33381,12 +33437,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return normalized.replace(/\s+/g, '').includes(nw.replace(/\s+/g, ''));
         }
         if (nw.length <= 4) {
-          // Kısa ve genel köklerde ("am", "got", "sik" gibi) sadece TAM KELİME eşleşmesi ara.
+          // Kısa ve genel köklerde sadece TAM KELİME eşleşmesi ara.
           // Aksi halde "Selam", "götürmek", "psikoloji" gibi masum kelimeler yanlışlıkla yakalanır.
           return tokens.includes(nw);
         }
         // Uzun ve tek anlamlı kelimelerde ek almış hallerini de yakalamak için kelime içinde de ara
         return tokens.some(t => t.includes(nw));
+      });
+      if (hitsSubstring) return true;
+      return FORUM_BANNED_WORDS_WHOLE.some(w => {
+        const nw = forumNormalizeForFilter(w).trim();
+        if (!nw) return false;
+        return tokens.includes(nw);
       });
     }
 
