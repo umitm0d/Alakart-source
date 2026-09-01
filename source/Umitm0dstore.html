@@ -34092,6 +34092,70 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
+    // Bir alt sekmeye geçiş yapan ortak fonksiyon — hem sekme butonuna
+    // tıklamada hem de aşağıdaki sağ/sol kaydırma (swipe) jestinde kullanılır.
+    function futbolSwitchSubTab(slug) {
+      if (slug === futbolCurrentSubTab) return;
+      futbolCurrentSubTab = slug;
+      renderFutbolSubTabs();
+      renderFutbolTopTabs();
+      if (futbolCurrentSubTab === 'fikstur') {
+        renderFutbolDayTabs();
+        futbolLoadDay(futbolCurrentDayOffset);
+        if (typeof futbolLiveRefreshCurrentDay === 'function') futbolLiveRefreshCurrentDay();
+      } else if (!futbolLoadedOnce) {
+        futbolLoadedOnce = true;
+        futbolLoadLeague(futbolCurrentLeague);
+      } else {
+        futbolRenderCurrentTab();
+      }
+    }
+    const FUTBOL_SUBTAB_ORDER = ['fikstur', 'sezon', 'puan', 'sonuclar'];
+    // [fix: "futbolda sağ sol kaydırma yaparak sekmeler arası hızlı geçiş"]
+    // #futbolContent üzerinde yatay swipe algılar; sola kaydırma bir sonraki
+    // sekmeye, sağa kaydırma bir önceki sekmeye geçer (sekme sırası:
+    // Maçlar → Fikstür → Puan Durumu → Sonuçlar). Dikey kaydırmayla
+    // (sayfa scroll'u) karışmaması için: yatay hareket dikey hareketten
+    // belirgin şekilde büyük olmalı, ayrıca gün/lig şeritlerinin kendi
+    // yatay kaydırmasıyla (overflow-x:auto) çakışmasın diye dokunuş
+    // #futbolDayTabs veya #futbolLeagueTabs üzerinde başlamışsa jest
+    // tamamen yok sayılır.
+    function futbolInitSubTabSwipe() {
+      const el = document.getElementById('futbolContent');
+      if (!el || el.dataset.swipeAttached === '1') return;
+      el.dataset.swipeAttached = '1';
+      let startX = 0, startY = 0, tracking = false;
+      el.addEventListener('touchstart', (e) => {
+        if (e.target.closest('#futbolDayTabs, #futbolLeagueTabs')) { tracking = false; return; }
+        if (e.touches.length !== 1) { tracking = false; return; }
+        startX = e.touches[0].clientX;
+        startY = e.touches[0].clientY;
+        tracking = true;
+      }, { passive: true });
+      el.addEventListener('touchend', (e) => {
+        if (!tracking) return;
+        tracking = false;
+        const endX = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientX : startX;
+        const endY = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0].clientY : startY;
+        const dx = endX - startX;
+        const dy = endY - startY;
+        const SWIPE_MIN_DISTANCE = 55;
+        if (Math.abs(dx) < SWIPE_MIN_DISTANCE) return; // çok kısa hareket, jest sayılmaz
+        if (Math.abs(dx) < Math.abs(dy) * 1.5) return; // yeterince yatay değil, dikey scroll'la karışmasın
+        const currentIdx = FUTBOL_SUBTAB_ORDER.indexOf(futbolCurrentSubTab);
+        if (currentIdx === -1) return;
+        if (dx < 0) {
+          // sola kaydırma → bir sonraki sekme
+          const nextIdx = Math.min(currentIdx + 1, FUTBOL_SUBTAB_ORDER.length - 1);
+          if (nextIdx !== currentIdx) futbolSwitchSubTab(FUTBOL_SUBTAB_ORDER[nextIdx]);
+        } else {
+          // sağa kaydırma → bir önceki sekme
+          const prevIdx = Math.max(currentIdx - 1, 0);
+          if (prevIdx !== currentIdx) futbolSwitchSubTab(FUTBOL_SUBTAB_ORDER[prevIdx]);
+        }
+      }, { passive: true });
+    }
+
     function renderFutbolSubTabs() {
       const wrap = document.getElementById('futbolSubTabs');
       if (!wrap) return;
@@ -34102,22 +34166,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           ${label}
         </button>`).join('');
       wrap.querySelectorAll('.futbol-subtab-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          futbolCurrentSubTab = btn.getAttribute('data-subtab');
-          renderFutbolSubTabs();
-          renderFutbolTopTabs();
-          if (futbolCurrentSubTab === 'fikstur') {
-            renderFutbolDayTabs();
-            futbolLoadDay(futbolCurrentDayOffset);
-            if (typeof futbolLiveRefreshCurrentDay === 'function') futbolLiveRefreshCurrentDay();
-          } else if (!futbolLoadedOnce) {
-            futbolLoadedOnce = true;
-            futbolLoadLeague(futbolCurrentLeague);
-          } else {
-            futbolRenderCurrentTab();
-          }
-        });
+        btn.addEventListener('click', () => futbolSwitchSubTab(btn.getAttribute('data-subtab')));
       });
+      futbolInitSubTabSwipe();
     }
 
     // Maç detayındaki "Tablo" sekmesi, maçın kendi ligi futbolDataCache'te
@@ -38485,6 +38536,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // zamanını şimdiye çek, ekran kapalıyken gelen izleme de duraklasın.
       sohbetMarkAllRead();
       sohbetStopUnreadWatch();
+      // [fix: "en son mesaja gitmek için kısayol"] Her zaman kullanılabilir
+      // "en alta git" butonu için scroll dinleyicisini bağla (bkz.
+      // sohbetAttachScrollListener tanımı) — kendi içinde tekrar bağlanmayı
+      // engelliyor, güvenle her açılışta çağrılabilir.
+      if (typeof sohbetAttachScrollListener === 'function') sohbetAttachScrollListener();
       // Sohbet ekranı store'daki sayfa geçişiyle aynı slide+fade+scale ile
       // sağdan kayarak belirir (header ve diğer içerik yukarıda zaten
       // display:none ile gizlendi, ayrıca bir devrilme animasyonu yok).
@@ -39095,7 +39151,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const newBotMsgIds = sohbetPrevRenderedIds === null ? [] : entries
         .filter(([mid, mv]) => mv && mv.uid === SOHBET_BOT_UID && !(mid in sohbetPrevRenderedIds))
         .map(([mid]) => mid);
-      if (wasNearBottom || isOwnNewMessage) {
+      // [fix: "sohbette en son mesaja gitmek için kısayol yap"] Kategori ilk
+      // kez açıldığında (sohbetPrevRenderedIds === null) sayfa henüz en üstte
+      // duruyor (scrollTop=0) — wasNearBottom bu yüzden false çıkıyor ve
+      // kullanıcı sohbeti her açtığında en eski mesajla karşılaşıp elle en
+      // alta kaydırmak zorunda kalıyordu; "Yeni mesaj" butonu da bu ilk
+      // render'da onlarca mesajı birden "yeni" sayıp kalabalık/yanıltıcı bir
+      // sayaçla beliriyordu. İlk render'da artık koşulsuz en alta (en son
+      // mesaja) atlıyoruz — tıpkı normal mesajlaşma uygulamalarında olduğu gibi.
+      const isFirstRender = sohbetPrevRenderedIds === null;
+      if (isFirstRender || wasNearBottom || isOwnNewMessage) {
         // Bir sonraki frame'de kaydır — innerHTML henüz layout'a yansımamış
         // olabilir, hemen scrollHeight okumak eski (kısa) değeri verebilir.
         requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; });
@@ -39130,11 +39195,51 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // — aksi halde sohbeti her açışta son 150 mesajdaki tüm gol bildirimleri
     // birden flaşlar, ki bu can sıkıcı olur.
     let sohbetPrevRenderedIds = null;
+    // [fix: "en son mesaja gitmek için kısayol"] Buton önceden SADECE yeni
+    // mesaj geldiğinde beliriyordu — kullanıcı yukarı kaydırıp eski mesajları
+    // okurken, yeni mesaj gelmese bile hızlıca en alta dönmek isteyebilir.
+    // Artık buton iki bağımsız sebepten görünür: (1) okunmamış yeni mesaj
+    // varsa ("N yeni mesaj" yazısıyla) veya (2) kullanıcı en alttan
+    // uzaklaşmışsa (sade "En alta git" yazısıyla, sayaç olmadan) — hangisi
+    // geçerliyse o metin gösterilir, ikisi de geçerliyse sayaç önceliklidir.
+    const SOHBET_BOTTOM_THRESHOLD_PX = 160;
+    function sohbetIsScrolledAwayFromBottom() {
+      const scroller = document.scrollingElement || document.documentElement;
+      return (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) >= SOHBET_BOTTOM_THRESHOLD_PX;
+    }
+    function sohbetUpdateScrollToBottomBtnVisibility() {
+      const sohbetViewEl = document.getElementById('sohbetView');
+      // Sohbet ekranı kapalıyken bu kontrolü çalıştırmaya gerek yok.
+      if (!sohbetViewEl || sohbetViewEl.style.display === 'none') return;
+      if (sohbetNewMessageCount > 0) {
+        sohbetShowScrollToBottomBtn();
+      } else if (sohbetIsScrolledAwayFromBottom()) {
+        sohbetShowScrollToBottomBtn();
+      } else {
+        sohbetHideScrollToBottomBtn();
+      }
+    }
+    let __sohbetScrollListenerAttached = false;
+    function sohbetAttachScrollListener() {
+      if (__sohbetScrollListenerAttached) return;
+      __sohbetScrollListenerAttached = true;
+      let ticking = false;
+      document.addEventListener('scroll', () => {
+        if (ticking) return;
+        ticking = true;
+        requestAnimationFrame(() => {
+          sohbetUpdateScrollToBottomBtnVisibility();
+          ticking = false;
+        });
+      }, { passive: true, capture: true });
+    }
     function sohbetShowScrollToBottomBtn() {
       const btn = document.getElementById('sohbetScrollToBottomBtn');
       const countEl = document.getElementById('sohbetScrollToBottomCount');
       if (!btn) return;
-      if (countEl) countEl.textContent = sohbetNewMessageCount === 1 ? '1 yeni mesaj' : `${sohbetNewMessageCount} yeni mesaj`;
+      if (countEl) countEl.textContent = sohbetNewMessageCount > 0
+        ? (sohbetNewMessageCount === 1 ? '1 yeni mesaj' : `${sohbetNewMessageCount} yeni mesaj`)
+        : 'En alta git';
       btn.style.display = 'flex';
       requestAnimationFrame(() => btn.classList.add('show'));
     }
@@ -44380,18 +44485,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (forumContainsProfanity(newText)) { showToast('Küfür/argo içeren mesaj gönderilemez', 'error'); return; }
         if (forumPostEditsLeft(post) <= 0) { showToast('Bu cevabı düzenleme hakkın kalmadı', 'error'); return; }
         try {
-          const editUpdatePayload = { text: newText, edited: true, editCount: Number(post.editCount || 0) + 1 };
-          // GEÇİCİ TEŞHİS: PERMISSION_DENIED sebebini kesin tespit etmek için,
-          // yazmadan hemen önce hem gönderilecek payload'ı hem de kuralın
-          // karşılaştırdığı kimlik alanlarını (auth.uid, post.uid, editCount)
-          // debug paneline kaydediyoruz. Sorun netleşince bu blok kaldırılabilir.
+          // [fix: "düzenle yaparken PERMISSION_DENIED hatası"] RTDB kuralı
+          // (forumPosts/$topicId/$postId/.validate), gönderilen editCount'un
+          // sunucudaki GÜNCEL editCount'tan en fazla +1 olmasına izin veriyor.
+          // Önceden buradaki editCount, ekranda gösterilen `post` objesinin
+          // (Firebase .on('value') dinleyicisinden gelen, potansiyel olarak
+          // eski/senkron olmayan) client cache'inden hesaplanıyordu — konu
+          // uzun süre açık kalıp WebSocket bağlantısı arka planda kısa bir
+          // an koptuğunda veya aynı postu başka bir cihaz/sekme az önce
+          // düzenlediğinde, ekrandaki editCount sunucudakinden GERİDE
+          // kalabiliyordu; bu durumda +1 sonucu kuralın izin verdiği üst
+          // sınırı aşıp PERMISSION_DENIED alınıyordu. Artık yazmadan hemen
+          // önce gerçek editCount'u sunucudan taze okuyup ona göre
+          // hesaplıyoruz — client cache'in güncelliğine bağımlı değil.
+          const freshSnap = await firebaseDB.ref('forumPosts/' + currentForumTopicId + '/' + post.id + '/editCount').once('value');
+          const freshEditCount = Number(freshSnap.val() || 0);
+          const editUpdatePayload = { text: newText, edited: true, editCount: freshEditCount + 1 };
           if (typeof pushDebugLog === 'function') {
             pushDebugLog('warn', '[TEŞHİS] Cevap düzenleme denemesi — payload: ' + JSON.stringify(editUpdatePayload)
               + ' | auth.uid=' + (currentUser && currentUser.uid)
               + ' | post.uid=' + post.uid
               + ' | post.id=' + post.id
               + ' | topicId=' + currentForumTopicId
-              + ' | post.editCount(cache)=' + post.editCount);
+              + ' | post.editCount(cache)=' + post.editCount
+              + ' | editCount(fresh)=' + freshEditCount);
           }
           await firebaseDB.ref('forumPosts/' + currentForumTopicId + '/' + post.id).update(editUpdatePayload);
           showToast('Cevap güncellendi', 'success');
