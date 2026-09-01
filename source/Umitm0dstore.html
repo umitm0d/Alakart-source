@@ -13092,11 +13092,18 @@ body.low-perf .alarm-text {
        önce canlı gerçekten oynuyorsa otomatik olarak kaldığı yerden devam eder
        (bkz. openSummaryClip/closeSummaryClip, liveWasPlayingBeforeSummaryClip). -->
   <div class="live-summary-clip-overlay" id="liveSummaryClipOverlay" style="position:fixed; inset:0; z-index:100055; background:#000; display:none; flex-direction:column;">
-    <div style="position:absolute; top:0; left:0; right:0; z-index:2; display:flex; align-items:center; gap:12px; padding:16px; background:linear-gradient(180deg, rgba(10,10,15,0.85), rgba(10,10,15,0));">
+    <div id="liveSummaryClipTopbar" style="position:absolute; top:0; left:0; right:0; z-index:2; display:flex; align-items:center; gap:12px; padding:16px; background:linear-gradient(180deg, rgba(10,10,15,0.85), rgba(10,10,15,0)); transition:opacity 0.25s ease; opacity:1;">
       <button id="liveSummaryClipCloseBtn" aria-label="Kapat" style="width:42px; height:42px; border-radius:12px; background:rgba(255,255,255,0.14); border:none; color:#fff; font-size:16px; display:flex; align-items:center; justify-content:center; cursor:pointer; flex-shrink:0;"><i class="fas fa-arrow-left"></i></button>
       <div id="liveSummaryClipTitle" style="flex:1; min-width:0; color:#fff; font-weight:700; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
     </div>
-    <video id="liveSummaryClipVideo" playsinline controls autoplay style="width:100%; height:100%; background:#000; object-fit:contain;"></video>
+    <!-- Native "controls" KASITLI OLARAK yok: ana canlı player'daki gibi
+         dokununca aç / 5 sn hareketsizlikte kendini gizle davranışını üst
+         barla senkron biçimde JS ile yönetiyoruz (bkz. summaryClipShowControls /
+         summaryClipHideControls). Native controls sabit kalıp bunu bozardı. -->
+    <video id="liveSummaryClipVideo" playsinline autoplay style="width:100%; height:100%; background:#000; object-fit:contain;"></video>
+    <div id="liveSummaryClipControls" style="position:absolute; left:0; right:0; bottom:0; z-index:2; display:flex; align-items:center; justify-content:center; gap:20px; padding:22px 16px; background:linear-gradient(0deg, rgba(10,10,15,0.85), rgba(10,10,15,0)); transition:opacity 0.25s ease; opacity:1;">
+      <button id="liveSummaryClipPlayPauseBtn" aria-label="Oynat/Duraklat" style="width:52px; height:52px; border-radius:50%; background:rgba(255,255,255,0.14); border:none; color:#fff; font-size:20px; display:flex; align-items:center; justify-content:center; cursor:pointer;"><i class="fas fa-pause"></i></button>
+    </div>
   </div>
 
   <!-- Senkronizasyon aktifken "X" (yayını kapat) butonuna basınca çıkan seçim
@@ -46177,6 +46184,106 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // kullanıcı klibi açmadan önce canlıyı zaten kendi isteğiyle durdurmuşsa
       // (örn. duraklat butonuyla) o tercihini bozmuyoruz.
       let liveWasPlayingBeforeSummaryClip = false;
+      // Özet klibi kendi <video> elementinde oynuyor; ama kaynak linki de
+      // canlı yayın gibi .m3u8 (HLS) formatında geliyor. Chrome/Android gibi
+      // tarayıcılar HLS'i native oynatamaz (sadece Safari/iOS oynatabilir),
+      // bu yüzden video.src = item.url tek başına yetmiyordu — ana canlı
+      // player'da olduğu gibi burada da hls.js kullanmamız gerekiyor.
+      let summaryClipHls = null;
+      function destroySummaryClipHls() {
+        if (summaryClipHls) {
+          try { summaryClipHls.destroy(); } catch (e) {}
+          summaryClipHls = null;
+        }
+      }
+      function playSummaryClipUrl(video, url) {
+        destroySummaryClipHls();
+        const isHlsUrl = /\.m3u8?(\?|$)/i.test(url);
+        if (isHlsUrl && window.Hls && window.Hls.isSupported()) {
+          const hls = new Hls({ maxBufferLength: 30, maxMaxBufferLength: 60 });
+          summaryClipHls = hls;
+          hls.loadSource(url);
+          hls.attachMedia(video);
+          hls.on(Hls.Events.MANIFEST_PARSED, function () {
+            video.play().catch(function () {});
+          });
+          hls.on(Hls.Events.ERROR, function (event, data) {
+            if (data && data.fatal) {
+              // Kalıcı hata: hls.js'in kurtaramadığı bir hata olursa native
+              // oynatmayı dene (ör. bazı cihazlarda son çare).
+              destroySummaryClipHls();
+              video.src = url;
+              video.play().catch(function () {});
+            }
+          });
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          // Safari/iOS: native HLS desteği var, doğrudan src ata yeterli.
+          video.src = url;
+          video.play().catch(function () {});
+        } else {
+          // .m3u8 değil (ör. doğrudan .mp4 klip) ya da hls.js hiç yüklenememiş.
+          video.src = url;
+          video.play().catch(function () {});
+        }
+      }
+      // ---- Klip kontrolleri: üst bar + alt play/pause butonu birlikte,
+      // ana canlı player'daki liveShowControls/liveHideControls ile aynı
+      // desende, dokununca göster / 5 sn hareketsizlikte otomatik gizle. ----
+      let summaryClipControlsHideTimeoutId = null;
+      function summaryClipShowControls() {
+        const topbar = document.getElementById('liveSummaryClipTopbar');
+        const controls = document.getElementById('liveSummaryClipControls');
+        if (!topbar && !controls) return;
+        topbar && (topbar.style.opacity = '1');
+        controls && (controls.style.opacity = '1');
+        if (topbar) topbar.style.pointerEvents = 'auto';
+        if (controls) controls.style.pointerEvents = 'auto';
+        if (summaryClipControlsHideTimeoutId) clearTimeout(summaryClipControlsHideTimeoutId);
+        summaryClipControlsHideTimeoutId = setTimeout(function () {
+          topbar && (topbar.style.opacity = '0');
+          controls && (controls.style.opacity = '0');
+          if (topbar) topbar.style.pointerEvents = 'none';
+          if (controls) controls.style.pointerEvents = 'none';
+        }, 5000);
+      }
+      function summaryClipHideControlsNow() {
+        if (summaryClipControlsHideTimeoutId) clearTimeout(summaryClipControlsHideTimeoutId);
+        const topbar = document.getElementById('liveSummaryClipTopbar');
+        const controls = document.getElementById('liveSummaryClipControls');
+        topbar && (topbar.style.opacity = '0');
+        controls && (controls.style.opacity = '0');
+        if (topbar) topbar.style.pointerEvents = 'none';
+        if (controls) controls.style.pointerEvents = 'none';
+      }
+      function updateSummaryClipPlayPauseIcon() {
+        const video = document.getElementById('liveSummaryClipVideo');
+        const btn = document.getElementById('liveSummaryClipPlayPauseBtn');
+        if (!video || !btn) return;
+        const icon = btn.querySelector('i');
+        if (!icon) return;
+        icon.className = video.paused ? 'fas fa-play' : 'fas fa-pause';
+      }
+      document.getElementById('liveSummaryClipOverlay')?.addEventListener('click', function (e) {
+        // Kontrol butonlarına tıklanmışsa burada tekrar toggle etme, o
+        // butonun kendi click handler'ı zaten çalışır.
+        if (e.target.closest('#liveSummaryClipCloseBtn') || e.target.closest('#liveSummaryClipPlayPauseBtn')) return;
+        const topbar = document.getElementById('liveSummaryClipTopbar');
+        if (topbar && topbar.style.opacity === '0') {
+          summaryClipShowControls();
+        } else {
+          summaryClipHideControlsNow();
+        }
+      });
+      document.getElementById('liveSummaryClipPlayPauseBtn')?.addEventListener('click', function (e) {
+        e.stopPropagation();
+        const video = document.getElementById('liveSummaryClipVideo');
+        if (!video) return;
+        if (video.paused) { video.play().catch(function () {}); } else { video.pause(); }
+        summaryClipShowControls();
+      });
+      document.getElementById('liveSummaryClipVideo')?.addEventListener('play', updateSummaryClipPlayPauseIcon);
+      document.getElementById('liveSummaryClipVideo')?.addEventListener('pause', updateSummaryClipPlayPauseIcon);
+
       function openSummaryClip(item) {
         const overlay = document.getElementById('liveSummaryClipOverlay');
         const video = document.getElementById('liveSummaryClipVideo');
@@ -46190,14 +46297,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (liveVideo) { try { liveVideo.pause(); } catch (e) {} }
 
         titleEl && (titleEl.textContent = item.title);
-        video.src = item.url;
         overlay.style.display = 'flex';
-        video.play().catch(function () {});
+        playSummaryClipUrl(video, item.url);
+        summaryClipShowControls(); // açılışta göster, 5 sn sonra kendini gizlesin
       }
       function closeSummaryClip() {
         const overlay = document.getElementById('liveSummaryClipOverlay');
         const video = document.getElementById('liveSummaryClipVideo');
         if (!overlay || !video) return;
+        if (summaryClipControlsHideTimeoutId) { clearTimeout(summaryClipControlsHideTimeoutId); summaryClipControlsHideTimeoutId = null; }
+        destroySummaryClipHls();
         video.pause();
         video.removeAttribute('src');
         video.load();
@@ -46210,7 +46319,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         liveWasPlayingBeforeSummaryClip = false;
       }
-      document.getElementById('liveSummaryClipCloseBtn')?.addEventListener('click', closeSummaryClip);
+      document.getElementById('liveSummaryClipCloseBtn')?.addEventListener('click', function (e) {
+        e.stopPropagation();
+        closeSummaryClip();
+      });
 
       // ---- Panel aç/kapat ----
       window.liveOpenSummaryPanel = function liveOpenSummaryPanel() {
