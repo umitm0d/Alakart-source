@@ -20336,13 +20336,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Aynı oturumda tekrar renderAuthUI çağrılırsa (ör. state re-render) ikinci kez
     // çalmasın diye bayrak kullanılır.
     let __banAlertPlayed = false;
+    // [fix: "hiçbir tuşa basmadan otomatik söylesin"] AudioContext'in gerçek
+    // çalışma durumunu (suspended/running) TTS tetiklemesi için de kullanıyoruz.
+    // Bazı tarayıcılarda (kullanıcının sitede önceki bir "medya etkileşimi"
+    // geçmişi varsa — ör. Chrome'un Media Engagement Index'i yüksekse, ya da
+    // masaüstü Chrome/Brave gibi otomatik oynatmaya daha gevşek davranan
+    // tarayıcılarda) AudioContext hiç askıya alınmadan (suspended) doğrudan
+    // "running" durumunda başlayabiliyor — bu durumda kullanıcıdan HİÇBİR
+    // dokunuş beklemeden ses (hem bip hem TTS) otomatik duyulabiliyor. Context
+    // askıya alınmışsa (çoğu mobil Chrome/Android'in varsayılanı budur)
+    // resume() Promise'i kullanıcı jesti gelene kadar çözülmez — o yüzden bu
+    // yol tek başına garanti değildir, ama bir gesture beklemeden önce "belki
+    // zaten izin var" ihtimalini ücretsiz şekilde dener. Aşağıdaki
+    // __umitBanVoicePending / ilk-dokunuş fallback'i bu denemeyi tamamlayan
+    // asıl garanti katmanı olarak KALIYOR — biri çalışmazsa diğeri devreye girer.
+    function __umitTryAutoSpeakBanNotice() {
+      if (__umitBanVoicePending) __umitBanVoicePending();
+    }
+    let __umitBanVoiceSpoken = false;
     // Ban ekranında, alarm bipinin yanında BİR KEZ çalan sesli anons: kullanıcı adı +
     // admin'in girdiği gerekçe ile "{isim} {gerekçe} yüzünden banlandınız. Ümit ile
     // Telegram üzerinden iletişime geçiniz." cümlesini okur. umitSpeakWelcomeGreeting
     // zaten genel amaçlı bir TTS yardımcı fonksiyonu (Türkçe ses seçimi, Samsung/mobil
     // retry mantığı vb.) olduğu için burada onu tekrar kullanıyoruz. Aynı oturumda
     // renderAuthUI tekrar çağrılırsa (state re-render) ikinci kez okunmasın diye bayrak.
-    let __umitBanVoiceSpoken = false;
     // [fix: "banlı kişiye sesli bilgilendirme yapılmıyor"] KÖK NEDEN: Ban ekranı,
     // kullanıcı sayfaya dokunmadan/tıklamadan ÖNCE (authGate otomatik kapanıp
     // banned dalı render edilir edilmez) açılıyor. Mobil tarayıcılar (özellikle
@@ -20352,14 +20369,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // olsa da, tek seferlik { once:true } listener'lar ekleniyor ve bu çağrı
     // (welcome banner'daki gibi) genelde zaten bir tıklamadan SONRA değil,
     // sayfa yüklenir yüklenmez/arka plan kontrolüyle tetiklendiği için ilk
-    // gesture çoğunlukla hiç gerçekleşmeden bayrak tükeniyordu. Çözüm: ses
-    // henüz çalmadıysa (aşağıdaki __umitBanVoicePending ile işaretlenip)
-    // sayfadaki İLK dokunuş/tıklamada garanti tetiklenmesini sağlıyoruz —
-    // ayrıca "Çıkış yap" butonuna tıklanınca da (bkz. renderAuthUI'deki
-    // authGateSignOutBtn2 listener'ı) ayrıca garanti çalınıyor, çünkü o an
-    // kullanıcı zaten dokunmuş oluyor ama __umitBanVoiceSpoken bayrağı bu
-    // ikisinin birbirini engellemesini (çift çalmasını) önlüyor.
+    // gesture çoğunlukla hiç gerçekleşmeden bayrak tükeniyordu. Çözüm üç
+    // katmanlı: (1) çağrıldığı anda hemen dener — bazı tarayıcılarda zaten
+    // izin olabilir; (2) playBanAlertSound içindeki AudioContext.resume()
+    // "running" durumuna geçerse (yine izin varsa mümkün) hemen tekrar dener;
+    // (3) hiçbiri tutmazsa sayfadaki İLK dokunuş/tıklamada garanti tetiklenir
+    // ("Çıkış yap" butonuna tıklamak da bu dokunuş sayılır). Üçü de aynı
+    // __umitBanVoiceSpoken bayrağını paylaştığı için sadece biri gerçekten seslendirir.
     let __umitBanVoicePending = null;
+
     function umitSpeakBanNotice(dbName, banReason) {
       if (__umitBanVoiceSpoken) return;
       const name = String(dbName || '').trim();
@@ -20392,6 +20410,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const Ctx = window.AudioContext || window.webkitAudioContext;
         if (!Ctx) return;
         const ctx = new Ctx();
+        // [fix: "hiçbir tuşa basmadan otomatik söylesin"] Context'in gerçek
+        // durumu 'running' ise (bazı tarayıcılarda/site geçmişlerinde
+        // dokunuş olmadan da böyle başlayabiliyor — bkz. __umitTryAutoSpeakBanNotice
+        // yorumu) bu, o an için ses/TTS izninin fiilen var olduğunun en
+        // güvenilir sinyalidir; hemen TTS'i de deniyoruz. resume() bir
+        // Promise döner ve gerçek bir kullanıcı jesti olmadan genelde
+        // 'suspended' kalıp asla çözülmez (mobilde varsayılan budur) — bu
+        // yüzden bunu BEKLEMİYORUZ, sadece "belki zaten izin var" ihtimalini
+        // ücretsiz kontrol ediyoruz. Gerçek garanti hâlâ ilk-dokunuş fallback'i.
+        if (ctx.state === 'running') {
+          __umitTryAutoSpeakBanNotice();
+        } else if (ctx.resume) {
+          ctx.resume().then(() => {
+            if (ctx.state === 'running') __umitTryAutoSpeakBanNotice();
+          }).catch(() => {});
+        }
         const now = ctx.currentTime;
         // İki kısa "bip-bip" darbesi, alarm hissi verir ama toplam ~0.5sn sürer.
         [0, 0.22].forEach(offset => {
@@ -20483,8 +20517,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (__umitBanVoicePending) __umitBanVoicePending();
             signOutUser();
           });
-          playBanAlertSound();
           umitSpeakBanNotice(dbName, banReason);
+          playBanAlertSound();
         }
       } else if (user && kicked) {
         // Kullanıcı admin tarafından geçici olarak atılmış: süre dolana kadar erişemesin.
