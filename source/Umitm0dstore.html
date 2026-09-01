@@ -20343,15 +20343,47 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // retry mantığı vb.) olduğu için burada onu tekrar kullanıyoruz. Aynı oturumda
     // renderAuthUI tekrar çağrılırsa (state re-render) ikinci kez okunmasın diye bayrak.
     let __umitBanVoiceSpoken = false;
+    // [fix: "banlı kişiye sesli bilgilendirme yapılmıyor"] KÖK NEDEN: Ban ekranı,
+    // kullanıcı sayfaya dokunmadan/tıklamadan ÖNCE (authGate otomatik kapanıp
+    // banned dalı render edilir edilmez) açılıyor. Mobil tarayıcılar (özellikle
+    // Chrome/Android) sayfa henüz bir "kullanıcı jesti" (gesture) görmemişken
+    // speechSynthesis.speak() çağrısını hata FIRLATMADAN sessizce yutuyor —
+    // umitSpeakWelcomeGreeting içindeki gesture-retry mekanizması genel amaçlı
+    // olsa da, tek seferlik { once:true } listener'lar ekleniyor ve bu çağrı
+    // (welcome banner'daki gibi) genelde zaten bir tıklamadan SONRA değil,
+    // sayfa yüklenir yüklenmez/arka plan kontrolüyle tetiklendiği için ilk
+    // gesture çoğunlukla hiç gerçekleşmeden bayrak tükeniyordu. Çözüm: ses
+    // henüz çalmadıysa (aşağıdaki __umitBanVoicePending ile işaretlenip)
+    // sayfadaki İLK dokunuş/tıklamada garanti tetiklenmesini sağlıyoruz —
+    // ayrıca "Çıkış yap" butonuna tıklanınca da (bkz. renderAuthUI'deki
+    // authGateSignOutBtn2 listener'ı) ayrıca garanti çalınıyor, çünkü o an
+    // kullanıcı zaten dokunmuş oluyor ama __umitBanVoiceSpoken bayrağı bu
+    // ikisinin birbirini engellemesini (çift çalmasını) önlüyor.
+    let __umitBanVoicePending = null;
     function umitSpeakBanNotice(dbName, banReason) {
       if (__umitBanVoiceSpoken) return;
-      __umitBanVoiceSpoken = true;
       const name = String(dbName || '').trim();
       const reason = String(banReason || '').trim() || 'belirtilmeyen bir sebep';
       const text = name
         ? `${name} ${reason} yüzünden banlandınız. Ümit ile Telegram üzerinden iletişime geçiniz.`
         : `Hesabınız ${reason} yüzünden banlandı. Ümit ile Telegram üzerinden iletişime geçiniz.`;
-      umitSpeakWelcomeGreeting(text);
+      function speakBanNoticeNow() {
+        if (__umitBanVoiceSpoken) return;
+        __umitBanVoiceSpoken = true;
+        __umitBanVoicePending = null;
+        umitSpeakWelcomeGreeting(text);
+      }
+      __umitBanVoicePending = speakBanNoticeNow;
+      // Önce hemen dene — gesture zaten varsa (ör. ban durumu bir tıklama
+      // sonrası gelen bir yanıttan tetiklendiyse) direkt duyulur.
+      speakBanNoticeNow();
+      // Sessizce yutulduysa (gesture yoksa) sayfadaki ilk dokunuşta dene.
+      const gestureEvents = ['pointerdown', 'touchstart', 'click'];
+      function retryOnFirstGesture() {
+        gestureEvents.forEach(evt => document.removeEventListener(evt, retryOnFirstGesture));
+        if (__umitBanVoicePending) __umitBanVoicePending();
+      }
+      gestureEvents.forEach(evt => document.addEventListener(evt, retryOnFirstGesture, { once: true, passive: true }));
     }
     function playBanAlertSound() {
       if (__banAlertPlayed) return;
@@ -20443,7 +20475,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             </div>
             <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
           `;
-          document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
+          document.getElementById('authGateSignOutBtn2')?.addEventListener('click', function () {
+            // Bu tıklama zaten document'teki ilk-gesture yakalayıcısını tetikleyecektir
+            // (event bubbling ile), ama çıkış işlemi hemen ardından sayfayı/DOM'u
+            // değiştirebileceği için (signOutUser) burada AYRICA ve ÖNCE garanti
+            // çalıyoruz — sıralamaya bağımlı kalmadan sesin kesin duyulması için.
+            if (__umitBanVoicePending) __umitBanVoicePending();
+            signOutUser();
+          });
           playBanAlertSound();
           umitSpeakBanNotice(dbName, banReason);
         }
