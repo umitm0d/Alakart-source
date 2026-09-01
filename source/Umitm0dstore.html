@@ -19077,10 +19077,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } catch (e) { if (DBG) alert('[PushDebug] triggerPush catch HATASI: ' + e.message); }
     }
 
-    function initFirebase() {
+    function initFirebase(retryCount) {
+      retryCount = retryCount || 0;
       try {
+        // [perf-fix] Splash ekranı authFirstRenderPromise'ı bekliyor, ama o promise
+        // sadece initAuth() çağrılırsa resolve olabiliyordu. `defer` script'ler
+        // spesifikasyona göre DOMContentLoaded'dan ÖNCE çalışır, ama initializeApp()
+        // buraya checkDevicePerformance()'ın await zincirinden hemen sonra girdiği
+        // için — özellikle yavaş network'te SDK indirmesi henüz bitmemişken — bazen
+        // `firebase` global'i tanımsız kalıyordu. Eskiden bu durumda tek bir uyarı
+        // basılıp SESSİZCE vazgeçiliyordu: initAuth() hiç çağrılmıyor,
+        // authFirstRenderPromise hiç resolve olmuyor, splash zorunlu olarak
+        // Promise.race'teki 4 saniyelik üst sınıra kadar bekliyordu — "Kontrol
+        // ediliyor..." ekranının uzun sürmesinin asıl kaynağı buydu, retry
+        // mekanizmalarıyla (script sırası taşıma vb.) düzelmiyordu çünkü bu ayrı
+        // bir sessiz-hiç-başlamama durumuydu. Artık SDK henüz hazır değilse kısa
+        // aralıklarla (100ms, 200ms, 300ms...) kendini tekrar dener; bu döngü,
+        // splash'in kendi 4sn üst sınırından çok daha kısa sürede SDK'nın gerçekte
+        // hazır olduğu anı yakalar.
         if (typeof firebase === 'undefined') {
-          console.warn('Firebase SDK yüklenmedi. index.html içine script etiketlerini eklediğinden emin ol.');
+          if (retryCount < 20) {
+            setTimeout(() => initFirebase(retryCount + 1), 100 * (retryCount + 1));
+          } else {
+            console.warn('Firebase SDK yüklenmedi (2sn+ denendi). index.html içine script etiketlerini eklediğinden emin ol.');
+          }
           return;
         }
         if (firebaseConfig.apiKey === "BURAYA_API_KEY") {
