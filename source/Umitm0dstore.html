@@ -28601,36 +28601,60 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // adını ve ne işe yaradığını gösteren küçük bir balon açar. Aynı rozete
     // tekrar dokunulursa veya başka yere dokunulursa balon kapanır.
     let forumBadgeTipEl = null;
+    let forumBadgeTipCloseHandler = null;
+    function forumHideBadgeTip() {
+      if (forumBadgeTipCloseHandler) {
+        document.removeEventListener('click', forumBadgeTipCloseHandler, true);
+        forumBadgeTipCloseHandler = null;
+      }
+      if (forumBadgeTipEl) {
+        forumBadgeTipEl.remove();
+        forumBadgeTipEl = null;
+      }
+    }
     function forumShowBadgeTip(anchorEl, label, desc) {
-      // Zaten açık bir balon varsa kaldır (toggle davranışı)
-      const already = forumBadgeTipEl && forumBadgeTipEl._anchor === anchorEl;
-      if (forumBadgeTipEl) { forumBadgeTipEl.remove(); forumBadgeTipEl = null; }
-      if (already) return;
+      // Zaten açık bir balon varsa kaldır (toggle davranışı): aynı rozete
+      // tekrar dokunulduysa sadece kapat ve çık, farklı bir rozete
+      // dokunulduysa öncekini kapatıp yenisini aç.
+      const wasOpenForSameAnchor = forumBadgeTipEl && forumBadgeTipEl._anchor === anchorEl;
+      forumHideBadgeTip();
+      if (wasOpenForSameAnchor) return;
       const tip = document.createElement('div');
       tip.className = 'forum-badge-tip';
-      tip.style.cssText = 'position:fixed; z-index:1000000; max-width:220px; background:#1c1c24; border:1px solid rgba(255,176,32,0.45); border-radius:10px; padding:8px 10px; box-shadow:0 6px 18px rgba(0,0,0,0.45); font-size:11.5px; line-height:1.4; color:#f0f0f5;';
+      tip.style.cssText = 'position:fixed; z-index:1000000; max-width:220px; background:#1c1c24; border:1px solid rgba(255,176,32,0.45); border-radius:10px; padding:8px 10px; box-shadow:0 6px 18px rgba(0,0,0,0.45); font-size:11.5px; line-height:1.4; color:#f0f0f5; visibility:hidden;';
       tip.innerHTML = `<div style="font-weight:800; color:#ffb020; margin-bottom:2px;">${escapeHtml(label)}</div><div style="color:#c8c8d4;">${escapeHtml(desc)}</div>`;
       document.body.appendChild(tip);
-      const r = anchorEl.getBoundingClientRect();
-      const tw = tip.offsetWidth, th = tip.offsetHeight;
-      let left = r.left + (r.width / 2) - (tw / 2);
-      left = Math.max(8, Math.min(left, window.innerWidth - tw - 8));
-      let top = r.top - th - 8;
-      if (top < 8) top = r.bottom + 8; // üstte yer yoksa altına düşür
-      tip.style.left = left + 'px';
-      tip.style.top = top + 'px';
+      // Konumlandırma DOM'a eklendikten hemen sonra, bir sonraki frame'de
+      // yapılır: offsetWidth/offsetHeight ilk eklemede 0 dönebiliyordu, bu da
+      // balonun ekran dışına (sol üst köşeye) konumlanıp görünmez olmasına
+      // veya yanlış yere çizilmesine neden oluyordu ("bazen hiç gözükmüyor").
+      requestAnimationFrame(() => {
+        if (!forumBadgeTipEl || forumBadgeTipEl !== tip) return; // bu arada kapatıldıysa dokunma
+        const r = anchorEl.getBoundingClientRect();
+        const tw = tip.offsetWidth, th = tip.offsetHeight;
+        let left = r.left + (r.width / 2) - (tw / 2);
+        left = Math.max(8, Math.min(left, window.innerWidth - tw - 8));
+        let top = r.top - th - 8;
+        if (top < 8) top = r.bottom + 8; // üstte yer yoksa altına düşür
+        tip.style.left = left + 'px';
+        tip.style.top = top + 'px';
+        tip.style.visibility = 'visible';
+      });
       tip._anchor = anchorEl;
       forumBadgeTipEl = tip;
-      // Balonun dışına dokununca kapat
+      // Balonun dışına dokununca kapat. Tek, sabit bir capture-phase
+      // listener kullanılıyor (önceki sürümde her açılışta yeni bir
+      // "once" listener zincirlenip eskisi hâlâ dinlemede kalabiliyordu;
+      // bu da bazı tıklamaların balonu hemen kapatmasına ya da hiç
+      // kapatmamasına yol açıyordu). Aynı click event'inin balonu hem
+      // açıp hem kapatmasını önlemek için bu turu atlıyoruz.
+      forumBadgeTipCloseHandler = function (ev) {
+        if (ev.target.closest && ev.target.closest('.forum-badge-chip')) return;
+        if (tip.contains(ev.target)) return;
+        forumHideBadgeTip();
+      };
       setTimeout(() => {
-        document.addEventListener('click', function closeTip(ev) {
-          if (forumBadgeTipEl && !tip.contains(ev.target) && !anchorEl.contains(ev.target)) {
-            forumBadgeTipEl.remove();
-            forumBadgeTipEl = null;
-          } else {
-            document.addEventListener('click', closeTip, { once: true });
-          }
-        }, { once: true });
+        document.addEventListener('click', forumBadgeTipCloseHandler, true);
       }, 0);
     }
     // Tek bir delege (delegation) click listener: sayfada herhangi bir
@@ -28644,12 +28668,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const chip = ev.target.closest && ev.target.closest('.forum-badge-chip');
       if (!chip) return;
       ev.stopPropagation();
-      // GEÇİCİ TEŞHİS: tıklama gerçekten algılanıyor mu, gözle görünür şekilde
-      // doğrulamak için rozetin arka planını anlık yeşile çeviriyoruz. Sorun
-      // çözülünce bu blok kaldırılabilir.
-      const prevBg = chip.style.background;
-      chip.style.background = '#00ff00';
-      setTimeout(() => { chip.style.background = prevBg; }, 400);
       forumShowBadgeTip(chip, chip.getAttribute('data-badge-label') || '', chip.getAttribute('data-badge-desc') || '');
     });
     function forumBadgesHtml(pointsData, compact) {
