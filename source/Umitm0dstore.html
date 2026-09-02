@@ -11054,7 +11054,9 @@ body.low-perf .alarm-text {
     }
     /* Sohbette gönderilmiş bir görsel mesajı */
     .sohbet-msg-image {
+      width: 220px;
       max-width: 220px;
+      height: 220px;
       max-height: 220px;
       border-radius: 10px;
       margin-top: 6px;
@@ -39395,33 +39397,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }, 0);
     }
 
-    // [geçici teşhis] Sohbetteki görsele tıklama neden ulaşmıyor sorununu
-    // çözmek için: document seviyesinde CAPTURE fazında (her şeyden önce)
-    // çalışan bir dinleyici, dokunulan gerçek koordinattaki en üst elementi
-    // (elementFromPoint) ve e.target'ı admin debug paneline yazıyor. Böylece
-    // görselin üstünde görünmez/tıklamayı yutan başka bir eleman olup
-    // olmadığı kesin olarak görülebilir. Sorun çözülünce kaldırılacak.
-    document.addEventListener('touchstart', function(ev) {
-      if (typeof pushDebugLog !== 'function') return;
-      const t = ev.target;
-      if (!t || !t.closest) return;
-      const nearImg = t.closest('.sohbet-msg-image') || (t.classList && t.classList.contains('sohbet-msg-image') ? t : null);
-      // Sadece sohbet ekranı açıkken ve dokunulan nokta sohbet mesaj listesinin
-      // içindeyse logla — her dokunuşta log basıp debug panelini boğmasın.
-      const sohbetList = document.getElementById('sohbetMessagesList');
-      if (!sohbetList || !sohbetList.contains(t)) return;
-      const touch = ev.touches && ev.touches[0];
-      let topElAtPoint = null;
-      if (touch) {
-        try {
-          const el = document.elementFromPoint(touch.clientX, touch.clientY);
-          topElAtPoint = el ? (el.tagName + (el.className ? '.' + String(el.className).replace(/\s+/g, '.') : '')) : 'YOK';
-        } catch (e) { topElAtPoint = 'HATA:' + e.message; }
-      }
-      const targetDesc = t.tagName + (t.className ? '.' + String(t.className).replace(/\s+/g, '.') : '');
-      pushDebugLog('warn', '[lightbox-debug] touchstart | e.target=' + targetDesc + ' | elementFromPoint=' + topElAtPoint + ' | img sınıfına yakın mı=' + !!nearImg, '', true);
-    }, { capture: true, passive: true });
-
     function renderSohbetMessages(val) {
       const listEl = document.getElementById('sohbetMessagesList');
       const entries = Object.entries(val).sort((a, b) => (a[1].ts || 0) - (b[1].ts || 0));
@@ -39606,19 +39581,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // tetiklenmiyor olabiliyor; her render sonrası görsellere doğrudan
       // addEventListener bağlayarak lightbox açılmasını garanti altına al.
       // data-lightbox-bound ile aynı img'ye iki kez listener eklenmesi önlenir.
-      const unboundImgs = listEl.querySelectorAll('.sohbet-msg-image:not([data-lightbox-bound])');
-      if (unboundImgs.length && typeof pushDebugLog === 'function') {
-        pushDebugLog('warn', '[lightbox] renderSohbetMessages: ' + unboundImgs.length + ' görsele listener bağlanıyor', '', true);
-      }
-      unboundImgs.forEach(imgEl => {
+      listEl.querySelectorAll('.sohbet-msg-image:not([data-lightbox-bound])').forEach(imgEl => {
         imgEl.dataset.lightboxBound = '1';
         imgEl.addEventListener('click', function(ev) {
-          if (typeof pushDebugLog === 'function') pushDebugLog('warn', '[lightbox] img click event tetiklendi', '', true);
           ev.stopPropagation();
           openSohbetImageLightbox(imgEl.dataset.fullImg || imgEl.getAttribute('src'));
         });
         imgEl.addEventListener('touchend', function(ev) {
-          if (typeof pushDebugLog === 'function') pushDebugLog('warn', '[lightbox] img touchend event tetiklendi', '', true);
           ev.stopPropagation();
           openSohbetImageLightbox(imgEl.dataset.fullImg || imgEl.getAttribute('src'));
         }, { passive: true });
@@ -39728,6 +39697,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (msgImg) {
         openSohbetImageLightbox(msgImg.dataset.fullImg);
         return;
+      }
+      // [fix] Görselin gerçek layout kutusu, görünen alandan küçük kalabiliyordu
+      // (ör. intrinsic boyut max-width'ten küçükse) — bu durumda tıklama
+      // sohbet-msg-body'ye düşüyor ama görsel yine de o mesajın içinde.
+      // Yanlış tetiklenmeyi önlemek için SADECE tıklanan koordinat görselin
+      // kendi sınırları (getBoundingClientRect) içindeyse lightbox açılır —
+      // mesaj metnine/tepki butonlarına tıklamayı etkilemez.
+      const msgBody = e.target.closest('.sohbet-msg-body');
+      if (msgBody && !e.target.closest('a, button, .sohbet-reaction-chip, .sohbet-reaction-add-btn')) {
+        const innerImg = msgBody.querySelector('.sohbet-msg-image');
+        if (innerImg) {
+          const r = innerImg.getBoundingClientRect();
+          if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+            openSohbetImageLightbox(innerImg.dataset.fullImg || innerImg.getAttribute('src'));
+            return;
+          }
+        }
       }
       const deleteBtn = e.target.closest('.sohbet-msg-delete-btn');
       if (deleteBtn) {
@@ -40074,25 +40060,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // ---- Sohbet görseli tam ekran görüntüleyici (lightbox) ----
     function openSohbetImageLightbox(src) {
-      // [geçici teşhis] Admin panelindeki Debug sekmesinden (debugLogs) izlenebilsin
-      // diye pushDebugLog ile yazıyoruz — sorun çözülünce bu blok kaldırılacak.
-      if (typeof pushDebugLog === 'function') {
-        pushDebugLog('warn', '[lightbox] açılış denendi, src=' + (src ? (src.length + ' karakter') : 'YOK/BOŞ'), '', true);
-      }
-      if (!src) {
-        if (typeof pushDebugLog === 'function') pushDebugLog('warn', '[lightbox] src boş, çıkılıyor', '', true);
-        return;
-      }
+      if (!src) return;
       const modal = document.getElementById('sohbetImageLightbox');
       const img = document.getElementById('sohbetImageLightboxImg');
-      if (typeof pushDebugLog === 'function') {
-        pushDebugLog('warn', '[lightbox] modal bulundu=' + !!modal + ' img bulundu=' + !!img, '', true);
-      }
       if (img) img.src = src;
       if (modal) modal.style.display = 'flex';
-      if (typeof pushDebugLog === 'function') {
-        pushDebugLog('warn', '[lightbox] modal display=' + (modal ? modal.style.display : 'N/A') + ' | modal computed display=' + (modal ? getComputedStyle(modal).display : 'N/A') + ' | modal parent display=' + (modal && modal.parentElement ? getComputedStyle(modal.parentElement).display : 'N/A'), '', true);
-      }
     }
     function closeSohbetImageLightbox() {
       const modal = document.getElementById('sohbetImageLightbox');
