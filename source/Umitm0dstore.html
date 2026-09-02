@@ -16069,6 +16069,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         authFirstRenderPromise,
         new Promise(resolve => setTimeout(resolve, 4000))
       ]);
+      // GÜVENLİK: 4sn'lik üst sınıra gerçekten düşülürse (authFirstRenderPromise hiç
+      // resolve olmadan) renderAuthUI bir kez bile çalışmamış olabilir — bu durumda
+      // banned/approved/kicked durumu HENÜZ BİLİNMİYOR demektir. appContent zaten
+      // HTML'de display:none başlıyor ve bu noktaya kadar onu açan tek yerler
+      // (renderAuthUI'nin dalları, activateVerifiedUser'ın cihaz limiti bloğu) henüz
+      // çalışmamış olacağından normal şartlarda zaten kapalı kalır; burada AYRICA son
+      // bir garanti olarak koşulsuz kapatıyoruz ki splash kalkıp da (yavaş/kopuk
+      // network yüzünden) gerçek durum hâlâ bilinmiyorsa appContent kesinlikle görünmesin.
+      const contentGuard = document.getElementById('appContent');
+      if (contentGuard && authFirstRenderResolve) contentGuard.style.display = 'none';
       hideAppSplashScreen();
       // initializeApp()'in geri kalanı (bildirimler, install modal, fetchApps vb.)
       // splash kapandıktan sonra da arka planda bitmeye devam etsin; burada
@@ -19488,6 +19498,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // snapshot'ını (userStatusFirstSnapPromise) bekleyip paylaşıyoruz.
       const existing = await userStatusFirstSnapPromise.catch(() => null);
       const isNew = !existing;
+      // FIX: "Banlı kullanıcı 3-5 saniye de olsa içeri girebiliyor" — kaynağı burasıydı.
+      // Kullanıcı banlıysa renderAuthUI (watchUserStatus içinde) zaten authGate'i açıp
+      // içeriği gizliyordu, AMA bu fonksiyon (activateVerifiedUser) o kontrolden BAĞIMSIZ
+      // olarak devam edip saveUserProfile/enforceDeviceLimit/mergeNotifStateFromFirebase
+      // gibi tamamen alakasız ağ isteklerini paralel başlatıyordu — enforceDeviceLimit
+      // Cloudflare Worker'a fetch attığı için yavaş bağlantıda saniyeler sürebiliyor, ve
+      // SONUCU "cihaz limiti dolu" çıkarsa (!deviceOk), aşağıdaki blok banned durumuna
+      // HİÇ bakmadan doğrudan appContent'i (content.style.display='') açıyordu — cihaz
+      // limiti ekranı üzerine binene kadar (hatta network hatasıysa hiç binmeden) gerçek
+      // uygulama içeriği kısa süreliğine erişilebilir kalıyordu. Artık DB'den az önce
+      // okuduğumuz 'existing' kaydı banned:true diyorsa, bu fonksiyon burada tamamen
+      // duruyor: cihaz kaydı, bildirim birleştirme, profil güncellemesi gibi hiçbir şey
+      // çalışmıyor ve content asla açılmıyor — banlı kullanıcı için tek doğru kaynak
+      // zaten renderAuthUI'nin banned dalıdır.
+      if (existing && existing.banned === true) return;
       // Normal akışta keşif sorusu sayfa açılır açılmaz (oturum yokken) sorulup pendingDiscoveryInfo'da
       // bekliyor olur. Ama kullanıcının tarayıcısında zaten AKTİF bir Firebase Auth oturumu varsa
       // (ör. admin users/{uid} kaydını sildi ama kullanıcı çıkış yapmadı), onAuthStateChanged
@@ -19530,6 +19555,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Cihaz senkronizasyonu: limit doluysa cihaz yönetim ekranı gösterilir ve
       // uygulamanın geri kalanı (admin paneli, takip listeleri, presence vb.) başlatılmaz.
       if (!deviceOk) {
+        // İKİNCİ GÜVENLİK KATMANI: Promise.all yukarıda enforceDeviceLimit'in (ağ isteği,
+        // saniyeler sürebilir) bitmesini bekledi — bu süre zarfında admin kullanıcıyı
+        // banlamış olabilir. 'existing' artık eski olabileceği için, content'i açmadan
+        // hemen önce banned durumunu DB'den bir kez daha taze okuyup doğruluyoruz.
+        let stillBannedCheck = false;
+        try {
+          const freshSnap = await firebaseDB.ref('users/' + user.uid + '/banned').once('value');
+          stillBannedCheck = freshSnap.val() === true;
+        } catch (e) { /* okunamazsa güvenli tarafta kal, aşağıdaki normal akışa devam */ }
+        if (stillBannedCheck) return; // renderAuthUI zaten banned ekranını gösteriyor/gösterecek
         // ÖNEMLİ: TV'de QR/kod ile giriş, custom token doğrulanır doğrulanmaz
         // (bkz. showAuthGateApprovingTransition) marka temalı "Ümit, girişinizi
         // onaylıyor..." ekranını gösteriyordu — ama bu noktada cihaz limiti
@@ -20601,9 +20636,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto, banReason) {
-      if (authFirstRenderResolve) { authFirstRenderResolve(); authFirstRenderResolve = null; }
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
+      // GÜVENLİK KATMANI (EN ÜST, KOŞULSUZ): "Banlı kullanıcı birkaç saniyeliğine bile
+      // içeri girebiliyor" sorunu — appContent'i açan çeşitli kod yolları (cihaz limiti
+      // ekranı, forceNickname overlay'i vb.) banned kontrolünü kendi mantıklarında ayrı
+      // ayrı tekrarlıyordu; biri gözden kaçarsa veya ileride yeni bir yol eklenirse aynı
+      // sızıntı geri gelebilirdi. Artık renderAuthUI HER çağrıldığında, fonksiyonun geri
+      // kalanı ne yaparsa yapsın, en başta banned ise appContent'i koşulsuz kapatıyoruz —
+      // aşağıdaki banned dalı zaten aynı işi yapacak, bu sadece son/garanti katman.
+      if (user && banned && content) content.style.display = 'none';
       const gateLoading = document.getElementById('authGateLoading');
       const gateError = document.getElementById('authGateError');
       const gateSignInBtn = document.getElementById('authGateSignInBtn');
@@ -20895,6 +20937,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // bu fonksiyon renderAuthUI'den SONRA tanımlandığı için typeof ile
       // güvenli çağırıyoruz (henüz parse edilmemişse sessizce atla).
       try { if (typeof liveOnStreamStateChanged === 'function') liveOnStreamStateChanged(); } catch (e) {}
+      // FIX (splash/banned sıralaması): authFirstRenderResolve() eskiden bu fonksiyonun
+      // EN BAŞINDA, DOM (gate/content, banned/kicked ekranı dahil) henüz güncellenmeden
+      // ÖNCE çağrılıyordu. Senkron JS'te bu pratikte sorun yaratmıyordu (splash zaten
+      // aynı senkron blok bitene kadar kapanamaz), ama "splash, banned/kicked kararı
+      // KESİNLEŞİP appContent'in asla açılmayacağı garantilenmeden kalkmasın" niyetini
+      // kodun kendisinde AÇIKÇA garanti altına almak için resolve'u bilerek buraya,
+      // fonksiyonun EN SONUNA (tüm DOM güncellemeleri bittikten sonra) taşıdık. Böylece
+      // splash'i kapatan Promise.race (bkz. DOMContentLoaded), sadece gate/content DOM'u
+      // gerçek banned/kicked/approved durumuna göre tamamen kurulmuş olduğu anda resolve
+      // olur — splash altında appContent'in yanlışlıkla açık/varsayılan görünmesi ihtimali
+      // yapısal olarak ortadan kalkar.
+      if (authFirstRenderResolve) { authFirstRenderResolve(); authFirstRenderResolve = null; }
     }
 
     // ==================== ADMIN ONAY PANELİ ====================
@@ -21183,6 +21237,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         dlog('approved alanı onarılamadı:', e);
       }
     }
+    // Admin Paneli > Onaylar listesindeki küçük (36x36) profil fotoğraflarına tıklayınca
+    // büyütülmüş halini gösteren basit bir lightbox. Var olan bir modal deseni
+    // olmadığı için buradan minimal, bağımsız bir overlay olarak ekliyoruz.
+    function showAdminPhotoZoom(photoUrl, name) {
+      if (!photoUrl) return;
+      let overlay = document.getElementById('adminPhotoZoomOverlay');
+      if (!overlay) {
+        overlay = document.createElement('div');
+        overlay.id = 'adminPhotoZoomOverlay';
+        overlay.style.cssText = 'position:fixed; inset:0; z-index:100050; background:rgba(0,0,0,0.85); display:none; align-items:center; justify-content:center; padding:24px; backdrop-filter:blur(4px);';
+        overlay.innerHTML = `
+          <div style="max-width:min(90vw,420px); width:100%; text-align:center;">
+            <img id="adminPhotoZoomImg" src="" alt="" style="width:100%; max-height:70vh; border-radius:16px; object-fit:contain; background:#111; box-shadow:0 12px 40px rgba(0,0,0,0.5);">
+            <div id="adminPhotoZoomName" style="color:var(--text); font-size:14px; font-weight:600; margin-top:12px;"></div>
+            <button id="adminPhotoZoomCloseBtn" type="button" style="margin-top:14px; background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); color:#e0e0e8; border-radius:10px; padding:9px 18px; font-size:13px; cursor:pointer;">Kapat</button>
+          </div>`;
+        document.body.appendChild(overlay);
+        overlay.addEventListener('click', e => { if (e.target === overlay) overlay.style.display = 'none'; });
+        overlay.querySelector('#adminPhotoZoomCloseBtn').addEventListener('click', () => { overlay.style.display = 'none'; });
+      }
+      overlay.querySelector('#adminPhotoZoomImg').src = photoUrl;
+      overlay.querySelector('#adminPhotoZoomName').textContent = name || '';
+      overlay.style.display = 'flex';
+    }
     async function loadAdminPanel(retryCount) {
       if (!firebaseReady) return;
       retryCount = retryCount || 0;
@@ -21235,7 +21313,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return `
             <div style="background:rgba(255,255,255,0.04); border-radius:12px; padding:10px 12px; ${banned ? 'opacity:0.6;' : ''}">
               <div style="display:flex; align-items:center; gap:10px;">
-                <img src="${escapeHtml(safeUserPhoto)}" alt="" style="width:36px; height:36px; border-radius:50%; object-fit:cover; ${safeUserPhoto ? '' : 'display:none;'} background:#333;">
+                <img data-photo-zoom="${escapeHtml(safeUserPhoto)}" data-photo-zoom-name="${safeUserName}" src="${escapeHtml(safeUserPhoto)}" alt="" style="width:36px; height:36px; border-radius:50%; object-fit:cover; ${safeUserPhoto ? 'cursor:pointer;' : 'display:none;'} background:#333;">
                 <div style="flex:1; min-width:0;">
                   <div style="color:var(--text); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeUserName}</div>
                   <div style="color:#8a8a98; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeUserEmail}</div>
@@ -21259,6 +21337,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               ${discoveryLine}
             </div>`;
         }).join('');
+
+        list.querySelectorAll('img[data-photo-zoom]').forEach(img => {
+          img.addEventListener('click', () => {
+            showAdminPhotoZoom(img.getAttribute('data-photo-zoom'), img.getAttribute('data-photo-zoom-name'));
+          });
+        });
 
         list.querySelectorAll('.adminActionBtn').forEach(btn => {
           btn.addEventListener('click', async () => {
@@ -23691,6 +23775,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function checkForceNickname(user, val) {
       const overlay = document.getElementById('forceNicknameOverlay');
       if (!overlay || !user) return;
+      // GÜVENLİK KATMANI: Bu fonksiyon çağrı noktalarında zaten !banned && !kicked şartına
+      // bağlı (bkz. watchUserStatus/scheduleKickExpiryRecheck), ama fonksiyonun kendisi de
+      // aynı garantiyi tekrar ediyor — burada elimizdeki 'val' (users/{uid} kaydı) banned
+      // taşıyorsa, hangi çağrı yolundan gelinirse gelinsin appContent'i asla açmıyoruz.
+      if (val && val.banned === true) return;
       const hasName = !!((val && val.name) || user.displayName);
       const hasPhoto = !!((val && val.photoURL) || user.photoURL);
       forceNickNeedsName = !hasName;
