@@ -12801,6 +12801,25 @@ body.low-perf .alarm-text {
     }
     .dm-msg-image { max-width: 220px; border-radius: 12px; margin-top: 4px; display: block; cursor: pointer; }
     .dm-msg-time { font-size: 9.5px; color: var(--text-secondary); margin-top: 4px; opacity: 0.75; }
+    .dm-msg-edited-tag { font-size: 9px; opacity: 0.8; }
+    /* Kendi mesajlarının yanındaki düzenle/sil ikonları — sadece gönderen
+       kendisine görünür (bkz. dmRenderMessages: mine olmayan mesajlarda hiç
+       render edilmez). Mobil/dokunmatik odaklı: hover değil düşük opaklıkla
+       her zaman görünür, dokununca netleşir (live-chat-msg-del ile aynı dil). */
+    .dm-msg-actions { display: flex; align-items: center; gap: 2px; align-self: center; flex-shrink: 0; }
+    .dm-msg-action-btn {
+      background: none; border: none; color: var(--text-secondary); font-size: 11.5px; cursor: pointer;
+      padding: 5px 6px; opacity: 0.65; transition: opacity 0.15s ease, color 0.15s ease;
+    }
+    .dm-msg-action-btn:hover, .dm-msg-action-btn:active { opacity: 1; color: #00ff88; }
+    .dm-msg-action-btn.dm-msg-del-btn:hover, .dm-msg-action-btn.dm-msg-del-btn:active { color: #ff5b5b; }
+    /* Mesaj düzenleme modu göstergesi — resim/dosya önizleme çubuklarıyla aynı desende. */
+    #dmEditingBar {
+      padding: 8px 12px; margin: 0 12px 4px; display: none; align-items: center; gap: 10px;
+      background: rgba(0,255,136,0.08); border: 1px solid rgba(0,255,136,0.25); border-radius: 14px;
+    }
+    #dmEditingBar i.fa-pen { color: #00ff88; font-size: 13px; }
+    #dmEditingBar span { font-size: 11.5px; color: var(--text-secondary); flex: 1; }
     .dm-input-bar {
       display: flex; align-items: flex-end; gap: 8px; padding: 12px; flex-shrink: 0;
       background:
@@ -14831,6 +14850,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <i class="fas fa-file-lines" style="font-size:22px; color:var(--text-secondary); flex-shrink:0;"></i>
         <span id="dmFilePreviewName" style="font-size:11.5px; color:var(--text-secondary); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></span>
         <button id="dmFilePreviewCancelBtn" type="button" title="Kaldır"><i class="fas fa-xmark"></i></button>
+      </div>
+      <div id="dmEditingBar">
+        <i class="fas fa-pen"></i>
+        <span>Mesaj düzenleniyor</span>
+        <button id="dmEditingCancelBtn" type="button" title="İptal"><i class="fas fa-xmark"></i></button>
       </div>
       <div class="dm-input-bar">
         <button id="dmImageBtn" type="button" title="Resim ekle"><i class="fas fa-image"></i></button>
@@ -47265,6 +47289,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let dmSelectedFileName = null;
     let dmSending = false;
     let dmUnreadWatchStarted = false;
+    // Aktif konuşmadaki mesajların yerel önbelleği (ts artan sırada) — silme/
+    // düzenleme sonrası "silinen/düzenlenen mesaj konuşmanın son mesajı mıydı"
+    // kontrolü için (bkz. dmDeleteMessageAction/dmSaveEditedMessage). Ayrıca
+    // dmEditingMsgId != null iken hangi mesajın düzenlendiğini tutar.
+    let dmActiveMessagesCache = [];
+    let dmEditingMsgId = null;
     const DM_MAX_TEXT_LEN = 1000;
     const DM_IMAGE_ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
     const DM_IMAGE_MAX_BYTES = 5 * 1024 * 1024; // 5MB — Cloudinary'ye gidiyor, RTDB'ye değil
@@ -47509,6 +47539,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (dmActiveThreadId !== dmThreadIdFor(currentUser.uid, otherUid)) return; // konuşma değişmiş olabilir
         const val = snap.val() || {};
         const msgs = Object.entries(val).map(([id, m]) => ({ id, ...m })).sort((a, b) => (a.ts || 0) - (b.ts || 0));
+        dmActiveMessagesCache = msgs;
         dmRenderMessages(msgs);
       }, err => {
         dlog('DM mesajları okunamadı:', err && err.message);
@@ -47533,6 +47564,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       dmActiveOtherUid = null;
       dmClearSelectedImage();
       dmClearSelectedFile();
+      dmCancelEditMessage();
+      dmActiveMessagesCache = [];
       const input = document.getElementById('dmMessageInput');
       if (input) input.value = '';
     }
@@ -47555,16 +47588,143 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <i class="fas fa-file-lines"></i>
             <span class="dm-msg-file-name">${escapeHtml(m.fileName || 'Dosya')}</span>
           </a>` : '';
+        const editedTag = m.edited ? ' <span class="dm-msg-edited-tag">(düzenlendi)</span>' : '';
+        // Kendi mesajlarımızın yanında düzenle/sil ikonları — başkasının
+        // mesajında hiç render edilmez. Düzenle sadece metin içeren
+        // mesajlarda görünür (yalnız resim/dosya mesajında düzenlenecek
+        // bir metin yok); sil her zaman görünür.
+        const actionsHtml = mine ? `
+          <div class="dm-msg-actions">
+            ${m.text ? `<button class="dm-msg-action-btn" data-dm-edit="${escapeHtml(m.id)}" title="Düzenle"><i class="fas fa-pen"></i></button>` : ''}
+            <button class="dm-msg-action-btn dm-msg-del-btn" data-dm-del="${escapeHtml(m.id)}" title="Sil"><i class="fas fa-trash"></i></button>
+          </div>` : '';
         return `
           <div class="dm-msg-row ${mine ? 'mine' : ''}">
             <div>
               <div class="dm-msg-bubble">${textHtml}${imageHtml}${fileHtml}</div>
-              <div class="dm-msg-time" style="text-align:${mine ? 'right' : 'left'};">${time}</div>
+              <div class="dm-msg-time" style="text-align:${mine ? 'right' : 'left'};">${time}${editedTag}</div>
             </div>
+            ${actionsHtml}
           </div>`;
       }).join('');
       if (wasNearBottom) list.scrollTop = list.scrollHeight;
     }
+
+    // ---------- Mesaj sil / düzenle ----------
+    // Güvenlik kuralları (rules.json → dmThreads/$threadId/$messageId) sunucu
+    // tarafında da SADECE mesajın gerçek sahibinin (from === auth.uid) o
+    // mesajı silip düzenleyebilmesine izin verir — buradaki `mine`/`from`
+    // kontrolleri sadece UI'da butonu erken gizlemek için, gerçek yetki
+    // kontrolü Firebase kurallarında.
+    async function dmDeleteMessageAction(msgId) {
+      if (!msgId || !dmActiveThreadId || !currentUser || !firebaseDB) return;
+      const msg = dmActiveMessagesCache.find(m => m.id === msgId);
+      if (!msg || msg.from !== currentUser.uid) return;
+      if (!(await customConfirm({ title: 'Mesajı sil', message: 'Bu mesajı kalıcı olarak silmek istediğine emin misin?', danger: true, confirmText: 'Sil' }))) return;
+      const threadId = dmActiveThreadId;
+      const otherUid = dmActiveOtherUid;
+      try {
+        await firebaseDB.ref('dmThreads/' + threadId + '/' + msgId).remove();
+        // Silinen mesaj konuşmanın en son mesajıysa, her iki tarafın dmMeta
+        // önizlemesini de tazele — aksi halde silinen içerik konuşma
+        // listesinde "hayalet" önizleme olarak kalmaya devam eder.
+        const wasLast = dmActiveMessagesCache.length > 0 && dmActiveMessagesCache[dmActiveMessagesCache.length - 1].id === msgId;
+        if (wasLast) {
+          const remaining = dmActiveMessagesCache.filter(m => m.id !== msgId);
+          const newLast = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+          const previewUpdate = newLast
+            ? {
+                lastMessage: newLast.text ? String(newLast.text).slice(0, 80) : (newLast.file ? '📎 ' + (newLast.fileName || 'Dosya') : ''),
+                lastHasImage: !!newLast.image,
+                lastHasFile: !!newLast.file,
+                lastTs: newLast.ts || Date.now(),
+                lastSenderUid: newLast.from || ''
+              }
+            : { lastMessage: '', lastHasImage: false, lastHasFile: false, lastTs: null, lastSenderUid: '' };
+          try { await firebaseDB.ref('dmMeta/' + currentUser.uid + '/' + threadId).update(previewUpdate); } catch (e) {}
+          try { await firebaseDB.ref('dmMeta/' + otherUid + '/' + threadId).update(previewUpdate); } catch (e) {}
+        }
+      } catch (e) {
+        console.error('DM mesajı silinemedi:', e);
+        showToast('Mesaj silinemedi, tekrar dene.', 'error');
+      }
+    }
+
+    function dmStartEditMessage(msgId) {
+      const msg = dmActiveMessagesCache.find(m => m.id === msgId);
+      if (!msg || !currentUser || msg.from !== currentUser.uid || !msg.text) return;
+      dmEditingMsgId = msgId;
+      // Düzenleme SADECE metni değiştirir — o anda seçili bekleyen bir
+      // resim/dosya varsa (ör. kullanıcı yanlışlıkla eklemiş) karışıklığı
+      // önlemek için temizleyip ekleme butonlarını da geçici kapatıyoruz.
+      dmClearSelectedImage();
+      dmClearSelectedFile();
+      const input = document.getElementById('dmMessageInput');
+      if (input) {
+        input.value = msg.text;
+        input.style.height = 'auto';
+        input.style.height = Math.min(input.scrollHeight, 100) + 'px';
+        input.focus();
+      }
+      const bar = document.getElementById('dmEditingBar');
+      if (bar) bar.style.display = 'flex';
+      const imageBtn = document.getElementById('dmImageBtn');
+      const fileBtn = document.getElementById('dmFileBtn');
+      if (imageBtn) imageBtn.disabled = true;
+      if (fileBtn) fileBtn.disabled = true;
+    }
+
+    function dmCancelEditMessage() {
+      dmEditingMsgId = null;
+      const input = document.getElementById('dmMessageInput');
+      if (input) { input.value = ''; input.style.height = 'auto'; }
+      const bar = document.getElementById('dmEditingBar');
+      if (bar) bar.style.display = 'none';
+      const imageBtn = document.getElementById('dmImageBtn');
+      const fileBtn = document.getElementById('dmFileBtn');
+      if (imageBtn) imageBtn.disabled = false;
+      if (fileBtn) fileBtn.disabled = false;
+    }
+
+    async function dmSaveEditedMessage() {
+      if (dmSending) return;
+      if (!dmEditingMsgId || !dmActiveThreadId || !currentUser || !firebaseDB) { dmCancelEditMessage(); return; }
+      const input = document.getElementById('dmMessageInput');
+      const newText = (input?.value || '').trim();
+      if (!newText) { showToast('Mesaj boş olamaz.', 'error'); return; }
+      if (newText.length > DM_MAX_TEXT_LEN) { showToast('Mesaj en fazla ' + DM_MAX_TEXT_LEN + ' karakter olabilir', 'error'); return; }
+      if (typeof forumContainsProfanity === 'function' && forumContainsProfanity(newText)) { showToast('Küfür/argo içeren mesaj gönderilemez', 'error'); return; }
+      dmSending = true;
+      const sendBtn = document.getElementById('dmSendBtn');
+      if (sendBtn) sendBtn.disabled = true;
+      const threadId = dmActiveThreadId;
+      const otherUid = dmActiveOtherUid;
+      const msgId = dmEditingMsgId;
+      try {
+        await firebaseDB.ref('dmThreads/' + threadId + '/' + msgId).update({ text: newText, edited: true, editedTs: Date.now() });
+        const wasLast = dmActiveMessagesCache.length > 0 && dmActiveMessagesCache[dmActiveMessagesCache.length - 1].id === msgId;
+        if (wasLast) {
+          const previewUpdate = { lastMessage: newText.slice(0, 80) };
+          try { await firebaseDB.ref('dmMeta/' + currentUser.uid + '/' + threadId).update(previewUpdate); } catch (e) {}
+          try { await firebaseDB.ref('dmMeta/' + otherUid + '/' + threadId).update(previewUpdate); } catch (e) {}
+        }
+        dmCancelEditMessage();
+      } catch (e) {
+        console.error('DM mesajı düzenlenemedi:', e);
+        showToast('Mesaj düzenlenemedi, tekrar dene.', 'error');
+      } finally {
+        dmSending = false;
+        if (sendBtn) sendBtn.disabled = false;
+      }
+    }
+
+    document.getElementById('dmMessagesList')?.addEventListener('click', (e) => {
+      const editBtn = e.target.closest('[data-dm-edit]');
+      if (editBtn) { e.stopPropagation(); dmStartEditMessage(editBtn.getAttribute('data-dm-edit')); return; }
+      const delBtn = e.target.closest('[data-dm-del]');
+      if (delBtn) { e.stopPropagation(); dmDeleteMessageAction(delBtn.getAttribute('data-dm-del')); return; }
+    });
+    document.getElementById('dmEditingCancelBtn')?.addEventListener('click', dmCancelEditMessage);
 
     // ---------- Mesaj gönderme ----------
     document.getElementById('dmMessageInput')?.addEventListener('input', function() {
@@ -47722,6 +47882,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     async function dmSendMessage() {
+      // Aktif olarak bir mesaj düzenleniyorsa gönder butonu/Enter tuşu yeni
+      // mesaj oluşturmak yerine düzenlemeyi kaydetsin.
+      if (dmEditingMsgId) { return dmSaveEditedMessage(); }
       if (dmSending) return;
       if (!currentUser) { showToast('Mesaj göndermek için giriş yapmalısın', 'error'); return; }
       if (!firebaseReady || !firebaseDB) { showToast('Bağlantı hazır değil, birazdan tekrar dene.', 'error'); return; }
