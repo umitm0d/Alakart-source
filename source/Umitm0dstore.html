@@ -9404,6 +9404,16 @@ body.low-perf .alarm-text {
       transition: border-color 0.18s ease;
     }
     .forum-post-card:hover { border-left-color: rgba(0,255,136,0.4); }
+    /* Profildeki "Son cevapları"ndan doğrudan bir mesaja atlanınca, hangi
+       kartın hedeflenen cevap olduğunu kısa süreliğine göstermek için. */
+    .forum-post-card.forum-post-target-flash {
+      animation: forumPostTargetFlash 2.2s ease-out;
+    }
+    @keyframes forumPostTargetFlash {
+      0%   { border-left-color: #ffb020; background: rgba(255,176,32,0.14); box-shadow: 0 0 0 1px rgba(255,176,32,0.4); }
+      70%  { border-left-color: #ffb020; background: rgba(255,176,32,0.08); }
+      100% { border-left-color: rgba(var(--surface-rgb), 0.1); background: var(--card); box-shadow: none; }
+    }
     .forum-post-card.best-answer {
       border-left-color: #00ff88;
       background: rgba(0,255,136,0.05);
@@ -23501,7 +23511,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const postsCountSlot2 = body.querySelector('.forumMiniProfilePostsCountSlot');
           if (postsCountSlot2) postsCountSlot2.textContent = freshPosts.length;
           const postsHtml2 = freshPosts.length ? freshPosts.map(p => `
-            <div class="forumMiniProfilePostItem" data-topic-id="${escapeHtml(p.topicId)}" style="background:rgba(255,255,255,0.04); border-radius:10px; padding:8px 10px; cursor:pointer;">
+            <div class="forumMiniProfilePostItem" data-topic-id="${escapeHtml(p.topicId)}" data-post-id="${escapeHtml(p.id)}" style="background:rgba(255,255,255,0.04); border-radius:10px; padding:8px 10px; cursor:pointer;">
               <div style="color:#8a8a98; font-size:10.5px; margin-bottom:3px;"><i class="fas fa-reply" style="color:#4fa8ff;"></i> ${escapeHtml(p.topicTitle || '')}</div>
               <div style="color:#c8c8d4; font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml((p.text || '').slice(0, 80))}</div>
             </div>`).join('') : '<div style="color:#6a6a78; font-size:11.5px; padding:4px 0;">Henüz cevap yazmamış.</div>';
@@ -23511,7 +23521,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             postsSlot2.querySelectorAll('.forumMiniProfilePostItem').forEach(el => {
               el.addEventListener('click', () => {
                 closeForumUserMiniProfileModal();
-                openForumTopicById(el.dataset.topicId);
+                // Cevabın kendisine (sadece konuya değil) doğrudan atla.
+                openForumTopicById(el.dataset.topicId, el.dataset.postId);
               });
             });
           }
@@ -41788,7 +41799,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // ---------- Bildirimden veya listeden konuya gitme ----------
-    function openForumTopicById(topicId) {
+    // Belirli bir cevaba ("Son cevapları" listesinden vb.) doğrudan atlamak için:
+    // openForumTopicById konuyu açarken bu değişkene hedef post id'sini kaydeder;
+    // renderForumPosts bu değeri görünce doğru sayfaya geçip cevabı kaydırıp
+    // vurgular, sonra değeri temizler (bir sonraki normal konu açılışını etkilemesin).
+    let forumTargetPostId = null;
+    function openForumTopicById(topicId, targetPostId) {
+      forumTargetPostId = targetPostId || null;
       openForum();
       const doOpen = () => {
         const t = forumTopicsCache.find(x => x.id === topicId);
@@ -42457,8 +42474,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return;
       }
       const totalPages = Math.max(1, Math.ceil(allPosts.length / FORUM_POSTS_PAGE_SIZE));
+      // Hedeflenen bir cevap varsa (profildeki "Son cevapları"ndan gelindiyse),
+      // önce onun bu listede kaçıncı sırada olduğunu bulup hangi sayfada
+      // olduğunu hesaplıyoruz — normal "son sayfaya atla" davranışını ezer.
+      let targetPostIndex = -1;
+      if (forumTargetPostId) {
+        targetPostIndex = allPosts.findIndex(p => p.id === forumTargetPostId);
+      }
       const wasOnLastOrUnset = !forumCurrentPage || forumCurrentPage >= totalPages;
-      if (!forumCurrentPage || forumCurrentPage > totalPages) forumCurrentPage = totalPages;
+      if (targetPostIndex >= 0) {
+        forumCurrentPage = Math.floor(targetPostIndex / FORUM_POSTS_PAGE_SIZE) + 1;
+      } else if (!forumCurrentPage || forumCurrentPage > totalPages) {
+        forumCurrentPage = totalPages;
+      }
       const pageStart = (forumCurrentPage - 1) * FORUM_POSTS_PAGE_SIZE;
       const posts = allPosts.slice(pageStart, pageStart + FORUM_POSTS_PAGE_SIZE);
       const topicForBest = forumTopicsCache.find(x => x.id === currentForumTopicId);
@@ -42614,8 +42642,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       renderForumPagination(allPosts.length);
 
-      // Son sayfadaysak (en güncel cevaplar) en alta kaydır
-      if (wasOnLastOrUnset) {
+      // Hedeflenen bir cevap varsa: doğru sayfaya zaten geçtik (yukarıda),
+      // şimdi o cevabın kartına kaydırıp kısa süreliğine vurguluyoruz.
+      // Bunu bir kerelik iş olarak tüketiyoruz — değeri temizlemezsek her
+      // yeniden render'da (ör. biri beğeni attığında) tekrar tekrar aynı
+      // cevaba geri kaydırırdı.
+      if (forumTargetPostId) {
+        const targetId = forumTargetPostId;
+        forumTargetPostId = null;
+        setTimeout(() => {
+          const targetCard = listEl.querySelector(`.forum-post-card[data-post-id="${CSS.escape(targetId)}"]`);
+          if (targetCard) {
+            targetCard.scrollIntoView({ behavior: 'auto', block: 'center' });
+            targetCard.classList.add('forum-post-target-flash');
+            setTimeout(() => targetCard.classList.remove('forum-post-target-flash'), 2200);
+          } else {
+            // Cevap bu sayfada bulunamadıysa (silinmiş olabilir) en azından listeye kaydır
+            listEl.scrollIntoView({ behavior: 'auto', block: 'start' });
+          }
+        }, 60);
+      } else if (wasOnLastOrUnset) {
+        // Son sayfadaysak (en güncel cevaplar) en alta kaydır
         setTimeout(() => { listEl.scrollIntoView({ behavior: 'auto', block: 'end' }); }, 50);
       }
     }
