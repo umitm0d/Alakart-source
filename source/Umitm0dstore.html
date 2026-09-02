@@ -15399,6 +15399,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     function announceAppUpdate(remoteVersion) {
       if (window.__umitAppClosing) return;
+      // [fix: "2 kez güncelleniyor" diyip sayfa 2 kez yenileniyor] Uygulamada
+      // güncelleme YENİ SÜRÜM VAR bilgisini iki BAĞIMSIZ yoldan alabiliyor:
+      // (1) version.json/Firebase polling → burası, (2) Service Worker
+      // 'controllerchange' event'i (bkz. aşağıdaki SW kayıt bloğu). Bir deploy
+      // sırasında ikisi de neredeyse aynı anda tetiklendiği için, guard'sız
+      // durumda kullanıcı "Ümit yenilik ekledi, güncelleniyor..." toast'ını
+      // 2 kez görüyor ve sayfa art arda 2 kez yenileniyordu. Tek bir global
+      // bayrakla (umitAppUpdateAnnounced) SADECE İLK tetiklenen yol toast
+      // gösterip reload'u üstlenir; ikinci yol (hangi kaynaktan gelirse
+      // gelsin) burada sessizce durur.
+      if (window.__umitAppUpdateAnnounced) {
+        dlog('[Update] Güncelleme zaten başka bir kaynaktan duyuruldu, tekrar duyurulmuyor (çakışma önleniyor).');
+        return;
+      }
       // Aynı sürüme geçmeyi art arda deneyip döngüye girmeyelim. İKİ AYRI
       // guard birden kullanılıyor:
       // 1) sessionStorage — hızlı/normal tarayıcılarda çalışır.
@@ -15422,6 +15436,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return;
       }
       try { sessionStorage.setItem('umitmod_update_attempt', JSON.stringify({ version: remoteVersion, ts: nowTs })); } catch (e) {}
+      window.__umitAppUpdateAnnounced = true; // bu noktadan sonra diğer yol devreye girmesin
 
       dlog('[Update] Yeni sürüm bulundu:', remoteVersion, '(mevcut:', APP_BUILD_VERSION + ')');
       pendingAppUpdateVersion = remoteVersion;
@@ -17513,18 +17528,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (reloadingForSW) return;
           reloadingForSW = true;
           dlog('[SW] Yeni sürüm devraldı, güncelleme duyuruluyor...');
-          const doSwReload = () => { if (!window.__umitAppClosing) window.location.reload(); };
-          if (typeof isUserComposingContent === 'function' && isUserComposingContent()) {
-            if (typeof showToast === 'function') showToast('Ümit yenilik ekledi! İşin bitince otomatik güncellenecek 🚀', 'downloading');
-            const swWaitWatcher = setInterval(() => {
-              if (typeof isUserComposingContent === 'function' && isUserComposingContent()) return;
-              clearInterval(swWaitWatcher);
-              doSwReload();
-            }, 1000);
-          } else {
-            if (typeof showToast === 'function') showToast('Ümit yenilik ekledi, güncelleniyor...', 'downloading');
-            setTimeout(doSwReload, 1200);
-          }
+          // [fix: "2 kez güncelleniyor"] Artık kendi ayrı toast/reload akışını
+          // çalıştırmıyor — announceAppUpdate() ile AYNI global guard'ı
+          // (window.__umitAppUpdateAnnounced) paylaşıyor, böylece version.json/
+          // Firebase yolu ile bu SW yolu aynı anda tetiklenirse SADECE biri
+          // toast gösterip sayfayı yeniler (bkz. announceAppUpdate'teki not).
+          // "sw" sürüm etiketiyle çağırıyoruz (gerçek bir version.json numarası
+          // yok elimizde, ama guard mantığı için herhangi bir sabit değer yeterli).
+          announceAppUpdate('sw');
         });
 
         // Kayıttan hemen sonra ve düzenli aralıklarla sunucudan güncel
