@@ -21016,6 +21016,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // yeniden indirmesi anlamına geliyordu (bkz. watchPendingApprovalCount'taki server-side
     // filtre örüntüsü — RTDB rules zaten orderByChild üzerinden bu sorguya izin veriyor).
     // Artık aynı örüntüyü kullanıp SADECE approved:false olan kayıtları çekiyoruz.
+    // ONARIM: "approved" alanı olmayan eski kayıtlar (bkz. yukarıdaki not) sunucu
+    // tarafı sorguda (orderByChild('approved').equalTo(false)) YAKALANMAZ — RTDB
+    // bu sorguda alanı hiç olmayan (undefined) kayıtları es geçer, sadece gerçekten
+    // approved:false YAZILMIŞ kayıtları döndürür. Sonuç: "Kullanıcılar" ekranı (tüm
+    // users'ı çekip JS'te approved!==true diye filtrelediği için) bu eski kayıtları
+    // "İsimsiz/Bekliyor" olarak gösterirken, Admin Paneli > Onaylar sekmesi onları
+    // hiç göstermiyordu. Panel açılışında BİR KEZ tüm users'ı tarayıp approved alanı
+    // tanımsız olanlara approved:false yazarak normalize ediyoruz; bundan sonra
+    // sunucu sorgusu bu kayıtları da düzgün yakalar. (syncTotalMemberCountFromUsers
+    // ile aynı "tek seferlik tam tarama" deseni.)
+    let adminPendingBackfillDone = false;
+    async function backfillMissingApprovedField() {
+      if (adminPendingBackfillDone) return;
+      adminPendingBackfillDone = true;
+      try {
+        const snap = await firebaseDB.ref('users').once('value');
+        const users = snap.val() || {};
+        const updates = {};
+        Object.entries(users).forEach(([uid, u]) => {
+          if (u && u.approved === undefined && u.email !== ADMIN_EMAIL) {
+            updates[uid + '/approved'] = false;
+          }
+        });
+        if (Object.keys(updates).length > 0) {
+          await firebaseDB.ref('users').update(updates);
+          dlog('[Admin] approved alanı eksik ' + Object.keys(updates).length + ' eski kayıt onarıldı.');
+        }
+      } catch (e) {
+        adminPendingBackfillDone = false; // başarısız oldu, sonraki panel açılışında tekrar denensin
+        dlog('approved alanı onarılamadı:', e);
+      }
+    }
     async function loadAdminPanel(retryCount) {
       if (!firebaseReady) return;
       retryCount = retryCount || 0;
@@ -21023,6 +21055,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!list) return;
       try {
         syncTotalMemberCountFromUsers(); // sadece ilk çağrıda gerçekten okur, sonrasında no-op
+        await backfillMissingApprovedField(); // sadece ilk çağrıda gerçekten okur/yazar, sonrasında no-op
         const snap = await firebaseDB.ref('users').orderByChild('approved').equalTo(false).once('value');
         const users = snap.val() || {};
         const entries = Object.entries(users)
