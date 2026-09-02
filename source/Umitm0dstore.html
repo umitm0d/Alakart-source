@@ -21084,9 +21084,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // Keşif bilgisi: kullanıcı kayıt olurken "nereden duydun" sorusuna verdiği cevap.
           // Sadece admin görsün diye users/{uid} altında tutuluyor, burada gösteriyoruz.
           const discoveryLabelMap = { telegram: 'ÜmitMod Telegram', friend: 'Arkadaştan', other: 'Diğer' };
+          // Onay isteği tarihi: ilk kayıtta requestedAt yazılır; kullanıcı onaylandıktan
+          // sonra tekrar "Bekliyor"a düşerse (admin onayı geri alır/kaldırırsa) bu alan
+          // approve/revoke butonundaki JS tarafında güncellenip requestApprovalCount
+          // artırılıyor — böylece "ilk mi yoksa tekrar mı onay istiyor" admin'e görünür olur.
+          const requestedAtLine = u.requestedAt
+            ? `<div>${(u.requestApprovalCount || 1) > 1 ? (u.requestApprovalCount + '. kez onay isteği: ') : 'Onay isteği: '}<span style="color:var(--text); font-weight:600;">${new Date(u.requestedAt).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</span></div>`
+            : `<div style="color:#6a6a78;">Onay isteği tarihi yok (eski kayıt)</div>`;
           const discoveryLine = `
               <div style="margin-top:8px; padding:8px 10px; background:rgba(255,255,255,0.03); border-radius:8px; font-size:11px; color:#b0b0c0; line-height:1.6;">
                 ${u.memberId ? `<div>Üye ID: <span style="color:var(--text); font-weight:600;">${escapeHtml(u.memberId)}</span></div>` : ''}
+                ${requestedAtLine}
                 ${u.discoverySource ? `<div>Keşif: <span style="color:var(--text);">${escapeHtml(discoveryLabelMap[u.discoverySource] || u.discoverySource)}</span>${u.discoverySource === 'friend' ? ` — Arkadaş üye adı: <span style="color:var(--text); font-weight:600;">${escapeHtml(u.discoveryDetail || '-')}</span>` : ''}${u.discoverySource === 'other' ? ` — Açıklama: <span style="color:var(--text);">${escapeHtml(u.discoveryDetail || '-')}</span>` : ''}</div>` : '<div style="color:#6a6a78;">Keşif bilgisi yok (eski kayıt)</div>'}
               </div>`;
           return `
@@ -21138,7 +21146,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               }
             }
             try {
-              await firebaseDB.ref('users/' + uid + '/approved').set(action === 'approve');
+              if (action === 'revoke') {
+                // Onaylı bir kullanıcının onayı geri alınıp tekrar "Bekliyor"a düşürülüyor —
+                // bu fiilen yeni bir onay isteği anlamına geldiği için requestedAt'i ŞİMDİYE
+                // güncelliyor ve requestApprovalCount'u artırıyoruz ki panelde "2. kez onay
+                // isteği attı" gibi kaçıncı kez olduğu ve tarih/saat net görünsün.
+                const countSnap = await firebaseDB.ref('users/' + uid + '/requestApprovalCount').once('value');
+                const nextCount = (Number(countSnap.val()) || 1) + 1;
+                await firebaseDB.ref('users/' + uid).update({
+                  approved: false,
+                  requestedAt: Date.now(),
+                  requestApprovalCount: nextCount
+                });
+              } else {
+                await firebaseDB.ref('users/' + uid + '/approved').set(true);
+              }
               loadAdminPanel();
             } catch (e) {
               console.error('Onay güncellenemedi:', e);
@@ -24395,9 +24417,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // Onay bekleyen (henüz approved olmayan, banlı olmayan) kullanıcılar için:
           // güvenlik ID'si ve "nereden keşfettin" bilgisini admin'e göster.
           const discoveryLabelMap = { telegram: 'ÜmitMod Telegram', friend: 'Arkadaştan', other: 'Diğer' };
+          const requestedAtLine = u.requestedAt
+            ? `<div>${(u.requestApprovalCount || 1) > 1 ? (u.requestApprovalCount + '. kez onay isteği: ') : 'Onay isteği: '}<span style="color:var(--text); font-weight:600;">${new Date(u.requestedAt).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}</span></div>`
+            : `<div style="color:#6a6a78;">Onay isteği tarihi yok (eski kayıt)</div>`;
           const discoveryLine = (!approved && !banned && !isSelf) ? `
               <div style="margin-top:8px; padding:8px 10px; background:rgba(255,255,255,0.03); border-radius:8px; font-size:11px; color:#b0b0c0; line-height:1.6;">
                 ${u.memberId ? `<div>Üye ID: <span style="color:var(--text); font-weight:600;">${escapeHtml(u.memberId)}</span></div>` : ''}
+                ${requestedAtLine}
                 ${u.discoverySource ? `<div>Keşif: <span style="color:var(--text);">${escapeHtml(discoveryLabelMap[u.discoverySource] || u.discoverySource)}</span>${u.discoverySource === 'friend' ? ` — Arkadaş üye adı: <span style="color:var(--text); font-weight:600;">${escapeHtml(u.discoveryDetail || '-')}</span>` : ''}${u.discoverySource === 'other' ? ` — Açıklama: <span style="color:var(--text);">${escapeHtml(u.discoveryDetail || '-')}</span>` : ''}</div>` : '<div style="color:#6a6a78;">Keşif bilgisi yok (eski kayıt)</div>'}
               </div>` : '';
           const actionBtns = isSelf ? '' : `
@@ -24486,7 +24512,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               }
             }
             try {
-              await firebaseDB.ref('users/' + uid + '/approved').set(action === 'approve');
+              if (action === 'revoke') {
+                // Aynı mantık: bkz. adminActionBtn handler'ındaki not — onay geri
+                // alınırken requestedAt/requestApprovalCount güncellenir.
+                const countSnap = await firebaseDB.ref('users/' + uid + '/requestApprovalCount').once('value');
+                const nextCount = (Number(countSnap.val()) || 1) + 1;
+                await firebaseDB.ref('users/' + uid).update({
+                  approved: false,
+                  requestedAt: Date.now(),
+                  requestApprovalCount: nextCount
+                });
+              } else {
+                await firebaseDB.ref('users/' + uid + '/approved').set(true);
+              }
               loadAdminUsersPresence();
             } catch (e) {
               console.error('Onay güncellenemedi:', e);
