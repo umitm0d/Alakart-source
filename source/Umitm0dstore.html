@@ -46536,6 +46536,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       // ----------------------------------------------------------------------
+      // FIX: "Defalarca geri tuşuna basınca kapanıyor (bazen PWA, bazen APK)"
+      // — asıl kaynak buradaydı. Ana ekranda (modal/forum yokken) geri tuşuna
+      // basıldığında popstate handler'ı umitTryCloseApp()'i çağırıyordu, AMA
+      // window.close()/native köprü çoğu ortamda gerçekten pencereyi kapatmıyor
+      // (bkz. umitTryCloseApp yorumları). Bu ilk basışta tarayıcı YİNE DE bir
+      // history girişini tüketiyordu (popstate zaten bunun sonucu olarak
+      // ateşleniyor) — yani "gidecek yer" azalıyor ama pencere açık kalıyordu.
+      // Sayfa, sahip olduğu az sayıdaki history girişini birkaç basışta
+      // tüketince, artık geri gidecek HİÇBİR şey kalmayınca platformun kendisi
+      // (JS'e hiç uğramadan) uygulamayı kapatıyordu — "birkaç basıştan sonra
+      // aniden kapanma" hissi tam olarak buydu.
+      //
+      // Çözüm: sayfa açılışında TEK bir "kök" (sentinel) history girişi push
+      // ediyoruz ve ana ekranda her popstate'te bunu YENİDEN kuruyoruz
+      // (replaceState + pushState). Böylece history stack'i asla "gerçekten
+      // boşalmıyor" — kullanıcı ana ekrandayken attığı HER geri tuşu daima
+      // bizim popstate dinleyicimize düşüyor ve umitTryCloseApp() İLK basışta
+      // çalışıyor. window.close()/native köprü yine de başarısız olabilir
+      // (bu platform kısıtlaması, JS ile aşılamaz) ama artık en azından "ilk
+      // basışta hiç tepki yok, birkaç basıştan sonra sessizce kapanıyor" akışı
+      // yerine "her basışta gerçekten çıkış denemesi yapılıyor" garantisi var.
+      try {
+        history.pushState({ umitRootSentinel: true }, '');
+        pushDebugLog('info', 'initPwaBackButtonHandler: kök sentinel history girişi eklendi, historyLen=' + history.length, null, true);
+      } catch (e) {
+        pushDebugLog('error', 'initPwaBackButtonHandler: kök sentinel pushState BAŞARISIZ: ' + (e && e.message), e && e.stack);
+      }
+
+      // ----------------------------------------------------------------------
       // [fix] "Geri tuşu hiçbir zaman ilk basışta tepki vermiyor, birkaç
       // basıştan sonra uygulama direkt kapanıyor" — ana teşhis: bazı Chrome/
       // WebAPK standalone ortamlarında donanım/gesture geri tuşu, JS'e HİÇ
@@ -46858,6 +46887,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // üzerine "Uygulamadan çık" onay modali kaldırıldı).
         if (!isAuthGateVisible() && !appExitInProgress) {
           pushDebugLog('info', 'popstate(ana): kapatılacak modal/forum yok -> umitTryCloseApp() çağrılıyor');
+          // FIX: Bu basış tarayıcının history girişini tüketti (popstate zaten
+          // bunun sonucu). umitTryCloseApp() başarısız olursa (window.close()/
+          // native köprü çalışmazsa, bkz. o fonksiyondaki notlar) kullanıcı bir
+          // sonraki geri tuşuna bastığında history'de HİÇ giriş kalmamış olabilir
+          // — bu durumda platform JS'e hiç sormadan doğrudan kapatıyordu, "birkaç
+          // basıştan sonra aniden kapanma" hissi buydu. Sentinel'i burada hemen
+          // yeniden kuruyoruz ki bir sonraki basış da (kapanma başarısız olduysa)
+          // yine bizim popstate dinleyicimize düşsün ve umitTryCloseApp() tekrar
+          // (gerçek bir yeniden deneme olarak) çalışabilsin.
+          try { history.pushState({ umitRootSentinel: true }, ''); } catch (e) {}
           appExitInProgress = true;
           umitTryCloseApp();
         } else {
