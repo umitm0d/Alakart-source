@@ -18926,48 +18926,59 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const handleNotification = async function() {
           const id = this.dataset.id;
           const type = this.dataset.type;
-          
-          // Okundu olarak işaretle
-          const wasUnread = await markNotifRead(id);
-          if (wasUnread) updateNotificationUI();
+          // [fix: "en altta bir bildirime basınca siyah ekran kalıyor, geri
+          // tuşuyla düzeliyor"] KÖK NEDEN: Bu fonksiyon closeNotificationPanel()'ı
+          // her "type" dalının İÇİNDE ayrı ayrı çağırıyordu. markNotifRead()
+          // (IndexedDB + Firebase yazması) ya da updateNotificationUI() (panel
+          // içeriğini yeniden render eden kod) arada bir dalda beklenmedik bir
+          // hata/gecikme yaşarsa, fonksiyon o dala hiç ulaşmadan kesiliyor ve
+          // closeNotificationPanel() ÇAĞRILMADAN forum ekranı açılıyordu —
+          // sonuç: forum arka planda doğru açılmış olsa da panel (z-index:1001,
+          // koyu arka plan) üstünde kalıp "siyah ekran" gibi görünüyordu. Geri
+          // tuşu çalışıyordu çünkü o ayrı bir mekanizmadan (BACK_CLOSABLE_IDS)
+          // panели kapatıyordu. Çözüm: paneli EN BAŞTA, hangi type olursa olsun
+          // ve olası bir hataya rağmen (try/finally) kapatmak — açılacak hedef
+          // ekran her zaman temiz bir panelin ardından açılsın.
+          closeNotificationPanel();
+          try {
+            // Okundu olarak işaretle
+            const wasUnread = await markNotifRead(id);
+            if (wasUnread) updateNotificationUI();
 
-          if (type === 'comment') {
-            // Yorumun yapıldığı uygulamanın detayına git ve yorumlar bölümüne kaydır
-            const appId = this.dataset.appId;
-            const commentId = this.dataset.commentId;
-            closeNotificationPanel();
-            goToAppComment(appId, commentId);
-          } else if (type === 'rating') {
-            // Puanın verildiği uygulamanın detayına git ve yorumlar/puan bölümüne kaydır
-            const appId = this.dataset.appId;
-            closeNotificationPanel();
-            goToAppComment(appId, null);
-          } else if (type === 'forum' || type === 'mention' || type === 'topicLike' || type === 'postLike' || type === 'topicReply') {
-            const topicId = this.dataset.topicId;
-            closeNotificationPanel();
-            openForumTopicById(topicId);
-          } else if (type === 'sohbet') {
-            const topicId = this.dataset.topicId; // 'sohbet_{kategori}'
-            closeNotificationPanel();
-            openSohbetCategoryById(String(topicId || '').slice('sohbet_'.length));
-          } else if (type === 'broadcast') {
-            closeNotificationPanel();
-          } else if (type === 'live') {
-            closeNotificationPanel();
-            if (liveCurrentStream) liveOpenWatch();
-            else showToast('Yayın artık aktif değil', 'info');
-          } else {
-            // Yeni uygulama bildirimi: artık doğrudan indirme/URL açma yapılmıyor —
-            // kullanıcı her zaman uygulamanın kart/detay sayfasına yönlendiriliyor,
-            // indirme oradaki "İndir" butonuna basınca kendi isteğiyle başlıyor.
-            const appId = this.dataset.appId;
-            const app = allApps.find(a => String(a.id) === String(appId));
-            if (app) {
-              closeNotificationPanel();
-              showAppDetail(app);
+            if (type === 'comment') {
+              // Yorumun yapıldığı uygulamanın detayına git ve yorumlar bölümüne kaydır
+              const appId = this.dataset.appId;
+              const commentId = this.dataset.commentId;
+              goToAppComment(appId, commentId);
+            } else if (type === 'rating') {
+              // Puanın verildiği uygulamanın detayına git ve yorumlar/puan bölümüne kaydır
+              const appId = this.dataset.appId;
+              goToAppComment(appId, null);
+            } else if (type === 'forum' || type === 'mention' || type === 'topicLike' || type === 'postLike' || type === 'topicReply') {
+              const topicId = this.dataset.topicId;
+              openForumTopicById(topicId);
+            } else if (type === 'sohbet') {
+              const topicId = this.dataset.topicId; // 'sohbet_{kategori}'
+              openSohbetCategoryById(String(topicId || '').slice('sohbet_'.length));
+            } else if (type === 'broadcast') {
+              // panel zaten kapatıldı, ek bir işlem yok
+            } else if (type === 'live') {
+              if (liveCurrentStream) liveOpenWatch();
+              else showToast('Yayın artık aktif değil', 'info');
             } else {
-              showToast('Uygulama bulunamadı, kaldırılmış olabilir', 'error');
+              // Yeni uygulama bildirimi: artık doğrudan indirme/URL açma yapılmıyor —
+              // kullanıcı her zaman uygulamanın kart/detay sayfasına yönlendiriliyor,
+              // indirme oradaki "İndir" butonuna basınca kendi isteğiyle başlıyor.
+              const appId = this.dataset.appId;
+              const app = allApps.find(a => String(a.id) === String(appId));
+              if (app) {
+                showAppDetail(app);
+              } else {
+                showToast('Uygulama bulunamadı, kaldırılmış olabilir', 'error');
+              }
             }
+          } catch (e) {
+            console.error('Bildirime tıklama işlenirken hata (panel yine de kapatıldı):', e);
           }
         };
         
@@ -19012,9 +19023,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     
     function toggleNotifications() {
       const wasOpen = notificationPanel.classList.contains('show');
+      const willOpen = !wasOpen;
+      // [fix: "sayfa scroll edilmişken zile basınca panel ekranın altında/
+      // yanlış yerde açılıyor"] KÖK NEDEN: lockBodyScroll() (html.scroll-locked
+      // class'ını ekleyip --scroll-lock-y'yi hesaplayan fonksiyon) panele
+      // '.show' class'ı EKLENDİKTEN SONRA çağrılıyordu. '.show' eklendiği anda
+      // tarayıcı hemen slideInRight animasyonunu (scroll-locked olmayan,
+      // telafisiz keyframe) başlatıyor; html.scroll-locked bir sonraki
+      // satırda eklense bile animasyon zaten yanlış keyframe setiyle
+      // başlamış oluyordu — panel scroll telafisi (--scroll-lock-y)
+      // uygulanmadan, body'nin kaymış koordinat sistemine göre render
+      // ediliyordu. Çözüm: scroll kilidini (ve dolayısıyla html.scroll-locked
+      // + --scroll-lock-y'yi) '.show' eklenmeden ÖNCE kurmak, böylece doğru
+      // (telafili) CSS kuralı/animasyonu daha en baştan geçerli olur.
+      if (willOpen && typeof lockBodyScroll === 'function') lockBodyScroll(); // arka plan sayfası kaymasın, sadece panel içi (favori takım listesi dahil) scroll etsin
       notificationPanel.classList.toggle('show');
       if (notificationPanel.classList.contains('show')) {
-        if (!wasOpen && typeof lockBodyScroll === 'function') lockBodyScroll(); // arka plan sayfası kaymasın, sadece panel içi (favori takım listesi dahil) scroll etsin
         currentNotificationIndex = -1;
         if (typeof refreshPushStatusUI === 'function') refreshPushStatusUI();
         // Panel her açıldığında favori takım listesini tazelemeyi dene — ilk
