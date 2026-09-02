@@ -19956,6 +19956,34 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
+    // FIX: "Banladığım kişide uygulama açılıyor" sorunu — sekme/uygulama uzun süre
+    // arka planda kaldığında (ör. kullanıcı ban YENİRKEN uygulaması arka plandaydı,
+    // sonra öne getirdi) bazı mobil WebView/tarayıcılarda RTDB'nin WebSocket bağlantısı
+    // askıya alınıp öne dönüldüğünde hemen değil, gecikmeli (bazen hiç görünmeyecek
+    // kadar geç) yeniden bağlanabiliyor. watchUserStatus'un .on('value') dinleyicisi
+    // teoride gerçek zamanlı olsa da, bu ara durumda kullanıcı ban/kick edilmiş olsa
+    // bile ekranda hâlâ eski (banlanmadan önceki) "içeride" hali görünmeye devam
+    // edebiliyordu — admin panelinde banned:true doğru yazılmış olsa bile. Sayfa/
+    // uygulama her görünür hale geldiğinde (visibilitychange -> visible), giriş
+    // yapılmışsa users/{uid} kaydını AYRICA bir .once('value') ile zorla tazeleyip
+    // renderAuthUI'yi gerçek güncel durumla yeniden çalıştırıyoruz — bağlantı askıda
+    // kalmış olsa bile banlı/kicklenmiş kullanıcı öne döner dönmez doğru ekranı görür.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      if (!currentUser || !firebaseReady) return;
+      const uidAtCall = currentUser.uid;
+      firebaseDB.ref('users/' + uidAtCall).once('value').then(snap => {
+        if (!currentUser || currentUser.uid !== uidAtCall) return; // bu arada hesap değişti/çıkış yapıldı
+        if (!snap.exists()) return; // silinme durumu zaten watchUserStatus'taki dinleyicide ele alınıyor
+        const val = snap.val() || {};
+        const approved = val.approved === true;
+        const banned = val.banned === true;
+        const kickedUntil = Number(val.kickedUntil || 0);
+        const kicked = kickedUntil > Date.now();
+        renderAuthUI(currentUser, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '', val.banReason || '');
+      }).catch(e => dlog('[Auth] visibilitychange durum tazeleme başarısız:', e && e.message));
+    });
+
     // Kick süresi dolduğunda (Firebase'deki veri değişmese bile) ekranı otomatik yeniden
     // değerlendirmek için tek seferlik zamanlayıcı. 'value' dinleyicisi sadece veri
     // değiştiğinde tetiklenir; kickedUntil zamanı geçtiğinde veri aynı kaldığından süre
