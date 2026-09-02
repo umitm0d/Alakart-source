@@ -34520,12 +34520,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const teaserBtn5 = document.getElementById('umitTeaserBtn');
       if (teaserBtn5) teaserBtn5.style.display = 'none';
       futbolEnsureLoaded();
-      if (typeof futbolStartLivePoll === 'function') futbolStartLivePoll();
+      // NOT: futbolStartLivePoll() artık burada DEĞİL — polling Futbol
+      // ekranından bağımsız, uygulama açıldığında global olarak başlar (bkz.
+      // aşağıdaki "gol takibini uygulama genelinde başlat" bloğu) ki gol
+      // sesi/toast'ı kullanıcı başka bir sekmedeyken de gelsin.
     }
     function closeFutbol() {
       document.getElementById('futbolView').style.display = 'none';
       if (typeof futbolCloseMatchDetail === 'function') futbolCloseMatchDetail();
-      if (typeof futbolStopLivePoll === 'function') futbolStopLivePoll();
+      // NOT: futbolStopLivePoll() artık burada DEĞİL — Futbol ekranından
+      // çıkılsa bile gol takibi (ses/toast) arka planda çalışmaya devam eder.
       document.getElementById('futbolNavBadge')?.classList.remove('active');
       const teaserBtn6 = document.getElementById('umitTeaserBtn');
       if (teaserBtn6) teaserBtn6.style.display = '';
@@ -34719,14 +34723,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       }
     }
-    // Ekrandaki günün ("Maçlar" sekmesi) verisini cache'i bypass ederek
-    // yeniden çeker, DOM'u günceller ve gol tespiti yapar. Sadece o an
-    // gerçekten görünen gün/sekme için çalışır; arada kullanıcı günü/sekmeyi
-    // değiştirmişse (fetch dönene kadar) sonucu sessizce atar.
+    // [fix: "gol sesi/bildirimi Futbol sekmesinde değilken (ör. Sohbet'teyken)
+    // gelmiyor"] Kök sebep: futbolStartLivePoll() SADECE openFutbol() içinde
+    // çağrılıyordu ve closeFutbol() onu durduruyordu — yani istemci-taraflı gol
+    // tespiti (futbolLiveDetectEvents) yalnızca kullanıcı fiilen Futbol ekranını
+    // açık tutarken çalışıyordu. Kullanıcı Sohbet/Forum/ana ekrandayken bu
+    // polling hiç başlamıyor, gol algılama tamamen PLAY_MATCH_SOUND push'una
+    // kalıyordu — push gecikirse/kaybolursa (bildirim izni yok, arka plan
+    // senkronizasyonu başarısız vb.) hiçbir ses/toast görünmüyordu.
+    // Çözüm: polling'i Futbol sekmesinden bağımsız hale getirip uygulama
+    // (sekme) her açıldığında/foreground'a döndüğünde başlatıyoruz. DOM
+    // güncellemesi (futbolContent.innerHTML) hâlâ SADECE Futbol ekranı görünür
+    // ve "fikstur" alt sekmesindeyken yapılır — gol TESPİTİ ise sekmeden
+    // bağımsız her tick'te çalışır, böylece Sohbet'teyken de ses/toast gelir.
     async function futbolLiveRefreshCurrentDay() {
-      if (futbolCurrentSubTab !== 'fikstur') return;
-      const view = document.getElementById('futbolView');
-      if (!view || view.style.display === 'none') return;
       const offset = futbolCurrentDayOffset;
       const dayParam = futbolDayParamFor(offset);
       try {
@@ -34735,8 +34745,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const data = await res.json();
         const isFirst = !futbolDayCache[dayParam];
         futbolDayCache[dayParam] = data;
+        // Gol/kart tespiti ve toast+ses tetiklemesi: Futbol ekranı kapalı
+        // olsa bile (ör. Sohbet'teyken) burada çalışır.
         futbolLiveDetectEvents(data, isFirst);
-        if (futbolCurrentSubTab === 'fikstur' && futbolCurrentDayOffset === offset) {
+        // Ekran güncellemesi sadece gerçekten görünürse yapılır.
+        const view = document.getElementById('futbolView');
+        const visible = view && view.style.display !== 'none';
+        if (visible && futbolCurrentSubTab === 'fikstur' && futbolCurrentDayOffset === offset) {
           const contentEl = document.getElementById('futbolContent');
           if (contentEl) contentEl.innerHTML = futbolDayHTML(data);
         }
@@ -34749,20 +34764,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function futbolStopLivePoll() {
       if (futbolLivePollTimerId) { clearInterval(futbolLivePollTimerId); futbolLivePollTimerId = null; }
     }
-    // Sekme arka plana alındığında (kilit, uygulama değişimi) polling'i
-    // durdurup geri dönüldüğünde hemen bir kez tazeleyip yeniden başlatıyoruz
-    // — pil tasarrufu + arka planda biriken "sahte" gol toast'larının önüne geçer.
+    // Uygulama sekmesi arka plana alındığında (kilit, uygulama değişimi)
+    // pil tasarrufu için polling durur; geri dönüldüğünde hemen bir kez
+    // tazelenip yeniden başlar. ARTIK Futbol ekranının açık olup olmamasına
+    // bakmıyor — sekme foreground'daysa (kullanıcı Sohbet'te de olsa) gol
+    // takibi çalışmaya devam eder.
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         futbolStopLivePoll();
       } else {
-        const view = document.getElementById('futbolView');
-        if (view && view.style.display !== 'none' && futbolCurrentSubTab === 'fikstur') {
-          futbolLiveRefreshCurrentDay();
-          futbolStartLivePoll();
-        }
+        futbolLiveRefreshCurrentDay();
+        futbolStartLivePoll();
       }
     });
+    // Gol takibini uygulama genelinde başlat: sayfa açıldığı an (kullanıcı
+    // henüz Futbol sekmesine hiç girmemiş olsa bile) polling arka planda
+    // çalışmaya başlar, böylece Sohbet/Forum/ana ekrandayken de gol
+    // olduğunda ses+toast tetiklenir. Sekme o an gizliyse (arka plan
+    // tab'ı/kilit ekranı) visibilitychange zaten devreye girip başlatacağı
+    // için burada gereksiz istek atılmaz.
+    if (!document.hidden) {
+      futbolStartLivePoll();
+    }
     // FotMob'un döndürdüğü liglerden yalnızca izlenenleri göstermek için:
     // her lig FotMob tarafında (id, name, ccode) üçlüsüyle geliyor.
     //
