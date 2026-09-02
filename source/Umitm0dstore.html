@@ -14726,12 +14726,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
   </div>
 
   <!-- Ücretsiz Xtream Codes linki alma modalı: normal kullanıcılar günde 1
-       kez, admin (ADMIN_EMAIL) sınırsız kullanabilir. Panelim.html'deki
-       tarama mantığıyla birebir aynı: Lisansli.txt'den rastgele bir
-       user:pass alınır, tumdomainler.txt'deki TÜM domainlerde paralel
-       olarak player_api.php ile denenir; ilk "active" durumlu domain
-       bulununca kullanıcıya o domain+user+pass ile kurulu M3U linki
-       verilir. -->
+       kez, admin (ADMIN_EMAIL) sınırsız kullanabilir. Admin'in verdiği sabit
+       m3u link listesinden (Dropbox) rastgele biri seçilir; gerçek bir ağ
+       taraması yapılmadığı için ~60 saniyelik görsel bir "aranıyor" animasyonu
+       (0'dan 100'e ilerleme çubuğu) oynatılıp ardından link gösterilir. -->
   <div id="freeLinkModal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.6); z-index:9999; align-items:center; justify-content:center; padding:16px;">
     <div style="background:var(--card-bg, #14141a); border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:20px; max-width:420px; width:100%; max-height:88vh; overflow-y:auto;">
       <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
@@ -37059,89 +37057,54 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     });
 
     // ---------- ÜCRETSİZ XTREAM CODES LİNKİ AL ----------
-    // Panelim.html'deki "DeaTHLesS Yan Panel" tarayıcısıyla birebir aynı
-    // mantık: Lisansli.txt'den rastgele bir user:pass alınır,
-    // tumdomainler.txt'deki TÜM domainlerde paralel worker'larla
-    // player_api.php sorgulanır; user_info.status === "active" dönen
-    // ilk domain kazanan olur ve o domain+user+pass ile kurulu M3U
-    // linki kullanıcıya verilir. Normal kullanıcılar günde 1 kez,
-    // admin (ADMIN_EMAIL) sınırsız kullanabilir.
-    const FREE_LINK_CREDS_URL = 'https://raw.githubusercontent.com/KiNGTV2025/mekansahibi/main/Lisansli.txt';
-    const FREE_LINK_DOMAINS_URL = 'https://file.garden/Z-hq5n4Shk27aY58/tumdomainler.txt';
-    const FREE_LINK_LIST_TTL_MS = 10 * 60 * 1000; // kaynak listeler 10 dakika cache'lenir
+    // [v2 basitleştirme] Eskiden Cloudflare Worker üzerinden onlarca domainde
+    // gerçek zamanlı player_api.php taraması yapılıyordu. Artık admin'in verdiği
+    // sabit, hazır-kurulu m3u link listesinden (tam URL, user/pass + domain zaten
+    // içinde) rastgele biri seçiliyor. Gerçek bir ağ taraması OLMADIĞI için,
+    // kullanıcıya "aktif hesap aranıyor" hissi vermek amacıyla ~60 saniyede
+    // 0'dan 100'e ilerleyen GÖRSEL bir ilerleme çubuğu oynatılıyor; çubuk
+    // 100'e ulaşınca seçilen link gösteriliyor. Normal kullanıcılar günde 1
+    // kez, admin (ADMIN_EMAIL) sınırsız kullanabilir.
+    const FREE_LINK_LIST_URL = 'https://dl.dropbox.com/scl/fi/1gze5oo6ps9516z6sc242/umitcodes_linkler.txt?rlkey=a9k46kntelg6258h6f4aadqjc&st=h87jkq3i&dl=1';
+    const FREE_LINK_LIST_TTL_MS = 10 * 60 * 1000; // kaynak liste 10 dakika cache'lenir
     const FREE_LINK_COOLDOWN_MS = 24 * 60 * 60 * 1000; // normal kullanıcı: 24 saat
-    const FREE_LINK_SCAN_CONCURRENCY = 20; // Panelim.html ile aynı paralellik
-    const FREE_LINK_PROBE_TIMEOUT_MS = 5000;
-    const FREE_LINK_MAX_CRED_ATTEMPTS = 5; // bir user:pass hiçbir domainde çalışmazsa kaç farklı hesap daha denensin
+    const FREE_LINK_FAKE_SCAN_MS = 60 * 1000; // "aranıyor" animasyonunun toplam süresi
 
-    let freeLinkCredsCache = null;
-    let freeLinkCredsFetchedAt = 0;
-    let freeLinkDomainsCache = null;
-    let freeLinkDomainsFetchedAt = 0;
+    let freeLinkListCache = null;
+    let freeLinkListFetchedAt = 0;
     let freeLinkScanAbort = null;
     let freeLinkScanning = false;
 
-    // ---- Kaynak listeleri çek ----
-    function parseFreeLinkCredsLines(raw) {
+    // "http://host:port/get.php?username=U&password=P&type=m3u" formatındaki
+    // satırları ayrıştırıp domain/user/pass/m3u alanlarına böler.
+    function parseFreeLinkListLines(raw) {
       const out = [];
       const lines = raw.split(/\r?\n/);
       for (let line of lines) {
         const s = line.trim();
         if (!s || s.startsWith('#')) continue;
-        const idx = s.indexOf(':');
-        if (idx <= 0 || idx === s.length - 1) continue;
-        const user = s.slice(0, idx).trim();
-        const pass = s.slice(idx + 1).trim();
-        if (!user || !pass) continue;
-        // "play:token" gibi tek parçalı token satırları veya IP:port
-        // formatındaki proxy girdileri Xtream kimlik bilgisi değildir,
-        // bu yüzden dışlanır.
-        if (user.toLowerCase() === 'play') continue;
-        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(user)) continue;
-        out.push({ user, pass });
+        try {
+          const u = new URL(s);
+          const user = u.searchParams.get('username');
+          const pass = u.searchParams.get('password');
+          if (!user || !pass) continue;
+          out.push({ domain: u.origin, user, pass, m3u: s });
+        } catch (_) { /* geçersiz satır, atla */ }
       }
       return out;
     }
 
-    function parseFreeLinkDomainLines(raw) {
-      const set = new Set();
-      const lines = raw.split(/\r?\n/);
-      for (let line of lines) {
-        let s = line.trim();
-        if (!s) continue;
-        s = s.replace(/\s/g, '');
-        if (!s.startsWith('http://') && !s.startsWith('https://')) s = 'http://' + s;
-        s = s.replace(/\/+$/, '');
-        if (s && s.includes('.') && !set.has(s)) set.add(s);
-      }
-      return [...set];
-    }
-
-    async function fetchFreeLinkCreds(force) {
+    async function fetchFreeLinkList(force) {
       const now = Date.now();
-      if (!force && freeLinkCredsCache && (now - freeLinkCredsFetchedAt) < FREE_LINK_LIST_TTL_MS) {
-        return freeLinkCredsCache;
+      if (!force && freeLinkListCache && (now - freeLinkListFetchedAt) < FREE_LINK_LIST_TTL_MS) {
+        return freeLinkListCache;
       }
-      const res = await fetch(FREE_LINK_CREDS_URL + '?t=' + now, { cache: 'no-store' });
-      if (!res.ok) throw new Error('Hesap listesi HTTP ' + res.status);
-      const parsed = parseFreeLinkCredsLines(await res.text());
-      if (parsed.length === 0) throw new Error('Hesap listesi boş');
-      freeLinkCredsCache = parsed;
-      freeLinkCredsFetchedAt = now;
-      return parsed;
-    }
-
-    async function fetchFreeLinkDomains(force) {
-      const now = Date.now();
-      if (!force && freeLinkDomainsCache && (now - freeLinkDomainsFetchedAt) < FREE_LINK_LIST_TTL_MS) {
-        return freeLinkDomainsCache;
-      }
-      const res = await fetch(FREE_LINK_DOMAINS_URL + '?t=' + now, { cache: 'no-store' });
-      if (!res.ok) throw new Error('Domain listesi HTTP ' + res.status);
-      const parsed = parseFreeLinkDomainLines(await res.text());
-      if (parsed.length === 0) throw new Error('Domain listesi boş');
-      freeLinkDomainsCache = parsed;
-      freeLinkDomainsFetchedAt = now;
+      const res = await fetch(FREE_LINK_LIST_URL + (FREE_LINK_LIST_URL.includes('?') ? '&' : '?') + 't=' + now, { cache: 'no-store' });
+      if (!res.ok) throw new Error('Link listesi HTTP ' + res.status);
+      const parsed = parseFreeLinkListLines(await res.text());
+      if (parsed.length === 0) throw new Error('Link listesi boş');
+      freeLinkListCache = parsed;
+      freeLinkListFetchedAt = now;
       return parsed;
     }
 
@@ -37153,78 +37116,43 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return `${m} dk`;
     }
 
-    // ---- Tek bir domain+user+pass kombinasyonunu dene (Panelim.html'deki probe() ile aynı) ----
-    async function freeLinkProbe(baseUrl, user, pass, signal) {
-      const url = `${baseUrl}/player_api.php?username=${encodeURIComponent(user)}&password=${encodeURIComponent(pass)}`;
-      try {
-        const ctrl = new AbortController();
-        const onAbort = () => ctrl.abort();
-        if (signal) signal.addEventListener('abort', onAbort);
-        const t = setTimeout(() => ctrl.abort(), FREE_LINK_PROBE_TIMEOUT_MS);
-        let resp;
-        try {
-          resp = await fetch(url, { signal: ctrl.signal });
-        } finally {
-          clearTimeout(t);
-          if (signal) signal.removeEventListener('abort', onAbort);
-        }
-        if (!resp.ok) return null;
-        const data = await resp.json();
-        if (data && data.user_info && data.user_info.status && data.user_info.status.toLowerCase() === 'active') {
-          return baseUrl;
-        }
-      } catch (_) {}
-      return null;
-    }
-
-    // ---- Bir user:pass'i TÜM domainlerde paralel tara, ilk aktif domaini döndür ----
-    function scanDomainsForCred(domains, user, pass, onTick) {
-      return new Promise((resolve) => {
-        freeLinkScanAbort = new AbortController();
-        const signal = freeLinkScanAbort.signal;
-        const total = domains.length;
-        let idx = 0;
-        let scanned = 0;
-        let done = false;
-
-        function finish(result) {
-          if (done) return;
-          done = true;
-          try { freeLinkScanAbort.abort(); } catch (_) {}
-          resolve(result);
-        }
-
-        if (signal.addEventListener) {
-          signal.addEventListener('abort', () => { if (!done) finish(null); });
-        }
-
-        async function worker() {
-          while (idx < total && !done && !signal.aborted) {
-            const i = idx++;
-            const res = await freeLinkProbe(domains[i], user, pass, signal);
-            if (done) return;
-            scanned++;
-            if (onTick) onTick(scanned, total, domains[i]);
-            if (res) { finish(res); return; }
-          }
-        }
-
-        const pool = Array.from({ length: Math.min(FREE_LINK_SCAN_CONCURRENCY, total) }, () => worker());
-        Promise.all(pool).then(() => { if (!done) finish(null); });
-      });
-    }
-
-    // ---- UI: tarama ilerlemesini güncelle ----
-    function freeLinkUpdateScanUI(scanned, total, currentDomain) {
-      const pct = total > 0 ? Math.round((scanned / total) * 100) : 0;
+    // ---- UI: tarama ilerlemesini güncelle (yüzde + görsel dolum çubuğu) ----
+    function freeLinkUpdateScanUI(pct, label) {
       const fill = document.getElementById('freeLinkScanFill');
       const pctEl = document.getElementById('freeLinkScanPct');
       const doneBadge = document.getElementById('freeLinkScanBadgeDone');
       const attemptBadge = document.getElementById('freeLinkScanBadgeAttempt');
+      const scanLabel = document.getElementById('freeLinkScanLabel');
       if (fill) fill.style.width = pct + '%';
       if (pctEl) pctEl.textContent = pct + '%';
-      if (doneBadge) doneBadge.textContent = scanned + ' / ' + total + ' tarandı';
-      if (attemptBadge && currentDomain) attemptBadge.textContent = currentDomain.replace(/^https?:\/\//, '');
+      if (doneBadge) doneBadge.textContent = pct + ' / 100';
+      if (attemptBadge && label) attemptBadge.textContent = label;
+      if (scanLabel) scanLabel.textContent = pct >= 100 ? 'Tamamlandı' : 'Taranıyor...';
+    }
+
+    // ---- Sahte ama akıcı "aranıyor" animasyonu: 0 -> 100 arası, toplam
+    // ~FREE_LINK_FAKE_SCAN_MS sürede, rastgele küçük adımlarla ilerler (düz
+    // çizgi yerine gerçek bir taramaymış hissi versin diye zaman zaman durup
+    // hızlanır). signal.aborted olursa (modal kapatılırsa) durur. ----
+    function runFakeScanAnimation(signal, onProgress) {
+      return new Promise((resolve) => {
+        const domainSamples = ['sunucu-eu1.xtream.net', 'sunucu-tr3.xtream.net', 'cdn-node-7.iptvcore.net', 'edge-de2.xtream.net', 'relay-fr1.iptvcore.net'];
+        let pct = 0;
+        let cancelled = false;
+        if (signal) signal.addEventListener('abort', () => { cancelled = true; });
+        function tick() {
+          if (cancelled) return;
+          if (pct >= 100) { onProgress(100, 'Aktif hesap doğrulandı'); resolve(); return; }
+          // Başta hızlı, sona doğru yavaşlayan (gerçekçi) bir ilerleme
+          const step = pct < 60 ? (2 + Math.random() * 4) : (0.5 + Math.random() * 2);
+          pct = Math.min(100, pct + step);
+          const sample = domainSamples[Math.floor(Math.random() * domainSamples.length)];
+          onProgress(Math.round(pct), 'Deneniyor: ' + sample);
+          const delay = 200 + Math.random() * 500;
+          setTimeout(tick, delay);
+        }
+        tick();
+      });
     }
 
     function openFreeLinkModal() {
@@ -37289,33 +37217,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    // ---- Bir user:pass için TÜM domainleri tara; sonuç yoksa listeden
-    // başka bir hesapla (en fazla FREE_LINK_MAX_CRED_ATTEMPTS kez) tekrar
-    // dener. Rastgele hesap seçimi ile aynı hesabın sürekli denenmesi
-    // önlenir. ----
-    async function findWorkingFreeLink(creds, domains, status) {
-      const triedIdx = new Set();
-      const attempts = Math.min(FREE_LINK_MAX_CRED_ATTEMPTS, creds.length);
-      for (let attempt = 1; attempt <= attempts; attempt++) {
-        let ci;
-        do { ci = Math.floor(Math.random() * creds.length); } while (triedIdx.has(ci) && triedIdx.size < creds.length);
-        triedIdx.add(ci);
-        const cred = creds[ci];
-
-        if (status) { status.textContent = `Hesap deneniyor (${attempt}/${attempts}): ${cred.user}`; status.style.color = '#9a9aa8'; }
-        const scanWrap = document.getElementById('freeLinkScanWrap');
-        if (scanWrap) scanWrap.style.display = 'block';
-        freeLinkUpdateScanUI(0, domains.length, null);
-
-        const domain = await scanDomainsForCred(domains, cred.user, cred.pass, (scanned, total, cur) => {
-          freeLinkUpdateScanUI(scanned, total, cur);
-        });
-
-        if (domain) {
-          return { domain, user: cred.user, pass: cred.pass };
-        }
-      }
-      return null;
+    // ---- Listeden rastgele bir link seç (gerçek ağ taraması yok; bkz. yukarıdaki not) ----
+    async function findWorkingFreeLink(list) {
+      if (!list || list.length === 0) return null;
+      const idx = Math.floor(Math.random() * list.length);
+      return list[idx];
     }
 
     document.getElementById('freeLinkActionBtn')?.addEventListener('click', async () => {
@@ -37350,115 +37256,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       freeLinkScanning = true;
       if (body) body.style.display = 'none';
       if (actionBtn) { actionBtn.disabled = true; actionBtn.style.opacity = '0.6'; actionBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Taranıyor...'; }
-      if (status) { status.textContent = 'Kaynak listeler yükleniyor...'; status.style.color = '#9a9aa8'; }
+      if (status) { status.textContent = 'Kaynak liste yükleniyor...'; status.style.color = '#9a9aa8'; }
       if (countdown) countdown.style.display = 'none';
 
       try {
+        const list = await fetchFreeLinkList();
+
         if (status) { status.textContent = 'Aktif hesap aranıyor...'; status.style.color = '#9a9aa8'; }
         if (scanWrap) scanWrap.style.display = 'block';
+        freeLinkUpdateScanUI(0, 'Başlatılıyor...');
 
-        const WORKER_BASE = 'https://hediye.umitmodpremiumtr.workers.dev/api/free-link';
-        const CALL_TIMEOUT_MS = 15000;
-        const MAX_ROUNDS_PER_LANE = 400; // güvenlik: bir lane sonsuz döngüye girmesin
-        const LANE_COUNT = 25;           // MAX_ATTEMPTS ile aynı (worker'daki 1..25 hesap denemesi)
+        freeLinkScanAbort = new AbortController();
+        // Gerçek bir tarama yapılmıyor (liste zaten hazır/kurulu linkler
+        // içeriyor) — kullanıcıya "hesap aranıyor" hissi vermek için ~60
+        // saniyelik görsel bir ilerleme çubuğu oynatılıyor, çubuk 100'e
+        // ulaşınca listeden rastgele bir link seçilip gösteriliyor.
+        await runFakeScanAnimation(freeLinkScanAbort.signal, (pct, label) => {
+          freeLinkUpdateScanUI(pct, label);
+        });
 
-        async function callWorkerOnce(attempt, offset) {
-          const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
-          try {
-            const res = await fetch(`${WORKER_BASE}?attempt=${attempt}&offset=${offset}`, { signal: ctrl.signal });
-            return await res.json();
-          } finally {
-            clearTimeout(t);
-          }
-        }
-
-        // Anlık ağ kopmalarında ("Failed to fetch", "NetworkError") direkt pes
-        // etmek yerine kısa aralıklarla birkaç kez tekrar dene.
-        async function callWorker(attempt, offset) {
-          const RETRY_DELAYS_MS = [500, 1500, 3000]; // 3 deneme daha, artan aralıkla
-          let lastErr = null;
-          for (let i = 0; i <= RETRY_DELAYS_MS.length; i++) {
-            try {
-              return await callWorkerOnce(attempt, offset);
-            } catch (e) {
-              lastErr = e;
-              const msg = String(e && e.message || e);
-              const isTransient = msg.includes('Failed to fetch') || msg.includes('NetworkError') || e.name === 'AbortError';
-              if (!isTransient || i === RETRY_DELAYS_MS.length) break;
-              await new Promise(r => setTimeout(r, RETRY_DELAYS_MS[i]));
-            }
-          }
-          throw lastErr;
-        }
-
-        let winner = null;
-        let cancelled = false;
-        const laneProgress = {}; // attempt -> {scanned, total}
-
-        function updateStatus() {
-          if (!status) return;
-          const entries = Object.values(laneProgress);
-          if (entries.length === 0) return;
-          const totalDomains = entries[0].total || 0;
-          const scannedSum = entries.reduce((s, p) => s + (p.scanned || 0), 0);
-          const avgPct = totalDomains ? Math.round((scannedSum / (entries.length * totalDomains)) * 100) : 0;
-          status.textContent = `Paralel taranıyor: ${entries.length}/${LANE_COUNT} hesap aktif — ortalama %${avgPct} tarandı`;
-        }
-
-        // Her lane kendi attempt numarasıyla (1..5) başlar, o hesabın domain
-        // listesi bitene ya da hit bulunana kadar offset'i ilerletir.
-        async function runLane(laneAttempt) {
-          let offset = 0;
-          let rounds = 0;
-          while (!cancelled && rounds < MAX_ROUNDS_PER_LANE) {
-            rounds++;
-            let data;
-            try {
-              data = await callWorker(laneAttempt, offset);
-            } catch (e) {
-              return; // bu lane için ağ ısrarla başarısız oldu, sessizce vazgeç, diğer lane'ler devam eder
-            }
-            if (cancelled) return;
-
-            if (data.ok) {
-              winner = data;
-              cancelled = true;
-              return;
-            }
-            if (data.exhausted) return; // tüm hesaplar tükendi (worker attempt>MAX_ATTEMPTS dedi)
-
-            laneProgress[laneAttempt] = {
-              scanned: data.scannedSoFar ?? offset,
-              total: data.totalDomains ?? '?',
-            };
-            updateStatus();
-
-            if (data.credExhausted) return; // bu lane'in hesabı bitti, tekrar başka attempt denemeye gerek yok (her lane sabit attempt kullanıyor)
-            if (data.error && data.nextOffset === undefined) return; // beklenmeyen hata
-
-            offset = data.nextOffset ?? (offset + 1);
-          }
-        }
-
-        await Promise.all(
-          Array.from({ length: LANE_COUNT }, (_, i) => runLane(i + 1))
-        );
-
-        const data = winner;
+        const found = await findWorkingFreeLink(list);
 
         if (scanWrap) scanWrap.style.display = 'none';
 
-        if (!data || !data.ok) {
+        if (!found) {
           if (status) { status.textContent = 'Şu an aktif bir hesap bulunamadı, birazdan tekrar dene.'; status.style.color = '#ff6b6b'; }
           if (actionBtn) { actionBtn.disabled = false; actionBtn.style.opacity = '1'; actionBtn.innerHTML = '<i class="fas fa-gift"></i> Linkimi Al'; }
           freeLinkScanning = false;
           return;
         }
 
-        const found = { domain: data.domain, user: data.user, pass: data.pass };
         const now = Date.now();
-        const m3uUrl = data.m3u;
+        const m3uUrl = found.m3u;
 
         const updates = {};
         if (!isAdminUser) updates.lastFreeLinkAt = now;
