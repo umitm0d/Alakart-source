@@ -19840,6 +19840,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       userStatusFirstSnapPromise = new Promise(resolve => { userStatusFirstSnapResolve = resolve; });
       userStatusRef.on('value', snap => {
         if (userStatusFirstSnapResolve) { userStatusFirstSnapResolve(snap.val()); userStatusFirstSnapResolve = null; }
+        // FIX: Admin bir kullanıcıyı "Sil" ile users/{uid} kaydını kaldırdığında,
+        // o kullanıcının cihazında oturum AÇIK kalmışsa (signOut yapılmadıysa) bu
+        // dinleyici snap.val() = null alır ve val = {} olarak devam ederdi — yani
+        // silinen kullanıcı "banlı değil, onaysız normal bekleyen üye" gibi render
+        // edilir, oturumu hiç kapatılmazdı. Kullanıcı uygulamada gezinmeye devam
+        // ederken favoriler/bildirim tercihi/forum aktivitesi/cihaz kaydı gibi
+        // users/{uid}/<tekAlan> yazan onlarca ayrı set()/update() çağrısından biri
+        // tetiklenince, kayıt PARÇA PARÇA (requestedAt/memberId/discoverySource
+        // OLMADAN) kendiliğinden geri oluşuyordu — admin panelinde "eski kayıt"
+        // olarak görünen tam olarak bu "hayalet" kayıtlardı. Aynı cihaz/oturum
+        // temizliği selfDeviceRef dinleyicisinde zaten yapılıyordu (bkz. yukarısı);
+        // aynı deseni burada da uyguluyoruz: kayıt daha önce en az bir kez var
+        // olarak görüldüyse ve şimdi yoksa (silindiyse), oturumu zorla kapatıp
+        // kullanıcıyı giriş ekranına düşürüyoruz. Böylece "silinen kullanıcı
+        // tekrar üye olduğunda" gerçekten saveUserProfile'ın isNew akışından
+        // geçiyor ve tüm alanlar (requestedAt, memberId, discoverySource dahil)
+        // sıfırdan, eksiksiz yazılıyor.
+        if (!snap.exists()) {
+          if (userStatusRef && userStatusRef._umitSeenOnce) {
+            dlog('[Auth] users/' + user.uid + ' kaydı bulunamadı (silinmiş), oturum kapatılıyor.');
+            const refToClose = userStatusRef;
+            userStatusRef = null;
+            try { refToClose.off(); } catch (e) {}
+            try { firebaseAuth.signOut(); } catch (e) {}
+            showToast('Hesap kaydın kaldırılmış, tekrar giriş yapman gerekiyor.', 'error');
+          }
+          return;
+        }
+        if (userStatusRef) userStatusRef._umitSeenOnce = true;
         const val = snap.val() || {};
         const approved = val.approved === true;
         const banned = val.banned === true;
