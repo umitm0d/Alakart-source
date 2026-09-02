@@ -2347,6 +2347,13 @@
       min-width:15px; height:15px; padding:0 4px; background:#ff4d4d; color: var(--text);
       border-radius:999px; font-size:9.5px; font-weight:800; line-height:15px; text-align:center;
     }
+    /* Yeni özel mesaj geldiğinde "DM'ler" sekmesinde gösterilen mavi nokta —
+       sayı rozetinden (admin-tab-badge) farklı olarak sadece varlık bildirir. */
+    .admin-tab-dot {
+      width:9px; height:9px; border-radius:50%; background:#4fa8ff;
+      box-shadow:0 0 0 2px rgba(79,168,255,0.25);
+      display:inline-block; margin-left:2px;
+    }
     .admin-report-card { background:rgba(255,80,80,0.06); border:1px solid rgba(255,80,80,0.2); border-radius:12px; padding:12px; }
     .admin-report-reason { color:#ff8080; font-size:12.5px; font-weight:700; margin-bottom:4px; }
     .admin-report-meta { color:#8a8a98; font-size:11px; margin-bottom:8px; }
@@ -13400,7 +13407,7 @@ body.low-perf .alarm-text {
       <div class="admin-tabs-row">
         <button class="admin-tab-btn active" id="adminTabApprovals" data-admin-tab="approvals"><i class="fas fa-user-check"></i> Onaylar</button>
         <button class="admin-tab-btn" id="adminTabReports" data-admin-tab="reports"><i class="fas fa-flag"></i> Raporlar<span id="adminReportsTabBadge" class="admin-tab-badge" style="display:none;">0</span></button>
-        <button class="admin-tab-btn" id="adminTabDm" data-admin-tab="dm"><i class="fas fa-envelope-open-text"></i> DM'ler</button>
+        <button class="admin-tab-btn" id="adminTabDm" data-admin-tab="dm"><i class="fas fa-envelope-open-text"></i> DM'ler<span id="adminDmTabDot" class="admin-tab-dot" style="display:none;"></span></button>
         <button class="admin-tab-btn" id="adminTabM3u" data-admin-tab="m3u"><i class="fas fa-link"></i> M3U<span id="adminM3uTabBadge" class="admin-tab-badge" style="display:none;">0</span></button>
         <button class="admin-tab-btn" id="adminTabBroadcast" data-admin-tab="broadcast"><i class="fas fa-bullhorn"></i> Duyuru</button>
         <button class="admin-tab-btn" id="adminTabMaintenance" data-admin-tab="maintenance"><i class="fas fa-screwdriver-wrench"></i> Bakım</button>
@@ -20063,7 +20070,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (content) content.style.display = '';
         return;
       }
-      if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); watchAdminM3uCount(); watchAdminDebugLogsCount(); watchLiveUpdateRequests(); }
+      if (user.email === ADMIN_EMAIL) { loadAdminPanel(); watchPendingApprovalCount(); watchAdminReportsCount(); watchAdminM3uCount(); watchAdminDebugLogsCount(); watchLiveUpdateRequests(); watchAdminDmActivity(); }
       // Profil foto/isim önce DB kaydından (existing), yoksa Auth'tan (user) alınır —
       // TV/QR girişinde user.displayName boş olabileceği için (bkz. saveUserProfile
       // yorumu) DB'deki kayıtlı değer önceliklidir.
@@ -21703,7 +21710,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       else if (tab === 'teaser') renderAdminTeaserTab();
       else if (tab === 'debug') loadAdminDebugTab();
       else if (tab === 'remotekeys') { renderAdminRemoteKeysTab(); startAdminRemoteKeyCapture(); }
-      else if (tab === 'dm') loadAdminDmTab();
+      else if (tab === 'dm') {
+        loadAdminDmTab();
+        // Sekme açıldığı an mevcut en güncel mesaj zamanını "görüldü" say —
+        // mavi nokta kaybolur; sekmedeyken gelen yeni mesajlar da anlık
+        // olarak dot'u güncel tutar (bkz. watchAdminDmActivity → updateAdminDmTabDot).
+        adminDmSetLastSeenTs(Date.now());
+        updateAdminDmTabDot();
+      }
     }
     document.getElementById('adminTabApprovals')?.addEventListener('click', () => setAdminTab('approvals'));
     document.getElementById('adminTabReports')?.addEventListener('click', () => setAdminTab('reports'));
@@ -47320,6 +47334,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // dmEditingMsgId != null iken hangi mesajın düzenlendiğini tutar.
     let dmActiveMessagesCache = [];
     let dmEditingMsgId = null;
+    // Aktif konuşma için "sildim" zaman damgası (bkz. dmMeta/{uid}/{threadId}/clearedAt).
+    // Bu ts'ten ESKİ mesajlar dmActiveMessagesRef listener'ında ekrana hiç girmez —
+    // dmThreads/{threadId} verisi bozulmadan kalır (admin panel tam geçmişi görür),
+    // sadece bu kullanıcının görünümü filtrelenir.
+    let dmActiveClearedAt = 0;
     const DM_MAX_TEXT_LEN = 1000;
     const DM_IMAGE_ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
     const DM_IMAGE_MAX_BYTES = 5 * 1024 * 1024; // 5MB — Cloudinary'ye gidiyor, RTDB'ye değil
@@ -47525,11 +47544,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           );
         });
       });
-      // [yeni] Konuşmayı sil: sadece kendi dmMeta/{uid}/{threadId} kaydını
-      // kaldırır — WhatsApp'taki "sohbeti sil" mantığıyla aynı: mesajların
-      // kendisi (dmThreads/{threadId}) silinmez, karşı tarafın listesi
-      // etkilenmez; karşı taraf yeni mesaj atarsa konuşma kendiliğinden
-      // tekrar listede belirir (dmMeta karşı taraf tarafından yeniden yazılır).
+      // [yeni] Konuşmayı sil: kendi dmMeta/{uid}/{threadId} kaydını listeden
+      // kaldırır VE bir 'clearedAt' zaman damgası bırakır. Mesajların kendisi
+      // (dmThreads/{threadId}) silinmez — admin panelde tam geçmiş görünmeye
+      // devam eder — ama bu kullanıcı konuşmayı TEKRAR açtığında clearedAt'tan
+      // ESKİ mesajlar dmRenderMessages'a hiç girmez (bkz. dmOpenConversationWith
+      // filtresi), yani "sildim, tekrar konuşunca eski mesajlar geri geliyor"
+      // sorunu çözülür. Karşı taraf etkilenmez, kendi geçmişini görmeye devam eder.
       wrap.querySelectorAll('.dm-thread-del-btn').forEach(btn => {
         btn.addEventListener('click', async (e) => {
           e.stopPropagation();
@@ -47544,7 +47565,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           });
           if (!ok) return;
           try {
-            await firebaseDB.ref('dmMeta/' + currentUser.uid + '/' + threadId).remove();
+            const metaRef = firebaseDB.ref('dmMeta/' + currentUser.uid + '/' + threadId);
+            // Mevcut kaydı silmeden ÖNCE otherUid/otherName'i oku — validate şeması
+            // bu iki alanın var olmasını şart koşuyor, remove() sonrası sıfırdan
+            // clearedAt yazmak reddedilir. Var olan kaydın üstüne update ediyoruz.
+            const snap = await metaRef.once('value');
+            const existing = snap.val() || {};
+            // lastTs de sıfırlanıyor: dmRenderThreadList sadece lastTs olan
+            // kayıtları listeler, bu yüzden lastTs olmadan kayıt listeden
+            // otomatik düşer (yeniden mesajlaşınca lastTs tekrar yazılır).
+            await metaRef.update({
+              otherUid: existing.otherUid || dmOtherUidFromThreadId(threadId, currentUser.uid),
+              otherName: existing.otherName || otherName,
+              otherPhoto: existing.otherPhoto || '',
+              lastMessage: '',
+              lastHasImage: false,
+              lastHasFile: false,
+              lastTs: null,
+              unreadCount: 0,
+              clearedAt: Date.now()
+            });
             showToast('Konuşma silindi', 'success');
           } catch (err) {
             console.error('Konuşma silinemedi:', err);
@@ -47588,12 +47628,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       } catch (e) { /* sessizce eski değerlerle devam */ }
 
+      // Bu konuşmayı daha önce "sildik" mi (clearedAt) — varsa o ts'ten önceki
+      // mesajları listeye hiç sokmayacağız (bkz. aşağıdaki filtre).
+      dmActiveClearedAt = 0;
+      try {
+        const metaSnap = await firebaseDB.ref('dmMeta/' + currentUser.uid + '/' + dmActiveThreadId).once('value');
+        const metaVal = metaSnap.val();
+        if (dmActiveThreadId === dmThreadIdFor(currentUser.uid, otherUid)) {
+          dmActiveClearedAt = (metaVal && Number(metaVal.clearedAt)) || 0;
+        }
+      } catch (e) { /* okunamazsa filtresiz devam, veri kaybı olmaz sadece eski mesajlar görünür */ }
+
       if (dmActiveMessagesRef) dmActiveMessagesRef.off();
       dmActiveMessagesRef = firebaseDB.ref('dmThreads/' + dmActiveThreadId).limitToLast(200);
       dmActiveMessagesRef.on('value', snap => {
         if (dmActiveThreadId !== dmThreadIdFor(currentUser.uid, otherUid)) return; // konuşma değişmiş olabilir
         const val = snap.val() || {};
-        const msgs = Object.entries(val).map(([id, m]) => ({ id, ...m })).sort((a, b) => (a.ts || 0) - (b.ts || 0));
+        const msgs = Object.entries(val).map(([id, m]) => ({ id, ...m }))
+          .filter(m => !dmActiveClearedAt || (m.ts || 0) > dmActiveClearedAt) // silinmeden önceki mesajları gizle
+          .sort((a, b) => (a.ts || 0) - (b.ts || 0));
         dmActiveMessagesCache = msgs;
         dmRenderMessages(msgs);
       }, err => {
@@ -47621,6 +47674,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       dmClearSelectedFile();
       dmCancelEditMessage();
       dmActiveMessagesCache = [];
+      dmActiveClearedAt = 0;
       const input = document.getElementById('dmMessageInput');
       if (input) input.value = '';
     }
@@ -48100,6 +48154,49 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let adminDmThreadsCache = [];
     let adminDmActiveThreadId = null;
     let adminDmActiveMsgsRef = null;
+
+    // ---------- "DM'ler" sekmesinde mavi nokta bildirimi ----------
+    // Birisi özelden mesajlaşınca (herhangi iki kullanıcı arasında) admin panelin
+    // "DM'ler" sekme butonunda küçük mavi bir nokta belirir — admin sekmeyi
+    // açıp okuyunca kaybolur. "Okundu" durumu bu cihazda localStorage'a yazılır
+    // (Firebase'e ekstra bir yazma izni gerekmez, admin panel zaten dmThreads
+    // kökünü tam okuyabiliyor — bkz. rules.json dmThreads .read).
+    const ADMIN_DM_SEEN_KEY = 'umitmod_admin_dm_last_seen_ts';
+    let adminDmActivityRef = null;
+    let adminDmLatestTs = 0;
+    function adminDmGetLastSeenTs() {
+      try { return Number(localStorage.getItem(ADMIN_DM_SEEN_KEY)) || 0; } catch (e) { return 0; }
+    }
+    function adminDmSetLastSeenTs(ts) {
+      try { localStorage.setItem(ADMIN_DM_SEEN_KEY, String(ts)); } catch (e) {}
+    }
+    function updateAdminDmTabDot() {
+      const dot = document.getElementById('adminDmTabDot');
+      if (!dot) return;
+      dot.style.display = (adminDmLatestTs > adminDmGetLastSeenTs()) ? 'inline-block' : 'none';
+    }
+    // Admin girişte bir kez başlatılır (bkz. watchPendingApprovalCount'un çağrıldığı
+    // yer). dmThreads kökünü dinler ama sadece EN SON mesaj zaman damgasını
+    // çıkarır — tüm mesaj/resim/dosya içeriğini işlemez, DM sekmesi zaten
+    // açıldığında loadAdminDmTab bunu ayrıca yapıyor.
+    function watchAdminDmActivity() {
+      if (adminDmActivityRef || !firebaseReady || !firebaseDB) return;
+      adminDmActivityRef = firebaseDB.ref('dmThreads');
+      adminDmActivityRef.on('value', snap => {
+        const val = snap.val() || {};
+        let latest = 0;
+        Object.values(val).forEach(msgsObj => {
+          Object.values(msgsObj || {}).forEach(m => {
+            if (m && m.ts && m.ts > latest) latest = m.ts;
+          });
+        });
+        adminDmLatestTs = latest;
+        // Admin şu an zaten "DM'ler" sekmesindeyse yeni gelen mesajı da anında
+        // görmüş sayılır — nokta sekmedeyken tekrar belirmesin.
+        if (adminActiveTab === 'dm') adminDmSetLastSeenTs(latest);
+        updateAdminDmTabDot();
+      }, err => { dlog('Admin DM aktivite izlenemedi:', err && err.message); });
+    }
 
     function loadAdminDmTab() {
       const list = document.getElementById('adminPanelList');
