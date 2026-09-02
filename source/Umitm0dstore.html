@@ -19346,6 +19346,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // içindeki resolve çağrısı) — splash artık bunu bekliyor.
     let authFirstRenderResolve = null;
     const authFirstRenderPromise = new Promise(resolve => { authFirstRenderResolve = resolve; });
+    // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] KÖK NEDEN: "Onaylandın,
+    // hoşgeldin..." geçiş ekranını 1.1sn sonra kapatıp appContent'i açan iki setTimeout
+    // (renderAuthUI'nin approved dalı içinde), kurulduktan sonra İPTAL EDİLMİYORDU ve
+    // çalıştığı anda banned durumunu TEKRAR KONTROL ETMİYORDU. Admin tam bu ~1.1sn'lik
+    // pencerede kullanıcıyı banlarsa: yeni bir renderAuthUI(banned=true) çağrısı gelip
+    // content'i kapatıyor ve banned ekranını açıyordu, AMA eski zamanlayıcı hâlâ ayaktaydı
+    // ve süresi dolunca kör bir şekilde content.style.display='' yaparak banned ekranını
+    // eziyor, gerçek uygulama içeriğini kısa süreliğine açığa çıkarıyordu. Bu değişken
+    // aktif zamanlayıcıyı saklar; renderAuthUI HER çağrıldığında öncekini iptal eder ve
+    // zamanlayıcının kendisi de çalıştığı anda banned/kicked durumunu son kez doğrular.
+    let authWelcomeCloseTimer = null;
     // Kullanıcının kayıt olma zamanı (users/{uid}/requestedAt) — yeni üyelere kayıttan
     // ÖNCE oluşmuş bildirimlerin (yorum/puan/forum/canlı yayın vb.) gösterilmemesi için
     // getAllNotificationItems() içinde timestamp karşılaştırmasında kullanılır.
@@ -20638,6 +20649,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto, banReason) {
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
+      // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] renderAuthUI HER
+      // çağrıldığında (durum ne olursa olsun) daha önce kurulmuş olabilecek "hoşgeldin
+      // geçiş ekranını kapat" zamanlayıcısını iptal ediyoruz. Böylece eski bir approved
+      // render'ından kalan gecikmeli content-açma işlemi, aradan banned/kicked gibi
+      // daha yeni bir render geçmiş olsa bile asla geç gelip content'i zorla açamaz.
+      // Aşağıdaki approved dalı, gerekiyorsa kendi yeni zamanlayıcısını kurar.
+      // 'approvingCloseScheduled' guard'ını da birlikte temizliyoruz — aksi halde
+      // zamanlayıcıyı burada iptal edip flag'i bırakırsak, QR/kod girişi dalı bunu
+      // "zaten kurulu" sanıp bir daha asla yeni kapanış zamanlayıcısı kuramaz ve
+      // gate sonsuza dek açık kalabilir.
+      if (authWelcomeCloseTimer) {
+        clearTimeout(authWelcomeCloseTimer);
+        authWelcomeCloseTimer = null;
+        if (gate) delete gate.dataset.approvingCloseScheduled;
+      }
       // GÜVENLİK KATMANI (EN ÜST, KOŞULSUZ): "Banlı kullanıcı birkaç saniyeliğine bile
       // içeri girebiliyor" sorunu — appContent'i açan çeşitli kod yolları (cihaz limiti
       // ekranı, forceNickname overlay'i vb.) banned kontrolünü kendi mantıklarında ayrı
@@ -20823,10 +20849,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               gatePending.innerHTML = welcomeHtml;
             }
             try { localStorage.setItem('umitWelcomeSeen_' + user.uid, '1'); } catch (e) {}
-            setTimeout(() => {
+            authWelcomeCloseTimer = setTimeout(() => {
+              authWelcomeCloseTimer = null;
               delete gate.dataset.approving;
               if (gate) { gate.style.display = 'none'; gate.classList.add('authGateClosed'); }
-              if (content) content.style.display = '';
+              // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] Bu zamanlayıcı
+              // kurulduğu anda kullanıcı banned değildi, ama 1.1sn'lik bekleme sırasında
+              // admin onu banlamış olabilir. content'i açmadan hemen önce DB'den taze bir
+              // banned/kicked okuması yapıp son kez doğruluyoruz — güncel durum banned/
+              // kicked ise content asla açılmaz (renderAuthUI zaten kendi banned/kicked
+              // ekranını göstermiş/gösterecektir).
+              if (user && firebaseDB) {
+                firebaseDB.ref('users/' + user.uid).once('value').then(snap => {
+                  const v = snap.val() || {};
+                  const stillBanned = v.banned === true;
+                  const stillKickedUntil = Number(v.kickedUntil || 0);
+                  const stillKicked = stillKickedUntil > Date.now();
+                  if (!stillBanned && !stillKicked) { if (content) content.style.display = ''; }
+                }).catch(() => { if (content) content.style.display = ''; });
+              } else {
+                if (content) content.style.display = '';
+              }
             }, 1100);
           }
         } else if (gate && gate.dataset.approving === '1') {
@@ -20841,11 +20884,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (gatePending) gatePending.innerHTML = welcomeHtml;
           if (!gate.dataset.approvingCloseScheduled) {
             gate.dataset.approvingCloseScheduled = '1';
-            setTimeout(() => {
+            authWelcomeCloseTimer = setTimeout(() => {
+              authWelcomeCloseTimer = null;
               delete gate.dataset.approving;
               delete gate.dataset.approvingCloseScheduled;
               if (gate) { gate.style.display = 'none'; gate.classList.add('authGateClosed'); }
-              if (content) content.style.display = '';
+              // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] Aynı taze
+              // banned/kicked doğrulaması QR/kod girişi geçiş ekranı için de gerekli —
+              // bkz. yukarıdaki (satır ~20844) aynı düzeltmenin notu.
+              if (user && firebaseDB) {
+                firebaseDB.ref('users/' + user.uid).once('value').then(snap => {
+                  const v = snap.val() || {};
+                  const stillBanned = v.banned === true;
+                  const stillKickedUntil = Number(v.kickedUntil || 0);
+                  const stillKicked = stillKickedUntil > Date.now();
+                  if (!stillBanned && !stillKicked) { if (content) content.style.display = ''; }
+                }).catch(() => { if (content) content.style.display = ''; });
+              } else {
+                if (content) content.style.display = '';
+              }
             }, 1100);
           }
         } else {
