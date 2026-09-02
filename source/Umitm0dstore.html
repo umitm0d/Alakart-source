@@ -15553,16 +15553,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       //    CDN/WebView cache'i yüzünden reload işe yaramadı) otomatik
       //    yenilemeyi bir daha DENEMİYORUZ — aksi halde uygulama sonsuza
       //    kadar kendini yeniler ve kullanılamaz hale gelir.
+      // [fix: "sayfa art arda 2 kez yenileniyor"] Eskiden bu guard SADECE
+      // gelen remoteVersion, URL'deki _uv ile BİREBİR aynıysa devreye
+      // giriyordu. Ama güncelleme iki BAĞIMSIZ kaynaktan farklı "versiyon"
+      // etiketiyle gelebiliyor: version.json/Firebase yolu gerçek sürüm
+      // numarasını (ör. "v123"), SW yolu ise sabit "sw" değerini kullanıyor.
+      // Reload #1 "_uv=v123" ile olurken, yeni sayfa açıldığında SW da
+      // controllerchange'i tetikleyip "sw" ile announceAppUpdate çağırınca
+      // eski birebir karşılaştırma eşleşmiyor ve guard'ı atlatıp İKİNCİ bir
+      // reload'a izin veriyordu. Artık: URL'de HERHANGİ bir _uv değeri
+      // varsa VE sayfa yakın zamanda (son 8 sn içinde) açıldıysa, kaynak/
+      // versiyon etiketi ne olursa olsun tekrar otomatik yenileme
+      // YAPILMIYOR — bu, aynı deploy'un iki ayrı kaynaktan neredeyse aynı
+      // anda algılanmasının sonucu kabul edilir. 8 sn'den uzun süre
+      // geçmişse (yani sayfa gerçekten hâlâ eski sürümde kalmışsa, ör.
+      // CDN/WebView cache'i yüzünden ilk reload işe yaramadıysa) tekrar
+      // denemeye izin verilir ki uygulama kalıcı olarak eski sürümde
+      // takılı kalmasın.
       const urlAttemptedVersion = umitGetLastAttemptedVersionFromUrl();
-      if (urlAttemptedVersion && urlAttemptedVersion === remoteVersion) {
-        dlog('[Update] Bu sayfa zaten "' + remoteVersion + '" sürümüne geçiş denenerek açılmış (URL _uv parametresi eşleşiyor) — tekrar otomatik yenileme denenmiyor, muhtemelen cache/CDN engelliyor. Sayfayı elle yenile.');
-        return;
+      if (urlAttemptedVersion) {
+        const pageLoadedAt = (window.performance && performance.timeOrigin) ? performance.timeOrigin : Date.now();
+        const msSincePageLoad = Date.now() - pageLoadedAt;
+        if (msSincePageLoad < 8000) {
+          dlog('[Update] Bu sayfa ' + msSincePageLoad + 'ms önce bir güncelleme reload\'unun sonucu olarak açılmış (_uv="' + urlAttemptedVersion + '"), yeni istek ("' + remoteVersion + '") olsa bile kısa süre içinde tekrar otomatik yenileme denenmiyor.');
+          return;
+        }
+        dlog('[Update] _uv="' + urlAttemptedVersion + '" ile açılmıştı ama 8sn\'den uzun süre geçti, sayfa hâlâ güncel değilse tekrar denenebilir.');
       }
       let lastAttempt = null;
       try { lastAttempt = JSON.parse(sessionStorage.getItem('umitmod_update_attempt') || 'null'); } catch (e) {}
       const nowTs = Date.now();
-      if (lastAttempt && lastAttempt.version === remoteVersion && (nowTs - lastAttempt.ts) < 20000) {
-        dlog('[Update] "' + remoteVersion + '" sürümüne son 20 sn içinde zaten geçiş denendi ama fark hâlâ bildiriliyor (muhtemelen cache engelliyor). Döngüye girmemek için otomatik yenileme durduruldu — sayfayı elle yenile.');
+      // Aynı guard'ı burada da sürüm etiketinden BAĞIMSIZ hale getiriyoruz:
+      // version.json/Firebase yolu "v123" yazıp reload olduktan hemen sonra
+      // aynı sekmede (SPA navigasyonu / erken tetiklenme gibi durumlarda)
+      // SW yolunun "sw" etiketiyle gelmesi, eski "version === remoteVersion"
+      // şartı yüzünden bu guard'ı da atlatabiliyordu. Artık son 20 sn içinde
+      // HERHANGİ bir güncelleme denemesi yapıldıysa (etiketi ne olursa
+      // olsun) tekrar denenmiyor.
+      if (lastAttempt && (nowTs - lastAttempt.ts) < 20000) {
+        dlog('[Update] Son 20 sn içinde zaten bir güncelleme denendi ("' + lastAttempt.version + '"), yeni istek ("' + remoteVersion + '") olsa bile tekrar otomatik yenileme denenmiyor.');
         return;
       }
       try { sessionStorage.setItem('umitmod_update_attempt', JSON.stringify({ version: remoteVersion, ts: nowTs })); } catch (e) {}
