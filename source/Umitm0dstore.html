@@ -27636,6 +27636,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // (bkz. umitTryCloseApp'teki Android/AndroidBridge köprü deseni) ve o
     // köprü bir "installApk" metodu sunuyorsa, önce onu deniyoruz — TEK
     // gerçek anlamda dokunuşsuz/tek adımlı kurulum yolu budur.
+    // [fix: "TV Box'ta indirme %100'e yaklaşırken çöküyor"] KÖK NEDEN: ilerleme
+    // yüzdesi izlenirken tüm APK, chunks[] JS dizisinde RAM'de biriktiriliyordu;
+    // sona doğru hem o dizi hem de ondan üretilen Blob aynı anda bellekte
+    // duruyor, bu da TV Box'ların kısıtlı RAM'ini/WebView process'ini
+    // çökertiyordu (telefonlarda daha bol RAM olduğu için fark edilmiyordu).
+    // Çözüm: TV/düşük performanslı cihazlarda chunk biriktirmeyi tamamen
+    // atlayıp doğrudan res.blob() kullanıyoruz — bu tarayıcının kendi native
+    // stream-to-disk mekanizması, JS tarafında ekstra bellek yığmıyor.
+    // Karşılığında TV'de gerçek zamanlı yüzde göstermiyoruz (belirsiz/"..."
+    // bir ilerleme durumuna düşüyoruz), ama bu RAM güvenliğine değer bir bedel.
     async function forceDownloadApk(url, fileName, onProgress) {
       const res = await fetch(url, { mode: 'cors' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -27643,8 +27653,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const total = totalStr ? Number(totalStr) : 0;
       const serverType = (res.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
       const apkType = (serverType && serverType !== 'application/octet-stream') ? serverType : 'application/vnd.android.package-archive';
+      const isLowMemDevice = document.documentElement.classList.contains('tv-device')
+        || document.body.classList.contains('low-perf');
       let blob;
-      if (res.body && res.body.getReader && total > 0 && onProgress) {
+      if (!isLowMemDevice && res.body && res.body.getReader && total > 0 && onProgress) {
         const reader = res.body.getReader();
         const chunks = [];
         let loaded = 0;
@@ -27657,6 +27669,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         blob = new Blob(chunks, { type: apkType }); // MIME tipi burada garanti ediliyor
       } else {
+        if (onProgress) onProgress('indeterminate'); // TV/düşük RAM: belirsiz durum, yüzde yerine "indiriliyor..." göster
         const rawBlob = await res.blob();
         blob = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: apkType });
       }
@@ -27706,7 +27719,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const btn = document.getElementById('detailDownload');
         const label = document.getElementById('detailDownloadLabel');
         if (!btn) return;
-        if (pct === null) {
+        if (pct === 'indeterminate') {
+          // TV/düşük RAM cihazlarda gerçek yüzde izlenmiyor (bkz. forceDownloadApk);
+          // buton devre dışı kalır ama belirli bir yüzde yerine "İndiriliyor..." gösterir.
+          btn.disabled = true;
+          btn.classList.add('downloading');
+          btn.style.removeProperty('--dl-progress');
+          if (label) label.textContent = 'İndiriliyor...';
+        } else if (pct === null) {
           btn.disabled = false;
           btn.classList.remove('downloading');
           btn.style.removeProperty('--dl-progress');
