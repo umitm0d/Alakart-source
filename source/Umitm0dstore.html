@@ -16509,9 +16509,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Kullanıcı yazmayı bitirdiğinde (gönderdiğinde ya da alanı boşalttığında) bekleyen güncellemeyi uygula.
+    // [fix: "İndirme butonuna basınca sürekli 'yenilik geldi güncelleniyor'
+    // diyip sayfayı yeniliyor"] KÖK NEDEN: aşağıdaki genel 'click' dinleyicisi
+    // (document üzerinde capture fazında) bekleyen bir güncelleme varsa HER
+    // tıklamada bunu uygulamaya çalışıyordu — bu "Yükle/Kur" butonuna basmayı
+    // da kapsıyordu. Daha da kötüsü: forceDownloadApk() indirmeyi tetiklemek
+    // için gizli bir <a> elemanı oluşturup programatik .click() çağırıyor —
+    // bu SENTETİK tıklama da aynı document dinleyicisini tetikliyor ve tam
+    // İNDİRME SÜRERKEN sayfa window.location.replace() ile yenileniyordu;
+    // indirme yarıda kesiliyor, kullanıcıya "sürekli güncelleniyor" gibi
+    // görünüyordu. Çözüm: bir indirme aktifken (umitDownloadInFlight) bekleyen
+    // güncelleme ASLA uygulanmıyor — sadece watcher'a devrediliyor, indirme
+    // bitince (bkz. downloadAndInstallAPK) güncelleme güvenle tamamlanıyor.
     function tryApplyPendingAppUpdate() {
       if (!pendingAppUpdateVersion) return;
       if (isUserComposingContent()) return;
+      if (window.__umitDownloadInFlight) {
+        dlog('[Update] İndirme sürüyor, bekleyen güncelleme indirme bitene kadar ertelendi.');
+        ensurePendingUpdateWatcher();
+        return;
+      }
       applyAppUpdateNow(pendingAppUpdateVersion);
     }
     // Yazı alanlarındaki her değişiklikte bekleyen güncelleme var mı kontrol et.
@@ -16620,7 +16637,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       dlog('[Update] Yeni sürüm bulundu:', remoteVersion, '(mevcut:', APP_BUILD_VERSION + ')');
       pendingAppUpdateVersion = remoteVersion;
-      if (isUserComposingContent()) {
+      // [fix: "İndirme butonuna basınca güncelleniyor diyip sayfayı
+      // yeniliyor"] Bu "else" dalı ÖNCEDEN doğrudan 1200ms sonra
+      // applyAppUpdateNow() çağırıyordu — tryApplyPendingAppUpdate'teki
+      // umitDownloadInFlight korumasını hiç görmüyordu. Bir APK indirmesi
+      // (özellikle gerçek bir dosya için birkaç saniye süren fetch) tam bu
+      // 1200ms'lik pencereye denk gelirse, arka planda algılanan (gerçek ya
+      // da yanlış-pozitif) bir güncelleme indirme yarıda kesilerek sayfayı
+      // yeniliyordu. Artık "aktif indirme" de tıpkı "yazı yazıyor" gibi
+      // ele alınıyor: hemen yenilemiyoruz, watcher indirme bitince güvenle
+      // devreye giriyor.
+      if (isUserComposingContent() || window.__umitDownloadInFlight) {
         showToast('Ümit yenilik ekledi! İşin bitince otomatik güncellenecek 🚀', 'downloading');
         ensurePendingUpdateWatcher();
       } else {
@@ -27674,6 +27701,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
       }
 
+      // window.__umitDownloadInFlight: indirme boyunca true — bekleyen bir
+      // uygulama güncellemesi varsa (bkz. tryApplyPendingAppUpdate) bu bayrak
+      // sayede indirme bitene kadar sayfa asla otomatik yenilenmiyor.
+      window.__umitDownloadInFlight = true;
       try {
         await forceDownloadApk(url, fileName, setProgress);
         setProgress(null);
@@ -27683,6 +27714,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         console.error('APK indirme hatası:', error);
         setProgress(null);
         showToast('İndirme başarısız oldu — bağlantını kontrol edip tekrar dene', 'error');
+      } finally {
+        window.__umitDownloadInFlight = false;
       }
     }
 
