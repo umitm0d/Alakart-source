@@ -400,6 +400,19 @@ self.addEventListener('fetch', event => {
   try {
     const url = new URL(event.request.url);
 
+    // [fix] "ÜmitDPI butonu basınca PWA yenileniyor" KÖK NEDEN: <a href="intent://...">
+    // linkine tıklamak tarayıcıda bir "navigate" modlu fetch event'i olarak bu
+    // handler'a düşüyordu. new URL() intent:// için de başarıyla parse olduğundan
+    // aşağıdaki navigasyon bloğu bu isteği YAKALAYIP kendi cache'indeki HTML'i
+    // döndürüyordu — yani native intent çözümü hiç devreye girmeden SW sahte bir
+    // "sayfa yenileme" yaratıyordu (kullanıcının gördüğü splash ekranı buydu).
+    // ÇÖZÜM: http/https DIŞINDAKİ tüm protokolleri (intent:, mailto:, tel:, vb.)
+    // en başta atlıyoruz — event.respondWith HİÇ çağrılmıyor, tarayıcı isteği
+    // kendi native scheme çözümleyicisine (Android intent resolver) bırakıyor.
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return;
+    }
+
     // 1) Sayfa navigasyonları (HTML doküman istekleri) — stale-while-revalidate.
     // event.request.mode 'navigate' olur adres çubuğu/PWA açılışı gibi gerçek
     // sayfa geçişlerinde; <script>/<img> gibi alt-kaynak isteklerinde olmaz,
