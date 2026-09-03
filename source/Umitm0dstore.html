@@ -21212,6 +21212,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // özelliği admin olmayan kullanıcılar için de çalışsın (users/{uid} özel kalmaya devam eder).
           if (updates.memberId) indexUpdates.memberId = updates.memberId;
           else if (existing && existing.memberId) indexUpdates.memberId = existing.memberId;
+          // [DM Yeni Mesaj fix] approved/banned durumunu da forumUserIndex'e yazıyoruz.
+          // "Yeni Mesaj" kullanıcı seçim listesi (bkz. dmOpenUserPicker) sadece onaylı ve
+          // banlanmamış üyeleri göstermesi gerekiyor, ama admin-olmayan kullanıcılar users/
+          // köküne (email vs. içerdiği için) okuma izniyle erişemiyor — bkz. rules.json.
+          // forumUserIndex zaten herkese açık okunabilir olduğu için bu iki alanı da
+          // buraya taşıyoruz; approve/ban/kaldır işlemleri de bu alanı senkron güncelliyor.
+          if (updates.approved !== undefined) indexUpdates.approved = updates.approved;
+          else if (existing && existing.approved !== undefined) indexUpdates.approved = existing.approved;
+          if (existing && existing.banned !== undefined) indexUpdates.banned = existing.banned;
           await firebaseDB.ref('forumUserIndex/' + user.uid).update(indexUpdates);
         } catch (e) {
           dlog('forumUserIndex yazılamadı:', e.message);
@@ -22128,6 +22137,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           await firebaseDB.ref('users').update(updates);
           dlog('[Admin] approved alanı eksik ' + Object.keys(updates).length + ' eski kayıt onarıldı.');
         }
+        // [DM Yeni Mesaj fix] forumUserIndex'e approved/banned alanları YENİ eklendi
+        // (bkz. dmOpenUserPicker) — bu alan olmadan yazılmış ESKİ kayıtlar için burada
+        // users/ kökündeki gerçek değeri forumUserIndex'e kopyalıyoruz, yoksa daha önce
+        // onaylanmış üyeler "Yeni Mesaj" listesinden görünmez olur.
+        const indexUpdates = {};
+        Object.entries(users).forEach(([uid, u]) => {
+          if (!u) return;
+          const wantApproved = u.approved === true;
+          const wantBanned = u.banned === true;
+          indexUpdates[uid + '/approved'] = wantApproved;
+          indexUpdates[uid + '/banned'] = wantBanned;
+        });
+        if (Object.keys(indexUpdates).length > 0) {
+          await firebaseDB.ref('forumUserIndex').update(indexUpdates);
+          dlog('[Admin] forumUserIndex approved/banned senkronu tamamlandı (' + Object.keys(indexUpdates).length / 2 + ' kayıt).');
+        }
       } catch (e) {
         adminPendingBackfillDone = false; // başarısız oldu, sonraki panel açılışında tekrar denensin
         dlog('approved alanı onarılamadı:', e);
@@ -22272,6 +22297,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               } else {
                 await firebaseDB.ref('users/' + uid + '/approved').set(true);
               }
+              // [DM Yeni Mesaj fix] forumUserIndex'teki kopyayı da senkron tutuyoruz —
+              // "Yeni Mesaj" kullanıcı listesi buradan okuyup filtreliyor.
+              firebaseDB.ref('forumUserIndex/' + uid + '/approved').set(action !== 'revoke').catch(() => {});
               loadAdminPanel();
             } catch (e) {
               console.error('Onay güncellenemedi:', e);
@@ -22302,6 +22330,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               } else {
                 await firebaseDB.ref('users/' + uid).update({ banned: false, banReason: null });
               }
+              // [DM Yeni Mesaj fix] forumUserIndex'teki kopyayı da senkron tutuyoruz.
+              firebaseDB.ref('forumUserIndex/' + uid + '/banned').set(banAction === 'ban').catch(() => {});
               loadAdminPanel();
             } catch (e) {
               console.error('Ban durumu güncellenemedi:', e);
@@ -25360,6 +25390,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const nameSnap = await firebaseDB.ref('users/' + uid + '/name').once('value');
           if (!nameSnap.val()) return; // isimsiz kullanıcı toplu onaydan sessizce atlanır
           await firebaseDB.ref('users/' + uid + '/approved').set(true);
+          // [DM Yeni Mesaj fix] forumUserIndex kopyasını senkron tutuyoruz.
+          firebaseDB.ref('forumUserIndex/' + uid + '/approved').set(true).catch(() => {});
         },
         '{n} kullanıcı onaylansın mı?',
         '{n} kullanıcı onaylandı'
@@ -25367,7 +25399,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     });
     document.getElementById('adminUsersBulkRevokeBtn')?.addEventListener('click', () => {
       runBulkUserAction(
-        uid => firebaseDB.ref('users/' + uid + '/approved').set(false),
+        async uid => {
+          await firebaseDB.ref('users/' + uid + '/approved').set(false);
+          firebaseDB.ref('forumUserIndex/' + uid + '/approved').set(false).catch(() => {});
+        },
         '{n} kullanıcının onayı kaldırılsın mı?',
         '{n} kullanıcının onayı kaldırıldı'
       );
@@ -25378,6 +25413,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           await firebaseDB.ref('users/' + uid + '/banned').set(true);
           await firebaseDB.ref('presence/' + uid).remove().catch(() => {});
           await resetUserPointsAndRank(uid);
+          // [DM Yeni Mesaj fix] forumUserIndex kopyasını senkron tutuyoruz.
+          firebaseDB.ref('forumUserIndex/' + uid + '/banned').set(true).catch(() => {});
         },
         '{n} kullanıcı yasaklansın mı?',
         '{n} kullanıcı yasaklandı'
@@ -25385,7 +25422,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     });
     document.getElementById('adminUsersBulkUnbanBtn')?.addEventListener('click', () => {
       runBulkUserAction(
-        uid => firebaseDB.ref('users/' + uid + '/banned').set(false),
+        async uid => {
+          await firebaseDB.ref('users/' + uid + '/banned').set(false);
+          firebaseDB.ref('forumUserIndex/' + uid + '/banned').set(false).catch(() => {});
+        },
         '{n} kullanıcının yasağı kaldırılsın mı?',
         '{n} kullanıcı affedildi'
       );
@@ -25664,6 +25704,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               } else {
                 await firebaseDB.ref('users/' + uid + '/approved').set(true);
               }
+              // [DM Yeni Mesaj fix] forumUserIndex'teki kopyayı da senkron tutuyoruz.
+              firebaseDB.ref('forumUserIndex/' + uid + '/approved').set(action !== 'revoke').catch(() => {});
               loadAdminUsersPresence();
             } catch (e) {
               console.error('Onay güncellenemedi:', e);
@@ -25694,6 +25736,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               } else {
                 await firebaseDB.ref('users/' + uid).update({ banned: false, banReason: null });
               }
+              // [DM Yeni Mesaj fix] forumUserIndex'teki kopyayı da senkron tutuyoruz.
+              firebaseDB.ref('forumUserIndex/' + uid + '/banned').set(banAction === 'ban').catch(() => {});
               loadAdminUsersPresence();
             } catch (e) {
               console.error('Ban durumu güncellenemedi:', e);
@@ -49291,16 +49335,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (searchInput) { searchInput.value = ''; setTimeout(() => searchInput.focus(), 50); }
       dmRenderUserPickerList('');
       if (!dmUserPickerAllUsers) {
-        // [fix] Önceden forumUserIndex'ten okunuyordu — bu düğüm onay/ban
-        // durumunu TUTMUYOR, sadece isim/foto önbelleği. Sonuç: onay
-        // bekleyen, banlanmış hatta hesabı silinmiş ama index kaydı hâlâ
-        // duran kullanıcılar da "Yeni Mesaj" listesinde çıkıyordu; ayrıca
-        // profil fotoğrafı index'te güncellenmemişse (ör. sonradan yüklenen
-        // profil fotoğrafı) burada eski/boş görünüyordu. Artık gerçek
-        // kaynak olan users/ kökünden okunuyor ve sadece approved:true &&
-        // banned:false olan hesaplar listeleniyor — hem "İsmet Baylan"ın
-        // güncel fotoğrafı hem de yalnızca onaylı üyeler doğru gelir.
-        firebaseDB.ref('users').once('value').then(snap => {
+        // [fix v2] users/ kökü admin/moderatör dışındaki hiç kimseye açık DEĞİL
+        // (bkz. rules.json — email gibi özel alanlar içerdiği için kasıtlı olarak
+        // kısıtlı). Normal onaylı bir üye buradan okumaya çalışınca Firebase
+        // PERMISSION_DENIED ile reddediyordu — "Kullanıcı listesi yüklenemedi"
+        // hatasının kök nedeni buydu. Admin/moderatör hesabında ise okuma
+        // başarılı oluyordu ama bu sefer onaysız/banlı üyeler de listede
+        // çıkabiliyordu (ör. eski/cache'lenmiş bir istemci sürümü ya da
+        // approved alanı hiç set edilmemiş kayıtlar için).
+        //
+        // Çözüm: herkese açık okunabilen forumUserIndex/{uid} düğümünü
+        // kullanıyoruz (name + photoURL için zaten kullanılıyordu — bkz.
+        // saveUserProfile). approved/banned alanları da artık bu düğüme
+        // senkron yazılıyor (approve/revoke/ban/unban aksiyonlarına bakınız),
+        // böylece hem admin hem normal üye AYNI, doğru filtrelenmiş listeyi görür.
+        firebaseDB.ref('forumUserIndex').once('value').then(snap => {
           const val = snap.val() || {};
           dmUserPickerAllUsers = Object.entries(val)
             .filter(([uid, u]) => u && u.approved === true && u.banned !== true && (!currentUser || uid !== currentUser.uid))
