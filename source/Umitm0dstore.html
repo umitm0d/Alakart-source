@@ -22141,18 +22141,42 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // (bkz. dmOpenUserPicker) — bu alan olmadan yazılmış ESKİ kayıtlar için burada
         // users/ kökündeki gerçek değeri forumUserIndex'e kopyalıyoruz, yoksa daha önce
         // onaylanmış üyeler "Yeni Mesaj" listesinden görünmez olur.
-        const indexUpdates = {};
-        Object.entries(users).forEach(([uid, u]) => {
-          if (!u) return;
-          const wantApproved = u.approved === true;
-          const wantBanned = u.banned === true;
-          indexUpdates[uid + '/approved'] = wantApproved;
-          indexUpdates[uid + '/banned'] = wantBanned;
-        });
-        if (Object.keys(indexUpdates).length > 0) {
-          await firebaseDB.ref('forumUserIndex').update(indexUpdates);
-          dlog('[Admin] forumUserIndex approved/banned senkronu tamamlandı (' + Object.keys(indexUpdates).length / 2 + ' kayıt).');
+        // [fix v3] ÖNEMLİ: Bunu TEK bir çoklu-path update() ile (tüm kullanıcılar aynı
+        // anda) yapmıyoruz. RTDB'de çoklu-path bir update() ATOMİKTİR — içindeki
+        // path'lerden TEK BİRİ bile .validate/.write kuralına takılırsa (ör. o uid için
+        // forumUserIndex/{uid}/name hiç yok, ya da users/{uid} silinmiş, ya da forumUserIndex
+        // kaydı hiç oluşmamış eski/hayalet bir hesap), Firebase İŞLEMİN TAMAMINI sessizce
+        // reddediyor — 40 kullanıcıdan 1'i bile sorunlu olsa, approved:true olan DİĞER 39
+        // kullanıcı da hiç senkronlanmıyordu. Bu yüzden her kullanıcıyı AYRI bir update()
+        // çağrısıyla, birbirinden bağımsız Promise.allSettled ile yazıyoruz — biri başarısız
+        // olsa bile diğerleri etkilenmez.
+        const indexEntries = Object.entries(users).filter(([, u]) => !!u);
+        let existingIndexSnap = null;
+        try {
+          existingIndexSnap = (await firebaseDB.ref('forumUserIndex').once('value')).val() || {};
+        } catch (e) {
+          existingIndexSnap = {}; // okunamazsa (olmamalı, ama garanti altına alalım) hepsini yeni kayıt gibi ele al
         }
+        const indexResults = await Promise.allSettled(
+          indexEntries.map(([uid, u]) => {
+            const wantApproved = u.approved === true;
+            const wantBanned = u.banned === true;
+            const hasIndexRecord = !!(existingIndexSnap && existingIndexSnap[uid]);
+            const payload = { approved: wantApproved, banned: wantBanned };
+            // name alanını SADECE forumUserIndex/{uid} kaydı hiç yoksa gönderiyoruz —
+            // üst seviye .validate 'name' zorunlu kıldığı için ilk oluşturmada gerekli,
+            // ama zaten var olan bir kayıtta kullanıcının seçtiği ismin üzerine
+            // users/{uid}/name ile yazıp EZMEMEK için mevcut kayıtlarda dokunmuyoruz.
+            if (!hasIndexRecord) payload.name = u.name || 'Kullanıcı';
+            return firebaseDB.ref('forumUserIndex/' + uid).update(payload);
+          })
+        );
+        const failedCount = indexResults.filter(r => r.status === 'rejected').length;
+        if (failedCount > 0) {
+          dlog('[Admin] forumUserIndex senkronu: ' + failedCount + '/' + indexEntries.length + ' kayıt BAŞARISIZ (muhtemelen forumUserIndex kaydı hiç yok — bkz. detaylar):',
+            indexResults.filter(r => r.status === 'rejected').map(r => r.reason && r.reason.message));
+        }
+        dlog('[Admin] forumUserIndex approved/banned senkronu tamamlandı (' + (indexEntries.length - failedCount) + '/' + indexEntries.length + ' kayıt).');
       } catch (e) {
         adminPendingBackfillDone = false; // başarısız oldu, sonraki panel açılışında tekrar denensin
         dlog('approved alanı onarılamadı:', e);
