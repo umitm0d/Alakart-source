@@ -14789,23 +14789,30 @@ body.low-perf .alarm-text {
       const DPI_PACKAGE = 'umitm0d.dpi';
       const DPI_TOGGLE_ACTIVITY = 'io.github.romanvht.byedpi.activities.ToggleActivity';
       const DPI_MAIN_ACTIVITY = 'io.github.romanvht.byedpi.activities.MainActivity';
-      // Uygulama kurulu değilse intent doğrudan bu APK linkine düşer (Store'daki
-      // "ÜmitDPI" kartının gerçek indirme linki — catbox barındırma). Bu URL
-      // statik HTML'deki her iki butonun href'ine de S.browser_fallback_url
-      // olarak eklendi (bkz. <a id="dpiToggleBtn">/<a id="dpiOpenAppBtn">) —
-      // önceki sürümlerde bu sabit TANIMLIYDI ama href'e hiç gömülmüyordu.
+      // Uygulama kurulu değilse veya intent teslim edilemezse (bkz. aşağıdaki
+      // not) kullanıcı bu APK linkine yönlendirilebilir — ama href'e
+      // S.browser_fallback_url olarak GÖMÜLMÜYOR (kasıtlı, bkz. v12 notu).
+      // [v12] S.browser_fallback_url denendi ama VPN zaten AÇIKKEN ikinci kez
+      // "Kes" butonuna basınca (ToggleActivity singleTask olduğu için OS bazen
+      // intent'i activity'ye teslim edemiyor — bilinen bir Android davranışı)
+      // Chrome bunu "resolve edilemedi" sayıp OTOMATİK olarak bu indirme
+      // linkine gidiyordu — ÜmitDPI zaten kuruluyken bile kullanıcıya sürpriz
+      // bir "İndir?" sorusu çıkarıyordu. Bu yüzden fallback href'ten kaldırıldı;
+      // "gerçekten resolve olmadı" durumu SADECE dpiLaunch'ın kendi 1200ms
+      // visibilitychange kontrolüyle (JS tarafında, statusEl mesajı + "Store'da
+      // ara" linki üzerinden) ele alınıyor — otomatik indirmeye zıplama yok.
       // [thvc-todo] Store'daki mod güncellenip yeni bir sürüm/host'a taşınırsa
       // bu linki de güncel indirme URL'iyle değiştir.
       const DPI_APK_DOWNLOAD_URL = 'https://files.catbox.moe/rneru7.apk?download=1';
       const DPI_STORE_SEARCH_TERM = 'ÜmitDPI';
 
-      // intent: çözümlenemediğinde (uygulama kurulu değilse) kullanıcıyı
-      // harici/kırık bir URL yerine doğrudan bu Store'un kendi arama kutusuna,
-      // ÜmitDPI kartının göründüğü yere indiriyoruz. DPI_APK_DOWNLOAD_URL de
-      // href'e S.browser_fallback_url olarak gömülü — bu, telefonun kendi
-      // intent resolver'ının OTOMATİK yönlendirdiği ilk basamak; bu JS
-      // içindeki dpiFallbackToStoreSearch ise SADECE o da işlemezse devreye
-      // giren ikinci basamak (manuel "Store'da ara" linki).
+      // intent: çözümlenemediğinde (uygulama kurulu değilse veya intent teslim
+      // edilemezse) kullanıcıyı harici/kırık bir URL'e OTOMATİK yönlendirmek
+      // yerine, doğrudan bu Store'un kendi arama kutusuna, ÜmitDPI kartının
+      // göründüğü yere indiriyoruz — bu, dpiLaunch'ın 1200ms kontrolü
+      // "gerçekten açılmadı" sonucuna vardığında statusEl'deki "Store'da ara"
+      // linkiyle tetiklenen TEK basamak (bkz. yukarıdaki v12 notu — otomatik
+      // fallback URL kasıtlı olarak kaldırıldı).
       function dpiFallbackToStoreSearch(statusEl) {
         try {
           document.getElementById('dnsProtectionModal').style.display = 'none';
@@ -14858,7 +14865,7 @@ body.low-perf .alarm-text {
       // anlamlı şekilde hedefleyebiliyoruz (bkz. statik <a id="dpiToggleBtn">
       // ve <a id="dpiOpenAppBtn"> href'leri).
 
-      function dpiLaunch(url, statusEl, launchingMsg) {
+      function dpiLaunch(sourceBtnId, statusEl, launchingMsg) {
         if (statusEl) statusEl.textContent = launchingMsg || 'ÜmitDPI açılıyor...';
         dpiDebugLog('tıklandı, visibilitychange bekleniyor — ua=' + navigator.userAgent.slice(0, 120));
         // [fix: "PWA'da hiç açmıyor"] KÖK NEDEN: Chrome, script ile atanan
@@ -14882,7 +14889,23 @@ body.low-perf .alarm-text {
           document.removeEventListener('visibilitychange', onHide);
           dpiDebugLog('1200ms sonuç: leftPage=' + leftPage + (leftPage ? ' (başarılı görünüyor)' : ' (SAYFA HİÇ AYRILMADI — intent reddedildi/yutuldu)'));
           if (!leftPage && statusEl) {
-            statusEl.innerHTML = 'ÜmitDPI açılamadı. Kurulu değilse indirme başlamış olabilir — kontrol et. Sorun sürüyorsa <a href="#" id="dpiManualStoreSearchLink" style="color:#ef4444; text-decoration:underline;">Store\'da ara</a>.';
+            // [v12] Kurulu olmasına rağmen bazen (özellikle ÜmitDPI zaten
+            // açıkken ikinci tıklamada) intent activity'ye teslim edilemiyor —
+            // ToggleActivity'nin singleTask launchMode'u bilinen bir Android
+            // davranışı olarak bunu tetikleyebiliyor. Bu yüzden mesaj artık
+            // "kurulu değilse" varsayımını öne çıkarmıyor, "tekrar dene"
+            // önceliği önde — deneyimin çoğunda bir sonraki tıklama çalışıyor.
+            statusEl.innerHTML = 'ÜmitDPI açılamadı. <a href="#" id="dpiRetryLink" style="color:#ef4444; text-decoration:underline;">Tekrar dene</a> — sorun sürerse kurulu olduğundan emin ol ya da <a href="#" id="dpiManualStoreSearchLink" style="color:#ef4444; text-decoration:underline;">Store\'da ara</a>.';
+            document.getElementById('dpiRetryLink')?.addEventListener('click', function (e) {
+              e.preventDefault();
+              // Gerçek <a href="intent://..."> linkine programatik .click()
+              // çağırıyoruz — bu, "tekrar dene" linkine tıklamanın kendisi
+              // zaten bir kullanıcı jesti başlattığı ve .click() SENKRON
+              // olarak aynı çağrı yığınında çalıştığı için Chrome'un jest
+              // zinciri kontrolünü kırmaz.
+              const sourceBtn = sourceBtnId ? document.getElementById(sourceBtnId) : null;
+              if (sourceBtn) sourceBtn.click();
+            });
             document.getElementById('dpiManualStoreSearchLink')?.addEventListener('click', function (e) {
               e.preventDefault();
               dpiFallbackToStoreSearch(statusEl);
@@ -14935,7 +14958,7 @@ body.low-perf .alarm-text {
         try {
           dpiDebugLog('toggle href=' + (e && e.currentTarget ? e.currentTarget.href : '(element yok)'));
         } catch (err) { /* loglama hatası akışı bozmasın */ }
-        dpiLaunch(null, statusEl, willConnect ? 'ÜmitDPI bağlanıyor...' : 'ÜmitDPI bağlantısı kesiliyor...');
+        dpiLaunch('dpiToggleBtn', statusEl, willConnect ? 'ÜmitDPI bağlanıyor...' : 'ÜmitDPI bağlantısı kesiliyor...');
         // Tıklama anında iyimser biçimde durumu tersine çeviriyoruz — intent
         // gerçekten açılmazsa dpiLaunch zaten 1200ms sonra hata mesajı gösterecek,
         // ama buton etiketini "tıklandı" gerçeğine göre hemen güncelliyoruz ki
@@ -14948,7 +14971,7 @@ body.low-perf .alarm-text {
         try {
           dpiDebugLog('openApp href=' + (e && e.currentTarget ? e.currentTarget.href : '(element yok)'));
         } catch (err) { /* loglama hatası akışı bozmasın */ }
-        dpiLaunch(null, statusEl, 'ÜmitDPI uygulaması açılıyor...');
+        dpiLaunch('dpiOpenAppBtn', statusEl, 'ÜmitDPI uygulaması açılıyor...');
       }
 
       // Butonların href'i sayfa yüklenirken dolduruluyor — tıklama anında
@@ -15254,10 +15277,10 @@ body.low-perf .alarm-text {
           </div>
         </div>
         <div style="display:flex; gap:8px;">
-          <a id="dpiToggleBtn" href="intent://umitm0d-dpi/#Intent;action=android.intent.action.MAIN;category=android.intent.category.DEFAULT;category=android.intent.category.BROWSABLE;package=umitm0d.dpi;S.browser_fallback_url=https%3A%2F%2Ffiles.catbox.moe%2Frneru7.apk%3Fdownload%3D1;end" style="flex:1; background:#ef4444; color:#fff; border:none; border-radius:8px; padding:10px 12px; font-size:12.5px; font-weight:700; cursor:pointer; text-decoration:none; text-align:center; display:flex; align-items:center; justify-content:center; gap:6px;">
+          <a id="dpiToggleBtn" href="intent://umitm0d-dpi/#Intent;action=android.intent.action.MAIN;category=android.intent.category.DEFAULT;category=android.intent.category.BROWSABLE;package=umitm0d.dpi;end" style="flex:1; background:#ef4444; color:#fff; border:none; border-radius:8px; padding:10px 12px; font-size:12.5px; font-weight:700; cursor:pointer; text-decoration:none; text-align:center; display:flex; align-items:center; justify-content:center; gap:6px;">
             <i id="dpiToggleIcon" class="fas fa-power-off"></i> <span id="dpiToggleLabel">Bağlan</span>
           </a>
-          <a id="dpiOpenAppBtn" href="intent://umitm0d-dpi/#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;category=android.intent.category.BROWSABLE;package=umitm0d.dpi;S.browser_fallback_url=https%3A%2F%2Ffiles.catbox.moe%2Frneru7.apk%3Fdownload%3D1;end" style="background:rgba(255,255,255,0.06); color:var(--text); border:1px solid rgba(255,255,255,0.15); border-radius:8px; padding:10px 12px; font-size:12.5px; font-weight:600; cursor:pointer; white-space:nowrap; text-decoration:none; display:flex; align-items:center; justify-content:center; gap:6px;">
+          <a id="dpiOpenAppBtn" href="intent://umitm0d-dpi/#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;category=android.intent.category.BROWSABLE;package=umitm0d.dpi;end" style="background:rgba(255,255,255,0.06); color:var(--text); border:1px solid rgba(255,255,255,0.15); border-radius:8px; padding:10px 12px; font-size:12.5px; font-weight:600; cursor:pointer; white-space:nowrap; text-decoration:none; display:flex; align-items:center; justify-content:center; gap:6px;">
             <i class="fas fa-sliders"></i> Uygulamayı Aç
           </a>
         </div>
