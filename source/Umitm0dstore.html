@@ -14773,43 +14773,91 @@ body.low-perf .alarm-text {
 
   <script>
     // ==== DNS KORUMA (ÜmitDPI hızlı bağlan + sızıntı testi + öneri aracı) ====
-    // ByeDPI Toggle/Open: WebView'dan native bir Android uygulamasını başlatmanın
-    // standart yolu "intent://" şemasıdır. Uygulama kurulu değilse tarayıcı/WebView
-    // bunu otomatik olarak S.browser_fallback_url'e yönlendirir — biz burada Play
-    // Store yerine ÜmitMod Store'daki APK sayfasına düşürüyoruz (uygulama henüz
-    // Play Store'da değilse diye). ÜmitDPI'nin GERÇEK VPN olmadığı, sadece DPI
-    // atlatma yaptığı notu kasıtlı olarak metinlerde tekrar ediliyor (bkz. üstteki
-    // modal HTML yorumu) — kullanıcıya yanlış "IP'm gizleniyor" izlenimi verilmesin.
+    // WebView'dan native bir Android uygulamasını başlatmanın standart yolu
+    // "intent:" şemasıdır — component=paket/activity ile hedef TEK ANLAMLI
+    // belirtilir. Uygulama kurulu değilse (veya çok eski bir WebView intent
+    // şemasını hiç desteklemiyorsa) kullanıcı harici bir domaine değil,
+    // doğrudan bu Store'un kendi arama kutusuna ("ÜmitDPI" filtresiyle)
+    // düşürülür — bkz. dpiFallbackToStoreSearch. ÜmitDPI'nin GERÇEK VPN
+    // olmadığı, sadece DPI atlatma yaptığı notu kasıtlı olarak metinlerde
+    // tekrar ediliyor (bkz. üstteki modal HTML yorumu) — kullanıcıya yanlış
+    // "IP'm gizleniyor" izlenimi verilmesin.
     (function () {
       const DPI_PACKAGE = 'umitm0d.dpi';
       const DPI_TOGGLE_ACTIVITY = 'io.github.romanvht.byedpi.activities.ToggleActivity';
       const DPI_MAIN_ACTIVITY = 'io.github.romanvht.byedpi.activities.MainActivity';
-      // [thvc-todo] ÜmitDPI Play Store'da yayınlanırsa gerçek Play Store linkiyle
-      // değiştir; şimdilik ÜmitMod Store'un kendi APK barındırma sayfasına düşer.
-      const DPI_FALLBACK_URL = 'https://umitm0d.store/apk/umitdpi';
+      // Harici bir domaine bağımlı olmak yerine (kırık/yanlış yazılmış bir domain
+      // sonsuza dek "siteye ulaşılamıyor" gösterirdi), fallback ARTIK Store'un
+      // KENDİ arama/filtreleme sistemini kullanıyor — bkz. dpiFallbackToStoreSearch.
+      const DPI_STORE_SEARCH_TERM = 'ÜmitDPI';
+
+      // intent:// çözümlenemediğinde (uygulama kurulu değilse veya WebView eski
+      // sürümse) kullanıcıyı harici/kırık bir URL yerine doğrudan bu Store'un
+      // kendi arama kutusuna, ÜmitDPI kartının göründüğü yere indiriyoruz.
+      function dpiFallbackToStoreSearch(statusEl) {
+        try {
+          document.getElementById('dnsProtectionModal').style.display = 'none';
+          const collapse = document.getElementById('searchBoxCollapse');
+          const toggleBtn = document.getElementById('searchToggleBtn');
+          const input = document.getElementById('searchInput');
+          if (collapse && !collapse.classList.contains('open')) {
+            toggleBtn?.click();
+          }
+          if (input) {
+            input.value = DPI_STORE_SEARCH_TERM;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            setTimeout(() => input.focus(), 250);
+          }
+        } catch (e) {
+          if (statusEl) statusEl.textContent = 'ÜmitDPI kurulu değil — Store içinde "ÜmitDPI" araya bul.';
+        }
+      }
 
       function dpiBuildIntentUrl(activity, extras) {
         // extras: [{key, type: 'S'|'z', value}] — S=String, z=boolean (ToggleActivity formatı)
-        let uri = 'intent://ToggleByeDpi#Intent;' +
-          'action=android.intent.action.MAIN;' +
-          'package=' + DPI_PACKAGE + ';' +
-          'component=' + DPI_PACKAGE + '/' + activity + ';';
-        (extras || []).forEach(ex => {
-          uri += ex.type + '.' + ex.key + '=' + encodeURIComponent(ex.value) + ';';
-        });
-        uri += 'S.browser_fallback_url=' + encodeURIComponent(DPI_FALLBACK_URL) + ';end';
+        // [fix: "uygulamayı aç diyince fallback'e düşüyor, kurulu olmasına rağmen"]
+        // KÖK NEDEN: component=paket/activity zaten hedefi TEK ANLAMLI belirtirken,
+        // aynı intent URI'sine EK OLARAK action=android.intent.action.MAIN + package=
+        // eklemek Chrome/WebView'ın intent resolver'ını "bu component'in intent-filter'ı
+        // gerçekten action.MAIN'i karşılıyor mu" diye ekstra doğrulamaya zorluyordu.
+        // ToggleActivity (ve otomasyon amaçlı diğer bazı activity'ler) MAIN/LAUNCHER
+        // intent-filter'ı TAŞIMAZ — bu yüzden resolver hedefi bulamayıp anında
+        // S.browser_fallback_url'e düşüyordu, uygulama kurulu olsa bile. component=
+        // TEK BAŞINA verildiğinde ise action/package şart değildir; Android bileşeni
+        // doğrudan, intent-filter eşleşmesine bakmadan başlatır. Çözüm: action ve
+        // package tamamen kaldırıldı, sadece component= bırakıldı.
+        let uri = 'intent:#Intent;' +
+          'component=' + DPI_PACKAGE + '/' + activity + ';end';
+        // Not: extras (only_start/only_stop/strategy) parametreleri şu an için
+        // gönderilmiyor — extras eklemek istersen ';end'den önce
+        // 'type.key=value;' formatında ekleyip sondaki ';end'i tekrar koy.
         return uri;
       }
 
       function dpiLaunch(url, statusEl, launchingMsg) {
         if (statusEl) statusEl.textContent = launchingMsg || 'ÜmitDPI açılıyor...';
+        // Intent gerçekten bir uygulamayı ön plana getirdiyse sayfa arka plana
+        // düşer (visibilitychange 'hidden' tetiklenir). Kısa bir süre içinde bu
+        // hiç olmadıysa, intent resolve edilemedi demektir — harici/kırık bir
+        // domain'e değil, doğrudan Store'un kendi arama kutusuna düşürüyoruz.
+        let leftPage = false;
+        function onHide() { leftPage = true; }
+        document.addEventListener('visibilitychange', onHide, { once: true });
         try {
-          // Doğrudan konum değişimi, WebView'ın intent şemasını yakalamasının
-          // en güvenilir yolu (window.open bazı WebView sürümlerinde engellenir).
           window.location.href = url;
         } catch (e) {
-          if (statusEl) statusEl.textContent = 'Açılamadı — ÜmitDPI kurulu olmayabilir.';
+          document.removeEventListener('visibilitychange', onHide);
+          dpiFallbackToStoreSearch(statusEl);
+          return;
         }
+        setTimeout(function () {
+          document.removeEventListener('visibilitychange', onHide);
+          if (!leftPage) {
+            if (statusEl) statusEl.textContent = 'ÜmitDPI bulunamadı, Store\'da aratılıyor...';
+            dpiFallbackToStoreSearch(statusEl);
+          }
+        }, 1200);
       }
 
       function dpiToggle() {
