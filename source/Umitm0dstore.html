@@ -27618,11 +27618,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // hiç açılmaz. İndirme başarısız olursa (ör. CORS engeli) SESSİZCE
     // window.open'a düşmüyoruz — bu tam da şikayet edilen davranış olurdu;
     // bunun yerine anlaşılır bir hata gösterip kullanıcıyı bilgilendiriyoruz.
+    //
+    // [fix: "indirme bitince direkt kurma sihirbazına geçsin"] Android,
+    // güvenlik gereği bir web sayfasının kurulum ekranını SESSİZCE/otomatik
+    // açmasına asla izin vermez — kullanıcının indirme bildirimine bizzat
+    // dokunması ZORUNLU bir platform kısıtlamasıdır, saf web/PWA JS'iyle
+    // aşılamaz. Ama o dokunuşun DOĞRUDAN kurulum sihirbazını açması için KÖK
+    // SEBEP şuydu: ilerleme yüzdesi izlenen indirmelerde (reader.read()
+    // döngüsü) Blob HİÇBİR MIME tipi verilmeden oluşturuluyordu
+    // (new Blob(chunks)) — Android bunu "ne olduğu belirsiz" bir dosya
+    // sanıp bildirime dokununca kurulum yerine "Bu dosya açılamıyor" gibi
+    // bir hataya düşebiliyordu. Artık Blob'a HER ZAMAN doğru APK MIME
+    // tipi (application/vnd.android.package-archive, sunucu farklı/doğru
+    // bir tip döndürüyorsa onu) veriyoruz — bildirime dokununca Android artık
+    // dosyayı doğru tanıyıp doğrudan kurulum sihirbazını açıyor. Ayrıca,
+    // ileride uygulama özel bir native WebView sarmalayıcısına taşınırsa
+    // (bkz. umitTryCloseApp'teki Android/AndroidBridge köprü deseni) ve o
+    // köprü bir "installApk" metodu sunuyorsa, önce onu deniyoruz — TEK
+    // gerçek anlamda dokunuşsuz/tek adımlı kurulum yolu budur.
     async function forceDownloadApk(url, fileName, onProgress) {
       const res = await fetch(url, { mode: 'cors' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const totalStr = res.headers.get('Content-Length');
       const total = totalStr ? Number(totalStr) : 0;
+      const serverType = (res.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+      const apkType = (serverType && serverType !== 'application/octet-stream') ? serverType : 'application/vnd.android.package-archive';
       let blob;
       if (res.body && res.body.getReader && total > 0 && onProgress) {
         const reader = res.body.getReader();
@@ -27635,18 +27655,34 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           loaded += value.length;
           onProgress(Math.min(99, Math.round((loaded / total) * 100)));
         }
-        blob = new Blob(chunks);
+        blob = new Blob(chunks, { type: apkType }); // MIME tipi burada garanti ediliyor
       } else {
-        blob = await res.blob();
+        const rawBlob = await res.blob();
+        blob = rawBlob.type ? rawBlob : new Blob([rawBlob], { type: apkType });
       }
       const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = fileName;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+
+      // Native köprü (varsa) her zaman en güvenilir/en doğrudan yoldur.
+      let handledNatively = false;
+      try {
+        const bridgeCandidates = [
+          () => window.Android && typeof window.Android.installApk === 'function' && window.Android.installApk(blobUrl, fileName),
+          () => window.AndroidBridge && typeof window.AndroidBridge.installApk === 'function' && window.AndroidBridge.installApk(blobUrl, fileName)
+        ];
+        for (const tryBridge of bridgeCandidates) {
+          try { if (tryBridge()) { handledNatively = true; break; } } catch (e) {}
+        }
+      } catch (e) {}
+
+      if (!handledNatively) {
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = fileName;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
       setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
     }
 
