@@ -19083,8 +19083,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // gibi (playNotificationAlert, playLiveStartSound) Web Audio API ile anlık
     // sentezleniyor.
 
-    // Gol sesi: stadyum kornası hissi veren, üst üste iki testere dalgalı ton,
-    // kısa-kısa-uzun 3 vuruş ("dü-dü-düüt" kutlama tınısı).
+    // Gol sesi: gerçek bir gemi/stadyum kornasına yaklaşan, katmanlı ve
+    // kalın bir doku — Maçkolik/Sahadan gibi uygulamalardaki tok "gol
+    // kornası" hissini hedefler. Eskiden tek katman (233+294Hz testere)
+    // ince/elektronik duruyordu; şimdi 4 katman üst üste biniyor:
+    //  1) temel testere dalgası (kalınlık)
+    //  2) hafif detune'lu (7 cent) ikinci testere -> gerçek kornalardaki
+    //     "beating"/titreşim hissi, temiz/steril bir ton olmasın diye
+    //  3) 1.5x oranında kare dalga üst harmonik -> "parp" tınısındaki
+    //     brass/korna keskinliği
+    //  4) oktav altı sinüs sub-bas -> gövde/ağırlık (gemi kornası derinliği)
+    // Üstüne basit bir gecikme+feedback zinciriyle (dış ses dosyası/impulse
+    // response gerekmeden) hafif bir "stadyum" yankısı ekleniyor. Ritim aynı
+    // kalıyor: kısa-kısa-uzun ("dü-dü-düüt").
     let goalAudioCtx = null;
     function playGoalSound() {
       try {
@@ -19096,28 +19107,58 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         const ctx = goalAudioCtx;
         const now = ctx.currentTime;
-        function honk(start, dur) {
-          [233, 294].forEach(freq => {
+
+        const master = ctx.createGain();
+        master.gain.setValueAtTime(1, now);
+        master.connect(ctx.destination);
+
+        // Basit algoritmik yankı: gecikmeli + azalan geri besleme, dış bir
+        // impulse-response dosyasına ihtiyaç duymadan hacimli bir "alan"
+        // hissi verir (TVBox/WebView'da ağa bağımlı kalınmıyor).
+        const delay = ctx.createDelay(1);
+        delay.delayTime.value = 0.1;
+        const delayGain = ctx.createGain();
+        delayGain.gain.value = 0.25;
+        const delayFeedback = ctx.createGain();
+        delayFeedback.gain.value = 0.3;
+        delay.connect(delayGain);
+        delayGain.connect(master);
+        delay.connect(delayFeedback);
+        delayFeedback.connect(delay);
+
+        function honk(start, dur, accent) {
+          const fund = 175; // gerçek gemi kornalarına yakın, kalın bir temel frekans
+          const layers = [
+            { ratio: 1,   type: 'sawtooth', detune: 0, gain: 0.32 },
+            { ratio: 1,   type: 'sawtooth', detune: 7, gain: 0.20 },
+            { ratio: 1.5, type: 'square',   detune: 0, gain: 0.14 },
+            { ratio: 0.5, type: 'sine',     detune: 0, gain: 0.30 }
+          ];
+          layers.forEach(layer => {
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
-            osc.type = 'sawtooth';
-            osc.frequency.setValueAtTime(freq, start);
+            osc.type = layer.type;
+            osc.frequency.setValueAtTime(fund * layer.ratio, start);
+            osc.detune.setValueAtTime(layer.detune, start);
+            const peak = layer.gain * (accent ? 1.15 : 1);
             gain.gain.setValueAtTime(0, start);
-            gain.gain.linearRampToValueAtTime(0.3, start + 0.02);
-            gain.gain.setValueAtTime(0.3, start + Math.max(dur - 0.05, 0.02));
+            gain.gain.linearRampToValueAtTime(peak, start + 0.03);
+            gain.gain.setValueAtTime(peak, start + Math.max(dur - 0.08, 0.03));
             gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
-            osc.connect(gain).connect(ctx.destination);
+            osc.connect(gain);
+            gain.connect(master);
+            gain.connect(delay);
             osc.start(start);
-            osc.stop(start + dur + 0.02);
+            osc.stop(start + dur + 0.05);
           });
         }
-        honk(now, 0.24);
-        honk(now + 0.3, 0.24);
-        honk(now + 0.6, 0.55);
+        honk(now, 0.22, false);
+        honk(now + 0.28, 0.22, false);
+        honk(now + 0.56, 0.85, true);
       } catch (e) {
         dlog('Gol sesi çalınamadı:', e);
       }
-      if (navigator.vibrate) navigator.vibrate([200, 80, 200, 80, 400]);
+      if (navigator.vibrate) navigator.vibrate([200, 80, 200, 80, 500]);
     }
 
     // Hakem düdüğü: 'short' = kırmızı kart/penaltı için sert, kısa çift düdük;
