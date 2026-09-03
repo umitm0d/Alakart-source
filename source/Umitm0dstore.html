@@ -39013,6 +39013,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // özet klip modali (liveSummaryClipOverlay) de hiçbir zaman tetiklenemiyordu.
       // Çözüm: embedded player'a girildiğinde de aynı init'i tetikliyoruz.
       if (typeof liveInitSummaryPanel === 'function') liveInitSummaryPanel();
+      // Geri tuşu zincirini (sohbet -> canlı yayın -> özet) senkronize et —
+      // sohbetEmbeddedActive bir JS değişkeni olduğu için MutationObserver
+      // bunu kendiliğinden yakalayamaz, elle bildiriyoruz.
+      if (typeof window.pwaNotifySohbetNavChanged === 'function') window.pwaNotifySohbetNavChanged();
     }
     // [fix: Samsung'da "büyüt" basınca uygulama çöküyormuş gibi davranıyor]
     // livePlayerWrap'i orijinal konumuna geri koyarken kullanılan ortak,
@@ -39075,6 +39079,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           sohbetUpdateLiveBanner(liveIsStreamLiveNow(), liveCurrentStream);
         }
       }
+      // Geri tuşu zincirini (sohbet -> canlı yayın -> özet) senkronize et
+      // (reopenFullscreen dalında liveOpenWatch() zaten kendi içinde
+      // tetikliyor, ama burada tekrar çağırmak zararsız/idempotent).
+      if (typeof window.pwaNotifySohbetNavChanged === 'function') window.pwaNotifySohbetNavChanged();
     }
     document.getElementById('sohbetEmbeddedCloseBtn')?.addEventListener('click', () => sohbetExitEmbeddedPlayer(false));
     document.getElementById('sohbetEmbeddedFullscreenBtn')?.addEventListener('click', () => sohbetExitEmbeddedPlayer(true));
@@ -50627,16 +50635,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       }
       function getSohbetNavLevel() {
-        const sohbetViewEl = document.getElementById('sohbetView');
-        if (!sohbetViewEl || getComputedStyle(sohbetViewEl).display === 'none') return 0;
+        // [fix] Eskiden 'sohbetView kapalıysa direkt seviye 0' diye erken
+        // dönülüyordu — ama zil ikonunun yanındaki "Canlı Yayın" topu
+        // (liveBallBtnTop -> liveBallBtnClick -> liveOpenWatch) SOHBETE HİÇ
+        // GİRMEDEN, Store'dan doğrudan tam ekran canlı yayını açabiliyor.
+        // Bu durumda sohbetView kapalı ama liveWatchOverlay açık oluyordu ve
+        // eski kod bunu hiç görmüyordu — geri tuşu panel/klibi hiç bulamayıp
+        // doğrudan uygulamayı kapatmaya çalışıyordu (asıl bug buydu; önceki
+        // "embedded mini player" teşhisi yanlıştı). Artık seviye SIRASIYLA
+        // canlı yayın/embedded durumuna, sonra sohbete bakılarak kuruluyor;
+        // sohbetin açık olması artık bir ÖN KOŞUL değil.
         const watchOverlayEl = document.getElementById('liveWatchOverlay');
-        const watchOpen = watchOverlayEl && watchOverlayEl.classList.contains('show');
-        if (!watchOpen) return 1;
-        const clipOverlayEl = document.getElementById('liveSummaryClipOverlay');
-        const clipOpen = clipOverlayEl && getComputedStyle(clipOverlayEl).display !== 'none';
-        const summaryPanelEl = document.getElementById('liveSummaryPanel');
-        const summaryPanelOpen = summaryPanelEl && summaryPanelEl.classList.contains('show');
-        return (clipOpen || summaryPanelOpen) ? 3 : 2;
+        const watchOpen = (watchOverlayEl && watchOverlayEl.classList.contains('show')) ||
+          (typeof sohbetEmbeddedActive !== 'undefined' && sohbetEmbeddedActive);
+        if (watchOpen) {
+          const clipOverlayEl = document.getElementById('liveSummaryClipOverlay');
+          const clipOpen = clipOverlayEl && getComputedStyle(clipOverlayEl).display !== 'none';
+          const summaryPanelEl = document.getElementById('liveSummaryPanel');
+          const summaryPanelOpen = summaryPanelEl && summaryPanelEl.classList.contains('show');
+          return (clipOpen || summaryPanelOpen) ? 3 : 2;
+        }
+        const sohbetViewEl = document.getElementById('sohbetView');
+        if (sohbetViewEl && getComputedStyle(sohbetViewEl).display !== 'none') return 1;
+        return 0;
       }
 
       let lastSohbetNavLevel = getSohbetNavLevel();
@@ -50730,10 +50751,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           lastSohbetNavLevel = 2;
           return;
         }
-        if (sohbetLevel === 2 && typeof liveCloseWatch === 'function') {
-          pushDebugLog('info', 'popstate(ana): canlı yayından sohbete dönülüyor');
-          liveCloseWatch();
-          lastSohbetNavLevel = 1;
+        if (sohbetLevel === 2) {
+          // Embedded (gömülü mini oynatıcı) modda liveWatchOverlay hiç
+          // açılmadığı için liveCloseWatch()'un yapacağı bir şey yok —
+          // doğru kapatma fonksiyonu sohbetExitEmbeddedPlayer(false).
+          if (typeof sohbetEmbeddedActive !== 'undefined' && sohbetEmbeddedActive && typeof sohbetExitEmbeddedPlayer === 'function') {
+            pushDebugLog('info', 'popstate(ana): gömülü canlı yayın kutusundan sohbete dönülüyor');
+            sohbetExitEmbeddedPlayer(false);
+          } else if (typeof liveCloseWatch === 'function') {
+            pushDebugLog('info', 'popstate(ana): canlı yayından dönülüyor');
+            liveCloseWatch();
+          }
+          // [fix] Sabit '1' yazmak yanlış olabilir: canlı yayın Store'dan
+          // liveBallBtnTop ile DOĞRUDAN (sohbete hiç girmeden) açılmış
+          // olabilir — bu durumda liveCloseWatch() sonrası sohbetView de
+          // kapalı olduğu için gerçek seviye 0'dır, 1 değil. Kapatma
+          // sonrası DOM'dan gerçek seviyeyi yeniden okuyoruz.
+          lastSohbetNavLevel = getSohbetNavLevel();
           return;
         }
         if (sohbetLevel === 1 && typeof closeSohbet === 'function') {
