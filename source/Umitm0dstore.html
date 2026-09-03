@@ -50598,13 +50598,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       //   0 = mağaza (sohbetView gizli)
       //   1 = sohbet ekranı (sohbetView açık, canlı yayın izleme kapalı)
       //   2 = canlı yayın tam ekran izleme (liveWatchOverlay açık)
-      //   3 = canlı yayın içinde maç özeti klibi oynatılıyor (liveSummaryClipOverlay açık)
+      //   3 = canlı yayın üzerinde maç özeti listesi (liveSummaryPanel) VEYA
+      //       bir özet klibi (liveSummaryClipOverlay) açık
       // Not: liveChatPanel/liveViewersPanel/liveManagePanel gibi canlı yayın
       // İÇİNDEKİ alt paneller kademeye dahil değil — onlar hâlâ yukarıdaki
       // flat BACK_CLOSABLE_IDS/pwaRecomputeModalVisibility sistemiyle (tek
       // guard, findVisibleBackClosable öncelik sırası) yönetiliyor; bu paneller
       // liveWatchOverlay'in ÜSTÜNDE açıldığı için findVisibleBackClosable onları
       // liveWatchOverlay'den önce bulup kapatıyor, kademeli sayaç bloklanmıyor.
+      // [fix] liveSummaryPanel ("Maç Özetleri" bottom-sheet listesi) eskiden
+      // HİÇBİR geri tuşu mekanizmasına dahil değildi — ne BACK_CLOSABLE_IDS'te
+      // ne bu kademeli sistemde. Panel açıkken geri tuşu findVisibleBackClosable
+      // ve getSohbetNavLevel'in her ikisinde de "hiçbir şey açık değil"
+      // sonucuna varıp doğrudan umitTryCloseApp()'i tetikliyordu. liveChatPanel
+      // gibi bu panel de '.show' class'ıyla açılıp transform ile kapanıyor
+      // (display:none kullanmıyor), o yüzden burada doğrudan '.show' class'ına
+      // bakıyoruz — computed display/offsetParent testine güvenmiyoruz.
       let pwaSohbetGuardCount = 0;
       function pushBackGuardStateForSohbetLevel() {
         pwaSohbetGuardCount++;
@@ -50625,14 +50634,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!watchOpen) return 1;
         const clipOverlayEl = document.getElementById('liveSummaryClipOverlay');
         const clipOpen = clipOverlayEl && getComputedStyle(clipOverlayEl).display !== 'none';
-        return clipOpen ? 3 : 2;
+        const summaryPanelEl = document.getElementById('liveSummaryPanel');
+        const summaryPanelOpen = summaryPanelEl && summaryPanelEl.classList.contains('show');
+        return (clipOpen || summaryPanelOpen) ? 3 : 2;
       }
 
       let lastSohbetNavLevel = getSohbetNavLevel();
       const sohbetViewElNav = document.getElementById('sohbetView');
       const liveWatchOverlayElNav = document.getElementById('liveWatchOverlay');
       const liveSummaryClipOverlayElNav = document.getElementById('liveSummaryClipOverlay');
-      [sohbetViewElNav, liveWatchOverlayElNav, liveSummaryClipOverlayElNav].filter(Boolean).forEach(el => {
+      const liveSummaryPanelElNav = document.getElementById('liveSummaryPanel');
+      [sohbetViewElNav, liveWatchOverlayElNav, liveSummaryClipOverlayElNav, liveSummaryPanelElNav].filter(Boolean).forEach(el => {
         const mo = new MutationObserver(() => {
           const level = getSohbetNavLevel();
           while (pwaSohbetGuardCount < level) pushBackGuardStateForSohbetLevel();
@@ -50705,9 +50717,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // Modal/forum/DM açık değilse sohbet zincirini (özet -> canlı -> sohbet)
         // bir kademe geri al — DM/Forum ile birebir aynı desen.
         const sohbetLevel = getSohbetNavLevel();
-        if (sohbetLevel === 3 && typeof closeSummaryClip === 'function') {
-          pushDebugLog('info', 'popstate(ana): maç özeti klibinden canlı yayına dönülüyor');
-          closeSummaryClip();
+        if (sohbetLevel === 3) {
+          const clipOverlayForBack = document.getElementById('liveSummaryClipOverlay');
+          const clipOpenForBack = clipOverlayForBack && getComputedStyle(clipOverlayForBack).display !== 'none';
+          if (clipOpenForBack && typeof closeSummaryClip === 'function') {
+            pushDebugLog('info', 'popstate(ana): maç özeti klibinden canlı yayına dönülüyor');
+            closeSummaryClip();
+          } else if (typeof window.liveCloseSummaryPanel === 'function') {
+            pushDebugLog('info', 'popstate(ana): maç özetleri listesinden canlı yayına dönülüyor');
+            window.liveCloseSummaryPanel();
+          }
           lastSohbetNavLevel = 2;
           return;
         }
@@ -52350,6 +52369,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (list) list.innerHTML = '<div class="live-summary-empty"><i class="fas fa-triangle-exclamation"></i> Özetler yüklenemedi.</div>';
           });
         }
+        // Geri tuşu zincirini (sohbet -> canlı yayın -> özet) senkronize et.
+        if (typeof window.pwaNotifySohbetNavChanged === 'function') window.pwaNotifySohbetNavChanged();
       };
       window.liveCloseSummaryPanel = function liveCloseSummaryPanel() {
         const panel = document.getElementById('liveSummaryPanel');
@@ -52364,6 +52385,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         __liveSummaryPanelMoveHome();
         if (typeof liveShowControls === 'function') liveShowControls();
         else tab?.classList.remove('hidden-controls');
+        // Geri tuşu zincirini (sohbet -> canlı yayın -> özet) senkronize et.
+        if (typeof window.pwaNotifySohbetNavChanged === 'function') window.pwaNotifySohbetNavChanged();
       };
 
       document.getElementById('liveSummaryTab')?.addEventListener('click', function (e) {
