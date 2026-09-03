@@ -12855,6 +12855,7 @@ body.low-perf .alarm-text {
     .dm-msg-time { font-size: 9.5px; color: var(--text-secondary); margin-top: 4px; opacity: 0.7; display: flex; align-items: center; gap: 3px; }
     .dm-msg-row.mine .dm-msg-time { justify-content: flex-end; }
     .dm-msg-time i.fa-check-double { color: #4fa8ff; }
+    .dm-msg-time i.fa-check-double.dm-tick-read { color: #00e676; }
     .dm-msg-edited-tag { font-size: 9px; opacity: 0.85; font-style: italic; }
     /* Kendi mesajlarının yanındaki düzenle/sil ikonları — sadece gönderen
        kendisine görünür (bkz. dmRenderMessages: mine olmayan mesajlarda hiç
@@ -47411,6 +47412,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // dmThreads/{threadId} verisi bozulmadan kalır (admin panel tam geçmişi görür),
     // sadece bu kullanıcının görünümü filtrelenir.
     let dmActiveClearedAt = 0;
+    // Karşı tarafın aktif konuşmayı en son okuduğu zaman (dmThreads/{threadId}/readTs/{otherUid}).
+    // Kendi mesajlarımızın tik rengini belirlemek için kullanılır: mesaj.ts <=
+    // dmActiveOtherReadTs ise "okundu" (yeşil çift tik), değilse "iletildi" (gri/mavi).
+    let dmActiveOtherReadTs = 0;
+    let dmActiveReadTsRef = null;
     const DM_MAX_TEXT_LEN = 1000;
     const DM_IMAGE_ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
     const DM_IMAGE_MAX_BYTES = 5 * 1024 * 1024; // 5MB — Cloudinary'ye gidiyor, RTDB'ye değil
@@ -47674,6 +47680,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             // clearedAt yazmak reddedilir. Var olan kaydın üstüne update ediyoruz.
             const snap = await metaRef.once('value');
             const existing = snap.val() || {};
+            // clearedAt referansı olarak Date.now() yerine dmThreads'teki GERÇEK
+            // en son mesajın ts'ini + 1 kullanıyoruz. Bu, istemci saatinin geride
+            // kalması/senkron olmaması gibi durumlarda "silme anı sunucudaki son
+            // mesajdan önceymiş gibi" hesaplanıp mesajların tekrar görünmesi
+            // riskini tamamen ortadan kaldırır — referans her zaman thread'in
+            // O ANKİ gerçek son mesajından alınır.
+            let clearRefTs = Date.now();
+            try {
+              const lastMsgSnap = await firebaseDB.ref('dmThreads/' + threadId).orderByChild('ts').limitToLast(1).once('value');
+              const lastMsgVal = lastMsgSnap.val();
+              if (lastMsgVal) {
+                const lastTsFound = Math.max(...Object.values(lastMsgVal).map(m => Number(m && m.ts) || 0));
+                if (lastTsFound >= clearRefTs) clearRefTs = lastTsFound + 1;
+              }
+            } catch (e) { /* okunamazsa yerel Date.now() ile devam */ }
             // lastTs de sıfırlanıyor: dmRenderThreadList sadece lastTs olan
             // kayıtları listeler, bu yüzden lastTs olmadan kayıt listeden
             // otomatik düşer (yeniden mesajlaşınca lastTs tekrar yazılır).
@@ -47686,8 +47707,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               lastHasFile: false,
               lastTs: null,
               unreadCount: 0,
-              clearedAt: Date.now()
+              clearedAt: clearRefTs
             });
+            // Bu konuşma o an açık olarak ekranda duruyorsa (nadiren, ör. iki
+            // sekme/cihaz senaryosu) yerel filtreyi de anında güncelle —
+            // dmRenderMessages'ın bir sonraki tetiklenişinde hemen boş görünsün.
+            if (dmActiveThreadId === threadId) {
+              dmActiveClearedAt = clearRefTs;
+              dmRenderMessages([]);
+            }
             showToast('Konuşma silindi', 'success');
           } catch (err) {
             console.error('Konuşma silinemedi:', err);
@@ -47768,10 +47796,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           unreadCount: 0
         });
       } catch (e) { dlog('DM okundu işaretleme hatası:', e && e.message); }
+      // Karşı tarafın "okundu" tikini (mavi->yeşil) gösterebilmesi için kendi
+      // okuma zamanımızı dmThreads/{threadId}/readTs/{benim-uid} altına yazıyoruz
+      // (iki tarafın da yazıp okuyabildiği ortak node — bkz. rules.json).
+      try {
+        await firebaseDB.ref('dmThreads/' + dmActiveThreadId + '/readTs/' + currentUser.uid).set(Date.now());
+      } catch (e) { dlog('DM okundu zaman damgası yazılamadı:', e && e.message); }
+
+      // Karşı tarafın bizim mesajlarımızı ne zaman okuduğunu canlı dinle —
+      // her değiştiğinde mesaj listesini yeniden çizip tik rengini güncelle.
+      if (dmActiveReadTsRef) dmActiveReadTsRef.off();
+      dmActiveReadTsRef = firebaseDB.ref('dmThreads/' + dmActiveThreadId + '/readTs/' + otherUid);
+      dmActiveReadTsRef.on('value', snap => {
+        if (dmActiveThreadId !== dmThreadIdFor(currentUser.uid, otherUid)) return;
+        dmActiveOtherReadTs = Number(snap.val()) || 0;
+        dmRenderMessages(dmActiveMessagesCache);
+      }, err => { dlog('DM karşı taraf okundu bilgisi izlenemedi:', err && err.message); });
     }
 
     function dmCloseConversation() {
       if (dmActiveMessagesRef) { dmActiveMessagesRef.off(); dmActiveMessagesRef = null; }
+      if (dmActiveReadTsRef) { dmActiveReadTsRef.off(); dmActiveReadTsRef = null; }
       dmActiveThreadId = null;
       dmActiveOtherUid = null;
       dmClearSelectedImage();
@@ -47779,6 +47824,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       dmCancelEditMessage();
       dmActiveMessagesCache = [];
       dmActiveClearedAt = 0;
+      dmActiveOtherReadTs = 0;
       dmPrevRenderedIds = new Set();
       const input = document.getElementById('dmMessageInput');
       if (input) input.value = '';
@@ -47833,9 +47879,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <span class="dm-msg-file-name">${escapeHtml(m.fileName || 'Dosya')}</span>
           </a>` : '';
         const editedTag = m.edited ? ' <span class="dm-msg-edited-tag">(düzenlendi)</span>' : '';
-        // Kendi mesajlarımızda küçük çift tik — "gönderildi" göstergesi
-        // (gerçek zamanlı okundu bilgisi tutulmuyor, sadece gönderim onayı).
-        const sentTick = mine ? ' <i class="fas fa-check-double"></i>' : '';
+        // Kendi mesajlarımızda çift tik: karşı taraf mesajı henüz okumadıysa
+        // gri/mavi ("iletildi"), okuduysa (dmActiveOtherReadTs mesajın ts'inden
+        // büyük/eşitse) yeşil ("okundu") — bkz. dmActiveReadTsRef dinleyicisi.
+        let sentTick = '';
+        if (mine) {
+          const isRead = !!(m.ts && dmActiveOtherReadTs && dmActiveOtherReadTs >= m.ts);
+          sentTick = ` <i class="fas fa-check-double${isRead ? ' dm-tick-read' : ''}"></i>`;
+        }
         // Kendi mesajlarımızın yanında düzenle/sil ikonları — başkasının
         // mesajında hiç render edilmez. Düzenle sadece metin içeren
         // mesajlarda görünür (yalnız resim/dosya mesajında düzenlenecek
