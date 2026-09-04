@@ -51365,6 +51365,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // (display:none kullanmıyor), o yüzden burada doğrudan '.show' class'ına
       // bakıyoruz — computed display/offsetParent testine güvenmiyoruz.
       let pwaSohbetGuardCount = 0;
+      // [fix] Sohbet/Forum/DM'deki UI "geri" butonu (openStoreHome) tetiklediği
+      // history.go(-n) senkronizasyonu sırasında oluşan ARA popstate'lerde,
+      // ana popstate dinleyicisinin bunu "gerçek kullanıcı geri tuşu, geri
+      // gidecek yer kalmadı" sanıp umitTryCloseApp()'i (uygulamayı kapatma
+      // denemesi) yanlışlıkla tetiklememesi için bu bayrağı kullanıyoruz
+      // (bkz. pwaSyncNavHistoryToStore ve popstate(ana) içindeki kullanımı).
+      let pwaSyncingNavHistory = false;
+      let pwaSyncingNavHistoryRemaining = 0;
+      let pwaSyncingNavHistoryTimer = null;
       function pushBackGuardStateForSohbetLevel() {
         pwaSohbetGuardCount++;
         try {
@@ -51433,6 +51442,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // gitme / uygulamadan çıkma) izin ver.
       window.addEventListener('popstate', (e) => {
         pushDebugLog('info', 'popstate(ana) tetiklendi, state=' + JSON.stringify(e.state) + ', historyLen=' + history.length, null, true);
+        // [fix] Bu popstate, Sohbet/Forum/DM'deki UI "geri" butonunun tetiklediği
+        // pwaSyncNavHistoryToStore() -> history.go(-n) senkronizasyonundan
+        // geliyorsa, bu GERÇEK bir kullanıcı geri-tuşu basışı DEĞİLDİR — sadece
+        // fazla history girişlerinin programatik olarak tüketilmesidir. DOM o an
+        // zaten temiz (sohbet/forum/DM kapatılmış) olduğu için aşağıdaki mantık
+        // "geri gidecek yer kalmadı" sanıp umitTryCloseApp()'i (uygulamayı kapatma
+        // denemesi) yanlışlıkla tetikliyordu — bazı ortamlarda bu splash'e
+        // düşme/sayfa yenilenmesi gibi görünüyordu. Senkronizasyon sürerken
+        // burada hemen çıkıyoruz.
+        if (pwaSyncingNavHistory) {
+          pwaSyncingNavHistoryRemaining--;
+          pushDebugLog('info', 'popstate(ana): pwaSyncNavHistoryToStore senkronizasyon popstate\'i, atlanıyor (kalan=' + pwaSyncingNavHistoryRemaining + ')');
+          if (pwaSyncingNavHistoryRemaining <= 0) {
+            pwaSyncingNavHistory = false;
+            if (pwaSyncingNavHistoryTimer) { clearTimeout(pwaSyncingNavHistoryTimer); pwaSyncingNavHistoryTimer = null; }
+          }
+          pwaBackGuardPushed = false;
+          return;
+        }
         // Tarayıcı geri tuşu bir history entry'sini tükettiği için, bizim
         // eklediğimiz guard da (varsa) artık tarayıcı geçmişinden düşmüş
         // sayılır — bayrağı burada sıfırlıyoruz. Aşağıda hâlâ açık bir
@@ -51579,9 +51607,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (total > 0) {
           try {
             pushDebugLog('info', 'pwaSyncNavHistoryToStore: ' + total + ' fazla history girişi tüketiliyor (history.go(-' + total + '))');
+            // [fix] Sohbet/Forum/DM ekranındaki "geri" BUTONUNA (history.back()
+            // değil, doğrudan openStoreHome() çağıran UI butonu) basılınca burada
+            // history.go(-total) ile fazla guard girişleri tüketiliyor. Ama
+            // history.go() ASENKRONdur: gerçek popstate event'i(leri) bir sonraki
+            // tick'te, DOM zaten temizlenmiş (sohbet/forum/DM kapalı) haldeyken
+            // ana popstate(ana) dinleyicisine düşüyordu — o da "geri gidecek
+            // başka ekran yok" sonucuna varıp YANLIŞLIKLA umitTryCloseApp()'i
+            // (window.close()/native çıkış köprüsü) tetikliyordu. Bazı
+            // WebView/Chrome ortamlarında bu, kullanıcıya "splash'e düşüp sayfa
+            // yenileniyor" gibi görünüyordu — oysa kullanıcı sadece UI
+            // butonuyla mağazaya dönmüştü, çıkmak istememişti. Çözüm: bu
+            // programatik senkronizasyonun tetikleyeceği popstate(ler) boyunca
+            // bir bayrak açık tutup, ana popstate dinleyicisinde bu bayrak
+            // açıkken umitTryCloseApp() çağrısını atlıyoruz (bkz. popstate(ana)
+            // içindeki pwaSyncingNavHistory kontrolü).
+            pwaSyncingNavHistory = true;
+            pwaSyncingNavHistoryRemaining = total;
+            if (pwaSyncingNavHistoryTimer) clearTimeout(pwaSyncingNavHistoryTimer);
+            pwaSyncingNavHistoryTimer = setTimeout(() => {
+              pwaSyncingNavHistory = false;
+              pwaSyncingNavHistoryRemaining = 0;
+              pwaSyncingNavHistoryTimer = null;
+            }, 1200);
             history.go(-total);
           } catch (e) {
             dlog('pwaSyncNavHistoryToStore: history.go başarısız:', e);
+            pwaSyncingNavHistory = false;
+            pwaSyncingNavHistoryRemaining = 0;
+            if (pwaSyncingNavHistoryTimer) { clearTimeout(pwaSyncingNavHistoryTimer); pwaSyncingNavHistoryTimer = null; }
           }
         }
       };
@@ -51692,6 +51746,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       })();
 
       window.addEventListener('popstate', () => {
+        // [fix] pwaSyncNavHistoryToStore() senkronizasyon popstate'lerinde bu
+        // dinleyici de devreye girmesin (bkz. ana popstate dinleyicisindeki
+        // aynı kontrol).
+        if (pwaSyncingNavHistory) return;
         // Üstteki ana popstate dinleyicisi zaten açık modal/forum varsa onu
         // kapatıp burada devam etmeyecek şekilde return ediyor; bu ikinci
         // dinleyici sadece login ekranı görünürken ve başka kapatılacak bir
