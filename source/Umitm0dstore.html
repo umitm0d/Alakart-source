@@ -30776,16 +30776,42 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // üzerindeki tanıtım balonu görünür kalıyordu). Veri gelene kadar
     // ~10 saniye boyunca 500ms aralıklarla tekrar deniyoruz.
     let liveWaitOpenAttempts = 0;
-    function liveWaitAndOpenWatch() {
-      if (liveIsWatchOpen) return;
+    // targetLinkIdx: senkronizasyon 'open' komutuyla birlikte gelen, o an
+    // senkronize edilen linkin index'i (bkz. liveInitSyncListener). Verildiyse,
+    // izleme ekranı açılıp player hazır olduktan sonra bu cihaz da AYNI linke
+    // geçer — aksi halde bu cihazın kendi eski liveStreamLinkIdx'i (kaldığı
+    // yayın/link) sessizce oynamaya devam ederdi.
+    function liveWaitAndOpenWatch(targetLinkIdx) {
+      if (liveIsWatchOpen) {
+        if (typeof targetLinkIdx === 'number' && liveStreamLinkList.length > targetLinkIdx
+          && liveStreamLinkIdx !== targetLinkIdx) {
+          liveSwitchToLinkIndex(targetLinkIdx, 'sync-remote');
+        }
+        return;
+      }
       if (liveCurrentStream && liveCurrentStream.url && liveCurrentStream.active !== false) {
         liveWaitOpenAttempts = 0;
         liveOpenWatch();
+        if (typeof targetLinkIdx === 'number' && targetLinkIdx > 0) {
+          // liveOpenWatch → liveRenderWatchScreen → liveInitPlayerIfNeeded
+          // link listesini senkron olarak kurar (ana yayın URL + backupUrls),
+          // ama başlattığı link her zaman index 0'dır (bkz. liveInitPlayerIfNeeded).
+          // Hedef index 0'dan farklıysa açılıştan hemen sonra doğru linke
+          // geçiyoruz; liste henüz kurulmadıysa kısa aralıklarla tekrar dener.
+          (function applyTarget(attempt) {
+            if (liveStreamLinkList.length > targetLinkIdx) {
+              if (liveStreamLinkIdx !== targetLinkIdx) liveSwitchToLinkIndex(targetLinkIdx, 'sync-remote');
+              return;
+            }
+            if (attempt >= 10) return;
+            setTimeout(function () { applyTarget(attempt + 1); }, 300);
+          })(0);
+        }
         return;
       }
       if (liveWaitOpenAttempts >= 20) { liveWaitOpenAttempts = 0; return; }
       liveWaitOpenAttempts++;
-      setTimeout(liveWaitAndOpenWatch, 500);
+      setTimeout(function () { liveWaitAndOpenWatch(targetLinkIdx); }, 500);
     }
 
     // ==================== TVBOX PERFORMANS: CANLI YAYIN AÇIKKEN ARKA PLANI DURDUR ====================
@@ -34703,6 +34729,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           liveSyncActive = true;
           liveRenderSyncBtn();
           if (isSelfOrigin) return; // bu cihaz zaten açık, tekrar açmaya gerek yok
+          // [fix: "senkronizasyon yapınca kaldığı yayından devam ediyor"]
+          // 'open' komutuyla birlikte gönderilen linkIdx, senkronizasyonu
+          // başlatan cihazın o an izlediği linktir (bkz. liveSyncBtn click
+          // handler). Bu cihaz kendi eski/kalıntı liveStreamLinkIdx değerinde
+          // kalmasın diye, izleme ekranı açılır açılmaz (liste hazır olduğunda)
+          // doğru linke geçiyoruz — hangi yayın senkronize ediliyorsa o
+          // gösterilsin diye.
+          const targetLinkIdx = (typeof cmd.linkIdx === 'number') ? cmd.linkIdx : 0;
+          // [fix: "TVBox'ta yayınlar dona dona gösteriliyor"] Senkronizasyonla
+          // otomatik açılan TV/TVBox cihazlarda, 'liveCurrentStream' verisi
+          // gelene kadar liveWaitAndOpenWatch birkaç yüz ms - birkaç saniye
+          // boyunca yeniden deniyordu; bu bekleme sırasında marquee/güncelleme
+          // kontrolü gibi UI'yi meşgul eden arka plan döngüleri hâlâ
+          // çalışıyordu, tam da TVBox'ın kısıtlı CPU'sunun player'ı ilk
+          // kurarken en çok ihtiyacı olduğu anda. Artık gerçek TV cihazında
+          // bu döngüler, player henüz açılmadan (izleme ekranı/HLS kurulumu
+          // başlamadan ÖNCE) hemen durduruluyor; liveOpenWatch zaten aynı
+          // fonksiyonu tekrar çağırsa da umitPauseBackgroundForLive
+          // idempotent'tir, ikinci çağrı zararsızdır.
+          if (document.documentElement.classList.contains('tv-device')) {
+            try { umitPauseBackgroundForLive(); } catch (e) {}
+          }
           // Diğer cihaz (özellikle TV PIN ile giriş yapılmış olan) yayını
           // otomatik açsın: aktif yayın varsa doğrudan izleme ekranına geç.
           // NOT: TV cihazı bu komutu bazen kendi 'liveCurrentStream' verisi
@@ -34711,7 +34759,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // arka plandaki ana ekran (tanıtım balonuyla birlikte) görünür
           // kalıyordu. Artık veri gelene kadar kısa aralıklarla tekrar
           // deneniyor (bkz. liveWaitAndOpenWatch).
-          liveWaitAndOpenWatch();
+          liveWaitAndOpenWatch(targetLinkIdx);
         } else if (cmd.action === 'close-all') {
           const wasActive = liveSyncActive;
           liveSyncActive = false;
@@ -34770,7 +34818,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const ref = firebaseDB.ref('liveStream/sync/' + currentUser.uid);
       try {
         if (!liveSyncActive) {
-          await ref.update({ action: 'open', ts: Date.now(), originDeviceId: myDeviceId });
+          // [fix: "senkronizasyon yapınca kaldığı yayından devam ediyor"]
+          // Diğer cihazlar (TV dahil) 'open' komutunu yalnızca action olarak
+          // görüyordu, HANGİ linki (ana/yedek) izlediğimiz hiç iletilmiyordu.
+          // Her cihaz kendi eski/kalıntı liveStreamLinkIdx değerinde kalmaya
+          // devam ettiği için, senkronize edilen değil, o cihazın son kaldığı
+          // link açılıyordu. Artık bu cihazda o an izlenen index de (varsa)
+          // aynı yazımla birlikte gönderiliyor; alıcı taraf liveInitSyncListener
+          // içinde açılıştan hemen sonra bu index'e geçiyor.
+          const myLinkIdx = (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen
+            && typeof liveStreamLinkIdx === 'number') ? liveStreamLinkIdx : 0;
+          await ref.update({
+            action: 'open',
+            ts: Date.now(),
+            originDeviceId: myDeviceId,
+            linkIdx: myLinkIdx,
+            linkIdxTs: Date.now()
+          });
           liveSyncActive = true;
           liveRenderSyncBtn();
           showToast('Senkronizasyon açıldı — TV PIN\'li cihazlarında da açılacak', 'success');
