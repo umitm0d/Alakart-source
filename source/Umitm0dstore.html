@@ -8324,6 +8324,23 @@ body.low-perf .alarm-text {
       position: relative;
       z-index: 2;
     }
+    /* [fix: "Store'da apk kartı modalındaki X butonu kumanda odağında sola
+       kayıyor"] Yukarıdaki genel TV odak kuralı TÜM buton/link/input'lara
+       "position: relative" uyguluyor — bu, kendi normal CSS'inde zaten
+       position:relative/static olan elemanlar için sorun yaratmaz, ama
+       .detail-close gibi köşeye SABİTLENMEK için position:absolute kullanan
+       elemanlarda specificity nedeniyle (html.tv-device button:focus, .detail-close'dan
+       daha spesifik) absolute'u relative'e çeviriyordu. Sonuç: modal açılıp X
+       butonuna kumandayla odaklanılınca buton normal doküman akışına düşüp
+       sol üste kayıyordu. Çözüm: odaklanınca da absolute + orijinal
+       top/right konumunu !important ile geri kazandırıyoruz — outline/renk
+       davranışı aynı kalır, sadece konum bozulmaz. */
+    html.tv-device .detail-close:focus-visible,
+    html.tv-device .detail-close:focus {
+      position: absolute !important;
+      top: 20px !important;
+      right: 20px !important;
+    }
     /* Odaklanan öğe zaten kendi arka planı/gölgesi olan bir kart/buton ise
        outline'ın köşeleri yuvarlak görünsün diye elemanın kendi
        border-radius'unu miras alan bir dış hat efekti — outline zaten
@@ -31860,9 +31877,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 decodedFrames = video.webkitDecodedFrameCount;
               }
             } catch (e) { decodedFrames = null; }
-            // API hiç desteklenmiyorsa (decodedFrames === null) kontrolü atla —
-            // yanlışlıkla sorunsuz oynayan bir yayını da yedeğe atlatmayalım.
-            if (decodedFrames === 0) {
+            // [fix: "TVBox'ta ses var, görüntü yok" — eski/ucuz TVBox'ların stok
+            // Android WebView'lerinde getVideoPlaybackQuality/webkitDecodedFrameCount
+            // API'lerinin İKİSİ DE desteklenmiyor olabiliyor. Önceki kod bu durumda
+            // (decodedFrames === null) kontrolü sessizce atlıyordu — yani sorun TAM
+            // OLARAK bu ucuz TVBox'larda hiç yakalanamıyordu (telefonda/masaüstünde
+            // API destekleniyor, sorun zaten oluşmuyor). Artık API yoksa video
+            // karesini gizli bir canvas'a çizip gerçekten boyalı (siyah olmayan)
+            // piksel var mı diye kontrol ediyoruz — bu, donanım decode'unun
+            // gerçekten kareyi ürettiğinin API'den bağımsız bir kanıtı.
+            function __liveFrameIsBlack() {
+              try {
+                const cvs = document.createElement('canvas');
+                cvs.width = 16; cvs.height = 9;
+                const cctx = cvs.getContext('2d');
+                cctx.drawImage(video, 0, 0, 16, 9);
+                const data = cctx.getImageData(0, 0, 16, 9).data;
+                for (let i = 0; i < data.length; i += 4) {
+                  if (data[i] > 12 || data[i + 1] > 12 || data[i + 2] > 12) return false;
+                }
+                return true;
+              } catch (e) {
+                return null; // canvas kirlendi (CORS) ya da başka bir engel — bilinmiyor, dokunma
+              }
+            }
+            const isSilentBlackFrame = decodedFrames === 0 ||
+              (decodedFrames === null && __liveFrameIsBlack() === true);
+            if (isSilentBlackFrame) {
               console.error('[Live] Ses akıyor ama hiç video karesi decode edilmedi (codec/donanım sorunu olabili):', __checkUrl);
               showToast('Görüntü açılamadı, alternatif kaynağa geçiliyor...', 'info');
               liveDestroyPlayer({ keepUrl: true });
@@ -48074,7 +48115,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // görsel olarak "kaybolmuş" gibi görünüyordu (TV Box'ta kumandayla
       // yayın balonuna gelip açınca üst menüde/başlıkta hiçbir şey
       // tepki vermeyen siyah bir ekran kalması sorunu buradan kaynaklanıyordu).
-      const ID_MODALS = ['forumRankInfoModal', 'onboardingModal', 'installGuideModal', 'installPromptModal', 'liveSummaryLowPerfModal', 'qrDownloadModal', 'deviceCodeModal', 'authGate', 'discoverySourceOverlay', 'forceNicknameOverlay', 'liveManagePanel', 'dmMediaGalleryModal'];
+      // [fix: "Diğer menüsündeki Tema paneli kumandayla açılmıyor/tepkisiz"]
+      // themePickerModal bu listede hiç yoktu — getActiveModal() sadece
+      // CLASS_MODALS + ID_MODALS içindeki elemanları sorguladığı için, modal
+      // görsel olarak açılsa bile d-pad/Enter sistemi onu HİÇ "aktif modal"
+      // saymıyordu: ok tuşları arka plandaki sayfa ızgarasına kaçıyor, içindeki
+      // tema satırlarına hiç odaklanılamıyordu — kullanıcıya "panel açılmıyor"
+      // gibi görünüyordu.
+      const ID_MODALS = ['forumRankInfoModal', 'onboardingModal', 'installGuideModal', 'installPromptModal', 'liveSummaryLowPerfModal', 'qrDownloadModal', 'deviceCodeModal', 'authGate', 'discoverySourceOverlay', 'forceNicknameOverlay', 'liveManagePanel', 'dmMediaGalleryModal', 'themePickerModal'];
       const FOCUSABLE_SEL = 'button:not([disabled]), a[href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
       const FIXED_OVERLAY_IDS = ['authGate', 'discoverySourceOverlay', 'forceNicknameOverlay'];
 
@@ -48173,7 +48221,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // "Vazgeç" (lccCancelBtn) — id'si "Close"/"close" ile bitmediği
         // için genel [id$="Close"] deseni bunu yakalamıyordu.
         const closeBtn = modal.querySelector(
-          '.forum-modal-close, .description-modal-close, .detail-close, .forum-rank-info-close, [id$="Close"], [id$="close"], #liveManageCloseBtn, #lccCancelBtn, #dmGalleryCloseBtn, #liveViewersPanelCloseBtn'
+          '.forum-modal-close, .description-modal-close, .detail-close, .forum-rank-info-close, [id$="Close"], [id$="close"], #liveManageCloseBtn, #lccCancelBtn, #dmGalleryCloseBtn, #liveViewersPanelCloseBtn, #themePickerCloseBtn'
         );
         if (closeBtn) closeBtn.click();
       }
