@@ -63,6 +63,21 @@ const APPS_JSON_FILE = process.env.APPS_JSON_FILE || ''; // ör. source/umitm0d.
 // deploy pipeline'ı ekstra bir birleştirme adımına gerek kalmadan sonucu
 // doğrudan dist/umitm0d.json içine taşıyabilir.
 const WRITE_BACK_TO = process.env.VT_WRITE_BACK_TO || '';
+// GÜVENLİK DÜZELTMESİ: OUTPUT_FILE artık public repoya (Alakart, main) push
+// edilen dosyanın TA KENDİSİ değil. Öncesinde bu dosyaya appUrl (gerçek APK
+// indirme linki, ör. mth.tc/..., catbox.moe/..., hatta private GitHub release
+// adresleri) ve appVersion de yazılıyordu; dosya olduğu gibi public repoya
+// push edildiği için raw.githubusercontent.com üzerinden HERKES tüm modların
+// gerçek kaynak linklerini görebiliyordu. Artık iki ayrı dosya var:
+//   - INTERNAL_CACHE_FILE: appUrl/appVersion dahil TÜM alanları içerir, sadece
+//     bu script'in "aynı url daha önce tarandı mı / içerik hash'i değişti mi"
+//     karşılaştırması için kullanılır, hiçbir yere push edilmez.
+//   - OUTPUT_FILE (vt-scan-results.json): sadece client'ın (Umitm0dstore.html
+//     içindeki fetchAndMergeVtResults) ihtiyaç duyduğu alanları içerir
+//     (verdict/malicious/suspicious/harmless/undetected/total/scanDate/
+//     permalink/hash) — appUrl ve appVersion buraya HİÇ yazılmaz. Bu dosya
+//     public repoya push edilen dosyadır.
+const INTERNAL_CACHE_FILE = process.env.VT_INTERNAL_CACHE_FILE || 'vt-scan-internal-cache.json';
 const OUTPUT_FILE = process.env.VT_OUTPUT_FILE || 'vt-scan-results.json';
 const DELAY_MS = 16000; // dakikada 4 istek limiti için ~16sn ara (ücretsiz key)
 
@@ -183,6 +198,21 @@ function summarize(fileData) {
   };
 }
 
+// results (id -> tam kayıt, appUrl/appVersion dahil) alır:
+//  - INTERNAL_CACHE_FILE'a olduğu gibi (tam) yazar — bir sonraki çalıştırmada
+//    karşılaştırma için appUrl/appVersion burada saklı kalmaya devam eder.
+//  - OUTPUT_FILE'a ise appUrl ve appVersion ÇIKARILMIŞ halini yazar — bu dosya
+//    public repoya push edildiği için gerçek APK linkleri asla buraya gitmez.
+function writeOutputs(results) {
+  fs.writeFileSync(INTERNAL_CACHE_FILE, JSON.stringify(results, null, 2));
+  const publicResults = {};
+  for (const [id, r] of Object.entries(results)) {
+    const { appUrl, appVersion, ...publicFields } = r;
+    publicResults[id] = publicFields;
+  }
+  fs.writeFileSync(OUTPUT_FILE, JSON.stringify(publicResults, null, 2));
+}
+
 async function main() {
   console.log('Uygulama listesi çekiliyor...');
   let apps;
@@ -198,10 +228,21 @@ async function main() {
     console.log(`TEST MODU: sadece ilk ${TEST_LIMIT} uygulama taranacak.`);
   }
 
+  // Karşılaştırma/cache kaynağı artık INTERNAL_CACHE_FILE — appUrl/appVersion
+  // içeren tam kayıtlar burada tutulur, OUTPUT_FILE (public) değil. Eski bir
+  // kurulumdan (bu düzeltmeden önce) kalma OUTPUT_FILE varsa ve INTERNAL_CACHE_FILE
+  // henüz yoksa, tek seferlik göç olarak OUTPUT_FILE'dan okunur — böylece appUrl
+  // eşleşmesi sıfırdan başlamaz ve tüm modlar gereksiz yere yeniden taranmaz.
   const results = {};
-  const existing = fs.existsSync(OUTPUT_FILE)
-    ? JSON.parse(fs.readFileSync(OUTPUT_FILE, 'utf8'))
-    : {};
+  let existing;
+  if (fs.existsSync(INTERNAL_CACHE_FILE)) {
+    existing = JSON.parse(fs.readFileSync(INTERNAL_CACHE_FILE, 'utf8'));
+  } else if (fs.existsSync(OUTPUT_FILE)) {
+    console.log(`ℹ️ ${INTERNAL_CACHE_FILE} bulunamadı, tek seferlik göç için ${OUTPUT_FILE} okunuyor.`);
+    existing = JSON.parse(fs.readFileSync(OUTPUT_FILE, 'utf8'));
+  } else {
+    existing = {};
+  }
 
   for (const app of apps) {
     // DÜZELTME: "aynı uygulama, daha önce taranmış" kararı artık sadece
@@ -240,7 +281,7 @@ async function main() {
       if (prev && prev.hash === hash) {
         console.log('  İçerik önceki taramayla aynı (hash eşleşti), yeniden yükleme atlandı.');
         results[app.id] = { ...prev, appUrl: app.url };
-        fs.writeFileSync(OUTPUT_FILE, JSON.stringify(results, null, 2));
+        writeOutputs(results);
         console.log(`  ${DELAY_MS / 1000}sn bekleniyor (rate limit)...`);
         await sleep(DELAY_MS);
         continue;
@@ -266,12 +307,12 @@ async function main() {
           : 'clean',
       };
 
-      fs.writeFileSync(OUTPUT_FILE, JSON.stringify(results, null, 2));
+      writeOutputs(results);
       console.log(`  ✅ Sonuç: ${results[app.id].verdict} (${report.malicious}/${report.total} motor işaretledi)`);
     } catch (err) {
       console.error(`  ❌ Hata (${app.name}): ${err.message}`);
       results[app.id] = { error: err.message, scanDate: new Date().toISOString(), appUrl: app.url };
-      fs.writeFileSync(OUTPUT_FILE, JSON.stringify(results, null, 2));
+      writeOutputs(results);
     }
 
     console.log(`  ${DELAY_MS / 1000}sn bekleniyor (rate limit)...`);
