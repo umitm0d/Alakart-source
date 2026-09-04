@@ -4899,14 +4899,55 @@
     html.tv-device .app-card::before {
       transition: none !important;
     }
-    /* Store grid: TV'nin geniş yatay ekranında sabit 320px kart genişliği
-       çok fazla sütun oluşturup d-pad sağ/sol gezinmesini gereksiz uzun
-       yapıyordu. TV'de sütun sayısı sabitlenip kartlar biraz büyütülerek
-       hem daha az sütunda (daha hızlı sağ/sol gezinme) hem daha okunaklı
-       (birkaç metre uzaktan) gösteriliyor. */
+    /* [fix: "kartlar dikey/dar duruyor, buton yazıları kesiliyor"] Store
+       grid'i önceden 4 sabit sütuna zorlanıyordu — TV'nin geniş yatay
+       ekranında bu, her kartı gereğinden dar bırakıp içeriğin (özellikle
+       "İndir" butonu + yıldız/VT ikon butonları aynı satırda) sıkışmasına
+       ve metnin "..." ile kesilmesine sebep oluyordu; kart da yatay bir
+       kutudan çok dar/uzun bir sütun gibi görünüyordu. 3 sütuna indirilip
+       min-height ile kartlara düzgün bir kutu oranı veriliyor — hem daha
+       geniş her kart (buton yazısı rahatça sığar) hem hâlâ hızlı sağ/sol
+       d-pad gezinmesi (3 sütun, çok uzun satır yok). */
     html.tv-device .apps-grid {
-      grid-template-columns: repeat(4, 1fr) !important;
-      gap: 18px !important;
+      grid-template-columns: repeat(3, 1fr) !important;
+      gap: 22px !important;
+    }
+    html.tv-device .app-card {
+      min-height: 300px !important;
+    }
+    /* Alt buton satırı: önceden İndir butonu + 2 küçük ikon butonu tek
+       satıra sıkıştırılıyordu, dar sütunlarda İndir metni text-overflow:
+       ellipsis ile "İnd..." gibi kesiliyordu. TV'de satırın taşarsa 2.
+       satıra sarmasına izin veriyoruz (kesilme yerine düzgün kutu şeklinde
+       büyüyen bir kart) ve ikon butonlarını biraz küçültüp İndir'e daha
+       fazla yer açıyoruz. */
+    html.tv-device .app-card > div[style*="display: flex"][style*="gap: 10px"] {
+      flex-wrap: wrap !important;
+    }
+    html.tv-device .download-btn {
+      white-space: normal !important;
+      text-overflow: clip !important;
+      overflow: visible !important;
+      min-width: 120px !important;
+      line-height: 1.3 !important;
+      padding: 12px 10px !important;
+    }
+    html.tv-device .favorite-btn-inline,
+    html.tv-device .vt-check-btn {
+      width: 44px !important;
+      height: 44px !important;
+      flex-shrink: 0 !important;
+    }
+    /* Açıklama/başlık da dar sütunlarda kesilebiliyordu — TV'de satır
+       sınırını biraz gevşetip clamp'i 4 satıra çıkarıyoruz, geniş kart
+       zaten bunu rahatça karşılıyor. */
+    html.tv-device .app-description {
+      -webkit-line-clamp: 4 !important;
+    }
+    html.tv-device .app-name {
+      white-space: normal !important;
+      overflow: visible !important;
+      word-break: break-word;
     }
 
     .app-card {
@@ -48153,15 +48194,48 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       let pageGridCache = null;
       let pageGridCacheAt = 0;
+      let pageGridDirty = true;
+      // [fix: TVBox'ta d-pad ile gezinirken kasma/donma] Önceden önbellek
+      // süresi sadece 120ms idi — Store sayfası gibi onlarca kartın her
+      // birinde 3-4 odaklanabilir buton olduğu ekranlarda (toplam 80-100+
+      // eleman) bu, kullanıcı normal hızda art arda ok tuşuna bastığında
+      // NEREDEYSE HER TUŞTA tüm ızgaranın yeniden hesaplanması demekti:
+      // querySelectorAll + her eleman için getComputedStyle + iki kez
+      // getBoundingClientRect (isElementVisible + buildDpadGrid) — bunların
+      // hepsi zorunlu "forced reflow" tetikler. Zayıf TVBox CPU'larında bu
+      // art arda reflow'lar gözle görülür kasma/donma olarak hissediliyordu.
+      // Çözüm: önbelleği çok daha uzun tutup (kartlar zaten kullanıcı
+      // etkileşimi olmadan kendiliğinden yer değiştirmez), SADECE sayfa
+      // DOM'u gerçekten değiştiğinde (yeni kartlar render edildiğinde,
+      // modal açılıp kapandığında vb.) "dirty" işaretleyip yeniden
+      // hesaplıyoruz. Böylece d-pad gezinmesi sırasında (asıl DOM sabitken)
+      // hiç reflow tetiklenmiyor, sadece ilk basışta ve gerçek bir değişiklik
+      // sonrası hesaplanıyor.
+      function invalidatePageGridCache() { pageGridDirty = true; }
+      if (window.MutationObserver) {
+        new MutationObserver(() => { pageGridDirty = true; }).observe(document.body, {
+          childList: true, subtree: true, attributes: true,
+          attributeFilter: ['style', 'class', 'disabled', 'tabindex']
+        });
+      }
+      // Scroll/resize sonrası da konumlar değiştiği için (getBoundingClientRect
+      // viewport-göreceli) önbellek geçersiz sayılmalı — ama bunlar sık
+      // tetiklendiğinden ağır bir işlem yapmadan sadece bayrağı işaretliyoruz,
+      // gerçek yeniden hesaplama yalnızca bir sonraki d-pad basışında olur.
+      window.addEventListener('scroll', invalidatePageGridCache, { passive: true });
+      window.addEventListener('resize', invalidatePageGridCache, { passive: true });
       function getPageGrid() {
         const now = performance.now();
-        // Sayfa DOM'u sık değişebilir (yeni forum kartları, bildirimler vb.);
-        // her ok tuşunda yeniden hesapla ama art arda çok hızlı tuşlamalarda
-        // (repeat) 120ms içinde tekrar taramayı önlemek için hafif önbellek.
-        if (pageGridCache && (now - pageGridCacheAt) < 120) return pageGridCache;
+        // Art arda çok hızlı tuşlamalarda (fiziksel tuş "repeat" olayı, aynı
+        // 40-60ms aralıklı onlarca event) yine de en fazla ~60ms'de bir
+        // hesapla — bayrak temiz olsa bile bu üst sınır aşırı sık
+        // çağrılmayı engeller.
+        if (!pageGridDirty && pageGridCache && (now - pageGridCacheAt) < 60) return pageGridCache;
+        if (!pageGridDirty && pageGridCache) return pageGridCache; // DOM değişmedi, konumlar hâlâ geçerli
         const items = getPageFocusables();
         pageGridCache = buildDpadGrid(items);
         pageGridCacheAt = now;
+        pageGridDirty = false;
         return pageGridCache;
       }
 
