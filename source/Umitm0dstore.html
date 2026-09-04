@@ -876,7 +876,6 @@
       flex: 1; position: relative; background: #000;
       display: none;
       align-items: center; justify-content: center;
-      overflow: hidden;
       overscroll-behavior: none;
     }
     .live-player-wrap.show { display: flex; }
@@ -890,26 +889,6 @@
     .live-player-video.video-contain { object-fit: contain; }
     .live-player-video.video-cover { object-fit: cover; }
     .live-player-video.video-none { object-fit: fill; }
-    /* [fix: "Mibox/Amlogic TVBox'ta canlı yayında/senkronizasyonda ses var,
-       görüntü siyah kalıyor"] Bazı Amlogic tabanlı Android TV WebView'lerinde
-       (Mibox dahil) donanım video decode katmanı (hardware overlay/surface),
-       #livePlayerWrap'in overflow:hidden İÇİNDE kalan bir ebeveyni olduğunda
-       hiç compositing edilmiyor — ses akışı ayrı bir yoldan gittiği için
-       duyuluyor, ama video karesi hiçbir zaman ekrana boyanmıyor (sessizce
-       siyah kalıyor). Bunu, video elementini KENDİ AYRI compositing
-       katmanına (GPU layer) zorlayarak çözüyoruz: translateZ(0)/will-change,
-       WebView'e "bu elementi kendi katmanında tut" sinyali verip donanım
-       decode çıktısının üst container'ın overflow kırpma/compositing
-       mantığına bağımlı kalmadan doğrudan boyanmasını sağlıyor. Telefon/
-       masaüstünde zaten bir görsel fark yaratmaz (video zaten tam boyutlu),
-       bu yüzden genel olarak (sadece TV'de değil) uygulanıyor. */
-    .live-player-video {
-      transform: translateZ(0);
-      -webkit-transform: translateZ(0);
-      will-change: transform;
-      backface-visibility: hidden;
-      -webkit-backface-visibility: hidden;
-    }
     .live-player-controls {
       position: absolute; inset: 0;
       display: flex; align-items: flex-end; justify-content: center;
@@ -7993,11 +7972,9 @@ body.low-perf .alarm-text {
        elementinin KENDİSİNE uygulanması bu donanım katmanının hiç
        boyanmamasına yol açabiliyordu (ses akışı ayrı bir yoldan gittiği için
        etkilenmiyor, video sessizce siyah kalıyordu). Video'nun kendi normal
-       transform kullanımı [güncelleme: artık translateZ(0) katman-zorlama
-       hack'i kullanıyor, bkz. .live-player-video CSS altındaki ikinci fix
-       notu] zaten bu genel body.low-perf kuralından muaf tutulduğu için
-       çakışma yok — bu yüzden muaf tutmak görsel bir şey bozmaz, sadece
-       donanım katmanına karışılmamış olur. */
+       transform kullanımı zaten yok (bkz. .live-player-video CSS), bu yüzden
+       muaf tutmak görsel bir şey bozmaz, sadece donanım katmanına
+       karışılmamış olur. */
     /* [fix: "TVBox'ta canlı yayında ses var, görüntü yok"] #livePlayerWrap
        (videonun DOĞRUDAN ebeveyni) da #livePlayerVideo ile birlikte muaf
        tutuluyor. Önceki muafiyet sadece video elementinin kendisini
@@ -31882,6 +31859,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // zorluyoruz — bazı TVBox'larda bu ana kadar wrap/overlay henüz
           // gerçek boyutuna oturmamış olabiliyor (bkz. liveEnforceFullscreenSize).
           if (typeof liveEnforceFullscreenSize === 'function') liveEnforceFullscreenSize();
+          // [fix: "Mibox'ta ses var görüntü yok" teşhisi için] "Sessiz" siyah
+          // ekran senaryosunu (HLS hiç hata vermeden video karesi hiç
+          // boyanmıyor) yakalamak için: MANIFEST_PARSED'dan ~2.5sn sonra
+          // video'nun gerçekten bir karesi var mı (videoWidth/videoHeight,
+          // readyState, paused/muted durumu) kontrol edip admin Debug
+          // sekmesine yazıyoruz. videoWidth=0 kalması, decode'un hiç
+          // başlamadığının kanıtı olur (codec/donanım decode sorunu).
+          if (isTv) {
+            setTimeout(() => {
+              try {
+                if (typeof pushDebugLog === 'function') {
+                  pushDebugLog('warn', '[Live-TVBox-Teşhis] 2.5sn sonra video durumu: videoWidth=' + video.videoWidth + ' videoHeight=' + video.videoHeight + ' readyState=' + video.readyState + ' paused=' + video.paused + ' muted=' + video.muted + ' currentTime=' + video.currentTime.toFixed(2) + ' error=' + (video.error ? (video.error.code + ':' + video.error.message) : 'yok'), null, true);
+                }
+              } catch (e) {}
+            }, 2500);
+          }
         });
         hls.on(Hls.Events.LEVEL_SWITCHED, (event, data) => {
           liveUpdateQualityLabel(hls, data.level);
@@ -31905,6 +31898,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             console.warn('[Live] HLS geçici stall (otomatik toparlanıyor):', data.details);
           } else {
             console.error('[Live] HLS hata:', data && data.type, data && data.details, data);
+            // [fix: "Mibox'ta ses var görüntü yok" teşhisi için] Bu hata
+            // önceden sadece console.error'a yazılıyordu — TVBox'ta konsola
+            // erişim pratik olmadığı için admin panelindeki Debug sekmesine
+            // de düşürüyoruz ki uzaktan (konsol bağlamadan) teşhis edilebilsin.
+            if (typeof pushDebugLog === 'function') {
+              pushDebugLog('error', '[Live-TVBox-Teşhis] HLS hata: type=' + (data && data.type) + ' details=' + (data && data.details) + ' fatal=' + (data && data.fatal) + ' isTv=' + isTv, null, true);
+            }
           }
           // bufferStalledError fatal değildir ama HLS.js her zaman kendiliğinden
           // toparlanamayabilir. Önce HAFİF bir toparlanma deneniyor: buffer'ı
