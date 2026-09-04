@@ -31171,6 +31171,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let livePlayerTimeoutId = null;
     let liveBufferStallTimeoutId = null;
     let liveApp24StallIntervalId = null; // App24 native video.src yolu için ilerleme-yok tespiti
+    let liveBlackFrameCheckId = null; // "ses var görüntü yok" (codec decode arızası) tespiti için tek seferlik zamanlayıcı
 
     // play() çağrısını güvenli şekilde dener: tarayıcı sesli otomatik oynatmayı
     // engellerse (özellikle senkronizasyon ile UZAKTAN, kullanıcı dokunuşu
@@ -31270,6 +31271,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         if (isCorsLike) {
           textEl.textContent = 'Yayın kaynağına bu tarayıcıdan erişilemiyor (kaynak sunucu engelliyor olabilir). Farklı bir ağ/tarayıcı deneyin ya da yayıncıya bildirin.';
+        } else if (hlsErrorData && hlsErrorData.details === 'blackFrameNoDecode') {
+          textEl.textContent = 'Ses geldi ama görüntü açılamadı (cihaz bu yayının görüntü formatını oynatamıyor olabilir). Farklı bir kalite/kaynak deneyin.';
         } else {
           textEl.textContent = 'Yayın açılamadı, bağlantı kesilmiş olabilir.';
         }
@@ -31696,6 +31699,46 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // zorluyoruz — bazı TVBox'larda bu ana kadar wrap/overlay henüz
           // gerçek boyutuna oturmamış olabiliyor (bkz. liveEnforceFullscreenSize).
           if (typeof liveEnforceFullscreenSize === 'function') liveEnforceFullscreenSize();
+          // [fix: "ses var, görüntü yok, siyah ekran"] Bazı TVBox/Android
+          // WebView'lerde video codec'i (özellikle H.265/HEVC) donanımsal
+          // olarak decode edilemiyor, ama SES akışı (AAC) sorunsuz çalıyor.
+          // HLS.js ve <video>.play() bu durumda HİÇBİR hata fırlatmıyor —
+          // "playing" event'i tetiklenir, currentTime ilerler, ama hiç kare
+          // boyanmaz. Yani mevcut hata/stall mekanizmaları bunu YAKALAYAMAZ.
+          // Çözüm: oynatma başladıktan birkaç saniye sonra gerçekten "video
+          // kare decode edilmiş mi" diye ölçüyoruz (getVideoPlaybackQuality
+          // — çoğu Android WebView dahil geniş destekli bir API). currentTime
+          // ilerlemiş olmasına rağmen decode edilmiş kare sayısı hâlâ 0 ise
+          // bu sessiz codec arızasıdır; kullanıcıyı sonsuza dek siyah ekranda
+          // bırakmak yerine otomatik olarak yedek linke geçiyoruz (varsa),
+          // yoksa hata ekranını gösteriyoruz.
+          if (liveBlackFrameCheckId) clearTimeout(liveBlackFrameCheckId);
+          const __checkUrl = liveCurrentPlayingUrl;
+          liveBlackFrameCheckId = setTimeout(() => {
+            liveBlackFrameCheckId = null;
+            if (liveCurrentPlayingUrl !== __checkUrl) return; // bu arada link değişti, alakasız
+            if (!video || video.paused || video.ended) return;
+            if (video.currentTime <= 0) return; // henüz hiç ilerlememiş, erken — dokunma
+            let decodedFrames = null;
+            try {
+              if (typeof video.getVideoPlaybackQuality === 'function') {
+                decodedFrames = video.getVideoPlaybackQuality().totalVideoFrames;
+              } else if (typeof video.webkitDecodedFrameCount === 'number') {
+                decodedFrames = video.webkitDecodedFrameCount;
+              }
+            } catch (e) { decodedFrames = null; }
+            // API hiç desteklenmiyorsa (decodedFrames === null) kontrolü atla —
+            // yanlışlıkla sorunsuz oynayan bir yayını da yedeğe atlatmayalım.
+            if (decodedFrames === 0) {
+              console.error('[Live] Ses akıyor ama hiç video karesi decode edilmedi (codec/donanım sorunu olabili):', __checkUrl);
+              showToast('Görüntü açılamadı, alternatif kaynağa geçiliyor...', 'info');
+              liveDestroyPlayer({ keepUrl: true });
+              if (!liveAutoSwitchOnFreeze()) {
+                loadingEl?.classList.remove('show');
+                liveShowPlayerError({ type: 'mediaError', details: 'blackFrameNoDecode' });
+              }
+            }
+          }, isTv ? 6000 : 5000);
         });
         hls.on(Hls.Events.LEVEL_SWITCHED, (event, data) => {
           liveUpdateQualityLabel(hls, data.level);
@@ -32648,6 +32691,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!keepUrl) liveCurrentPlayingUrl = null;
       if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
       if (liveBufferStallTimeoutId) { clearTimeout(liveBufferStallTimeoutId); liveBufferStallTimeoutId = null; }
+      if (liveBlackFrameCheckId) { clearTimeout(liveBlackFrameCheckId); liveBlackFrameCheckId = null; }
       if (liveApp24StallIntervalId) { clearInterval(liveApp24StallIntervalId); liveApp24StallIntervalId = null; }
       const video = document.getElementById('livePlayerVideo');
       if (video) {
@@ -46326,6 +46370,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // sayfa bölümüne dönüşmesini engeller).
     function umpApplyAspectRatio(wrap, vw, vh) {
       if (!wrap || !vw || !vh) return;
+      // TVBox'ta forum videoları HER ZAMAN yatay (16:9) kutuda kalsın —
+      // dikey/portre video da olsa Reels tarzı dikey daraltma uygulanmaz.
+      // TV ekranlarında dar/uzun bir sütun hem tuhaf duruyor hem de d-pad
+      // navigasyonunda kart boyutlarını öngörülemez hale getiriyordu.
+      if (document.documentElement.classList.contains('tv-device')) return;
       const ratio = vh / vw; // >1 ise dikey video
       if (ratio <= 1) return; // yatay/kare: mevcut 16:9 kutu kalsın
       const maxPortraitRatio = 16 / 9; // en fazla 9:16 kadar dikeyleşsin
