@@ -14934,6 +14934,17 @@ body.low-perf .alarm-text {
         el.addEventListener('click', () => {
           const id = el.getAttribute('data-theme-id');
           umitSetTheme(id);
+          // [fix: "Temalarda bir tema seçildi mi onaylasın ve modalı kapatsın"]
+          // Önceden tema seçimi sadece rengi uygulayıp tik işaretini
+          // güncelliyordu (umitRenderThemePicker), modal AÇIK kalıyordu —
+          // kullanıcı seçimin "onaylandığını" görmek için modalı elle
+          // kapatmak zorunda kalıyordu. TV'de kumandayla kullanırken bu,
+          // gereksiz bir ekstra adım/geri tuşu gerektiriyordu. Artık bir
+          // tema satırına tıklanır tıklanmaz (fare veya kumanda OK ile)
+          // seçim hem uygulanıyor hem de modal otomatik kapanıyor — diğer
+          // "seç ve kapat" tipi tek seçimlik modallerle (ör. görüntü modu)
+          // tutarlı davranış.
+          umitCloseThemePicker();
         });
       });
     }
@@ -27946,18 +27957,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
-    // Cihaz kodu rozeti: bu cihazın kodunu göster
-    // TVBox/Android TV uzaktan kumandası: div tabanlı "buton" rozetler
-    // (Kod, Sohbet, Forum, Tema vb.) artık tabindex="0" ile D-pad odak
-    // zincirine giriyor, ama <div> elementleri <button> gibi Enter/OK
-    // tuşuna basılınca otomatik "click" event'i FIRE ETMİYOR — bu yüzden
-    // TVBox'ta odaklanılabiliyor olsa bile OK tuşuna basınca hiçbir şey
-    // olmuyordu (masaüstünde fare tıklaması zaten native click ürettiği
-    // için sorun görünmüyordu). Burada, sayfadaki HER tabindex'li elementte
-    // Enter/Space/D-pad OK tuşuna basılınca kendi click()'ini tetikleyen
-    // tek bir genel dinleyici kuruyoruz.
+    // [fix: "TVBox'ta kumandada bir öğeye OK/Enter ile onaylamak için 2 kez
+    // basmak gerekiyor" — admin panel, tema seçici, Xtream Codes ve modal
+    // içi diğer tabindex'li satırların hepsinde görülen genel şikayet]
+    // Bazı TVBox WebView'leri (App24/okhttp tabanlı sarmalayıcılar dahil),
+    // fiziksel kumandanın OK/Seç tuşuna TEK basılmasına rağmen üst üste (aynı
+    // birkaç milisaniye içinde) birden fazla 'keydown' olayı üretebiliyor —
+    // bazı donanımlarda tuşun kendi debounce'u yok, bazılarında WebView katmanı
+    // aynı fiziksel basışı hem native bir tuş olayı hem de kendi enjekte
+    // ettiği ikinci bir olay olarak iki kez yukarı gönderiyor. Bu genel köprü
+    // her 'keydown'da doğrudan el.click() çağırdığı için, art arda gelen bu
+    // iki olay AYNI elemanda click()'i İKİ KEZ tetikliyordu — tema seçimi gibi
+    // "seç ve kapat" tipi tek seferlik eylemlerde ilk click modalı kapatıp
+    // ikinci click boşa gidiyor (zararsız), ama onay/checkbox gibi TOGGLE
+    // davranışlarda "tek basışta onaylanmıyor, iki kez basınca onaylanıyor"
+    // gibi görünen tam olarak bu çift-tetikleme. Çözüm: aynı elemanda çok
+    // kısa bir pencere (180ms) içinde ikinci bir tetiklemeyi yok sayıyoruz —
+    // gerçek, kasıtlı ikinci bir basış (kullanıcı elini kaldırıp tekrar
+    // bastığında) bu pencereyi rahatça aşar, sadece donanım/WebView
+    // kaynaklı yapay ikinci olay bastırılır. e.repeat (tuş basılı tutulup
+    // native tekrar üretildiğinde true) de aynı sebeple yok sayılıyor —
+    // basılı tutmak sürekli click() tetiklememeli.
+    const __umitLastKeyActivate = new WeakMap();
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' && e.key !== ' ' && e.keyCode !== 13 && e.keyCode !== 32) return;
+      if (e.repeat) { e.preventDefault(); return; }
       const el = document.activeElement;
       if (!el || el === document.body) return;
       if (el.tagName === 'BUTTON' || el.tagName === 'A' || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return; // bunlar zaten native davranır
@@ -27969,6 +27993,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // (ör. "İçerik yapıştır" butonuna) kaydırıyordu.
       if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') return;
       if (el.getAttribute('tabindex') === null) return;
+      const now = performance.now();
+      const last = __umitLastKeyActivate.get(el) || 0;
+      if (now - last < 180) { e.preventDefault(); return; }
+      __umitLastKeyActivate.set(el, now);
       e.preventDefault();
       el.click();
     });
@@ -48116,7 +48144,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!modal) return false;
         if (FIXED_OVERLAY_IDS.includes(modal.id)) return getComputedStyle(modal).display !== 'none';
         if (CLASS_MODALS.some(sel => modal.matches(sel))) return modal.classList.contains('show');
-        return !!modal.offsetParent && getComputedStyle(modal).display !== 'none';
+        // [fix: "Modallardaki odak arka plana geçiyor — admin panel, temalar,
+        // Xtream Codes" kök nedeni] Bu dal (ID_MODALS'taki, CLASS_MODALS'ta
+        // OLMAYAN modaller için: adminPanel, themePickerModal, freeLinkModal
+        // vb.) önceden "!!modal.offsetParent" ile görünürlük kontrol
+        // ediyordu. Ama bu modallerin HEPSİ "position:fixed" ile açılıyor —
+        // ve Chrome/Blink spesifikasyonu gereği position:fixed elemanlarda
+        // offsetParent HER ZAMAN null döner (position:sticky'de de aynı).
+        // Yani bu kontrol modal görünür olsa bile her zaman false dönüyordu:
+        // getActiveModal() bu modalleri asla "aktif" saymıyor, kumanda/D-pad
+        // odağı modal üstte görünüyorken bile arka plandaki sayfa ızgarasına
+        // (2b bloğu) kaçıyordu — tam olarak aynı kök neden aşağıdaki
+        // isElementVisible() fonksiyonunda zaten belgelenmişti, ama bu
+        // fonksiyona o düzeltme hiç taşınmamıştı. display/visibility/opacity
+        // ve gerçek boyut üzerinden kontrol ederek offsetParent'a bağımlılığı
+        // tamamen kaldırıyoruz.
+        const style = getComputedStyle(modal);
+        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+        const rect = modal.getBoundingClientRect();
+        return rect.width > 0 || rect.height > 0;
       }
 
       function getActiveModal() {
