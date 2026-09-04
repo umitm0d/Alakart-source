@@ -21991,16 +21991,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               gatePending.innerHTML = welcomeHtml;
             }
             try { localStorage.setItem('umitWelcomeSeen_' + user.uid, '1'); } catch (e) {}
-            authWelcomeCloseTimer = setTimeout(() => {
+            // [perf-fix] "TV'de login sonrası ana ekran geç açılıyor" — kök neden:
+            // gerçek İLK onayda content'in açılması sabit 1100ms setTimeout'a
+            // bağlıydı, sırf "Onaylandın, hoşgeldin" geçiş ekranının en az bir
+            // süre görünmesi için. TV Box'ta bu ekran genelde PIN/QR ile
+            // girişten sonra görülüyor ve kumandayla oturan kullanıcı için fark
+            // edilir bir gecikme oluyor; TV'de burada atlanıyor — banned/kicked
+            // doğrulaması hâlâ yapılıyor, sadece sonucunu beklemek için ekstra
+            // sabit bekleme eklenmiyor (doğrulama kendi ağ gecikmesi kadar
+            // sürüyor, üstüne 1.1sn daha eklenmiyor). Telefon/masaüstünde
+            // davranış aynı kalıyor (1100ms bekleme).
+            const finishApproving = () => {
               authWelcomeCloseTimer = null;
               delete gate.dataset.approving;
               if (gate) { gate.style.display = 'none'; gate.classList.add('authGateClosed'); }
-              // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] Bu zamanlayıcı
-              // kurulduğu anda kullanıcı banned değildi, ama 1.1sn'lik bekleme sırasında
-              // admin onu banlamış olabilir. content'i açmadan hemen önce DB'den taze bir
-              // banned/kicked okuması yapıp son kez doğruluyoruz — güncel durum banned/
-              // kicked ise content asla açılmaz (renderAuthUI zaten kendi banned/kicked
-              // ekranını göstermiş/gösterecektir).
+              // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] content'i
+              // açmadan hemen önce DB'den taze bir banned/kicked okuması yapıp son
+              // kez doğruluyoruz — güncel durum banned/kicked ise content asla
+              // açılmaz (renderAuthUI zaten kendi banned/kicked ekranını göstermiş/
+              // gösterecektir).
               if (user && firebaseDB) {
                 firebaseDB.ref('users/' + user.uid).once('value').then(snap => {
                   const v = snap.val() || {};
@@ -22012,7 +22021,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               } else {
                 if (content) content.style.display = '';
               }
-            }, 1100);
+            };
+            if (document.documentElement.classList.contains('tv-device')) {
+              finishApproving();
+            } else {
+              authWelcomeCloseTimer = setTimeout(finishApproving, 1100);
+            }
           }
         } else if (gate && gate.dataset.approving === '1') {
           // QR/kod girişinde showAuthGateApprovingTransition() zaten bir geçiş ekranı
@@ -22023,10 +22037,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // Sadece mesajın gerçek approved onayına kadar görünür kalmasını, ekran gerçekten
           // kapanacaksa da minimum bir süre gösterilmiş olmasını garanti eden tek seferlik
           // zamanlayıcıyı burada kuruyoruz.
+          // [perf-fix] TV'de QR/kod girişi zaten en yaygın giriş yöntemi — aynı
+          // mantıkla 1.1sn'lik sabit bekleme burada da atlanıyor (bkz. yukarıdaki not).
           if (gatePending) gatePending.innerHTML = welcomeHtml;
           if (!gate.dataset.approvingCloseScheduled) {
             gate.dataset.approvingCloseScheduled = '1';
-            authWelcomeCloseTimer = setTimeout(() => {
+            const finishApprovingQr = () => {
               authWelcomeCloseTimer = null;
               delete gate.dataset.approving;
               delete gate.dataset.approvingCloseScheduled;
@@ -22045,7 +22061,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               } else {
                 if (content) content.style.display = '';
               }
-            }, 1100);
+            };
+            if (document.documentElement.classList.contains('tv-device')) {
+              finishApprovingQr();
+            } else {
+              authWelcomeCloseTimer = setTimeout(finishApprovingQr, 1100);
+            }
           }
         } else {
           if (gate) { gate.style.display = 'none'; gate.classList.add('authGateClosed'); }
@@ -29289,9 +29310,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
 
         // Kayıtlı performans tercihini yükle
+        // [perf-fix] "TV Box çok ağır kasıyor" şikayeti üzerine kök neden
+        // bulundu: bu fonksiyon önceden SADECE kullanıcının daha önce elle
+        // seçtiği lowPerfMode tercihini geri yüklüyordu — TV Box tespiti
+        // (html.tv-device, dosyanın başında yapılıyor) ile hiç bağlantısı
+        // yoktu. Sonuç: kullanıcı elle "Düşük Performans"a geçmediği sürece
+        // bir TVBox, sayfadaki ~90 backdrop-filter ve ~260 animasyon/keyframe
+        // kuralının TAMAMINI masaüstü/telefon gibi tam maliyetiyle render
+        // ediyordu — zayıf TVBox GPU'larında genel kasmanın asıl kaynağı bu.
+        // Artık: kullanıcı bu cihazda daha önce hiç tercih kaydetmediyse
+        // (dbGet 'yok' anlamına gelen özel bir işaretçi döndürürse) VE cihaz
+        // TV olarak tespit edildiyse, varsayılan olarak düşük performans
+        // moduna geçiliyor. Kullanıcı sonradan elle "Yüksek Performans"a
+        // geçerse (dbSet ile lowPerfMode:false kaydedilir) bu tercih normal
+        // şekilde saygı görür — bir daha otomatik olarak ezilmez.
         async function initLowPerfMode() {
-          const savedLowPerf = await dbGet('lowPerfMode', false);
-          if (savedLowPerf === true) {
+          const NO_SAVED_PREF = Symbol('no-saved-pref');
+          const savedLowPerf = await dbGet('lowPerfMode', NO_SAVED_PREF);
+          const isTv = document.documentElement.classList.contains('tv-device');
+          const shouldEnable = savedLowPerf === true || (savedLowPerf === NO_SAVED_PREF && isTv);
+          if (shouldEnable) {
               perfToggle.click();
           }
         }
