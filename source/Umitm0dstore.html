@@ -1328,6 +1328,17 @@
     html.tv-device .live-player-ctrl-btn.sync-active:active,
     html.tv-device .live-player-ctrl-btn.tvbox-active:active { transform: none; }
 
+    /* TV İzle toolbar'ı canlı yayınla aynı görsel dili kullanmıyor
+       (.forum-back-btn tabanlı, sade daire buton). TVBox senkronizasyonu
+       burada da aynı işlevi görür ama kendi minimal aktif-durum vurgusuyla:
+       .forum-back-btn'in temel görünümü korunur, sadece aktifken turuncu
+       (TV İzle'nin marka rengi) bir vurgu eklenir. */
+    #tvView .forum-back-btn.tvbox-active {
+      color: #f97316;
+      background: rgba(249,115,22,0.14);
+      border-color: rgba(249,115,22,0.4);
+    }
+
     /* TVBox'ta canlı yayın izlerken: sadece kalite ve çıkış butonları kalsın,
        diğerleri (fit, fullscreen, pip, sync, tvbox-mode, notif, chat) hem
        görsel karmaşayı hem de gereksiz event listener/animasyon yükünü
@@ -16160,7 +16171,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <div class="forum-toolbar-title">
         <i class="fas fa-tv" style="color:#f97316;"></i> TV İzle
       </div>
-      <button class="forum-back-btn" id="tvStopBtn" title="Yayını durdur" style="margin-left:auto;">
+      <button class="forum-back-btn tvbox-btn" id="tvSyncBtn" title="TV cihazının ekranını yatay çevir ve boyutu ayarla" style="margin-left:auto;">
+        <i class="fas fa-mobile-screen-button" id="tvSyncIcon"></i>
+      </button>
+      <button class="forum-back-btn" id="tvStopBtn" title="Yayını durdur">
         <i class="fas fa-pause"></i>
       </button>
       <button class="forum-back-btn" id="tvReloadBtn" title="TV İzle'yi yenile">
@@ -21033,6 +21047,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Bu cihaz (TV PIN ile giriş yapılan Android TV dahil) artık kimliği belli
       // olduğu için canlı yayın senkronizasyon komutlarını dinlemeye başlayabilir.
       if (typeof liveInitSyncListener === 'function') liveInitSyncListener();
+      // Aynı gerekçeyle TV İzle TVBox senkronizasyon dinleyicisini de başlatıyoruz.
+      if (typeof tvInitSyncListener === 'function') tvInitSyncListener();
     }
 
     // Kullanıcının users/{uid} altında hiç kaydı var mı diye bakar — "gerçekten yeni mi" sorusu.
@@ -52661,6 +52677,107 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           tvManuallyStopped = true;
         }
         tvUpdateStopBtn();
+      });
+
+      // ---------- TVBox senkronizasyonu (TV İzle) ----------
+      // Canlı yayındaki TVBox mantığıyla aynı fikir (uzak TV cihazını yatay
+      // kilitle + tam ekran genişlet) ama TAMAMEN AYRI bir Firebase düğümü
+      // kullanır ('tvPlayer/sync/{uid}/tvbox' — canlı yayının
+      // 'liveStream/sync/{uid}/tvbox' düğümünden bağımsız) ki iki özellik
+      // birbirine karışmasın. Canlı yayının aksine burada genel bir
+      // "senkronizasyonu aç" ön-şartı yok; buton doğrudan tek başına bir
+      // aç/kapat toggle'ı — basınca hem bu cihazın durumunu işaretler hem de
+      // aynı hesaba (TV PIN dahil) bağlı diğer cihazlara komutu yayınlar.
+      let tvSyncActive = false;
+      let tvSyncSyncRef = null;
+      let tvSyncDeviceIdCache = null;
+      async function tvGetSyncDeviceId() {
+        if (tvSyncDeviceIdCache) return tvSyncDeviceIdCache;
+        tvSyncDeviceIdCache = await getDeviceId();
+        return tvSyncDeviceIdCache;
+      }
+      function tvRenderSyncBtn() {
+        const btn = document.getElementById('tvSyncBtn');
+        const icon = document.getElementById('tvSyncIcon');
+        if (!btn || !icon) return;
+        btn.classList.toggle('tvbox-active', tvSyncActive);
+        icon.className = tvSyncActive ? 'fas fa-mobile-screen' : 'fas fa-mobile-screen-button';
+        btn.title = tvSyncActive
+          ? 'TVBox modu açık — TV cihazında yatay + TV boyutu aktif'
+          : 'TV cihazının ekranını yatay çevir ve boyutu ayarla';
+      }
+      // tv-izle.html kendi '#pw' (player wrap) alanını zaten '%' tabanlı CSS
+      // ile dolduruyor (M3U Studio ile aynı desende doğrulanmıştı), bu yüzden
+      // canlı yayındaki gibi piksel-zorlama (liveEnforceFullscreenSize'ın
+      // karşılığı) burada gerekmiyor. Yapılması gereken tek şey: gerçek TV/
+      // kutu cihazında yatay kilit uygulamak (veya kaldırmak).
+      async function tvApplyTvboxCommand(makeActive) {
+        // Kapatma her cihazda güvenle çalışır; açma sadece gerçek TV
+        // cihazlarında (html.tv-device) uygulanır — telefon/tablette bu
+        // komut yok sayılır (canlı yayındaki [fix] ile aynı kural).
+        if (makeActive && !document.documentElement.classList.contains('tv-device')) return;
+        try {
+          if (makeActive) {
+            if (screen.orientation && typeof screen.orientation.lock === 'function') {
+              await screen.orientation.lock('landscape');
+            }
+          } else {
+            if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+              screen.orientation.unlock();
+            }
+          }
+        } catch (err) {
+          console.error('[TV İzle] TVBox komutu uygulanamadı:', err);
+        }
+      }
+      // TV dahil her cihaz, giriş yapılmışsa açılışta bu hesabın TV İzle
+      // TVBox komutunu dinlemeye başlar (canlı yayının liveInitSyncListener'ı
+      // ile aynı desen, ayrı düğüm).
+      function tvInitSyncListener() {
+        if (!firebaseReady || !firebaseDB) {
+          setTimeout(tvInitSyncListener, 800);
+          return;
+        }
+        if (!currentUser || !currentUser.uid) return;
+        if (tvSyncSyncRef) return;
+        tvSyncSyncRef = firebaseDB.ref('tvPlayer/sync/' + currentUser.uid + '/tvbox');
+        tvSyncSyncRef.on('value', async (snap) => {
+          const cmd = snap.val();
+          if (!cmd) return;
+          const myDeviceId = await tvGetSyncDeviceId();
+          if (cmd.originDeviceId === myDeviceId) return; // kendi yazdığımız komutu yok say
+          const isActualTvDevice = document.documentElement.classList.contains('tv-device');
+          if (isActualTvDevice) await tvApplyTvboxCommand(!!cmd.active);
+        }, err => {
+          console.error('[TV İzle] Senkronizasyon dinlenemedi:', err && err.message);
+        });
+      }
+      window.tvInitSyncListener = tvInitSyncListener;
+      tvInitSyncListener();
+      document.getElementById('tvSyncBtn')?.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!currentUser || !currentUser.uid) {
+          if (typeof showToast === 'function') showToast('TVBox için giriş yapmalısın', 'error');
+          return;
+        }
+        if (!firebaseReady || !firebaseDB) {
+          if (typeof showToast === 'function') showToast('Sunucuya bağlanılamadı, tekrar dene', 'error');
+          return;
+        }
+        try {
+          const myDeviceId = await tvGetSyncDeviceId();
+          const tvboxRef = firebaseDB.ref('tvPlayer/sync/' + currentUser.uid + '/tvbox');
+          const next = !tvSyncActive;
+          await tvboxRef.set({ active: next, ts: Date.now(), originDeviceId: myDeviceId });
+          tvSyncActive = next;
+          tvRenderSyncBtn();
+          if (typeof showToast === 'function') {
+            showToast(next ? 'TV cihazın yatay moda geçirildi' : 'TV cihazın normale döndürüldü', next ? 'success' : 'info');
+          }
+        } catch (err) {
+          console.error('[TV İzle] TVBox komutu gönderilemedi:', err);
+          if (typeof showToast === 'function') showToast('TVBox komutu gönderilemedi', 'error');
+        }
       });
     })();
   </script>
