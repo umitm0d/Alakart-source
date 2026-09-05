@@ -53429,6 +53429,47 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       };
 
       // ------------------------------------------------------------------------
+      // TV İZLE NAVİGASYONU (mağaza -> TV İzle)
+      // ------------------------------------------------------------------------
+      // Forum/DM ile aynı desen, tek kademeli (0/1) hâli — TV İzle'nin kendi
+      // içinde alt seviye yok, sadece açık/kapalı durumu var:
+      //   0 = mağaza (tvView gizli)
+      //   1 = TV İzle açık (tvView görünür)
+      // [fix] "TV İzle'de geri tuşu uygulamadan çıkarıyor" — tvView hiçbir
+      // guard/popstate mekanizmasına dahil değildi, bu yüzden TV açıkken geri
+      // tuşu doğrudan umitTryCloseApp()'e düşüyordu (bkz. popstate(ana)).
+      // Artık Sohbet/DM/Forum gibi: TV açıkken geri tuşu sadece TV'yi kapatıp
+      // mağazaya döner, uygulamadan çıkmaz.
+      let pwaTvGuardCount = 0;
+      function pushBackGuardStateForTvLevel() {
+        pwaTvGuardCount++;
+        try {
+          history.pushState({ umitModalGuard: true, tvLevel: pwaTvGuardCount }, '');
+          pushDebugLog('info', 'pushBackGuardStateForTvLevel: history girişi eklendi, tvLevel=' + pwaTvGuardCount + ', historyLen=' + history.length);
+        } catch (e) {
+          dlog('history.pushState başarısız:', e);
+          pushDebugLog('error', 'pushBackGuardStateForTvLevel: pushState BAŞARISIZ: ' + (e && e.message), e && e.stack);
+          pwaTvGuardCount--;
+        }
+      }
+      function getTvNavLevel() {
+        const tvViewElNavLvl = document.getElementById('tvView');
+        if (!tvViewElNavLvl || getComputedStyle(tvViewElNavLvl).display === 'none') return 0;
+        return 1;
+      }
+      let lastTvNavLevel = getTvNavLevel();
+      const tvViewElNav = document.getElementById('tvView');
+      if (tvViewElNav) {
+        const mo = new MutationObserver(() => {
+          const level = getTvNavLevel();
+          while (pwaTvGuardCount < level) pushBackGuardStateForTvLevel();
+          if (pwaTvGuardCount > level) pwaTvGuardCount = level;
+          lastTvNavLevel = level;
+        });
+        mo.observe(tvViewElNav, { attributes: true, attributeFilter: ['style', 'class'] });
+      }
+
+      // ------------------------------------------------------------------------
       // SOHBET İÇİ NAVİGASYON (mağaza -> sohbet -> canlı yayın -> maç özeti klibi)
       // ------------------------------------------------------------------------
       // Forum/DM navigasyonuyla BİREBİR aynı desen (bkz. yukarısı): gerçek bir
@@ -53597,7 +53638,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           lastDmNavLevel = 0;
           return;
         }
-        // Modal/forum/DM açık değilse sohbet zincirini (özet -> canlı -> sohbet)
+        // Forum/DM açık değilse TV İzle'yi bir kademe geri al (aynı desen).
+        // TV İzle tek kademeli olduğu için doğrudan mağazaya döner.
+        const tvLevel = getTvNavLevel();
+        if (tvLevel === 1 && typeof closeTv === 'function') {
+          pushDebugLog('info', "popstate(ana): TV İzle'den mağazaya dönülüyor");
+          closeTv();
+          if (typeof openStoreHome === 'function') openStoreHome();
+          lastTvNavLevel = 0;
+          return;
+        }
+        // Modal/forum/DM/TV açık değilse sohbet zincirini (özet -> canlı -> sohbet)
         // bir kademe geri al — DM/Forum ile birebir aynı desen.
         const sohbetLevel = getSohbetNavLevel();
         if (sohbetLevel === 3) {
@@ -53689,13 +53740,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // hemen tüket ve sayaçları sıfırla — böylece mağazadayken 1. geri
       // tuşu her zaman doğrudan umitTryCloseApp()'e düşer.
       window.pwaSyncNavHistoryToStore = function() {
-        const total = pwaForumGuardCount + pwaDmGuardCount + pwaSohbetGuardCount;
+        const total = pwaForumGuardCount + pwaDmGuardCount + pwaSohbetGuardCount + pwaTvGuardCount;
         pwaForumGuardCount = 0;
         pwaDmGuardCount = 0;
         pwaSohbetGuardCount = 0;
+        pwaTvGuardCount = 0;
         lastForumNavLevel = 0;
         lastDmNavLevel = 0;
         lastSohbetNavLevel = 0;
+        lastTvNavLevel = 0;
         if (total > 0) {
           try {
             pushDebugLog('info', 'pwaSyncNavHistoryToStore: ' + total + ' fazla history girişi tüketiliyor (history.go(-' + total + '))');
@@ -54502,6 +54555,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (typeof umitmodSaveLastTab === 'function') umitmodSaveLastTab('tv');
         const teaserBtn = document.getElementById('umitTeaserBtn');
         if (teaserBtn) teaserBtn.style.display = 'none';
+        // [fix] Bildirim zili ve canlı yayın topu position:fixed oldukları için
+        // tvHideStoreChrome()'un gizlediği header/main dışında kalıp TV İzle
+        // ekranının üstünde görünmeye devam ediyorlardı. TV içinde ikisinin de
+        // görünmesi istenmiyor, closeTv() geri getiriyor.
+        const notifBellElT = document.getElementById('notificationBell');
+        if (notifBellElT) notifBellElT.style.display = 'none';
+        const liveBallElT = document.getElementById('liveBallBtnTop');
+        if (liveBallElT) liveBallElT.style.display = 'none';
         const wasLoaded = tvLoaded;
         ensureTvLoaded();
         // İkinci ve sonraki açılışlarda 'load' tekrar tetiklenmediği için
@@ -54529,6 +54590,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (headerEl) headerEl.style.display = '';
         const pag = document.getElementById('paginationContainer');
         if (pag) pag.style.display = '';
+        // openTv()'de gizlenen bildirim zili ve canlı yayın topu geri getiriliyor.
+        const notifBellElC = document.getElementById('notificationBell');
+        if (notifBellElC) notifBellElC.style.display = '';
+        const liveBallElC = document.getElementById('liveBallBtnTop');
+        if (liveBallElC) liveBallElC.style.display = '';
         // Başka bir sekmeye geçilirken yayın hâlâ açıksa (kullanıcı manuel
         // durdurmamışsa) otomatik olarak durdur — arkada boşuna veri/pil
         // harcamasın. TV sekmesine dönülünce openTv() otomatik devam ettirir.
