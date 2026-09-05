@@ -10728,6 +10728,15 @@ body.low-perf .alarm-text {
     }
     .sohbet-msg-pin-btn:hover { opacity: 1; color: #00ff88; background: rgba(0,255,136,0.14); }
     .sohbet-msg-pin-btn.active { color: #00ff88; opacity: 1; }
+    /* Mesajı kimlerin gördüğünü listeleyen buton (yalnızca admin'e görünür) */
+    .sohbet-msg-seen-btn {
+      background: none; border: none; color: var(--text-secondary);
+      opacity: 0.6; cursor: pointer; font-size: 11px;
+      width: 22px; height: 22px; border-radius: 50%;
+      display: inline-flex; align-items: center; justify-content: center;
+      transition: background 0.15s ease, opacity 0.15s ease, color 0.15s ease;
+    }
+    .sohbet-msg-seen-btn:hover { opacity: 1; color: #4fc3f7; background: rgba(79,195,247,0.14); }
     /* YouTube link önizleme kartı */
     .sohbet-link-preview {
       display: flex;
@@ -41879,6 +41888,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           : '';
         const editedTagHtml = m.edited ? `<span class="sohbet-msg-edited-tag" title="Düzenlendi">(düzenlendi)</span>` : '';
         const replyBtnHtml = `<button class="sohbet-msg-reply-btn" data-msg-reply-id="${escapeHtml(id)}" title="Yanıtla"><i class="fas fa-reply"></i></button>`;
+        // [yeni] Sadece admin görür: mesajı kimlerin gördüğünü listeleyen buton.
+        // sohbetSeen/{msgId}/{uid} yazımı IntersectionObserver ile herkes
+        // tarafından yapılır (bkz. sohbetSeenObserver), okuma sadece admine
+        // Firebase kuralında açık olmalı.
+        const seenBtnHtml = (typeof forumIsAdmin === 'function' && forumIsAdmin() && !isBotMsg)
+          ? `<button class="sohbet-msg-seen-btn" data-msg-seen-id="${escapeHtml(id)}" title="Kimler gördü?"><i class="fas fa-eye"></i></button>`
+          : '';
         const isOwn = !!(currentUser && m.uid === currentUser.uid);
         // Başkasının mesajına "sustur" seçeneği (client-side mute) — kendi
         // mesajında, gruplanmış (isim satırı gizli) mesajlarda VE bot
@@ -41896,6 +41912,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               ${replyBtnHtml}
               ${editBtnHtml}
               ${pinBtnHtml}
+              ${seenBtnHtml}
               ${deleteBtnHtml}
             </div>`
           : `<div class="sohbet-msg-head">
@@ -41907,6 +41924,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               ${editBtnHtml}
               ${pinBtnHtml}
               ${muteBtnHtml}
+              ${seenBtnHtml}
               ${deleteBtnHtml}
             </div>`;
         const imageHtml = m.image
@@ -41994,6 +42012,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (typeof sohbetSearchRun === 'function' && sohbetSearchTerm && sohbetSearchTerm.trim()) {
         sohbetSearchRun(sohbetSearchTerm);
       }
+      // [yeni] "Kimler gördü" takibi: her render sonrası yeni mesajları izlemeye başla.
+      if (typeof sohbetInitSeenObserver === 'function') sohbetInitSeenObserver();
     }
     let sohbetNewMessageCount = 0;
     // null: henüz hiç render yapılmadı (kategori ilk kez açıldı/değişti).
@@ -42160,6 +42180,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         sohbetStartReplyTo(replyBtn.dataset.msgReplyId);
         return;
       }
+      const seenBtn = e.target.closest('.sohbet-msg-seen-btn');
+      if (seenBtn) {
+        showSohbetSeenByModal(seenBtn.dataset.msgSeenId);
+        return;
+      }
       const quoteEl = e.target.closest('.sohbet-msg-quote');
       if (quoteEl) {
         const targetId = quoteEl.dataset.jumpTo;
@@ -42284,6 +42309,100 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         console.error('Sabitleme kaldırılamadı:', e);
         showToast('Sabitleme kaldırılamadı, tekrar dene.', 'error');
       }
+    }
+
+    // [yeni] Mesajı kimlerin gördüğü — sadece admin. sohbetSeen/{msgId}/{uid}:ts
+    // düğümünden okur, users/{uid}'den isim/foto çekip zaman sırasına (en yeni
+    // üstte) göre listeler. Firebase kuralında bu düğümün okuması admin'e,
+    // yazması "kendi uid'ine yaz" şeklinde kısıtlanmalı (bkz. sohbetMarkMessageSeen).
+    async function showSohbetSeenByModal(msgId) {
+      if (!forumIsAdmin() || !firebaseDB || !msgId) return;
+      const old = document.getElementById('sohbetSeenByModal');
+      if (old) old.remove();
+      const modal = document.createElement('div');
+      modal.id = 'sohbetSeenByModal';
+      modal.style.cssText = 'position:fixed; inset:0; z-index:100002; background:#0a0a0fcc; display:flex; align-items:center; justify-content:center; padding:20px;';
+      modal.innerHTML = `
+        <div style="max-width:360px; width:100%; max-height:75vh; overflow-y:auto; background:var(--card); border:1px solid rgba(255,255,255,0.1); border-radius:16px; padding:20px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
+            <div style="color:var(--text); font-size:14px; font-weight:600;"><i class="fas fa-eye" style="color:#4fc3f7; margin-right:6px;"></i>Kimler gördü?</div>
+            <button id="sohbetSeenByCloseBtn" style="background:none; border:none; color:#9a9aa8; font-size:18px; cursor:pointer;">✕</button>
+          </div>
+          <div id="sohbetSeenByList" style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;"><i class="fas fa-spinner fa-spin"></i> Yükleniyor...</div>
+        </div>`;
+      document.body.appendChild(modal);
+      const close = () => modal.remove();
+      document.getElementById('sohbetSeenByCloseBtn').addEventListener('click', close);
+      modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+      const listEl = document.getElementById('sohbetSeenByList');
+      try {
+        const seenSnap = await firebaseDB.ref('sohbetSeen/' + msgId).once('value');
+        const seenMap = seenSnap.val() || {};
+        const uids = Object.keys(seenMap);
+        if (uids.length === 0) {
+          listEl.innerHTML = '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:12px 0;">Bu mesajı henüz kimse görmedi.</div>';
+          return;
+        }
+        const usersSnap = await firebaseDB.ref('users').once('value');
+        const users = usersSnap.val() || {};
+        const rows = uids
+          .map(uid => ({ uid, ts: Number(seenMap[uid]) || 0, u: users[uid] || {} }))
+          .sort((a, b) => b.ts - a.ts)
+          .map(row => {
+            const safeName = escapeHtml(row.u.name || row.u.email || 'Bilinmeyen kullanıcı');
+            const safePhoto = safePhotoUrl(row.u.photoURL);
+            const avatarHtml = safePhoto
+              ? `<img src="${escapeHtml(safePhoto)}" alt="" style="width:32px; height:32px; border-radius:50%; object-fit:cover;">`
+              : `<div style="width:32px; height:32px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center; color:#9a9aa8;"><i class="fas fa-user" style="font-size:13px;"></i></div>`;
+            return `<div style="display:flex; align-items:center; gap:10px; padding:8px 2px; border-bottom:1px solid rgba(255,255,255,0.06);">
+              ${avatarHtml}
+              <div style="flex:1; min-width:0; text-align:left;">
+                <div style="color:var(--text); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeName}</div>
+                <div style="color:#7a7a88; font-size:11px;">${row.ts ? formatRelativeTimeTr(row.ts) : ''}</div>
+              </div>
+            </div>`;
+          }).join('');
+        listEl.style.textAlign = 'left';
+        listEl.style.padding = '0';
+        listEl.innerHTML = `<div style="color:#7a7a88; font-size:11.5px; margin-bottom:8px;">${uids.length} kişi gördü</div>` + rows;
+      } catch (e) {
+        console.error('Görenler listesi okunamadı:', e);
+        listEl.innerHTML = '<div style="color:#ff6b6b; font-size:13px; text-align:center; padding:12px 0;">Yüklenemedi. (sohbetSeen okunamadı — Firebase kurallarını kontrol et)</div>';
+      }
+    }
+
+    // [yeni] Herkes tarafından çalışır: ekranda görünen (viewport'a giren)
+    // sohbet mesajlarını "görüldü" olarak işaretler. Aynı mesajı tekrar tekrar
+    // yazmamak için sohbetSeenWrittenIds ile bir kere yazıldıktan sonra
+    // tekrar denenmez. Kendi mesajlarını "gördü" olarak işaretlemeye gerek
+    // yok (zaten kendisi yazdı) — filtrelenir.
+    const sohbetSeenWrittenIds = new Set();
+    let sohbetSeenObserver = null;
+    function sohbetMarkMessageSeen(msgId, ownerUid) {
+      if (!currentUser || !firebaseDB || !msgId) return;
+      if (ownerUid === currentUser.uid) return; // kendi mesajını işaretlemeye gerek yok
+      if (sohbetSeenWrittenIds.has(msgId)) return;
+      sohbetSeenWrittenIds.add(msgId);
+      firebaseDB.ref('sohbetSeen/' + msgId + '/' + currentUser.uid)
+        .set(firebase.database.ServerValue.TIMESTAMP)
+        .catch(err => { sohbetSeenWrittenIds.delete(msgId); dlog('Görüldü bilgisi yazılamadı:', err && err.message); });
+    }
+    function sohbetInitSeenObserver() {
+      const scroller = sohbetGetMessagesScroller();
+      const listEl = document.getElementById('sohbetMessagesList');
+      if (!scroller || !listEl) return;
+      if (sohbetSeenObserver) sohbetSeenObserver.disconnect();
+      sohbetSeenObserver = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+          if (!entry.isIntersecting) return;
+          const el = entry.target;
+          sohbetMarkMessageSeen(el.dataset.msgId, el.dataset.uid || null);
+          sohbetSeenObserver.unobserve(el);
+        });
+      }, { root: scroller, threshold: 0.6 });
+      listEl.querySelectorAll('.sohbet-msg[data-msg-id]').forEach(el => {
+        if (!sohbetSeenWrittenIds.has(el.dataset.msgId)) sohbetSeenObserver.observe(el);
+      });
     }
 
     // ---------- Sohbet mesajı sil (SADECE admin) ----------
@@ -45298,6 +45417,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           editable.focus();
           const cmd = btn.dataset.cmd;
           if (cmd === 'createLink') {
+            // Prompt açılmadan önce imleç/seçim konumunu kaydet, aksi halde
+            // odak kaybolunca tarayıcı seçimi editable'ın başına sıfırlıyor
+            // ve link mesajın en başına ekleniyor.
+            let savedRange = null;
+            const selBefore = window.getSelection();
+            if (selBefore && selBefore.rangeCount && editable.contains(selBefore.anchorNode)) {
+              savedRange = selBefore.getRangeAt(0).cloneRange();
+            }
             const url = await customPrompt({
               title: 'Bağlantı ekle',
               message: 'Link adresini gir (https:// ile başlamalı):',
@@ -45306,6 +45433,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             });
             if (!url) return;
             editable.focus();
+            // Kaydedilen konumu geri yükle; yoksa (imleç hiç konulmamışsa)
+            // linki editable'ın SONUNA ekle, başına değil.
+            const selAfter = window.getSelection();
+            selAfter.removeAllRanges();
+            if (savedRange) {
+              selAfter.addRange(savedRange);
+            } else {
+              const endRange = document.createRange();
+              endRange.selectNodeContents(editable);
+              endRange.collapse(false);
+              selAfter.addRange(endRange);
+            }
             const safeUrl = /^https?:\/\//i.test(url.trim()) ? url.trim() : ('https://' + url.trim());
             document.execCommand('createLink', false, safeUrl);
           } else {
@@ -49810,11 +49949,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const sub = document.getElementById('dmHeaderSub');
         if (!sub) return;
         sub.classList.remove('typing');
+        // Admin kendi "son görülme" bilgisini kimseden gizler (bkz. istek);
+        // çevrimiçi/çevrimdışı rozeti yine gösterilir, sadece geçmiş saat gizlenir.
+        const otherIsAdmin = typeof forumIsAdminUidCached === 'function' && forumIsAdminUidCached(otherUid);
         if (lastOnline) {
           sub.textContent = 'çevrimiçi';
           sub.classList.add('online');
           sub.style.display = 'block';
-        } else if (lastSeenTs) {
+        } else if (lastSeenTs && !otherIsAdmin) {
           sub.classList.remove('online');
           sub.textContent = 'son görülme ' + dmFormatShortTime(lastSeenTs);
           sub.style.display = 'block';
