@@ -114,6 +114,25 @@ function sha256(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
+// VT'nin motor-bazlı detay objesini ({ "Kaspersky": { category, result }, ... })
+// kompakt bir diziye çevirir: her motor için isim + kategori her zaman tutulur,
+// ama "result" (ör. "Trojan.APK.Generic" gibi tespit adı) sadece işaretleyen
+// (malicious/suspicious) motorlar için eklenir — temiz diyen 60-70 motorun
+// hepsine gereksiz "result: null" alanı eklemeyip dosyayı şişirmemek için.
+function extractEngines(engineResults) {
+  if (!engineResults || typeof engineResults !== 'object') return undefined;
+  const engines = {};
+  for (const [name, info] of Object.entries(engineResults)) {
+    if (!info) continue;
+    const entry = { category: info.category };
+    if (info.category === 'malicious' || info.category === 'suspicious') {
+      entry.result = info.result || null;
+    }
+    engines[name] = entry;
+  }
+  return engines;
+}
+
 // Önce hash ile VT'de daha önce taranmış mı diye bak (yükleme yapmadan, kota harcamadan)
 async function checkExistingReport(hash) {
   const res = await vtFetch(`https://www.virustotal.com/api/v3/files/${hash}`, (key) => ({
@@ -175,6 +194,9 @@ async function uploadAndScan(buffer, filename) {
   }
 
   const stats = analysisData.data.attributes.stats;
+  // NOT: /analyses/{id} endpoint'i motor detaylarını last_analysis_results değil,
+  // attributes.results altında verir — aynı { engine: { category, result } } şeklinde.
+  const engines = extractEngines(analysisData.data.attributes.results);
   return {
     malicious: stats.malicious,
     suspicious: stats.suspicious,
@@ -182,11 +204,13 @@ async function uploadAndScan(buffer, filename) {
     undetected: stats.undetected,
     total: stats.malicious + stats.suspicious + stats.harmless + stats.undetected,
     scanDate: new Date().toISOString(),
+    ...(engines ? { engines } : {}),
   };
 }
 
 function summarize(fileData) {
   const stats = fileData.attributes.last_analysis_stats;
+  const engines = extractEngines(fileData.attributes.last_analysis_results);
   return {
     malicious: stats.malicious,
     suspicious: stats.suspicious,
@@ -195,6 +219,7 @@ function summarize(fileData) {
     total: stats.malicious + stats.suspicious + stats.harmless + stats.undetected,
     scanDate: new Date(fileData.attributes.last_analysis_date * 1000).toISOString(),
     permalink: `https://www.virustotal.com/gui/file/${fileData.id}`,
+    ...(engines ? { engines } : {}),
   };
 }
 
@@ -343,6 +368,7 @@ async function main() {
               total: r.total,
               scanDate: r.scanDate,
               permalink: r.permalink,
+              ...(r.engines ? { engines: r.engines } : {}),
             },
       };
     });
