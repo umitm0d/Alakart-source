@@ -28636,40 +28636,43 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       closeDownloadProgressModal();
     });
 
-    // [fix] "%100 sonrası otomatik kuruluma / Şununla Aç ekranına geçmiyor":
-    // Kullanıcının 2. ekran görüntüsü, bir dosya yöneticisinden APK dosyasına
-    // dokunulunca çıkan native Android "Şununla Aç" chooser'ını gösteriyor —
-    // bu, gerçek bir dosyaya (content://veya file://) ACTION_VIEW +
-    // application/vnd.android.package-archive MIME tipiyle davranılınca çıkar.
-    // Önceki `tryIntentInstall` yaklaşımı `intent://` şemasını gizli bir
-    // iframe'e yüklüyordu; App24/okhttp tabanlı bu WebView pratikte iframe
-    // içindeki intent: navigasyonlarını yakalamıyor (yalnızca ana WebView'ın
-    // kendi shouldOverrideUrlLoading callback'i intent şemasını görür, ayrı
-    // bir iframe alt-frame'i bu callback'i tetiklemez) — bu yüzden hiçbir şey
-    // olmuyordu. Elimizde zaten indirilmiş gerçek bir Blob var; bunu bir
-    // `<a download>` linkiyle "indirmek", WebView'ın kendi native
-    // DownloadManager/dosya işleme akışına düşüyor ve MIME tipi APK olduğu
-    // için bu da (kullanıcının dosya yöneticisinde gördüğü gibi) sistemin
-    // "Şununla Aç" seçicisini ya da doğrudan Paket Yükleyici'yi tetikliyor.
-    // Bu, intent:// şemasından çok daha güvenilir çünkü her WebView sürümünde
-    // desteklenen standart bir mekanizma (native <a download> + DownloadListener).
-    function tryBlobOpenInstall(blob, appName) {
+    // [düzeltme] Önceki deneme yanlıştı: Chrome/PWA'da `<a download>` ile bir
+    // Blob "indirmek" HER ZAMAN sessizce İndirilenler'e kaydeder — tarayıcı
+    // güvenlik modeli gereği bu asla otomatik olarak bir "Şununla Aç"
+    // chooser'ı ya da Paket Yükleyici açmaz (App24/okhttp gibi native
+    // sarmalayıcılarda farklı olabilir ama saf Chrome'da bu mekanizma
+    // yoktur). Kullanıcı PWA/Chrome'da test ettiğini belirtti, bu yüzden bu
+    // yaklaşım yapısal olarak asla çalışamazdı.
+    //
+    // Chrome/Android'de bir web sayfasından native "Şununla Aç" chooser'ını
+    // (ya da doğrudan kurulum) tetiklemenin TEK gerçek yolu Web Share API'nin
+    // dosya paylaşımı (`navigator.share({ files: [...] })`) — bu, gerçek bir
+    // native Android paylaşım sayfası açar ve orada (dosya APK MIME tipinde
+    // olduğu için) "Paket Yükleyici" bir seçenek olarak çıkar; kullanıcı ona
+    // dokununca kurulum başlar. Ancak: (a) HTTPS + kullanıcı jestiyle
+    // (click içinden) çağrılmalı, (b) `navigator.canShare({files})` false
+    // dönebilir (bazı Chrome sürümleri/İşletim sistemi API seviyeleri APK
+    // dosya paylaşımını reddedebilir), (c) kullanıcı paylaşım sayfasında
+    // "İptal" derse `share()` reddedilir — bu bir hata değil, gerçek iptal.
+    // Bu yüzden share() denenir; tutmazsa (desteklenmiyor/reddedildi) HER
+    // DURUMDA belirgin bir "APK hazır, dokun ve kur" kartı gösterilir —
+    // otomatik açma çalışmasa da kullanıcı asla elinde boş kalmaz.
+    async function tryShareOpenInstall(blob, appName) {
       try {
-        const blobUrl = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = blobUrl;
-        link.download = appName.replace(/\s+/g, '_') + '.apk';
-        // type bilgisini tarayıcıya/WebView'a açıkça bildirmek için
-        link.setAttribute('type', 'application/vnd.android.package-archive');
-        link.style.display = 'none';
-        document.body.appendChild(link);
-        link.click();
-        setTimeout(() => {
-          document.body.removeChild(link);
-          URL.revokeObjectURL(blobUrl);
-        }, 2000);
+        if (!navigator.share || !navigator.canShare) return false;
+        const file = new File([blob], appName.replace(/\s+/g, '_') + '.apk', {
+          type: 'application/vnd.android.package-archive'
+        });
+        if (!navigator.canShare({ files: [file] })) return false;
+        await navigator.share({ files: [file], title: appName });
+        // Kullanıcı paylaşım sayfasında "Paket Yükleyici"yi seçtiyse kurulum
+        // native tarafta devam eder; biz bunu göremeyiz ama share() promise'i
+        // reddedilmeden döndüyse chooser en azından başarıyla açılmış demektir.
         return true;
       } catch (e) {
+        // AbortError: kullanıcı paylaşım sayfasını kapattı/iptal etti — bu
+        // durumda da aşağıdaki "dokun ve kur" kartını göstermek doğru, çünkü
+        // dosya zaten indi, kullanıcı sadece o an chooser'ı kapatmış olabilir.
         return false;
       }
     }
@@ -28777,33 +28780,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         await new Promise(res => setTimeout(res, 350));
         closeDownloadProgressModal();
 
+        // [düzeltme] Sıra: (1) Web Share API — Chrome/PWA'da native "Şununla
+        // Aç" chooser'ını açabilen tek gerçek mekanizma, WebView'da da destek
+        // varsa çalışır; (2) yalnızca WebView'da intent:// (bazı sarmalayıcı
+        // sürümlerinde hâlâ işe yarayabilir); (3) hiçbiri tutmazsa —ki
+        // Chrome'da share() reddedilirse/desteklenmezse bu normaldir—
+        // saveBlobAndFallback HER ZAMAN çağrılır ve orada kullanıcıya açıkça
+        // görünen bir "APK indirildi, kurmak için dokun" kartı gösterilir.
+        // Yani otomatik açma çalışmasa bile kullanıcı asla sonuçsuz kalmaz.
+        const shareOpened = await tryShareOpenInstall(blob, appName);
+        if (shareOpened) {
+          // share() başarıyla açıldı (kullanıcı chooser'ı gördü). Yine de
+          // arkada kalan bir "dokun ve kur" kartı göstermek zararsız — kapatır
+          // veya görmezden gelebilir; chooser'dan bir şey seçmediyse elinde
+          // ikinci bir yol olur.
+          saveBlobAndFallback(blob, appName);
+          return;
+        }
+
         if (isAndroidWebView) {
-          // [fix] Birincil yöntem: elimizdeki gerçek Blob'u <a download> ile
-          // tetiklemek — bu, kullanıcının dosya yöneticisinde gördüğü native
-          // "Şununla Aç" chooser'ını (veya doğrudan Paket Yükleyici'yi) açan
-          // yöntemdir. intent:// (iframe üzerinden) bu WebView'da yakalanmıyordu.
-          const blobOpenTried = tryBlobOpenInstall(blob, appName);
-          if (blobOpenTried) {
-            setTimeout(() => {
-              if (document.hidden) return; // Android kurulum/chooser ekranını açtı, sayfa arkada kaldı
-              // Blob-open sayfayı görünür bıraktıysa (yakalanmadıysa), ikincil
-              // yöntem olarak intent://'i dene; o da tutmazsa kurulum rehberine düş.
-              const intentTried = tryIntentInstall(url, appName);
-              if (intentTried) {
-                setTimeout(() => {
-                  if (document.hidden) return;
-                  saveBlobAndFallback(blob, appName);
-                }, 700);
-              } else {
-                saveBlobAndFallback(blob, appName);
-              }
-            }, 700);
-            return;
-          }
           const intentTried = tryIntentInstall(url, appName);
           if (intentTried) {
             setTimeout(() => {
-              if (document.hidden) return;
+              if (document.hidden) return; // Android kurulum ekranını açtı, sayfa arkada kaldı
               saveBlobAndFallback(blob, appName);
             }, 700);
             return;
