@@ -5166,6 +5166,16 @@
       user-select: none;
       touch-action: pan-y;
     }
+    /* [perf] TV/TVBox'ta hero slider'ı tamamen kaldırıyoruz: sürekli auto-advance
+       interval'ı (heroBannerStartAuto → 4.2sn'de bir), 3D transform/opacity/blur
+       geçişleri (heroBannerUpdateStackTransforms) ve pointer/touch dinleyicileri
+       zayıf CPU'lu kutu cihazlarda gereksiz yere işlemciyi meşgul ediyordu.
+       Burada sadece CSS ile görsel olarak gizlemekle kalmıyoruz — asıl DOM
+       oluşturma/timer başlatma işini de JS tarafında (bkz. renderHeroBannerSlider
+       ve initHeroBannerSliderBehavior) tv-device sınıfı kontrolüyle baştan
+       atlıyoruz; bu kural sadece geç yakalanan/sınıf geç eklenen durumlar için
+       bir güvenlik ağı. */
+    html.tv-device .hero-banner-slider { display: none !important; }
     .hero-banner-stack {
       position: relative;
       width: 100%;
@@ -5330,6 +5340,17 @@
       height: 100%;
       object-fit: cover;
       border-radius: 21px;
+    }
+    /* Hero slider'da logonun üstünde "Yeni" rozeti: .hero-banner-slide-icon-app
+       kendisi overflow:hidden taşıdığı için (img'nin köşelerini yuvarlatmak
+       için gerekli) rozeti onun İÇİNE değil, bir üst seviyedeki bu wrapper'a
+       koyuyoruz — böylece rozet kırpılmadan logonun sağ üst köşesinde durur. */
+    .hero-banner-slide-icon-wrap {
+      position: relative;
+      flex-shrink: 0;
+    }
+    .hero-banner-slide-icon-wrap .new-badge {
+      z-index: 2;
     }
     .hero-banner-nav {
       position: absolute;
@@ -15752,6 +15773,13 @@ body.low-perf .alarm-text {
       const nextBtn = document.getElementById('heroBannerNextBtn');
       const wrap = document.getElementById('heroBannerSlider');
       if (!track || !dotsWrap || !wrap) return;
+      // [perf] Güvenlik ağı: renderHeroBannerSlider TV'de zaten erken çıkıp bu
+      // fonksiyonu hiç çağırmıyor, ama ileride başka bir yerden çağrılırsa
+      // diye burada da otomatik geçiş timer'ının TV'de başlamasını engelliyoruz.
+      if (document.documentElement.classList.contains('tv-device')) {
+        heroBannerStopAuto();
+        return;
+      }
       heroBannerStopAuto();
       heroBannerSlideEls = Array.from(track.querySelectorAll('.hero-banner-slide'));
       heroBannerActiveIndex = 0;
@@ -29769,9 +29797,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function renderHeroBannerSlider() {
       const track = document.getElementById('heroBannerTrack');
       if (!track) return;
+      // [perf] TV/TVBox'ta hero slider'ı hiç oluşturmuyoruz: DOM innerHTML
+      // yazımı, otomatik geçiş interval'ı ve 3D transform güncellemeleri
+      // (initHeroBannerSliderBehavior içinde başlatılıyor) zayıf CPU'lu kutu
+      // cihazlarda gereksiz yük. CSS tarafında da display:none var (bkz.
+      // html.tv-device .hero-banner-slider) ama asıl tasarruf iş hiç
+      // başlamadığı için burada — CSS sadece geç class eklenen durumlar
+      // için görsel güvenlik ağı.
+      if (document.documentElement.classList.contains('tv-device')) return;
       if (!Array.isArray(allApps) || allApps.length === 0) return;
+      // [güncellendi] Önce en son eklenen (yeni) uygulamalar, sonra kalanlar
+      // kendi aralarında en çok indirilene göre sıralanır — kartlardaki
+      // varsayılan "date-desc" sıralamasıyla (bkz. sortApps) aynı mantık:
+      // yeni modlar henüz indirme sayısı toplayamamış olsa bile öne çıkar.
       const topApps = [...allApps]
-        .sort((a, b) => (downloadCounts[b.id] || 0) - (downloadCounts[a.id] || 0))
+        .sort((a, b) => {
+          if (a.new && !b.new) return -1;
+          if (!a.new && b.new) return 1;
+          return (downloadCounts[b.id] || 0) - (downloadCounts[a.id] || 0);
+        })
         .slice(0, 6);
       if (topApps.length === 0) return;
       track.innerHTML = topApps.map((app, idx) => {
@@ -29803,11 +29847,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 </div>
               ` : ''}
             </div>
-            <div class="hero-banner-slide-icon hero-banner-slide-icon-app">
-              ${hasImage
-                ? `<img src="${app.image}" alt="${app.name}" loading="lazy" decoding="async" onerror="window.handleAppIconError(this, '${icon}')">`
-                : `<i class="fas ${icon}"></i>`
-              }
+            <div class="hero-banner-slide-icon-wrap">
+              <div class="hero-banner-slide-icon hero-banner-slide-icon-app">
+                ${hasImage
+                  ? `<img src="${app.image}" alt="${app.name}" loading="lazy" decoding="async" onerror="window.handleAppIconError(this, '${icon}')">`
+                  : `<i class="fas ${icon}"></i>`
+                }
+              </div>
+              ${app.new ? '<span class="new-badge hero-banner-new-badge">Yeni</span>' : ''}
             </div>
           </div>
         `;
