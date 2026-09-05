@@ -28617,13 +28617,62 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (modal) modal.style.display = 'none';
     }
 
-    document.getElementById('downloadProgressCancelBtn')?.addEventListener('click', () => {
+    // [fix] "İptal Et" butonu tıklanınca hiçbir şey olmuyordu: bu script bloğu
+    // sayfanın başlarında (satır ~28620) çalışıyor, ama #downloadProgressModal
+    // ve içindeki #downloadProgressCancelBtn HTML'i sayfanın çok daha
+    // sonrasında (satır ~52127) tanımlı. Script çalıştığı anda
+    // document.getElementById('downloadProgressCancelBtn') henüz DOM'da
+    // bulunmadığı için null dönüyor, ?.addEventListener sessizce hiçbir şey
+    // yapmıyor ve buton asla bir click dinleyicisi almıyordu. Çözüm: event
+    // delegation — dinleyiciyi DOMContentLoaded'dan bağımsız her zaman var
+    // olan document'e bağlayıp, tıklamanın hedefinin cancel butonu (veya onun
+    // içi, örn. bir ikon) olup olmadığını kontrol ediyoruz.
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest || !e.target.closest('#downloadProgressCancelBtn')) return;
       downloadProgressCancelledByUser = true;
       if (downloadProgressAbortController) {
         try { downloadProgressAbortController.abort(); } catch (e) {}
       }
       closeDownloadProgressModal();
     });
+
+    // [fix] "%100 sonrası otomatik kuruluma / Şununla Aç ekranına geçmiyor":
+    // Kullanıcının 2. ekran görüntüsü, bir dosya yöneticisinden APK dosyasına
+    // dokunulunca çıkan native Android "Şununla Aç" chooser'ını gösteriyor —
+    // bu, gerçek bir dosyaya (content://veya file://) ACTION_VIEW +
+    // application/vnd.android.package-archive MIME tipiyle davranılınca çıkar.
+    // Önceki `tryIntentInstall` yaklaşımı `intent://` şemasını gizli bir
+    // iframe'e yüklüyordu; App24/okhttp tabanlı bu WebView pratikte iframe
+    // içindeki intent: navigasyonlarını yakalamıyor (yalnızca ana WebView'ın
+    // kendi shouldOverrideUrlLoading callback'i intent şemasını görür, ayrı
+    // bir iframe alt-frame'i bu callback'i tetiklemez) — bu yüzden hiçbir şey
+    // olmuyordu. Elimizde zaten indirilmiş gerçek bir Blob var; bunu bir
+    // `<a download>` linkiyle "indirmek", WebView'ın kendi native
+    // DownloadManager/dosya işleme akışına düşüyor ve MIME tipi APK olduğu
+    // için bu da (kullanıcının dosya yöneticisinde gördüğü gibi) sistemin
+    // "Şununla Aç" seçicisini ya da doğrudan Paket Yükleyici'yi tetikliyor.
+    // Bu, intent:// şemasından çok daha güvenilir çünkü her WebView sürümünde
+    // desteklenen standart bir mekanizma (native <a download> + DownloadListener).
+    function tryBlobOpenInstall(blob, appName) {
+      try {
+        const blobUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = blobUrl;
+        link.download = appName.replace(/\s+/g, '_') + '.apk';
+        // type bilgisini tarayıcıya/WebView'a açıkça bildirmek için
+        link.setAttribute('type', 'application/vnd.android.package-archive');
+        link.style.display = 'none';
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(() => {
+          document.body.removeChild(link);
+          URL.revokeObjectURL(blobUrl);
+        }, 2000);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
 
     function tryIntentInstall(url, appName) {
       try {
@@ -28729,15 +28778,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         closeDownloadProgressModal();
 
         if (isAndroidWebView) {
-          // Blob zaten bu cihazda indirilmiş durumda; intent:// şeması blob:
-          // URL'lerini kabul etmiyor, bu yüzden native paket yükleyiciyi
-          // orijinal http(s) URL'siyle tetikliyoruz — WebView'ın kendi
-          // indirme yöneticisi dosyayı (genelde ağ/HTTP cache üzerinden çok
-          // hızlıca) tekrar alıp doğrudan kurulum sihirbazını açar.
+          // [fix] Birincil yöntem: elimizdeki gerçek Blob'u <a download> ile
+          // tetiklemek — bu, kullanıcının dosya yöneticisinde gördüğü native
+          // "Şununla Aç" chooser'ını (veya doğrudan Paket Yükleyici'yi) açan
+          // yöntemdir. intent:// (iframe üzerinden) bu WebView'da yakalanmıyordu.
+          const blobOpenTried = tryBlobOpenInstall(blob, appName);
+          if (blobOpenTried) {
+            setTimeout(() => {
+              if (document.hidden) return; // Android kurulum/chooser ekranını açtı, sayfa arkada kaldı
+              // Blob-open sayfayı görünür bıraktıysa (yakalanmadıysa), ikincil
+              // yöntem olarak intent://'i dene; o da tutmazsa kurulum rehberine düş.
+              const intentTried = tryIntentInstall(url, appName);
+              if (intentTried) {
+                setTimeout(() => {
+                  if (document.hidden) return;
+                  saveBlobAndFallback(blob, appName);
+                }, 700);
+              } else {
+                saveBlobAndFallback(blob, appName);
+              }
+            }, 700);
+            return;
+          }
           const intentTried = tryIntentInstall(url, appName);
           if (intentTried) {
             setTimeout(() => {
-              if (document.hidden) return; // Android kurulum ekranını açtı, sayfa arkada kaldı
+              if (document.hidden) return;
               saveBlobAndFallback(blob, appName);
             }, 700);
             return;
