@@ -2660,41 +2660,11 @@ function loadVodStream(url){
     openEmbedPlayer(url,curPlayItem?curPlayItem.name:'');
     return;
   }
-  /* [düzeltme: "playlist ilk yüklendiğinde ilk tıklanan film 'bu formatta
-     oynatılamadı' veriyor, sonraki denemede/filmlerde sorun yok"]
-     Sebep: launch() playlist yüklenince otomatik playIdx(0) ile bir canlı
-     kanalı startHls() üzerinden oynatmaya başlıyor (HLS.js instance, aktif
-     segment/manifest ağ istekleri, vid.play() pending promise). Kullanıcı
-     bunlar tam oturmadan hemen Filmler'e geçip bir VOD'a tıklarsa, eski
-     kod burada sadece hls.destroy() + vid.removeAttribute('src') + vid.load()
-     yapıp HEMEN ardından (senkron olarak) yeni kaynağı veriyordu. vid.load()
-     kaynağı sıfırlama isteğini tarayıcıya iletir ama bu sıfırlamanın fiilen
-     tamamlanması senkron garanti değildir; özellikle WebView'da önceki
-     canlı yayının network/decoder kaynakları tam serbest kalmadan yeni VOD
-     kaynağı verilince ilk deneme sahte bir media/network hatasına
-     (vid.onerror) düşüyor ve zincir doğrudan vodFinalFallback'e gidiyordu.
-     Düzeltme: eski onerror/oncanplay/onwaiting vb. handler'lar hemen NULL'a
-     çekiliyor (eski canlı yayından kalan gecikmeli bir error event'inin
-     yeni akışı yanlışlıkla tetiklemesini önler) ve asıl VOD yüklemesi
-     (aşağıdaki HLS/direct dallanması) bir sonraki event-loop turuna
-     (setTimeout 0) ertelenerek tarayıcıya/WebView'a önceki kaynağı
-     gerçekten bırakması için bir an tanınıyor. Bu, ikinci ve sonraki
-     tıklamalarda zaten sorun yaşanmamasıyla (önceki oynatma çoktan
-     durmuş/oturmuş oluyor) tutarlı bir açıklamadır. */
   if(hls){hls.destroy();hls=null;}
-  vid.onerror=null; vid.oncanplay=null; vid.onwaiting=null;
-  vid.onseeking=null; vid.onseeked=null; vid.onplay=null; vid.onpause=null;
-  vid.ontimeupdate=null; vid.ondurationchange=null;
   vid.pause(); vid.removeAttribute('src'); vid.load();
   vid.dataset.fit=curFit;
-
-  /* Asıl VOD yüklemesi bir sonraki event-loop turuna erteleniyor — yukarıdaki
-     vid.load() çağrısının tarayıcıya/WebView'a önceki kaynağı (özellikle az
-     önce oynamakta olan bir canlı yayını) fiilen serbest bırakması için bir
-     an tanır. Bkz. fonksiyon başındaki gerekçe yorumu. */
-  setTimeout(()=>_loadVodStreamNow(url),0);
-}
-function _loadVodStreamNow(url){
+  vid._resumePending=false; // yeni akış: maybeOfferResume çağrılırsa yeniden true olacak
+  vid._resumeAutoToken=null;
   vid._hlsDuration=0; // hls.js bazı VOD akışlarında vid.duration'ı Infinity/NaN
                        // döndürebilir (EXT-X-PLAYLIST-TYPE:VOD eksikse); bu durumda
                        // level detaylarından hesaplanan gerçek süre burada saklanır.
@@ -2746,7 +2716,7 @@ function _loadVodStreamNow(url){
         }
       });
       let fallbackDone=false, vodMediaErrorCount=0;
-      hls.on(Hls.Events.MANIFEST_PARSED,()=>{vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);});
+      hls.on(Hls.Events.MANIFEST_PARSED,()=>{if(!vid._resumePending)vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);});
       hls.on(Hls.Events.LEVEL_LOADED,(_,data)=>{
         const d=data&&data.details;
         if(d&&d.totalduration&&isFinite(d.totalduration)&&d.totalduration>0){
@@ -2806,7 +2776,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step){
   setStatus(step===0?'Bağlanıyor...':'Yedek bağlantı deneniyor...','buf');
   vid.src=triedUrl;
   vid.load();
-  vid.play().catch(()=>{});
+  if(!vid._resumePending) vid.play().catch(()=>{});
   vid.oncanplay=()=>{showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);};
   vid.onerror=()=>{
     console.error('VOD oynatma hatası (adım '+step+'):',vid.error,triedUrl);
@@ -2892,11 +2862,30 @@ function vodFinalFallback(url){
 function maybeOfferResume(kind,id){
   const prog=getProgress(kind,id);
   const hint=document.getElementById('resume-hint');
-  if(!prog || prog.time<5){hint.classList.remove('show');return;}
+  if(!prog || prog.time<5){hint.classList.remove('show');vid._resumePending=null;return;}
   hint.innerHTML=`<span class="rh-txt">Kaldığınız yerden devam edilsin mi?</span>
     <button onclick="resumeToSaved()">Devam Et</button>
     <button class="sec" onclick="dismissResume()">Baştan Başlat</button>`;
   hint.classList.add('show');
+  /* [KRİTİK BUG DÜZELTMESİ: "Kaldığın yerden devam et'e basınca en başa
+     gidiyor, yayını sürekli yeniliyor"]
+     Kök sebep: HLS.js'in MANIFEST_PARSED handler'ı (ve native <video>
+     dalındaki vodPlayDirectWithFallback) her VOD açılışında OTOMATİK
+     vid.play() çağırıyordu — bu, kullanıcı henüz "Devam Et"e basmadan,
+     hatta "Devam Et" çubuğu ekranda dururken bile videoyu 0'dan
+     oynatmaya başlatıyordu. Kullanıcı "Devam Et"e bastığında trySeek()
+     vid.currentTime=prog.time atıyordu, ama video zaten 0'dan buffer'lamış
+     ve oynamaya başlamış olduğundan bu geç kalan seek bazı HLS.js/WebView
+     kombinasyonlarında sessizce yok sayılıyor ya da video akışı yeniden
+     başlıyormuş gibi (segment/level değişimiyle) görünüyordu — "en başa
+     dönüp sürekli yeniliyor" hissi buradan geliyordu.
+     Düzeltme: bekleyen bir resume varken ilk otomatik play() ÇAĞRILMIYOR
+     (bkz. vid._resumePending — MANIFEST_PARSED/oncanplay handler'ları bunu
+     kontrol edip play()'i atlıyor). Kullanıcı "Devam Et"e bastığında ya da
+     "Baştan Başlat"ı seçtiğinde seek (ya da 0'dan başlama) TAMAMLANDIKTAN
+     SONRA play() çağrılıyor — böylece oynatma hiçbir zaman yanlış
+     noktadan başlayıp geri sarmıyor. */
+  vid._resumePending=true;
   const seekWhenReady=()=>{
     // readyState>=1 (HAVE_METADATA) bazı HLS akışlarında henüz segment
     // buffer'a eklenmeden tetiklenebiliyor ve currentTime ataması
@@ -2909,23 +2898,44 @@ function maybeOfferResume(kind,id){
       const covered = sk && sk.length>0 && prog.time>=sk.start(0) && prog.time<=sk.end(sk.length-1)+1;
       if(covered || vid.readyState>=1){
         vid.currentTime=prog.time;
-        if(!covered && tries<20) setTimeout(trySeek,150); // henüz kapsanmıyorsa tekrar dene
+        if(!covered && tries<20){setTimeout(trySeek,150);return;} // henüz kapsanmıyorsa tekrar dene
       } else if(tries<40){
         setTimeout(trySeek,150);
+        return;
       }
+      vid._resumePending=false;
+      vid.play().catch(()=>{});
     };
     trySeek();
   };
   hint.dataset.pending='1';
   vid._pendingResumeSeek=seekWhenReady;
+  // Kullanıcı "Devam Et"/"Baştan Başlat" seçeneklerinden hiçbirine
+  // dokunmazsa (bandı görmezden gelirse) video sonsuza dek donmuş
+  // kalmasın: 8 saniye sonra hâlâ karar verilmediyse otomatik olarak
+  // "Devam Et" varsayılıp seek + play tetiklenir.
+  const autoResumeToken=Symbol();
+  vid._resumeAutoToken=autoResumeToken;
+  setTimeout(()=>{
+    if(vid._resumeAutoToken===autoResumeToken && vid._resumePending) resumeToSaved();
+  },8000);
 }
 function resumeToSaved(){
   const hint=document.getElementById('resume-hint');
   hint.classList.remove('show');
+  vid._resumeAutoToken=null;
   if(vid._pendingResumeSeek) vid._pendingResumeSeek();
 }
 function dismissResume(){
   document.getElementById('resume-hint').classList.remove('show');
+  // Kullanıcı "Baştan Başlat"ı seçti: bekleyen seek'i iptal edip 0'dan
+  // oynatmaya başlıyoruz (otomatik play() bu ana kadar bekletiliyordu).
+  // autoResumeToken'ı geçersiz kılıyoruz ki 8sn'lik otomatik-devam-et
+  // zaman aşımı bu kararı sonradan ezmesin.
+  vid._resumeAutoToken=null;
+  vid._resumePending=false;
+  vid._pendingResumeSeek=null;
+  vid.play().catch(()=>{});
 }
 
 /* Oynatma sırasında periyodik olarak ilerlemeyi kaydeder (VOD/bölüm için). */
@@ -4152,20 +4162,54 @@ window.addEventListener('message',function(ev){
    mesajı gönderir; TV sekmesine geri dönüldüğünde 'stream-resume' ile
    kaldığı kanaldan devam ettirilir. Kullanıcı Store'daki durdur/başlat
    düğmesiyle de aynı mesajları manuel tetikleyebilir. */
+/* [KRİTİK BUG DÜZELTMESİ: "VOD/film izlerken bazen aniden canlı yayına
+   (ör. TRT1) dönüyor, film kayboluyor"]
+   Kök sebep: launch() playlist yüklenince otomatik playIdx(0) çağırıp bir
+   canlı kanalı başlatıyor — bu yüzden kullanıcı hiç canlı yayın izlemese
+   BİLE curIdx neredeyse her zaman >=0 kalıyor (VOD'a geçilirken curIdx
+   SIFIRLANMIYOR, sadece mediaMode/DOM görünürlüğü değişiyor). ÜmitMod
+   Store (bu sayfa onun içinde iframe olarak çalışırken) sekme değişimi,
+   uygulama arka plana alma/öne getirme gibi durumlarda 'stream-pause' ve
+   'stream-resume' postMessage'ları gönderiyor. Bu iki fonksiyon sadece
+   curIdx>=0 kontrolü yapıp mediaMode'a HİÇ bakmıyordu — yani kullanıcı bir
+   FİLM izlerken Store bu mesajı gönderdiğinde:
+     1) umitTvStopStream() VOD'un oynadığı vid kaynağını siliyordu,
+     2) umitTvResumeStream() ise "kaldığı kanalı" diye channels[curIdx]
+        (genelde ilk/son izlenen canlı kanal, ör. TRT1) ile streamLoad()
+        çağırıp VOD'un YERİNE canlı yayını başlatıyordu.
+   Kullanıcı ekranda filmin birden TRT1 canlı yayınına dönüştüğünü
+   görüyordu — dosya/proxy sorunu değil, tamamen bu durum (state) hatasıydı.
+   Düzeltme: her iki fonksiyon da artık SADECE gerçekten canlı yayın
+   izlenirken (mediaMode==='live') devreye giriyor. VOD/dizi izlenirken bu
+   mesajlar geldiğinde onun yerine VOD'un kendi vid/hls'ini durdurup/devam
+   ettiriyor — canlı kanala asla atlamıyor. */
 let umitTvExternallyPaused=false;
 function umitTvStopStream(){
-  if(curIdx<0||umitTvExternallyPaused)return;
-  umitTvExternallyPaused=true;
-  if(hls){hls.destroy();hls=null;}
-  vid.pause();
-  vid.removeAttribute('src');
-  vid.load();
-  setStatus('Yayın durduruldu','err');
+  if(umitTvExternallyPaused)return;
+  if(mediaMode==='live'){
+    if(curIdx<0)return;
+    umitTvExternallyPaused=true;
+    if(hls){hls.destroy();hls=null;}
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
+    setStatus('Yayın durduruldu','err');
+  }else if(curPlayItem){
+    // VOD/dizi izlenirken: kaynağı SİLMEDEN sadece duraklat — devam
+    // ederken (resume) aynı filmden, kaldığı saniyeden sürsün.
+    umitTvExternallyPaused=true;
+    vid.pause();
+  }
 }
 function umitTvResumeStream(){
   if(!umitTvExternallyPaused)return;
   umitTvExternallyPaused=false;
-  if(curIdx>=0)streamLoad(channels[curIdx].url);
+  if(mediaMode==='live'){
+    if(curIdx>=0)streamLoad(channels[curIdx].url);
+  }else if(curPlayItem){
+    // VOD/dizi: kaynak hiç silinmediği için sadece kaldığı yerden devam.
+    vid.play().catch(()=>{});
+  }
 }
 window.addEventListener('message',function(ev){
   const d=ev.data;
