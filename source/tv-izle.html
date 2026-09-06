@@ -2660,9 +2660,41 @@ function loadVodStream(url){
     openEmbedPlayer(url,curPlayItem?curPlayItem.name:'');
     return;
   }
+  /* [düzeltme: "playlist ilk yüklendiğinde ilk tıklanan film 'bu formatta
+     oynatılamadı' veriyor, sonraki denemede/filmlerde sorun yok"]
+     Sebep: launch() playlist yüklenince otomatik playIdx(0) ile bir canlı
+     kanalı startHls() üzerinden oynatmaya başlıyor (HLS.js instance, aktif
+     segment/manifest ağ istekleri, vid.play() pending promise). Kullanıcı
+     bunlar tam oturmadan hemen Filmler'e geçip bir VOD'a tıklarsa, eski
+     kod burada sadece hls.destroy() + vid.removeAttribute('src') + vid.load()
+     yapıp HEMEN ardından (senkron olarak) yeni kaynağı veriyordu. vid.load()
+     kaynağı sıfırlama isteğini tarayıcıya iletir ama bu sıfırlamanın fiilen
+     tamamlanması senkron garanti değildir; özellikle WebView'da önceki
+     canlı yayının network/decoder kaynakları tam serbest kalmadan yeni VOD
+     kaynağı verilince ilk deneme sahte bir media/network hatasına
+     (vid.onerror) düşüyor ve zincir doğrudan vodFinalFallback'e gidiyordu.
+     Düzeltme: eski onerror/oncanplay/onwaiting vb. handler'lar hemen NULL'a
+     çekiliyor (eski canlı yayından kalan gecikmeli bir error event'inin
+     yeni akışı yanlışlıkla tetiklemesini önler) ve asıl VOD yüklemesi
+     (aşağıdaki HLS/direct dallanması) bir sonraki event-loop turuna
+     (setTimeout 0) ertelenerek tarayıcıya/WebView'a önceki kaynağı
+     gerçekten bırakması için bir an tanınıyor. Bu, ikinci ve sonraki
+     tıklamalarda zaten sorun yaşanmamasıyla (önceki oynatma çoktan
+     durmuş/oturmuş oluyor) tutarlı bir açıklamadır. */
   if(hls){hls.destroy();hls=null;}
+  vid.onerror=null; vid.oncanplay=null; vid.onwaiting=null;
+  vid.onseeking=null; vid.onseeked=null; vid.onplay=null; vid.onpause=null;
+  vid.ontimeupdate=null; vid.ondurationchange=null;
   vid.pause(); vid.removeAttribute('src'); vid.load();
   vid.dataset.fit=curFit;
+
+  /* Asıl VOD yüklemesi bir sonraki event-loop turuna erteleniyor — yukarıdaki
+     vid.load() çağrısının tarayıcıya/WebView'a önceki kaynağı (özellikle az
+     önce oynamakta olan bir canlı yayını) fiilen serbest bırakması için bir
+     an tanır. Bkz. fonksiyon başındaki gerekçe yorumu. */
+  setTimeout(()=>_loadVodStreamNow(url),0);
+}
+function _loadVodStreamNow(url){
   vid._hlsDuration=0; // hls.js bazı VOD akışlarında vid.duration'ı Infinity/NaN
                        // döndürebilir (EXT-X-PLAYLIST-TYPE:VOD eksikse); bu durumda
                        // level detaylarından hesaplanan gerçek süre burada saklanır.
