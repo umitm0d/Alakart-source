@@ -149,7 +149,9 @@ body{
   display:flex;align-items:center;gap:10px;
   background:var(--bg3);border:1px solid var(--bord);border-radius:var(--r2);
   padding:10px 12px;cursor:pointer;transition:all .15s;position:relative;overflow:hidden;
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
 }
+.pl-row *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;}
 .pl-row::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:linear-gradient(var(--acc),var(--acc2));}
 .pl-row:hover{border-color:var(--bord2);}
 .pl-row.sel{border-color:var(--acc);background:rgba(249,115,22,.08);}
@@ -1568,6 +1570,9 @@ function renderSaved(){
    dokunmatik kaydırma/scroll ile karışmaması için parmak belirgin şekilde
    hareket ederse basılı tutma iptal edilir. */
 function attachLongPressCopy(el,p){
+  el.style.webkitUserSelect='none';
+  el.style.userSelect='none';
+  el.style.webkitTouchCallout='none';
   let timer=null,fired=false,sx=0,sy=0;
   const url=p.xtream
     ? (p.xtream.host.replace(/\/$/,'')+'/get.php?username='+encodeURIComponent(p.xtream.user)+'&password='+encodeURIComponent(p.xtream.pass)+'&type=m3u_plus&output=ts')
@@ -1587,7 +1592,7 @@ function attachLongPressCopy(el,p){
   el.addEventListener('mouseleave',cancel);
   el.addEventListener('touchstart',ev=>{const t=ev.touches[0];start(t.clientX,t.clientY);},{passive:true});
   el.addEventListener('touchmove',ev=>{const t=ev.touches[0];move(t.clientX,t.clientY);},{passive:true});
-  el.addEventListener('touchend',cancel);
+  el.addEventListener('touchend',ev=>{ if(fired) ev.preventDefault(); cancel(); });
   el.addEventListener('touchcancel',cancel);
   el.addEventListener('click',ev=>{ if(fired){ev.preventDefault();ev.stopPropagation();fired=false;} },true);
   el.addEventListener('contextmenu',ev=>{ if(url) ev.preventDefault(); });
@@ -2447,12 +2452,19 @@ window.addEventListener('orientationchange',()=>setTimeout(syncMobCatsVisibility
    moddaysak (Film/Dizi) önce Canlı TV'ye geçip listeyi açık gösteririz. */
 function onLiveTabClick(){
   if(mediaMode==='live'){
-    toggleMenu();
+    const cp=document.getElementById('chpanel');
+    cp.classList.toggle('open');
+    if(cp.classList.contains('open')) scheduleChVirtRender();
   }else{
     setMediaMode('live');
     document.getElementById('chpanel').classList.add('open');
     scheduleChVirtRender();
   }
+}
+function toggleMenu(){
+  const cp=document.getElementById('chpanel');
+  cp.classList.toggle('open');
+  if(cp.classList.contains('open')) scheduleChVirtRender();
 }
 function setMediaMode(mode){
   const prevMode=mediaMode;
@@ -3036,7 +3048,7 @@ function closeVodPlayer(){
 function loadVodStream(url){
   closeEmbedPlayer();
   if(isEmbedUrl(url)){
-    openEmbedPlayer(url,curPlayItem?curPlayItem.name:'');
+    resolveAndPlayEmbed(url);
     return;
   }
   if(hls){hls.destroy();hls=null;}
@@ -3364,10 +3376,96 @@ function closeEmbedPlayer(){
   vid.style.display='';
 }
 
+/* UmiDoTiVi'deki _isWebEmbedUrl çözümleme akışının birebir uyarlaması:
+   embed sayfasını (vidmody.com/vs/{id} vb.) fetch edip — redirect zincirini
+   takip ederek — ya doğrudan m3u8/mp4 content-type'ı yakalar ya da HTML
+   gövdesinden video URL'sini (m3u8/mp4 regex, JW Player file: alanı, JSON
+   src alanı) ayrıştırır. Bulunursa normal HLS/mp4 <video> pipeline'ına
+   sokulur; hiçbir şey bulunamazsa (CORS engeli gibi) son çare olarak eski
+   davranışa (yeni sekmede açma) düşülür. */
+async function resolveAndPlayEmbed(rawUrl){
+  showSpin(true);
+  setStatus('Film stream aranıyor...','buf');
+  const titleForToast=curPlayItem?curPlayItem.name:(channels[curIdx]?.name||'');
+  let streamUrl=null, finalUrl=rawUrl;
+  try{
+    const ctrl=new AbortController();
+    const timer=setTimeout(()=>ctrl.abort(),15000);
+    try{
+      const resp=await fetch(rawUrl,{signal:ctrl.signal,redirect:'follow',cache:'no-store'});
+      clearTimeout(timer);
+      finalUrl=resp.url||rawUrl;
+      const ct=resp.headers.get('content-type')||'';
+      if(ct.includes('mpegurl')||ct.includes('x-mpegurl')||finalUrl.includes('.m3u8')||finalUrl.includes('/hls/')){
+        streamUrl=finalUrl;
+      }else if(ct.includes('mp4')||ct.includes('video/')||finalUrl.includes('.mp4')||finalUrl.includes('.mkv')){
+        streamUrl=finalUrl;
+      }else if(ct.includes('text')||ct.includes('html')){
+        const html=await resp.text();
+        let m=html.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
+        if(m) streamUrl=m[0];
+        if(!streamUrl){ m=html.match(/https?:\/\/[^\s"'<>]+\.mp4[^\s"'<>]*/); if(m) streamUrl=m[0]; }
+        if(!streamUrl){ m=html.match(/"(?:file|src|source|stream|url)"\s*:\s*"(https?:\/\/[^"]+)"/i); if(m) streamUrl=m[1]; }
+        if(!streamUrl){ m=html.match(/(?:file|source)\s*:\s*['"]([^'"]+\.(?:m3u8|mp4)[^'"]*)['"]/i); if(m) streamUrl=m[1]; }
+      }
+    }catch(fetchErr){
+      clearTimeout(timer);
+      try{
+        const ctrl2=new AbortController();
+        const t2=setTimeout(()=>ctrl2.abort(),12000);
+        const resp2=await fetch(STREAM_PROXY+encodeURIComponent(rawUrl),{signal:ctrl2.signal,cache:'no-store'});
+        clearTimeout(t2);
+        finalUrl=resp2.url||rawUrl;
+        if(finalUrl.includes('.m3u8')||finalUrl.includes('.mp4')){
+          streamUrl=finalUrl;
+        }else{
+          const txt2=await resp2.text();
+          let m=txt2.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
+          if(m) streamUrl=m[0];
+          if(!streamUrl){ m=txt2.match(/https?:\/\/[^\s"'<>]+\.mp4[^\s"'<>]*/); if(m) streamUrl=m[0]; }
+        }
+      }catch(e2){}
+    }
+  }catch(e){}
+
+  if(streamUrl){
+    setStatus('Film bulundu, oynatılıyor...','buf');
+    playResolvedEmbedUrl(streamUrl);
+  }else{
+    showSpin(false);
+    toast('Stream bulunamadı, yeni sekmede açılıyor','warn');
+    openEmbedPlayer(rawUrl,titleForToast);
+  }
+}
+/* resolveAndPlayEmbed'in bulduğu gerçek medya URL'sini normal VOD
+   pipeline'ına (HLS.js veya doğrudan <video>) sokar — loadVodStream'in
+   isEmbedUrl kontrolüne tekrar takılmasın diye ayrı bir giriş noktası. */
+function playResolvedEmbedUrl(url){
+  if(hls){hls.destroy();hls=null;}
+  vid.pause(); vid.removeAttribute('src'); vid.load();
+  vid.dataset.fit=curFit;
+  const isM3u8=/\.m3u8($|\?)/i.test(url)||url.includes('/hls/');
+  if(isM3u8 && typeof Hls!=='undefined' && Hls.isSupported()){
+    hls=new Hls({enableWorker:true,maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:30});
+    hls.on(Hls.Events.MANIFEST_PARSED,()=>{vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);});
+    hls.on(Hls.Events.ERROR,(_,d)=>{
+      if(!d.fatal)return;
+      hls.destroy();hls=null;
+      showSpin(false);
+      toast('Bulunan bağlantı oynatılamadı','err');
+    });
+    hls.attachMedia(vid); hls.loadSource(url);
+  }else{
+    vid.src=url; vid.load(); vid.play().catch(()=>{});
+    vid.oncanplay=()=>{showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);};
+    vid.onerror=()=>{showSpin(false);toast('Bulunan bağlantı oynatılamadı','err');};
+  }
+}
+
 function streamLoad(rawUrl){
   closeEmbedPlayer();
   if(isEmbedUrl(rawUrl)){
-    openEmbedPlayer(rawUrl,channels[curIdx]?.name);
+    resolveAndPlayEmbed(rawUrl);
     return;
   }
   if(hls){hls.destroy();hls=null;}
@@ -4279,7 +4377,7 @@ document.addEventListener('click',()=>{
 });
 
 /* ══ MOBILE MENU ══ */
-function toggleMenu(){document.getElementById('chpanel').classList.toggle('open');scheduleChVirtRender();}
+/* toggleMenu artık yukarıda (onLiveTabClick yakınında) tanımlı — burada tekrar tanımlanmıyor. */
 function closeMobileMenu(){document.getElementById('chpanel').classList.remove('open');if(typeof closeFsChlist==='function')closeFsChlist();}
 document.addEventListener('click',ev=>{
   const cp=document.getElementById('chpanel');
