@@ -2453,6 +2453,14 @@ window.addEventListener('orientationchange',()=>setTimeout(syncMobCatsVisibility
 function onLiveTabClick(){
   if(mediaMode==='live'){
     const cp=document.getElementById('chpanel');
+    // [fix: "Canlı TV'ye basınca kanal listesi açılmıyor"] Bir VOD/bölüm
+    // oynatıldığında openPlayerOverlay #chpanel'e inline style.display=
+    // 'none' yazıyordu ve bu hiçbir yerde geri temizlenmiyordu — CSS'teki
+    // .open transform kuralı inline display:none'ı asla geçemez, panel
+    // sınıf toggle'lansa da görünmez kalıyordu. Panelı her açışta inline
+    // display'i sıfırlayıp CSS'in (mobilde .open transform, masaüstünde
+    // flex) devreye girmesine izin ver.
+    cp.style.display='';
     cp.classList.toggle('open');
     if(cp.classList.contains('open')) scheduleChVirtRender();
   }else{
@@ -2721,13 +2729,16 @@ document.getElementById('vodgrid-wrap').addEventListener('scroll',()=>scheduleVo
 /* ══ DİZİ DETAY: sezon sekmeleri + bölüm listesi, aynı kart alanı içinde ══
    Bölümler ilk tıklamada lazy çekilir (xtFetchSeriesInfo) — tüm dizilerin
    bölüm verisini baştan indirmek gereksiz yavaşlık yaratırdı. */
+/* ══ SEZON/BÖLÜM — artık ayrı bir #seriesdetail ekranı yerine, açık olan
+   detailModal'ın (#dmBody) İÇİNDE gösterilir. Modal kapanmaz; sadece
+   içeriği film-bilgisi görünümünden sezon/bölüm listesine geçer. "Geri"
+   filme ait bilgi görünümüne (renderDetailModalInfo) döner; modal'ın
+   kendi X/Geri düğmesi (closeDetailModal) hâlâ modalı tamamen kapatır. */
 async function openSeriesDetail(series){
-  const grid=document.getElementById('vodgrid');
-  const det=document.getElementById('seriesdetail');
-  grid.style.display='none';
-  det.style.display='block';
-  det.innerHTML=`<button class="sd-back" onclick="closeSeriesDetail()">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>Geri
+  const body=document.getElementById('dmBody');
+  body.dataset.mode='seasons';
+  body.innerHTML=`<button class="dm-close" onclick="backToDetailInfo()">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>Geri
     </button>
     <div style="text-align:center;padding:40px 0;color:var(--text2);font-size:.85rem;">Bölümler yükleniyor...</div>`;
 
@@ -2740,33 +2751,73 @@ async function openSeriesDetail(series){
     return;
   }
 
-  if(!curXtream){ toast('Bölüm bilgisi bu kaynak türü için desteklenmiyor','warn'); closeSeriesDetail(); return; }
+  if(!curXtream){ toast('Bölüm bilgisi bu kaynak türü için desteklenmiyor','warn'); backToDetailInfo(); return; }
 
   try{
     const {seasons,info}=await xtFetchSeriesInfo(curXtream,series.id);
     openSeries={series,seasons,info};
     renderSeriesDetail(seasons.length?seasons[0].season:1);
   }catch(x){
-    det.innerHTML=`<button class="sd-back" onclick="closeSeriesDetail()">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>Geri
+    body.innerHTML=`<button class="dm-close" onclick="backToDetailInfo()">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>Geri
     </button>
     <div style="text-align:center;padding:40px 0;color:var(--red);font-size:.85rem;">Bölümler yüklenemedi: ${e(x.message)}</div>`;
   }
 }
-function closeSeriesDetail(){
+/* Sezon/bölüm görünümünden filmin bilgi görünümüne (özet/tür/oyuncu) geri
+   döner — modal'ı kapatmadan. dmCurItem hâlâ set'liyse bilgi ekranını
+   yeniden çizip "SEZONLAR VE BÖLÜMLER" düğmesini tekrar gösterir. */
+function backToDetailInfo(){
   openSeries=null;
-  document.getElementById('seriesdetail').style.display='none';
-  document.getElementById('vodgrid').style.display='grid';
+  if(dmCurItem){
+    renderDetailModalShell();
+    openDetailModal(dmCurItem,dmCurIsVod);
+  }else{
+    closeDetailModal();
+  }
+}
+/* Sezon/bölüm görünümü #dmBody'nin tamamını değiştirdiği için, geri
+   dönerken openDetailModal'ın beklediği sabit ID'li (dmPoster, dmTitle,
+   dmMeta, dmActions, dmOverview...) orijinal iskeleti yeniden kurar. */
+function renderDetailModalShell(){
+  document.getElementById('dmBody').innerHTML=`
+        <button class="dm-close" onclick="closeDetailModal()">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>Geri
+        </button>
+        <div class="dm-hero">
+          <div class="dm-poster"><img id="dmPoster" src="" alt=""></div>
+          <div class="dm-info">
+            <div class="dm-title" id="dmTitle"></div>
+            <div class="dm-meta" id="dmMeta"></div>
+          </div>
+        </div>
+        <div class="dm-actions" id="dmActions"></div>
+        <div class="dm-section" id="dmOverviewSec">
+          <div class="dm-h">📝 Özet</div>
+          <div class="dm-overview" id="dmOverview">Yükleniyor...</div>
+        </div>
+        <div class="dm-section" id="dmGenresSec" style="display:none;">
+          <div class="dm-h">Türler</div>
+          <div class="dm-genres" id="dmGenres"></div>
+        </div>
+        <div class="dm-section" id="dmCastSec" style="display:none;">
+          <div class="dm-h">Oyuncular</div>
+          <div class="dm-cast" id="dmCast"></div>
+        </div>
+        <div class="dm-section" id="dmDirSec" style="display:none;">
+          <div class="dm-h">Yönetmen</div>
+          <div class="dm-cast" id="dmDir"></div>
+        </div>`;
 }
 function renderSeriesDetail(activeSeason){
   if(!openSeries)return;
   const {series,seasons,info}=openSeries;
-  const det=document.getElementById('seriesdetail');
+  const body=document.getElementById('dmBody');
   const seasonObj=seasons.find(s=>s.season===activeSeason)||seasons[0];
   const eps=seasonObj?seasonObj.episodes:[];
-  det.innerHTML=`
-    <button class="sd-back" onclick="closeSeriesDetail()">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>Geri
+  body.innerHTML=`
+    <button class="dm-close" onclick="backToDetailInfo()">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg>Geri
     </button>
     <div class="sd-hdr">
       <div class="sd-poster">${series.poster?`<img src="${e(series.poster)}" loading="lazy">`:`<div class="vcard-noposter" style="height:100%;display:flex">${SVG_TV}</div>`}</div>
@@ -2807,7 +2858,7 @@ function renderSeriesDetail(activeSeason){
         <div class="ep-title">${ep.episode_num}. ${e(ep.title)}</div>
         <div class="ep-sub">${ep.duration?e(ep.duration):''}${prog?` · <span class="ep-continue-badge">${fmtMinLeft(prog.time,prog.duration)||'Devam et'}</span>`:''}</div>
       </div>`;
-    row.onclick=()=>playEpisode(ep,series);
+    row.onclick=()=>{playEpisode(ep,series);closeDetailModal();};
     row.onkeydown=(ev)=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();row.onclick();}};
     epsEl.appendChild(row);
   });
@@ -2978,7 +3029,7 @@ function renderDetailActions(item,isVod){
     }
     box.innerHTML=html;
   }else{
-    box.innerHTML=`<button class="dm-play-btn" onclick="closeDetailModal();openSeriesDetail(dmCurItem);">
+    box.innerHTML=`<button class="dm-play-btn" onclick="openSeriesDetail(dmCurItem);">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16a1 1 0 011 1v11a1 1 0 01-1 1H4a1 1 0 01-1-1V7a1 1 0 011-1zm2-3h12v2H6V3zm-2 7h16v2H4v-2z"/></svg>SEZONLAR VE BÖLÜMLER</button>`;
   }
 }
@@ -3027,6 +3078,10 @@ function closeVodPlayer(){
   document.getElementById('vod-back-btn').style.display='none';
   document.getElementById('main').style.display='none';
   document.getElementById('vodview').style.display='flex';
+  // [fix] openPlayerOverlay #chpanel'i inline display:none yapıyordu;
+  // burada geri dönüldüğünde temizlemezsek Canlı TV'ye geçildiğinde
+  // panel bir daha hiç açılamıyordu.
+  document.getElementById('chpanel').style.display='';
 }
 
 /* [fix: "player .mp4/.avi/.ogg vb. bazı yayınları açamıyor"] Eskiden bu
@@ -4381,15 +4436,21 @@ document.addEventListener('click',()=>{
 function closeMobileMenu(){document.getElementById('chpanel').classList.remove('open');if(typeof closeFsChlist==='function')closeFsChlist();}
 document.addEventListener('click',ev=>{
   const cp=document.getElementById('chpanel');
-  const mb=document.getElementById('mbtn');
+  const liveTab=document.querySelector('.mmtab[data-m="live"]');
   // ev.target bazı durumlarda (ör. kategori butonuna basılınca liste yeniden
   // çizildiği için tıklanan eski buton DOM'dan kopar) artık ağaçta olmayabilir;
   // bu yüzden composedPath() kullanıyoruz — event dispatch anındaki gerçek yolu
   // verir ve sonradan yapılan innerHTML/DOM değişikliklerinden etkilenmez.
   const path=typeof ev.composedPath==='function'?ev.composedPath():[ev.target];
   const insideChpanel=path.includes(cp);
-  const insideMbtn=path.includes(mb);
-  if(cp.classList.contains('open')&&!insideChpanel&&!insideMbtn)closeMobileMenu();
+  // [fix: "Canlı TV'ye basınca panel hiç açılmıyor"] Hamburger butonu
+  // (#mbtn) kaldırılıp bu işi "Canlı TV" sekmesi (onLiveTabClick) devraldı,
+  // ama bu dinleyici hâlâ artık DOM'da olmayan #mbtn'yi hariç tutuyordu.
+  // "Canlı TV" tıklaması panel dışında sayıldığı için, panel açılır açılmaz
+  // AYNI tıklamanın document'a kabarcıklanması yüzünden anında kapanıyordu.
+  // Artık "Canlı TV" sekmesi de panel gibi hariç tutuluyor.
+  const insideLiveTab=liveTab&&path.includes(liveTab);
+  if(cp.classList.contains('open')&&!insideChpanel&&!insideLiveTab)closeMobileMenu();
 });
 
 /* ══ TV MODE ══ */
