@@ -17806,23 +17806,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // controllerchange'i tetikleyip "sw" ile announceAppUpdate çağırınca
       // eski birebir karşılaştırma eşleşmiyor ve guard'ı atlatıp İKİNCİ bir
       // reload'a izin veriyordu. Artık: URL'de HERHANGİ bir _uv değeri
-      // varsa VE sayfa yakın zamanda (son 8 sn içinde) açıldıysa, kaynak/
-      // versiyon etiketi ne olursa olsun tekrar otomatik yenileme
-      // YAPILMIYOR — bu, aynı deploy'un iki ayrı kaynaktan neredeyse aynı
-      // anda algılanmasının sonucu kabul edilir. 8 sn'den uzun süre
-      // geçmişse (yani sayfa gerçekten hâlâ eski sürümde kalmışsa, ör.
-      // CDN/WebView cache'i yüzünden ilk reload işe yaramadıysa) tekrar
-      // denemeye izin verilir ki uygulama kalıcı olarak eski sürümde
-      // takılı kalmasın.
+      // varsa VE sayfa yakın zamanda açıldıysa, kaynak/versiyon etiketi ne
+      // olursa olsun tekrar otomatik yenileme YAPILMIYOR — bu, aynı deploy'un
+      // birden fazla kaynaktan/edge sunucusundan art arda algılanmasının
+      // sonucu kabul edilir.
+      // [fix: "deploy edince art arda birkaç kez güncelleniyor"] Bu pencere
+      // ÖNCEDEN 8 saniyeydi. GitHub Pages/CDN'in bir deploy'u TÜM edge
+      // sunuculara yayması (propagation) genelde 1-3 dakika sürebiliyor; bu
+      // süre boyunca art arda gelen istekler bazen eski bazen yeni dosyayı
+      // dönebiliyor. 8 saniyelik pencere bu yayılma süresine kıyasla çok kısa
+      // kaldığından, guard süresi dolar dolmaz "farklı" görünen bir sonraki
+      // sinyal yeni bir reload'u tetikliyor ve kullanıcı art arda 2-3+ kez
+      // "güncelleniyor" toast'ı görüp sayfanın yenilendiğini izliyordu.
+      // Pencere artık tipik CDN yayılma süresini kapsayacak şekilde 3
+      // dakikaya çıkarıldı. Sayfa gerçekten hâlâ eski sürümde kalmışsa (ör.
+      // WebView'in kendi kalıcı cache'i yüzünden) 3 dakika sonra tekrar
+      // denenmeye devam eder; kalıcı olarak eski sürümde takılı kalınmaz.
+      const UPDATE_RETRY_COOLDOWN_MS = 3 * 60 * 1000;
       const urlAttemptedVersion = umitGetLastAttemptedVersionFromUrl();
       if (urlAttemptedVersion) {
         const pageLoadedAt = (window.performance && performance.timeOrigin) ? performance.timeOrigin : Date.now();
         const msSincePageLoad = Date.now() - pageLoadedAt;
-        if (msSincePageLoad < 8000) {
-          dlog('[Update] Bu sayfa ' + msSincePageLoad + 'ms önce bir güncelleme reload\'unun sonucu olarak açılmış (_uv="' + urlAttemptedVersion + '"), yeni istek ("' + remoteVersion + '") olsa bile kısa süre içinde tekrar otomatik yenileme denenmiyor.');
+        if (msSincePageLoad < UPDATE_RETRY_COOLDOWN_MS) {
+          dlog('[Update] Bu sayfa ' + msSincePageLoad + 'ms önce bir güncelleme reload\'unun sonucu olarak açılmış (_uv="' + urlAttemptedVersion + '"), CDN yayılma penceresi (3dk) dolmadan yeni istek ("' + remoteVersion + '") olsa bile tekrar otomatik yenileme denenmiyor.');
           return;
         }
-        dlog('[Update] _uv="' + urlAttemptedVersion + '" ile açılmıştı ama 8sn\'den uzun süre geçti, sayfa hâlâ güncel değilse tekrar denenebilir.');
+        dlog('[Update] _uv="' + urlAttemptedVersion + '" ile açılmıştı ama 3 dakikadan uzun süre geçti, sayfa hâlâ güncel değilse tekrar denenebilir.');
       }
       let lastAttempt = null;
       try { lastAttempt = JSON.parse(sessionStorage.getItem('umitmod_update_attempt') || 'null'); } catch (e) {}
@@ -17831,11 +17840,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // version.json/Firebase yolu "v123" yazıp reload olduktan hemen sonra
       // aynı sekmede (SPA navigasyonu / erken tetiklenme gibi durumlarda)
       // SW yolunun "sw" etiketiyle gelmesi, eski "version === remoteVersion"
-      // şartı yüzünden bu guard'ı da atlatabiliyordu. Artık son 20 sn içinde
-      // HERHANGİ bir güncelleme denemesi yapıldıysa (etiketi ne olursa
-      // olsun) tekrar denenmiyor.
-      if (lastAttempt && (nowTs - lastAttempt.ts) < 20000) {
-        dlog('[Update] Son 20 sn içinde zaten bir güncelleme denendi ("' + lastAttempt.version + '"), yeni istek ("' + remoteVersion + '") olsa bile tekrar otomatik yenileme denenmiyor.');
+      // şartı yüzünden bu guard'ı da atlatabiliyordu. Bu guard da yukarıdaki
+      // aynı sebeple (CDN yayılma penceresi) 3 dakikaya çıkarıldı.
+      if (lastAttempt && (nowTs - lastAttempt.ts) < UPDATE_RETRY_COOLDOWN_MS) {
+        dlog('[Update] Son ' + Math.round(UPDATE_RETRY_COOLDOWN_MS / 1000) + ' sn içinde zaten bir güncelleme denendi ("' + lastAttempt.version + '"), yeni istek ("' + remoteVersion + '") olsa bile tekrar otomatik yenileme denenmiyor.');
         return;
       }
       try { sessionStorage.setItem('umitmod_update_attempt', JSON.stringify({ version: remoteVersion, ts: nowTs })); } catch (e) {}
