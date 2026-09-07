@@ -34711,7 +34711,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // requestPictureInPicture olmayabilir) sessizce yok sayılır.
     function liveTryEnterNativePip() {
       const video = document.getElementById('livePlayerVideo');
-      if (!video || video.paused || video.readyState < 2) return;
+      if (!video) { dlog('[PIP] livePlayerVideo bulunamadı'); return; }
+      if (video.paused) { dlog('[PIP] video duraklatılmış, PIP istenmiyor'); return; }
+      if (video.readyState < 2) { dlog('[PIP] video henüz hazır değil (readyState=' + video.readyState + ')'); return; }
       const overlay = document.getElementById('liveWatchOverlay');
       const overlayOpen = overlay && overlay.classList.contains('show');
       // [fix: "canlı yayın açıkken uygulamalar arası geçiş yaparken video pip
@@ -34721,12 +34723,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // değildi, yani kullanıcı sohbet içinden yayın izlerken uygulamayı
       // arkaplana alınca (başka bir uygulamaya geçince) video native PIP'e
       // geçmeden duraklıyordu. Üçüncü modu da eklendi.
-      if (!overlayOpen && !liveMiniActive && !sohbetEmbeddedActive) return; // yayın izlenmiyorsa PIP isteme
-      if (typeof video.requestPictureInPicture !== 'function') return;
-      if (document.pictureInPictureElement === video) return;
-      video.requestPictureInPicture().catch(() => {});
+      if (!overlayOpen && !liveMiniActive && !sohbetEmbeddedActive) { dlog('[PIP] hiçbir izleme modu aktif değil, istenmiyor'); return; }
+      if (typeof video.requestPictureInPicture !== 'function') { dlog('[PIP] requestPictureInPicture bu tarayıcıda yok'); return; }
+      if (document.pictureInPictureElement === video) { dlog('[PIP] zaten PIP\'te'); return; }
+      // [fix: "pip olmuyor"] Önceki kod hatayı sessizce yutuyordu
+      // (.catch(() => {})) — PIP çalışmadığında SEBEBİNİ hiçbir yerde
+      // göremiyorduk. requestPictureInPicture() tarayıcıya göre reddedilme
+      // sebepleri: (a) çağrı anında "user activation" (yakın zamanda gerçek
+      // bir dokunuş/tıklama) yoksa NotAllowedError — visibilitychange/pagehide
+      // olayları BAZI tarayıcılarda bunu taşımaz; (b) video henüz "eligible"
+      // sayılmıyorsa InvalidStateError; (c) WebView PIP'i hiç desteklemiyorsa
+      // NotSupportedError. Hatayı artık pushDebugLog ile (admin debug log
+      // sekmesinden görülebilir) ve dlog ile kaydediyoruz ki asıl sebep
+      // tahminle değil veriyle bulunabilsin.
+      video.requestPictureInPicture()
+        .then(() => { dlog('[PIP] native PIP\'e geçildi'); })
+        .catch((err) => {
+          dlog('[PIP] requestPictureInPicture reddedildi:', err && err.name, err && err.message);
+          if (typeof pushDebugLog === 'function') {
+            pushDebugLog('warn', '[PIP] arkaplana alınca native PIP başarısız: ' + (err && err.name) + ' - ' + (err && err.message), null, true);
+          }
+        });
     }
     document.addEventListener('visibilitychange', () => {
+      dlog('[PIP] visibilitychange tetiklendi, hidden=' + document.hidden);
       if (document.hidden) {
         liveTryEnterNativePip();
       } else if (document.pictureInPictureElement === document.getElementById('livePlayerVideo')) {
@@ -34738,7 +34758,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         document.exitPictureInPicture().catch(() => {});
       }
     });
-    window.addEventListener('pagehide', liveTryEnterNativePip);
+    window.addEventListener('pagehide', () => { dlog('[PIP] pagehide tetiklendi'); liveTryEnterNativePip(); });
+    // [fix: "PWA da olmuyor pip"] Kod tarafında önceki tur mantığı doğruydu
+    // (overlayOpen/liveMiniActive/sohbetEmbeddedActive üçü de kontrol
+    // ediliyor) — asıl şüphe, bu dosyada BAŞKA bir yerde zaten belgelenmiş
+    // bir sorun: "visibilitychange olayına dayanan tazeleme bazı native
+    // PWA/WebView sarmalayıcılarda (App24 vb.) güvenilir şekilde
+    // ateşlenmeyebilir" (bkz. listenForumPosts içindeki bekçi zamanlayıcı
+    // yorumu). Yani PIP isteği hiç ÇALIŞMIYOR olmayabilir — hiç
+    // ÇAĞRILMIYOR olabilir, çünkü tetikleyici olay (visibilitychange/
+    // pagehide) bu App24 tabanlı PWA'da hiç ateşlenmiyor olabilir. Buna
+    // karşı üçüncü, bağımsız bir tetikleyici ekliyoruz: window 'blur' —
+    // pencere/uygulama odağı kaybettiğinde (görev değişimi, ana ekrana
+    // dönme) Page Visibility API'den FARKLI bir mekanizmayla ateşlenir ve
+    // App24 gibi sarmalayıcılarda genelde daha güvenilir çalışır. Üçü de
+    // aynı korumalı fonksiyonu (liveTryEnterNativePip, zaten idempotent —
+    // video zaten PIP'teyse tekrar denemez) çağırdığı için birden fazla
+    // olay aynı anda ateşlense bile sorun olmaz.
+    // window 'blur' hem gerçek uygulama geçişinde hem de sayfa İÇİNDEKİ
+    // sıradan odak kaymalarında (bir <select> açılması, ekran klavyesinin
+    // kapanması, başka bir elemente tıklanması) ateşlenebilir — bunların
+    // hepsinde PIP'e geçmek istemeyiz, o yüzden kısa bir gecikmeden sonra
+    // document.hasFocus() ile "gerçekten pencere/sekme dışına mı çıkıldı"
+    // kontrolü yapıyoruz: sayfa içi odak kaymalarında hasFocus() hemen true'ya
+    // döner, gerçek uygulama geçişinde false kalır.
+    window.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (document.hasFocus()) { dlog('[PIP] blur ama hasFocus=true, sayfa içi odak kayması — atlanıyor'); return; }
+        dlog('[PIP] window blur + hasFocus=false, gerçek uygulama geçişi olarak kabul ediliyor');
+        liveTryEnterNativePip();
+      }, 50);
+    });
 
     // opts.keepUrl: proxy fallback zinciri sırasında aynı yayına yeniden
     // bağlanacağımız için liveCurrentPlayingUrl'i ve izleyici/ses gösterge
