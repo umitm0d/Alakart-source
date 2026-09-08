@@ -6022,7 +6022,7 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
       // hissi) — ama her piksel hareketinde DEĞİL, bu yüzden debounce
       // ile erteleniyor (bkz. yukarıdaki not).
       clearTimeout(seekDebounceTmr);
-      seekDebounceTmr=setTimeout(()=>{ if(seeking) vid.currentTime=seekPreviewTime; },SEEK_IDLE_DEBOUNCE_MS);
+      seekDebounceTmr=setTimeout(()=>{ if(seeking) vodCommitSeek(seekPreviewTime); },SEEK_IDLE_DEBOUNCE_MS);
       ev.preventDefault();
       return;
     }
@@ -6084,7 +6084,7 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
       hideSeekToast();
       document.getElementById('progbar').classList.remove('dragging');
       if(vodDuration()>0){
-        vid.currentTime=seekPreviewTime;
+        vodCommitSeek(seekPreviewTime);
         showControls();
       }
       setTimeout(hideAll,300);
@@ -6210,6 +6210,33 @@ function vodDuration(){
   return vid._hlsDuration||0;
 }
 
+/* [fix: "sarma yapmaya çalışırken hep başa dönüyor"] vid.currentTime
+   ataması, video henüz o noktayı kapsayan bir segment/keyframe
+   buffer'lamamışken (readyState<2 / seekable aralığı hedefi henüz
+   içermiyorken) bazı Android WebView + HLS.js kombinasyonlarında
+   SESSİZCE yok sayılıp currentTime 0'a (veya en yakın buffer'lı ana
+   segmente) geri düşebiliyor — hata fırlatmadığı için JS bunu
+   yakalayamıyordu. Bu, hem seekbar sürüklemesinde hem parmakla yatay
+   sürükleyerek sarmada (jest sistemi) AYNI kök sebepten kaynaklanıyordu;
+   ikisi de artık bu TEK doğrulamalı/tekrar denemeli fonksiyonu kullanıyor:
+   atamadan hemen sonra gerçekten o noktaya ulaşılıp ulaşılmadığı kontrol
+   edilip, ulaşılmadıysa kısa aralıklarla (üzerine binmeden) tekrar denenir. */
+let vodSeekVerifyToken=0;
+function vodCommitSeek(target){
+  const myToken=++vodSeekVerifyToken;
+  vid.currentTime=target;
+  let tries=0;
+  const verify=()=>{
+    if(myToken!==vodSeekVerifyToken)return; // yeni bir seek başladı, bu zinciri bırak
+    tries++;
+    if(Math.abs(vid.currentTime-target)>1.5 && tries<10){
+      vid.currentTime=target;
+      setTimeout(verify,120);
+    }
+  };
+  setTimeout(verify,120);
+}
+
 /* ══ VOD/DİZİ SEEKBAR: tıklama + sürükleme ile sarma ══ */
 let vodSeekState={dragging:false,pointerId:null};
 (function initVodSeekbar(){
@@ -6231,7 +6258,7 @@ let vodSeekState={dragging:false,pointerId:null};
   function commitSeek(pct){
     const dur=vodDuration();
     if(dur<=0)return;
-    vid.currentTime=pct*dur;
+    vodCommitSeek(pct*dur);
   }
   function onDown(ev){
     if(mediaMode==='live')return;
@@ -6317,8 +6344,8 @@ document.addEventListener('keydown',ev=>{
   // videoda ileri/geri sarma yapar (TV kumandası / klavye alışkanlığı).
   if(mediaMode!=='live' && curPlayItem){
     switch(ev.key){
-      case'ArrowLeft':ev.preventDefault();vid.currentTime=Math.max(0,vid.currentTime-10);showControls();break;
-      case'ArrowRight':ev.preventDefault();vid.currentTime=Math.min(vodDuration()||Infinity,vid.currentTime+10);showControls();break;
+      case'ArrowLeft':ev.preventDefault();vodCommitSeek(Math.max(0,vid.currentTime-10));showControls();break;
+      case'ArrowRight':ev.preventDefault();vodCommitSeek(Math.min(vodDuration()||Infinity,vid.currentTime+10));showControls();break;
       case'ArrowUp':case'ArrowDown':ev.preventDefault();break;
       case'Enter':case' ':ev.preventDefault();togglePlay();break;
       case'f':case'F':doFullscreen();break;
@@ -6452,7 +6479,14 @@ function isCastSupported(){
 function updateCastIcon(){
   const btn=document.getElementById('castbtn');
   if(!btn)return;
-  if(gcastReady) btn.style.display=''; // SDK hazırsa buton her zaman görünür kalsın (cihaz aramaya başlayabilir)
+  // [fix: "cast ikonu çıkıyor"] SDK hazır olur olmaz buton koşulsuz
+  // gösteriliyordu — oynatılan geçerli bir kanal/VOD yokken (ör. henüz
+  // hiçbir şey seçilmemişken) bile ekranda kalıp kafa karıştırıyordu.
+  // Artık sadece gerçekten yansıtılabilir bir içerik varken gösteriliyor.
+  const ch=channels[curIdx];
+  const hasPlayable=!!(curPlayItem?.url) || !!(ch&&ch.url&&ch.url!=='DEMO_NONE');
+  if(gcastReady && hasPlayable) btn.style.display='';
+  else if(gcastReady) btn.style.display='none';
   btn.classList.toggle('on',castState==='connected');
   btn.title=castState==='connected' ? 'Ekran yansıtmayı durdur' : 'Ekrana Yansıt';
 }
