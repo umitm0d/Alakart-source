@@ -2233,6 +2233,11 @@ select:focus-visible, textarea:focus-visible,
 ══════════════════════════════════════ */
 let pls=[], actPl=null, channels=[], filtered=[], cats=[], curCat='__ALL__';
 let curIdx=-1, prevIdx=-1, epgData={}, numBuf='', numTmr, hls=null, epgOpen=false, tvMode=false;
+// [özellik: "EPG'yi ismine göre bulmasını sağla"] XMLTV kaynaklarındaki
+// <channel><display-name> bilgisi (tvg-id -> isim listesi) — epgData'daki
+// tvg-id ile M3U'daki tvg-id birebir uyuşmadığında ada göre eşleştirme
+// için kullanılır (bkz. resolveEpgId, EPG bölümü).
+let epgNames={};
 let vodDirectAttemptToken=0; // vodPlayDirectWithFallback watchdog'unun eski denemeleri geçersiz kılması için
 let favs=new Set(), curFit='contain';
 const vid=document.getElementById('vid');
@@ -2985,18 +2990,28 @@ async function fetchEPGSingleSource(src){
 /* Tüm EPG_MULTI_SOURCES kaynaklarını paralel çekip aynı kanal (tvg-id)
    altındaki programme dizilerini birleştirir. Bir kaynak tamamen
    başarısız olursa (döndürdüğü null) sessizce atlanır — tek bir kaynağın
-   çökmesi diğer kaynaklardan gelen EPG'yi engellemez. */
+   çökmesi diğer kaynaklardan gelen EPG'yi engellemez.
+   [özellik: "EPG'yi ismine göre bulmasını sağla"] parseXMLTV artık
+   {programmes,names} döndürüyor — programmes eskisi gibi epgData'ya
+   (tvg-id -> program dizisi) birleşiyor, names ise epgNames'e (tvg-id ->
+   XMLTV display-name listesi) birleşiyor. epgNames değiştiği için
+   resolveEpgId'nin önbelleklediği isim indeksi (epgNameIndex) sıfırlanır. */
 async function fetchEPGMultiSource(){
   if(_epgMultiCache) return _epgMultiCache;
   if(_epgMultiFetchingPromise) return _epgMultiFetchingPromise;
   _epgMultiFetchingPromise=(async()=>{
     const results=await Promise.all(EPG_MULTI_SOURCES.map(fetchEPGSingleSource));
-    const merged={};
+    const merged={}, mergedNames={};
     results.forEach(res=>{
       if(!res) return;
-      for(const ch in res){
+      const {programmes,names}=res;
+      for(const ch in programmes){
         if(!merged[ch]) merged[ch]=[];
-        merged[ch]=merged[ch].concat(res[ch]);
+        merged[ch]=merged[ch].concat(programmes[ch]);
+      }
+      for(const ch in (names||{})){
+        if(!mergedNames[ch]) mergedNames[ch]=[];
+        mergedNames[ch]=mergedNames[ch].concat(names[ch]);
       }
     });
     // Her kanal için programları başlangıç saatine göre sırala — birden
@@ -3006,6 +3021,8 @@ async function fetchEPGMultiSource(){
     for(const ch in merged){
       merged[ch].sort((a,b)=>(a.start?+a.start:0)-(b.start?+b.start:0));
     }
+    epgNames=mergedNames;
+    epgNameIndex=null; // yeni EPG verisiyle bir sonraki resolveEpgId çağrısında yeniden kurulacak
     _epgMultiCache=merged;
     _epgMultiFetchingPromise=null;
     return merged;
@@ -3237,6 +3254,10 @@ function parseM3U(txt){
 }
 
 /* ══ EPG ══ */
+// [not] Bu fonksiyon artık kullanılmıyor (fetchEPGMultiSource onun
+// yerini aldı) — geriye dönük uyumluluk için parseXMLTV'nin yeni
+// {programmes,names} şeklini de tek kaynaklı çağıranlara programmes
+// olarak döndürüyor.
 async function fetchEPG(url){
   const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
   const attempts = isDirect
@@ -3246,7 +3267,7 @@ async function fetchEPG(url){
     try{
       const r = await fn();
       if(!r.ok) continue;
-      return parseXMLTV(await r.text());
+      return parseXMLTV(await r.text()).programmes;
     }catch{}
   }
   return {};
@@ -3259,11 +3280,114 @@ function parseXMLTV(xml){
     if(!res[ch])res[ch]=[];
     res[ch].push({start:xd(p.getAttribute('start')),stop:xd(p.getAttribute('stop')),title:p.querySelector('title')?.textContent||'',desc:p.querySelector('desc')?.textContent||''});
   });
-  return res;
+  // [özellik: "EPG özelliğini ismine göre bulmasını sağla"] XMLTV'deki
+  // <channel id="..."><display-name>...</display-name></channel>
+  // bloklarını da topluyoruz — programme'lerin "channel" attribute'u
+  // (tvg-id) M3U'daki tvg-id ile birebir eşleşmediğinde (ör. "4K TR: TRT 1
+  // HD .b" gibi süslenmiş kanal isimleri), bu isim listesi üzerinden ada
+  // göre eşleştirme yapılabiliyor (bkz. buildEpgNameIndex/resolveEpgId).
+  const names={};
+  doc.querySelectorAll('channel').forEach(c=>{
+    const id=c.getAttribute('id');
+    if(!id) return;
+    const dn=Array.from(c.querySelectorAll('display-name')).map(d=>d.textContent||'').filter(Boolean);
+    if(dn.length){ if(!names[id]) names[id]=[]; names[id]=names[id].concat(dn); }
+  });
+  return {programmes:res, names};
 }
 function xd(s){if(!s)return null;const m=s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/);return m?new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`):null;}
-function epgNow(id){if(!id||!epgData[id])return null;const now=Date.now();return epgData[id].find(p=>p.start&&p.stop&&+p.start<=now&&+p.stop>now)||null;}
-function epgUpco(id){if(!id||!epgData[id])return[];const now=Date.now();return epgData[id].filter(p=>p.stop&&+p.stop>now).slice(0,12);}
+
+/* ══ EPG — İSME GÖRE EŞLEŞTİRME ══ — [istek: "Epg özelliğini ismine göre
+   bulmasını sağla trt 1 trt1 vs. Zaten otomatik epg listemiz var ismi
+   uyarlı olsun"] M3U'daki tvg-id her zaman XMLTV'nin channel id'siyle
+   birebir uyuşmuyor (kanal ismi "4K TR: TRT 1 HD .b" gibi kalite/kaynak
+   etiketleriyle süslenmiş olabiliyor). Bu yüzden id ile doğrudan eşleşme
+   bulunamazsa, hem XMLTV'nin <display-name> listesinden hem de
+   epgData'nın kendi anahtarlarından (bazı tvg-id'ler zaten okunabilir
+   isimlerdir, ör. "TRT1", "trt1.tr") normalize edilmiş bir isim indeksi
+   kurup kanal adına göre arıyoruz. */
+let epgNameIndex=null; // normalize edilmiş isim -> gerçek epgData anahtarı
+/* Kanal adındaki kalite/kaynak süslemelerini ("4K", "TR:", "HD", ".b",
+   "FHD", parantez içleri vb.) ve noktalama/boşlukları atıp sade, büyük
+   harf bir karşılaştırma anahtarı üretir — "4K TR: TRT 1 HD .b" ve
+   "TRT 1" ve "TRT1.tr" bu haliyle aynı "TRT1" anahtarına iner. */
+function normEpgName(s){
+  if(!s) return '';
+  let n=String(s);
+  n=n.replace(/\.[a-z]{1,3}$/i,''); // sondaki ".tr", ".b", ".hd" gibi kaynak/ülke uzantısı (tek harfli sunucu etiketleri dahil)
+  n=n.toLocaleUpperCase('tr-TR');
+  n=n.replace(/\b(4K|8K|FHD|UHD|HD\+?|SD|TR|TÜRKÇE|LIVE|CANLI)\b/g,' ');
+  n=n.replace(/[().:|_\-–—]/g,' ');
+  n=n.replace(/[^A-ZÇĞİıÖŞÜ0-9]/g,'');
+  return n;
+}
+// [performans] resolveEpgId'nin kısmi (prefix) eşleşme taraması O(indeks
+// boyutu) sürüyor; kanal listesi her render'da (sanallaştırılmış satırlar
+// dahil) aynı kanallar için bu fonksiyonu tekrar tekrar çağırıyor. Aynı
+// (id,name) çifti için sonucu önbelleklemek, TVBox gibi zayıf CPU'larda
+// her satır güncellemesinde tam taramayı tekrarlamayı önlüyor. epgNames
+// değişince (yeni EPG verisi geldiğinde) epgNameIndex ile birlikte bu
+// önbellek de sıfırlanır (bkz. fetchEPGMultiSource).
+let _resolveEpgIdCache=null;
+function buildEpgNameIndex(){
+  const idx={};
+  // Öncelik 1: XMLTV'nin kendi <display-name>'leri (varsa) — en güvenilir.
+  for(const id in epgNames){
+    for(const dn of epgNames[id]){
+      const key=normEpgName(dn);
+      if(key && !(key in idx)) idx[key]=id;
+    }
+  }
+  // Öncelik 2: epgData'nın anahtarları (tvg-id'ler) — bazı kaynaklarda
+  // display-name hiç yok ama id zaten okunabilir bir isim (ör. "TRT1").
+  // display-name eşleşmesini EZMEMESİ için sadece boşsa dolduruluyor.
+  for(const id in epgData){
+    const key=normEpgName(id);
+    if(key && !(key in idx)) idx[key]=id;
+  }
+  epgNameIndex=idx;
+  _resolveEpgIdCache={};
+}
+/* tvg-id ile doğrudan eşleşme yoksa kanal adına göre epgData anahtarı
+   çözer; tam normalize eşleşme bulunamazsa, biri diğerini içeren (ör.
+   "TRT1" ⊂ "TRT1HABER" değil ama "TRT1" ⊂ "TRT1B" gibi kaynak ekleri)
+   en uzun ortak adaylardan birini dener. Sonuç (id,name) bazında
+   önbelleklenir. */
+function resolveEpgId(id,name){
+  if(id && epgData[id]) return id;
+  if(!name) return null;
+  if(!epgNameIndex) buildEpgNameIndex();
+  const cacheKey=id+'|'+name;
+  if(_resolveEpgIdCache && cacheKey in _resolveEpgIdCache) return _resolveEpgIdCache[cacheKey];
+  const key=normEpgName(name);
+  let result=null;
+  if(key){
+    if(epgNameIndex[key]) result=epgNameIndex[key];
+    else{
+      // Kısmi eşleşme: indeksteki anahtarlardan biri aranan adı (ya da
+      // tersi) baştan itibaren içeriyorsa (ör. "TRT1" ile "TRT1HD" ya da
+      // "TRT1B").
+      let best=null,bestLen=0;
+      for(const k in epgNameIndex){
+        if(k.length<3) continue;
+        if((key.startsWith(k)||k.startsWith(key)) && k.length>bestLen){ best=epgNameIndex[k]; bestLen=k.length; }
+      }
+      result=best;
+    }
+  }
+  if(_resolveEpgIdCache) _resolveEpgIdCache[cacheKey]=result;
+  return result;
+}
+function epgNow(id,name){
+  const rid=resolveEpgId(id,name);
+  if(!rid||!epgData[rid])return null;
+  const now=Date.now();return epgData[rid].find(p=>p.start&&p.stop&&+p.start<=now&&+p.stop>now)||null;
+}
+function epgUpco(id,name){
+  const rid=resolveEpgId(id,name);
+  if(!rid||!epgData[rid])return[];
+  const now=Date.now();return epgData[rid].filter(p=>p.stop&&+p.stop>now).slice(0,12);
+}
 function fmt(d){return d?d.toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'}):''}
 
 /* ══ CATEGORIES ══ */
@@ -3611,7 +3735,7 @@ function chFillPoolRow(d,ch,posIdx){
   d.classList.toggle('on',ri===curIdx);
   els.n.textContent=ch.num;
   els.nm.textContent=ch.name;
-  const now=epgNow(ch.tvg_id);
+  const now=epgNow(ch.tvg_id,ch.name);
   if(now){els.ep.style.display='';els.ep.textContent=now.title;}
   else{els.ep.style.display='none';els.ep.textContent='';}
   const isFav=favs.has(getChKey(ch));
@@ -4575,7 +4699,7 @@ function e_svgClap(){return '<svg viewBox="0 0 24 24" fill="currentColor"><path 
    gösterir. "Kaldığın Yerde" kartları ise doğrudan kullanıcının kendi
    kütüphanesinden geldiği için aynı akışa gerek duymadan direkt
    openDetailModal/openSeriesDetail'e yönlendirilir. */
-let discoverState={movies:[],series:[],recent:[],loaded:false,loading:false};
+let discoverState={movies:[],series:[],recent:[],hero:[],loaded:false,loading:false};
 let discHeroIdx=0, discHeroTimer=null;
 
 async function tmdbGetJSON(path){
@@ -6967,7 +7091,7 @@ function toggleEPG(){
 function renderEPG(){
   const el=document.getElementById('epg-items');el.innerHTML='';
   if(!channels[curIdx]){return;}
-  const items=epgUpco(channels[curIdx].tvg_id);
+  const items=epgUpco(channels[curIdx].tvg_id,channels[curIdx].name);
   if(!items.length){el.innerHTML='<div style="color:var(--text2);padding:14px;font-size:.78rem">Bu kanal için EPG yok</div>';return;}
   const now=Date.now();
   items.forEach(p=>{
@@ -6988,7 +7112,7 @@ function updProg(){
   bar.classList.remove('seekable');
   document.getElementById('progfill').classList.remove('seekable');
   if(!channels[curIdx])return;
-  const now=epgNow(channels[curIdx].tvg_id);
+  const now=epgNow(channels[curIdx].tvg_id,channels[curIdx].name);
   if(!now||!now.start||!now.stop){document.getElementById('progfill').style.width='0%';return;}
   const pct=Math.min(100,((Date.now()-+now.start)/(+now.stop-+now.start))*100);
   document.getElementById('progfill').style.width=pct+'%';
@@ -7581,7 +7705,7 @@ function showChTransition(ch){
   document.getElementById('ct-ch-name').textContent=ch.name;
   document.getElementById('ct-ch-time').textContent=new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});
 
-  const nowProg=epgNow(ch.tvg_id);
+  const nowProg=epgNow(ch.tvg_id,ch.name);
   const epgEl=document.getElementById('ct-epg');
   if(nowProg){
     epgEl.style.display='flex';
@@ -7593,7 +7717,7 @@ function showChTransition(ch){
     epgEl.style.display='none';
   }
 
-  const upco=epgUpco(ch.tvg_id);
+  const upco=epgUpco(ch.tvg_id,ch.name);
   const nextProg=upco.find(p=>!nowProg||(p.start&&+p.start>Date.now()))||null;
   const nextEl=document.getElementById('ct-next');
   if(nextProg){
@@ -7632,7 +7756,7 @@ function playIdx(idx){
   if(it){it.classList.add('on');}
   document.getElementById('ovnm').textContent=ch.name;
   document.getElementById('chbadge').textContent=ch.num;
-  const now=epgNow(ch.tvg_id);
+  const now=epgNow(ch.tvg_id,ch.name);
   document.getElementById('ovpr').textContent=now?`${fmt(now.start)}  ${now.title}`:'';
   document.getElementById('progs').textContent=now?fmt(now.start):'';
   document.getElementById('proge').textContent=now?fmt(now.stop):'';
