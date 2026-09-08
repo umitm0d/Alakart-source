@@ -22191,7 +22191,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               if (gateEmailToggleEarly) gateEmailToggleEarly.style.display = 'none';
               if (gateCodeToggleEarly) gateCodeToggleEarly.style.display = 'none';
               if (gateLoadingEarly) gateLoadingEarly.style.display = 'block';
-              await activateVerifiedUser(user);
+              // SON GÜVENLİK AĞI: activateVerifiedUser içindeki tüm adımlar artık kendi
+              // timeout'larıyla korunuyor (bkz. fonksiyonun içindeki notlar), ama öngörülmemiş
+              // bir üçüncü askıda-kalma noktası (ör. ileride eklenecek yeni bir await) yine
+              // "Kontrol ediliyor..." ekranını sonsuza kadar açık bırakabilir. Bu dıştaki 15sn'lik
+              // mutlak üst sınır, fonksiyonun içi ne olursa olsun kullanıcının asla kalıcı donmuş
+              // bir ekranda kalmamasını garanti eder: süre dolarsa "Kontrol ediliyor..." yerine
+              // bağlantı sorunu + "Tekrar Dene" mesajı gösterilir.
+              try {
+                await withTimeout(activateVerifiedUser(user), 15000, 'Giriş kontrolü zaman aşımı');
+              } catch (e) {
+                console.warn('activateVerifiedUser zaman aşımına uğradı:', e.message);
+                if (gateLoadingEarly) gateLoadingEarly.style.display = 'none';
+                const gatePendingTimeout = document.getElementById('authGatePending');
+                if (gatePendingTimeout) {
+                  gatePendingTimeout.style.display = 'block';
+                  gatePendingTimeout.innerHTML = `
+                    <div style="color:#ff6b6b; margin-bottom:10px;"><i class="fas fa-triangle-exclamation"></i> Bağlantı kurulamadı.</div>
+                    <button type="button" onclick="location.reload()" style="background:rgba(255,176,32,0.12); border:1px solid rgba(255,176,32,0.35); color:#ffb020; border-radius:10px; padding:9px 16px; font-size:12.5px; cursor:pointer;">Tekrar Dene</button>
+                  `;
+                }
+              }
               // Telefonda uygulama zaten girişliyken TV'nin QR'ı okutulduysa (URL'de
               // ?session=... varsa), kullanıcıdan hiçbir şey istemeden TV oturumunu
               // otomatik onayla. Giriş yoksa handleTvSessionFromUrl sayfa açılışında
@@ -22273,7 +22293,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // [perf-fix] users/{uid} artık İKİNCİ KEZ ayrı bir .once('value') ile
       // okunmuyor — watchUserStatus'un az önce kurduğu dinleyicinin İLK
       // snapshot'ını (userStatusFirstSnapPromise) bekleyip paylaşıyoruz.
-      const existing = await userStatusFirstSnapPromise.catch(() => null);
+      // FIX ("Kontrol ediliyor..." ekranında sonsuza kadar takılı kalma): bu satır
+      // eskiden userStatusFirstSnapPromise'ı SÜRESİZ bekliyordu — RTDB WebSocket
+      // bağlantısı mobil ağda hiç kurulamaz/askıda kalırsa (örn. zayıf sinyal,
+      // bazı operatör/DPI engellemeleri, arka planda kesilip önyüzde bir türlü
+      // yeniden bağlanamayan soket) bu promise ASLA resolve olmuyordu — activateVerifiedUser
+      // burada ilelebet beklediği için authGateLoading'i kapatan hiçbir kod satırına
+      // hiçbir zaman ulaşılamıyordu, ekran kalıcı olarak "Kontrol ediliyor..." yazısında
+      // kalıyordu (gösterilen ekran görüntüsündeki şikayetin kök nedeni). 8 saniyelik bir
+      // üst sınır eklendi: süre dolarsa 'existing'i null (yeni kullanıcı gibi) kabul edip
+      // devam ediyoruz — watchUserStatus dinleyicisi arka planda açık kalmaya devam eder,
+      // bağlantı kurulduğunda renderAuthUI zaten gerçek durumla ekranı güncelleyecektir.
+      const existing = await withTimeout(userStatusFirstSnapPromise, 8000, 'userStatus zaman aşımı').catch(() => null);
       const isNew = !existing;
       // FIX: "Banlı kullanıcı 3-5 saniye de olsa içeri girebiliyor" — kaynağı burasıydı.
       // Kullanıcı banlıysa renderAuthUI (watchUserStatus içinde) zaten authGate'i açıp
@@ -22313,8 +22344,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const joinedAtPromise = (async () => {
         if (existing && existing.requestedAt) return existing.requestedAt;
         try {
-          await profilePromise; // yeni kullanıcıda requestedAt az önce buradan yazıldı
-          const joinedSnap = await firebaseDB.ref('users/' + user.uid + '/requestedAt').once('value');
+          await withTimeout(profilePromise, 8000, 'profil kaydı zaman aşımı'); // yeni kullanıcıda requestedAt az önce buradan yazıldı
+          const joinedSnap = await withTimeout(firebaseDB.ref('users/' + user.uid + '/requestedAt').once('value'), 6000, 'requestedAt zaman aşımı');
           return joinedSnap.val() || 0;
         } catch (e) {
           return 0;
@@ -22322,9 +22353,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       })();
       // Bildirim geçmişi birleştirme ve cihaz limiti kontrolü de profil kaydından
       // bağımsız — üçünü birlikte başlatıp hepsinin bitmesini paralel bekliyoruz.
-      const notifPromise = mergeNotifStateFromFirebase(user).catch(e => console.error('Bildirim durumu Firebase ile birleştirilemedi:', e));
-      const devicePromise = enforceDeviceLimit(user);
-      const [, joinedAt, , deviceOk] = await Promise.all([profilePromise, joinedAtPromise, notifPromise, devicePromise]);
+      // FIX ("Kontrol ediliyor..." ekranında kalıcı takılma — devamı): mergeNotifStateFromFirebase
+      // içindeki RTDB okuması ve enforceDeviceLimit içindeki Cloudflare Worker'a fetch, ikisi de
+      // kendi try/catch'leri İÇİNDE askıda kalabiliyordu (network isteği hiçbir zaman ne başarılı
+      // ne de hata ile dönmüyorsa, örn. bazı mobil ağlarda TCP bağlantısı yarıda donup ne timeout
+      // ne reset görülmesi) — bu durumda catch bloğuna hiç düşülmüyor, Promise sonsuza kadar
+      // "pending" kalıyor ve aşağıdaki Promise.all da onunla birlikte asla bitmiyordu. Her ikisi de
+      // artık withTimeout ile sarmalanıp süresi dolarsa güvenli varsayılana (bildirimler: sessizce
+      // vazgeç; cihaz limiti: kilitleme, true dön) düşecek şekilde yapıldı; profilePromise'a da
+      // yukarıda aynı korumayı ekledik.
+      const notifPromise = withTimeout(mergeNotifStateFromFirebase(user), 8000, 'Bildirim birleştirme zaman aşımı').catch(e => console.error('Bildirim durumu Firebase ile birleştirilemedi:', e));
+      const devicePromise = withTimeout(enforceDeviceLimit(user), 10000, 'Cihaz limiti kontrolü zaman aşımı').catch(e => { console.warn('Cihaz limiti kontrolü zaman aşımına uğradı, kullanıcı kilitlenmiyor:', e.message); return true; });
+      const [, joinedAt, , deviceOk] = await Promise.all([withTimeout(profilePromise, 8000, 'profil kaydı zaman aşımı').catch(() => null), joinedAtPromise, notifPromise, devicePromise]);
       currentUserJoinedAt = joinedAt || 0;
       // Kullanıldıktan sonra temizle: aynı sekmede farklı bir hesapla tekrar kayıt olunursa
       // (çıkış yapıp başka Google hesabıyla girişte) eski cevap yanlışlıkla tekrar kullanılmasın.
