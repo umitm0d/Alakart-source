@@ -4754,24 +4754,34 @@ function loadVodStream(url){
         maxBufferLength:30,
         maxMaxBufferLength:60,   // VOD'da geriye/ileriye sarma (seek) sık olduğundan canlıdan daha geniş buffer
         backBufferLength:30,
-        // [player güçlendirme] Canlı yayınla aynı retry/ABR/nudge ince
-        // ayarları — bkz. startHls() içindeki gerekçe yorumları. VOD'da
-        // ayrıca fragLoadingMaxRetry biraz daha yüksek: sarma (seek)
-        // sırasında oluşan geçici ağ gecikmeleri fatal hataya dönüşmesin.
-        fragLoadingMaxRetry:6,
-        fragLoadingRetryDelay:200,
-        manifestLoadingMaxRetry:3,
-        manifestLoadingRetryDelay:200,
-        manifestLoadingTimeOut:8000,
-        levelLoadingMaxRetry:3,
-        levelLoadingRetryDelay:200,
+        // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] Zayıf/
+        // kesintili bağlantılarda tek bir yavaş fragman veya manifest
+        // isteği eskiden erken pes edip fallback'i (bazen gereksiz yere)
+        // tetikliyordu. Retry sayısı ve zaman aşımı süreleri VLC'nin kendi
+        // ağ katmanındaki gibi daha sabırlı davranacak şekilde artırıldı —
+        // gerçek bir kopukluk varsa zaten fallback'e düşülür, ama geçici
+        // yavaşlıklar artık fatal hataya dönüşmeden atlatılır.
+        fragLoadingMaxRetry:8,
+        fragLoadingRetryDelay:250,
+        fragLoadingMaxRetryTimeout:8000,
+        manifestLoadingMaxRetry:4,
+        manifestLoadingRetryDelay:250,
+        manifestLoadingTimeOut:10000,
+        levelLoadingMaxRetry:4,
+        levelLoadingRetryDelay:250,
         abrEwmaFastLive:3.0,
         abrEwmaSlowLive:9.0,
         abrBandWidthFactor:0.95,
         abrBandWidthUpFactor:0.7,
-        nudgeMaxRetry:6,
+        // [player güçlendirme] nudge (küçük zaman damgası boşluklarını
+        // atlatma) denemesi artırıldı; maxBufferHole büyütülerek segmentler
+        // arası küçük boşluklarda "takılma" hissi azaltıldı — VLC/ExoPlayer
+        // gibi oynatıcılar bu tür kesintileri sessizce tolere eder.
+        nudgeMaxRetry:8,
         nudgeOffset:0.15,
         maxFragLookUpTolerance:0.25,
+        maxBufferHole:0.7,
+        highBufferWatchdogPeriod:3,
         capLevelToPlayerSize:true,
         startLevel:-1,
         xhrSetup:function(xhr){
@@ -4872,19 +4882,31 @@ function loadVodStream(url){
    sınırı (WATCHDOG_MS) konuyor; süre dolup video hâlâ oynamıyorsa
    onerror ile aynı şekilde bir sonraki adıma geçiliyor. */
 const VOD_DIRECT_WATCHDOG_MS=9000;
-function vodPlayDirectWithFallback(originalUrl,triedUrl,step){
+const VOD_DIRECT_RETRY_WATCHDOG_MS=5000; // retry denemesi zaten bir kez başarısız oldu, daha kısa beklensin
+function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
   showSpin(true);
   setStatus(step===0?'Bağlanıyor...':'Yedek bağlantı deneniyor...','buf');
   const myAttempt=++vodDirectAttemptToken;
-  vid.src=triedUrl;
-  vid.load();
-  if(!vid._resumePending) vid.play().catch(()=>{});
   let settled=false;
-  const advance=(reason)=>{
+  const advance=(reason,skipRetry)=>{
     if(settled || myAttempt!==vodDirectAttemptToken) return;
     settled=true;
     clearTimeout(watchdog);
     console.error('VOD oynatma hatası (adım '+step+', '+reason+'):',vid.error,triedUrl);
+    // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] VLC/ExoPlayer
+    // gibi oynatıcılar geçici bir ağ kesintisinde bağlantıyı hemen terk
+    // etmez, kısa bir gecikmeyle aynı kaynağı tekrar dener. Burada da her
+    // adımda bir sonraki proxy'ye geçmeden ÖNCE aynı URL'yi bir kez daha
+    // (kısa bir gecikmeyle) deniyoruz — sunucu tarafı anlık bir yavaşlık/
+    // kesintiyse bu tek retry proxy zincirine hiç düşmeden sorunu çözer;
+    // gerçekten erişilemez bir kaynaksa zaten normal zincire devam eder.
+    // skipRetry: format/codec düzeyinde kesin bir hata ise (MEDIA_ERR_DECODE/
+    // SRC_NOT_SUPPORTED) aynı URL'yi tekrar denemek anlamsız, direkt bir
+    // sonraki proxy adımına geçilir.
+    if(!retried && !skipRetry){
+      setTimeout(()=>vodPlayDirectWithFallback(originalUrl,triedUrl,step,true),400);
+      return;
+    }
     if(step===0 && !triedUrl.includes(STREAM_PROXY)){
       vodPlayDirectWithFallback(originalUrl,STREAM_PROXY+encodeURIComponent(originalUrl),1);
     }else if(step<=1 && !triedUrl.includes(STREAM_PROXY2)){
@@ -4893,14 +4915,80 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step){
       vodFinalFallback(originalUrl);
     }
   };
-  const watchdog=setTimeout(()=>advance('zaman aşımı'),VOD_DIRECT_WATCHDOG_MS);
+  // [fix: "yedek bağlantıya geçince açılmıyor, hemen es geçiyor"] Önceki
+  // sürümde vid.src=triedUrl ÖNCE atanıyor, oncanplay/onerror handler'ları
+  // SONRA kuruluyordu. src ataması + load() tarayıcıda ANINDA (senkron
+  // olmayan ama çok kısa bir gecikmeyle) bir 'error' veya 'abort' event'i
+  // tetikleyebiliyor — bu dar pencerede handler henüz atanmamışsa event
+  // kayboluyor, ne advance() ne oncanplay çağrılmıyor ve deneme sessizce
+  // "hiçbir şey olmamış" gibi takılı kalabiliyor (bir sonraki adıma da
+  // geçilmiyor, ta ki 9sn'lik watchdog dolana kadar — "es geçiyor" hissi
+  // aslında bu bekleme). Şimdi handler'lar src atamasından ÖNCE kuruluyor.
   vid.oncanplay=()=>{
     if(myAttempt!==vodDirectAttemptToken) return;
     settled=true;
     clearTimeout(watchdog);
     showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);
   };
-  vid.onerror=()=>advance('onerror');
+  // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] Önceki sürümde
+  // oncanplay tetiklenip settled=true olduktan sonra (video zaten
+  // oynamaya başladıktan SONRA) oluşan bir ağ kesintisi/hata tamamen
+  // görmezden geliniyordu — settled kontrolü advance()'i her zaman erken
+  // çıkışa zorluyordu, yani "oynarken donma" senaryosunda oynatıcı kendini
+  // hiç toparlamıyordu. Artık oynatma başladıktan sonraki bir hata da
+  // yakalanıp, kaldığı saniyeden aynı kaynakla (veya gerekirse proxy
+  // zinciriyle) sessizce devam ettirilmeye çalışılıyor — VLC/ExoPlayer'ın
+  // ağ kesintisinde akışı koparmadan devam etmesine benzer bir davranış.
+  let midPlaybackRecovering=false;
+  const recoverMidPlayback=(reason)=>{
+    if(midPlaybackRecovering || myAttempt!==vodDirectAttemptToken) return;
+    midPlaybackRecovering=true;
+    const resumeAt=vid.currentTime||0;
+    console.error('VOD oynatma sırasında kesinti (adım '+step+', '+reason+'), '+resumeAt.toFixed(1)+'sn\'den devam deneniyor:',vid.error);
+    showSpin(true);setStatus('Bağlantı toparlanıyor...','buf');
+    const resumeToken=++vodDirectAttemptToken;
+    vid.src=triedUrl;
+    vid.load();
+    vid.oncanplay=()=>{
+      if(resumeToken!==vodDirectAttemptToken)return;
+      vid.currentTime=resumeAt;
+      vid.play().catch(()=>{});
+      showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');
+    };
+    // Bu ikinci deneme de başarısız olursa (kaynağın kendisi artık
+    // ulaşılamaz), normal proxy fallback zincirinden bir sonraki adıma geç.
+    vid.onerror=()=>{
+      if(resumeToken!==vodDirectAttemptToken)return;
+      vodPlayDirectWithFallback(originalUrl,triedUrl,step,true);
+    };
+    vid.play().catch(()=>{});
+  };
+  vid.addEventListener('playing',()=>{ midPlaybackRecovering=false; });
+  vid.onerror=()=>{
+    // [player güçlendirme] MediaError.code'a göre ayrım: MEDIA_ERR_DECODE(3)
+    // ve MEDIA_ERR_SRC_NOT_SUPPORTED(4) codec/container düzeyinde bir kısıt
+    // olduğundan aynı URL'yi retry etmek zaman kaybı — doğrudan proxy
+    // zincirine (belki proxy sunucu tarafında farklı bir demux/aktarım
+    // uygular) geçiliyor. MEDIA_ERR_NETWORK(2) ve MEDIA_ERR_ABORTED(1) gibi
+    // geçici durumlarda ise normal retry-sonra-fallback akışı işliyor.
+    // Video zaten oynamaya başlamışsa (settled) bu artık ilk açılış hatası
+    // değil, oynatma SIRASINDA oluşan bir kesintidir — ayrı kurtarma yolu.
+    if(settled){recoverMidPlayback('onerror-midplay');return;}
+    const code=vid.error&&vid.error.code;
+    if(code===3||code===4) advance('onerror-format:'+code,true);
+    else advance('onerror:'+code);
+  };
+  // [player güçlendirme] onerror bazı Android WebView sürümlerinde CORS/
+  // ağ reddi durumunda hiç tetiklenmeyip bunun yerine sessizce 'stalled'
+  // veya 'abort' event'i fırlatılabiliyor (VLC/ExoPlayer'ın aksine tarayıcı
+  // <video>'su bu durumları her zaman hata saymıyor). Bu iki event'i de
+  // watchdog'u beklemeden erken bir kurtarma sinyali olarak ele alıyoruz.
+  vid.onstalled=()=>{ if(settled) recoverMidPlayback('stalled-midplay'); else advance('stalled'); };
+  vid.onabort=()=>{ if(settled) return; advance('abort'); };
+  const watchdog=setTimeout(()=>advance('zaman aşımı'),retried?VOD_DIRECT_RETRY_WATCHDOG_MS:VOD_DIRECT_WATCHDOG_MS);
+  vid.src=triedUrl;
+  vid.load();
+  if(!vid._resumePending) vid.play().catch(()=>{});
 }
 
 /* Hem VOD hem canlı yayın son çare fallback'inin ortak kurtarma arayüzü:
