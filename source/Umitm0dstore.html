@@ -22123,6 +22123,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // aktif zamanlayıcıyı saklar; renderAuthUI HER çağrıldığında öncekini iptal eder ve
     // zamanlayıcının kendisi de çalıştığı anda banned/kicked durumunu son kez doğrular.
     let authWelcomeCloseTimer = null;
+    // Banlanan kullanıcı ekranı gördükten 5sn sonra uygulamayı kapatan zamanlayıcı
+    // (bkz. renderAuthUI'nin banned dalı ve closeAppForBannedUser).
+    let umitBanAutoCloseTimer = null;
+    // WebView (App24/APK) kabuğunda gerçek bir tarayıcı sekmesi olmadığı için
+    // window.close() genelde sessizce hiçbir şey yapmaz — bu yüzden "kapat" isteğini,
+    // önce native App24 köprüsü varsa onunla, yoksa window.close() (bazı WebView'ler
+    // destekler) ile, o da işe yaramazsa görünür bir "Uygulama kapatıldı" boş ekranıyla
+    // (tüm authGate/appContent içeriğini kaldırıp) gerçekleştiriyoruz — kullanıcı en
+    // kötü ihtimalle artık kullanılamaz/boş bir ekranla kalır, banlı içerik açık kalmaz.
+    function closeAppForBannedUser() {
+      try {
+        if (window.Android && typeof window.Android.closeApp === 'function') { window.Android.closeApp(); return; }
+        if (window.AppCreator24 && typeof window.AppCreator24.closeApp === 'function') { window.AppCreator24.closeApp(); return; }
+        if (window.AppCreator24 && typeof window.AppCreator24.exitApp === 'function') { window.AppCreator24.exitApp(); return; }
+      } catch (e) { console.warn('Native kapatma köprüsü çalışmadı:', e && e.message); }
+      try { window.close(); } catch (e) {}
+      setTimeout(() => {
+        if (document.hidden || document.visibilityState === 'hidden') return; // window.close() işe yaramış olabilir
+        try {
+          document.body.innerHTML = '<div style="position:fixed; inset:0; background:#0a0a0f; display:flex; align-items:center; justify-content:center; z-index:99999999; color:#8a8a98; font-size:14px; text-align:center; padding:20px;"><div><i class="fas fa-ban" style="color:#ff2d2d; font-size:40px; display:block; margin-bottom:14px;"></i>Uygulama kapatıldı.</div></div>';
+        } catch (e) {}
+      }, 300);
+    }
     // Kullanıcının kayıt olma zamanı (users/{uid}/requestedAt) — yeni üyelere kayıttan
     // ÖNCE oluşmuş bildirimlerin (yorum/puan/forum/canlı yayın vb.) gösterilmemesi için
     // getAllNotificationItems() içinde timestamp karşılaştırmasında kullanılır.
@@ -23531,6 +23554,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         authWelcomeCloseTimer = null;
         if (gate) delete gate.dataset.approvingCloseScheduled;
       }
+      // Ban sonrası otomatik kapanma zamanlayıcısı da aynı mantıkla: her çağrıda önce
+      // temizlenir, banned dalı (aşağıda) gerekiyorsa kendi yeni zamanlayıcısını kurar.
+      // Böylece kullanıcı ban ekranındayken admin affederse (banned false olursa) veya
+      // çıkış yapıp farklı bir duruma geçerse, eskiden kurulmuş kapanma zamanlayıcısı
+      // arkada çalışıp uygulamayı gereksiz/yanlış zamanda kapatmaz.
+      if (umitBanAutoCloseTimer) { clearTimeout(umitBanAutoCloseTimer); umitBanAutoCloseTimer = null; }
       // GÜVENLİK KATMANI (EN ÜST, KOŞULSUZ): "Banlı kullanıcı birkaç saniyeliğine bile
       // içeri girebiliyor" sorunu — appContent'i açan çeşitli kod yolları (cihaz limiti
       // ekranı, forceNickname overlay'i vb.) banned kontrolünü kendi mantıklarında ayrı
@@ -23608,6 +23637,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           });
           umitSpeakBanNotice(dbName, banReason);
           playBanAlertSound();
+          // YENİ: Banlanan kullanıcı ekranı gördükten 5 saniye sonra site/uygulama
+          // otomatik kapanır — banlı kişinin ekranda oyalanmasını/denemeye devam
+          // etmesini engellemek için istendi. Her renderAuthUI çağrısı (approved/kicked
+          // gibi başka bir dala geçiş) fonksiyonun en başındaki authWelcomeCloseTimer
+          // temizliği gibi burada da varsa eski zamanlayıcıyı iptal edip yeniden kurmaz —
+          // bu yüzden ayrı bir değişkende (umitBanAutoCloseTimer) tutup, tekrar tekrar
+          // banned render edilirse (ör. .on('value') aynı veriyle iki kez tetiklenirse)
+          // birden fazla zamanlayıcı birikmesin diye önce temizliyoruz.
+          if (umitBanAutoCloseTimer) clearTimeout(umitBanAutoCloseTimer);
+          umitBanAutoCloseTimer = setTimeout(() => { closeAppForBannedUser(); }, 5000);
         }
       } else if (user && kicked) {
         // Kullanıcı admin tarafından geçici olarak atılmış: süre dolana kadar erişemesin.
@@ -24284,8 +24323,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         await backfillMissingApprovedField(); // sadece ilk çağrıda gerçekten okur/yazar, sonrasında no-op
         const snap = await firebaseDB.ref('users').orderByChild('approved').equalTo(false).once('value');
         const users = snap.val() || {};
+        // FIX: "Silip ban atmama rağmen istek onayı gönderiyor/gözüküyor" — kök neden:
+        // ban işlemi (adminBanBtn handler'ı) sadece banned/banReason/bannedBy/bannedAt
+        // alanlarını yazıyor, approved alanına hiç dokunmuyor. Kullanıcı zaten
+        // approved:false (onay bekleyen) iken banlanırsa, buradaki sorgu
+        // (orderByChild('approved').equalTo(false)) onu hâlâ döndürmeye devam
+        // ediyordu — "Yasakla"ya basılsa bile kayıt "Onaylar" sekmesinde "Bekliyor"
+        // + "Engelli" rozetleriyle karışık kalıyor, admin onu tekrar "yeni bir istek"
+        // sanabiliyordu. Banlı kullanıcılar zaten Raporlar/kendi ban ekranlarından
+        // yönetiliyor, bekleyen onay listesinde durmalarının bir anlamı yok — bu
+        // yüzden banned:true olan kayıtlar burada filtreleniyor.
         const entries = Object.entries(users)
-          .filter(([uid, u]) => u.email !== ADMIN_EMAIL)
+          .filter(([uid, u]) => u.email !== ADMIN_EMAIL && u.banned !== true)
           .sort((a, b) => (b[1].requestedAt || 0) - (a[1].requestedAt || 0));
 
         if (entries.length === 0) {
