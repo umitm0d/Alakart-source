@@ -2089,6 +2089,31 @@ let curIdx=-1, prevIdx=-1, epgData={}, numBuf='', numTmr, hls=null, epgOpen=fals
 let vodDirectAttemptToken=0; // vodPlayDirectWithFallback watchdog'unun eski denemeleri geçersiz kılması için
 let favs=new Set(), curFit='contain';
 const vid=document.getElementById('vid');
+/* [fix: "ilk başta oynattiği video çık gir yapınca oynatmadı"] Sekme/
+   uygulama arka plana alınıp geri getirildiğinde (Android'de "son
+   uygulamalar"dan çıkıp girmek dahil) tarayıcı, arka plandaki <video>
+   elementinin decode kaynağını serbest bırakabiliyor. hls.js bunu bir
+   MEDIA_ERROR dizisi olarak algılıyor ve normal oynatım sırasında bu
+   hata sayacı (vodMediaErrorCount / canlı TV'nin kendi sayacı) zaten
+   1-2'ye çıkmışsa, arka plandan dönüşte gelen ek hata eşiği aşıp
+   gerçek bir "bozuk format" değilken "Desteklenmeyen Format" ekranına
+   düşürüyordu. Sekme tekrar görünür olduğunda (visibilitychange)
+   burada nazikçe kurtarma deniyoruz: hls varsa recoverMediaError,
+   video duraklamışsa/hazır değilse play() — bu, gerçek bozuk-akış
+   fallback zincirine hiç girmeden basit bir "arka plan sıçraması"nı
+   çözüyor. Yalnızca video görünürken (oynatıcı ekranı açıkken) devreye
+   girer; ayarlar/liste ekranındayken hiçbir şey yapmaz. */
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden) return;
+  if(!vid) return;
+  if(!vid.src && !vid.currentSrc) return;
+  if(hls){
+    try{ hls.recoverMediaError(); }catch(e){}
+  }
+  if(vid.paused && !vid.ended){
+    vid.play().catch(()=>{});
+  }
+});
 const PLKEY='umittv_pls', TVKEY='umittv_tv', FAVKEY='umittv_favs';
 const CHINFO_KEY='umittv_chinfo_seen';
 /* ══ ÖZEL KANAL ÖZELLİKLERİ ══ — kanal adı yeniden adlandırma + kullanıcı
@@ -4647,8 +4672,19 @@ function loadVodStream(url){
           try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}
         }
       });
-      let fallbackDone=false, vodMediaErrorCount=0;
-      hls.on(Hls.Events.MANIFEST_PARSED,()=>{if(!vid._resumePending)vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);});
+      let fallbackDone=false, vodMediaErrorCount=0, healthyResetTmr=null;
+      // [fix: "çık gir yapınca oynatmadı" ile aynı kök neden] Video bir kez
+      // sorunsuz oynamaya başladıktan sonra bir süre (12sn) hatasız devam
+      // ederse sayaç sıfırlanır — aksi halde normal oynatım sırasında
+      // biriken 1-2 geçici MEDIA_ERROR, arka plandan dönüşte gelen TEK bir
+      // ek hatayla eşiği doldurup gerçek bir bozukluk yokken "Desteklenmeyen
+      // Format" ekranına düşürebiliyordu.
+      const armHealthyReset=()=>{
+        clearTimeout(healthyResetTmr);
+        healthyResetTmr=setTimeout(()=>{vodMediaErrorCount=0;},12000);
+      };
+      vid.addEventListener('playing',armHealthyReset);
+      hls.on(Hls.Events.MANIFEST_PARSED,()=>{if(!vid._resumePending)vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);armHealthyReset();});
       hls.on(Hls.Events.LEVEL_LOADED,(_,data)=>{
         const d=data&&data.details;
         if(!d)return;
@@ -5568,12 +5604,19 @@ function streamLoad(rawUrl){
       }
     });
 
-    let fallbackDone=false, mediaErrorCount=0;
+    let fallbackDone=false, mediaErrorCount=0, liveHealthyResetTmr=null;
+    // [fix: "çık gir yapınca oynatmadı" — bkz. loadVodStream'deki aynı not]
+    const armLiveHealthyReset=()=>{
+      clearTimeout(liveHealthyResetTmr);
+      liveHealthyResetTmr=setTimeout(()=>{mediaErrorCount=0;},12000);
+    };
+    vid.addEventListener('playing',armLiveHealthyReset);
 
     hls.on(Hls.Events.MANIFEST_PARSED,()=>{
       vid.play().catch(()=>{});
       setFit(curFit);
       setStatus((channels[curIdx]?.name||''),'ok');
+      armLiveHealthyReset();
     });
 
     hls.on(Hls.Events.ERROR,(_,d)=>{
