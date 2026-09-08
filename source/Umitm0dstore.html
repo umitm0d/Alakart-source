@@ -22696,7 +22696,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // nesnesinin displayName/photoURL'i boş olabilir (custom token bunları taşımaz),
         // ama kullanıcı DB'de zaten bir nick/foto belirlemişse onay ekranında "hoşgeldin"
         // mesajında ve avatarda gerçek profili göstermek için asıl kaynak burasıdır.
-        renderAuthUI(user, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '', val.banReason || '');
+        renderAuthUI(user, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '', val.banReason || '', val.wasGhost === true, val.ghostInfo || null);
         if (kicked) scheduleKickExpiryRecheck(user, kickedUntil);
         // İsim/foto zorunluluğu admin onayından bağımsız çalışmalı: aksi halde bir kullanıcı
         // hiç isim/foto belirlemeden kayıt olup "Bekliyor" ekranında takılı kalabiliyor ve
@@ -22798,7 +22798,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const banned = val.banned === true;
         const kickedUntil = Number(val.kickedUntil || 0);
         const kicked = kickedUntil > Date.now();
-        renderAuthUI(currentUser, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '', val.banReason || '');
+        renderAuthUI(currentUser, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '', val.banReason || '', val.wasGhost === true, val.ghostInfo || null);
       }).catch(e => dlog('[Auth] visibilitychange durum tazeleme başarısız:', e && e.message));
     });
 
@@ -22819,7 +22819,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const banned = val.banned === true;
           const stillUntil = Number(val.kickedUntil || 0);
           const stillKicked = stillUntil > Date.now();
-          renderAuthUI(user, approved, banned, stillKicked, stillUntil, val.kickReason || '', undefined, undefined, val.banReason || '');
+          renderAuthUI(user, approved, banned, stillKicked, stillUntil, val.kickReason || '', undefined, undefined, val.banReason || '', val.wasGhost === true, val.ghostInfo || null);
           if (!banned && !stillKicked) {
             checkForceNickname(user, val);
           }
@@ -23021,6 +23021,52 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // kaydetme) hem de yeniden kayıt olma tarafında AYNI fonksiyon kullanılmalı ki anahtarlar eşleşsin.
     function sanitizeEmailKey(email) {
       return String(email || '').trim().toLowerCase().replace(/[.#$\[\]\/\s]/g, ',');
+    }
+
+    // Bir kullanıcı admin/moderatör tarafından ONAYLANDIĞINDA çağrılır. Kullanıcı
+    // daha önce (bkz. wasGhost/ghostInfo) haftalık pasif üyelik temizliğiyle
+    // silinmişse: 1) ghostUsers/{emailKey} kaydını temizler (aksi halde "Silinen"
+    // sekmesinde onaylandıktan sonra da görünmeye devam ediyordu), 2) email bazlı
+    // kalıcı silinme sayacını (uid değişse bile hayatta kalır) bir artırır,
+    // 3) sayaç 3'e ulaştıysa kullanıcıyı onaylamak yerine otomatik banlar ve
+    // özel bir gerekçe yazar. Normal (ghost olmayan) onaylarda hiçbir şey
+    // yapmadan false döner ki çağıran taraf normal onay akışına devam etsin.
+    // Dönüş: { autoBanned: boolean }
+    async function handleGhostReturnOnApprove(uid, userVal) {
+      try {
+        if (!userVal || !userVal.wasGhost) return { autoBanned: false };
+        const email = userVal.email || '';
+        const ghostKey = sanitizeEmailKey(email);
+        if (!ghostKey) return { autoBanned: false };
+        const ghostRef = firebaseDB.ref('ghostUsers/' + ghostKey);
+        const ghostSnap = await ghostRef.once('value');
+        const ghostVal = ghostSnap.val();
+        const prevCount = (ghostVal && typeof ghostVal.deleteCount === 'number') ? ghostVal.deleteCount : 1;
+        const newCount = prevCount; // Worker her silmede zaten deleteCount'u artırıp yazıyor kabul ediyoruz; en az 1.
+        if (newCount >= 3) {
+          // 3. (veya daha fazla) kez silinmiş: onaylamak yerine otomatik banla.
+          await firebaseDB.ref('users/' + uid).update({
+            banned: true,
+            approved: false,
+            banReason: '3 kez aktif olmadığınız için silindiğiniz için banlandınız. Gerekçeniz var ise Telegramdan Ümit ile iletişime geçebilirsiniz.',
+            bannedBy: 'system-auto-ghost',
+            bannedAt: Date.now(),
+            ghostDeleteCount: newCount
+          });
+          firebaseDB.ref('forumUserIndex/' + uid + '/banned').set(true).catch(() => {});
+          firebaseDB.ref('forumUserIndex/' + uid + '/approved').set(false).catch(() => {});
+          await ghostRef.remove().catch(() => {});
+          return { autoBanned: true };
+        }
+        // 1. veya 2. silinme: normal onaya izin ver, ama ghost kaydını temizle ki
+        // "Silinen" sekmesinde artık görünmesin, ve sayaçtan haberdar olalım.
+        await firebaseDB.ref('users/' + uid + '/ghostDeleteCount').set(newCount).catch(() => {});
+        await ghostRef.remove().catch(() => {});
+        return { autoBanned: false };
+      } catch (e) {
+        dlog('Ghost dönüş kontrolü yapılamadı:', e.message);
+        return { autoBanned: false };
+      }
     }
 
     // Yeni üyeye kısa, benzersizliğe yakın bir güvenlik ID'si üretir (ör. "UMIT-4F82K1").
@@ -23427,7 +23473,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
-    function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto, banReason) {
+    function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto, banReason, wasGhost, ghostInfo) {
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
       // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] renderAuthUI HER
@@ -23720,11 +23766,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (gateSignInBtn) gateSignInBtn.style.display = 'none';
         if (gatePending) {
           gatePending.style.display = 'block';
+          // Bu kullanıcı daha önce haftalık pasif üyelik temizliğiyle silinmiş ve
+          // şimdi yeniden başvurmuşsa, ekranda bunu açıkça bildiriyoruz — kullanıcı
+          // neden yeniden "onay bekliyor" durumuna düştüğünü anlasın. 3. kez
+          // silinme sonrası zaten otomatik banlanacağı için (bkz.
+          // handleGhostReturnOnApprove) burada en fazla 2. uyarı görülebilir.
+          const ghostNotice = wasGhost ? `
+            <div style="margin-top:12px; background:rgba(150,150,255,0.10); border:1px solid rgba(150,150,255,0.3); border-radius:10px; padding:10px 12px; text-align:left;">
+              <div style="color:#b0b0ff; font-size:11px; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:4px;"><i class="fas fa-ghost"></i> Bilgilendirme</div>
+              <div style="color:var(--text); font-size:12.5px; line-height:1.4;">Hesabın daha önce ${escapeHtml((ghostInfo && ghostInfo.reason) || 'inaktiflik')} nedeniyle silinmişti. Yeniden başvurun onaylanmayı bekliyor.</div>
+              <div style="color:#ffb020; font-size:11.5px; margin-top:6px;">Uyarı: 3 kez inaktiflik nedeniyle silinirsen hesabın otomatik olarak banlanır.</div>
+            </div>
+          ` : '';
           gatePending.innerHTML = `
             <i class="fas fa-clock" style="color:#ffb020; font-size:22px; margin-bottom:8px; display:block;"></i>
             Hesabın onay bekliyor.<br>
             <span style="color:#6a6a78; font-size:11.5px;">${escapeHtml(user.email || '')}</span><br>
             Onaylandığında otomatik olarak içeri gireceksin.
+            ${ghostNotice}
             <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
           `;
           document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
@@ -24288,6 +24347,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 // izni olan tek alana (approved) indirildi.
                 await firebaseDB.ref('users/' + uid + '/approved').set(false);
               } else {
+                // Onaylamadan önce bu kullanıcının daha önce haftalık pasif üyelik
+                // temizliğiyle silinip silinmediğini kontrol ediyoruz. Silinmişse:
+                // ghostUsers kaydı temizlenir (aksi halde "Silinen" sekmesinde
+                // onaylandıktan sonra da görünmeye devam ediyordu) ve 3. silinmeyse
+                // kullanıcı onaylanmak yerine otomatik banlanır.
+                const userSnap = await firebaseDB.ref('users/' + uid).once('value');
+                const userVal = userSnap.val();
+                const ghostResult = await handleGhostReturnOnApprove(uid, userVal);
+                if (ghostResult.autoBanned) {
+                  showToast('Bu kullanıcı 3. kez silindiği için otomatik banlandı.', 'error');
+                  loadAdminPanel();
+                  return;
+                }
                 await firebaseDB.ref('users/' + uid + '/approved').set(true);
               }
               // [DM Yeni Mesaj fix] forumUserIndex'teki kopyayı da senkron tutuyoruz —
@@ -27389,6 +27461,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         async uid => {
           const nameSnap = await firebaseDB.ref('users/' + uid + '/name').once('value');
           if (!nameSnap.val()) return; // isimsiz kullanıcı toplu onaydan sessizce atlanır
+          const userSnap = await firebaseDB.ref('users/' + uid).once('value');
+          const ghostResult = await handleGhostReturnOnApprove(uid, userSnap.val());
+          if (ghostResult.autoBanned) {
+            firebaseDB.ref('forumUserIndex/' + uid + '/banned').set(true).catch(() => {});
+            firebaseDB.ref('forumUserIndex/' + uid + '/approved').set(false).catch(() => {});
+            return; // onaylama, otomatik banlandı
+          }
           await firebaseDB.ref('users/' + uid + '/approved').set(true);
           // [DM Yeni Mesaj fix] forumUserIndex kopyasını senkron tutuyoruz.
           firebaseDB.ref('forumUserIndex/' + uid + '/approved').set(true).catch(() => {});
@@ -27709,6 +27788,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 // kullanıcı tekrar başvurduğunda kendi tarafında güncelleniyor.
                 await firebaseDB.ref('users/' + uid + '/approved').set(false);
               } else {
+                const userSnap = await firebaseDB.ref('users/' + uid).once('value');
+                const userVal = userSnap.val();
+                const ghostResult = await handleGhostReturnOnApprove(uid, userVal);
+                if (ghostResult.autoBanned) {
+                  showToast('Bu kullanıcı 3. kez silindiği için otomatik banlandı.', 'error');
+                  loadAdminUsersPresence();
+                  return;
+                }
                 await firebaseDB.ref('users/' + uid + '/approved').set(true);
               }
               // [DM Yeni Mesaj fix] forumUserIndex'teki kopyayı da senkron tutuyoruz.
