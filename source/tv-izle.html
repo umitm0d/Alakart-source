@@ -5822,6 +5822,15 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
      tamponlama/kasmayı önler. */
   const SEEK_FULL_SWIPE_SEC=600; // ekranın tam genişliği ≈ 10 dakika sarma (daha hızlı sarma hissi)
   let seekPreviewTime=0, seeking=false;
+  // [fix: "sarma yapmıyor, hemen sarma yapsın"] Önceden sürükleme sırasında
+  // sadece toast/progress bar önizleniyor, gerçek vid.currentTime SADECE
+  // parmak kalkınca uygulanıyordu — bu "geç" ve "sarmıyor" gibi hissettiriyordu.
+  // Artık sürükleme sırasında da gerçek zamana canlı olarak sarılıyor, ama
+  // her touchmove'da değil — SEEK_LIVE_THROTTLE_MS'de bir; bu hem akıcı
+  // görünmesini sağlar hem de HLS'i her piksel hareketinde ardı ardına
+  // seek çağrısına boğup tamponlama/kasmaya yol açmaz.
+  const SEEK_LIVE_THROTTLE_MS=150;
+  let lastLiveSeekAt=0, seekBaseTime=0;
 
   function isVodPlaying(){
     return mediaMode!=='live' && !!curPlayItem && vodDuration()>0;
@@ -5871,7 +5880,7 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
     startedInCorner=isFs()&&sx<CORNER&&sy<CORNER;
     startedInCenter=sx>=W()*CENTER_L&&sx<=W()*CENTER_R;
     seeking=false;
-    if(isVodPlaying())seekPreviewTime=vid.currentTime;
+    if(isVodPlaying()){seekPreviewTime=vid.currentTime;seekBaseTime=vid.currentTime;}
   },{passive:true});
 
   pw.addEventListener('touchmove',ev=>{
@@ -5891,14 +5900,24 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
       seeking=true;
       const deltaSec=(dx/W())*SEEK_FULL_SWIPE_SEC;
       const dur=vodDuration();
-      let newTime=Math.max(0,Math.min(dur,vid.currentTime+deltaSec));
+      const newTime=Math.max(0,Math.min(dur,seekBaseTime+deltaSec));
       seekPreviewTime=newTime;
-      showSeekToast(newTime-vid.currentTime,newTime);
+      showSeekToast(newTime-seekBaseTime,newTime);
       const fill=document.getElementById('progfill');
       const bar=document.getElementById('progbar');
       bar.classList.add('seekable','dragging');
       fill.classList.add('seekable');
       fill.style.width=Math.min(100,(newTime/dur)*100)+'%';
+      // Sürüklerken de canlı sarma: throttle aralığı dolmuşsa gerçek
+      // vid.currentTime'ı burada uygula (touchend'de zaten kesinleşecek).
+      // deltaSec her zaman SABİT seekBaseTime'a göre hesaplandığından
+      // (vid.currentTime'a göre DEĞİL), art arda gelen throttled seek'ler
+      // parmağın gittiğinden daha hızlı ilerlemeyi (kayma hatası) önler.
+      const now=Date.now();
+      if(now-lastLiveSeekAt>=SEEK_LIVE_THROTTLE_MS){
+        lastLiveSeekAt=now;
+        vid.currentTime=newTime;
+      }
       ev.preventDefault();
       return;
     }
