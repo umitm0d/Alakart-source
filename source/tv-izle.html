@@ -2794,6 +2794,110 @@ function loadDemo(){
    player_api.php'nin JSON action'larını (get_live_streams, get_vod_streams,
    get_series vb.) ayrı ayrı ve çok daha küçük payload'larla çekiyoruz.
    M3U/manuel listelerde eski davranış (fetchM3U) aynen korunuyor. */
+// ── EPG: ÇOKLU KAYNAK (OTOMATİK) ──
+// [istek: "bunları otomatik olan epg verisi olarak ekle"] Artık EPG,
+// kullanıcının playlist'ine eklediği tekil bir XMLTV URL'sine (pl.epg)
+// bağlı değil — bu sabit kaynak grubu HER listede otomatik olarak
+// çekilip birleştiriliyor. Her kaynağın "urls" dizisi bir yedekleme
+// zinciri: ilk URL başarısız olursa (CORS/499/timeout vb.) aynı kaynağın
+// bir sonraki aynası denenir; bir kaynak tamamen başarısız olursa diğer
+// kaynaklar etkilenmeden devam eder.
+const EPG_MULTI_SOURCES = [
+    {
+        urls: [
+            'https://raw.githubusercontent.com/umitm0d/Liveinlive/refs/heads/main/epg.xml',
+            'https://kabloepgtv.umitmodpremiumtr.workers.dev/',
+        ],
+        label: 'EPG-1'
+    },
+    {
+        urls: [
+            'https://raw.githubusercontent.com/umitm0d/Umitlogo/refs/heads/main/epg.xml',
+            'https://cdn.jsdelivr.net/gh/umitm0d/Umitlogo@main/epg.xml',
+        ],
+        label: 'EPG-2'
+    },
+    {
+        urls: [
+            'https://www.dropbox.com/scl/fi/ecj51i4f6oizzvf8snys1/umitmod_tvplus.xml?rlkey=7czl2oz9tlgmen7o13jqvjkld&raw=1',
+        ],
+        label: 'EPG-TVPlus'
+    },
+    {
+        urls: [
+            'https://www.dropbox.com/scl/fi/m8c1bid23uve14dxz9t5i/umitmod_dsmart.xml?rlkey=504vtun1pvpv4dj4e04v7v3zl&raw=1',
+        ],
+        label: 'EPG-Dsmart'
+    },
+    {
+        urls: [
+            'https://www.dropbox.com/scl/fi/g8vofipawb6oogz2jbjel/umitmod_tivibu.xml?rlkey=lzj7l4nh8nph23emal6nct5zz&raw=1',
+        ],
+        label: 'EPG-Tivibu'
+    },
+    {
+        urls: [
+            'https://kabloepg.umitmodpremiumtr.workers.dev/',
+            'https://www.dropbox.com/scl/fi/3pjlobi13kyuhe2x7tgzh/kabloepg.xml?rlkey=x94qwq7bkaleh58dqmav05487&st=soajh7i7&raw=1',
+        ],
+        label: 'EPG-Kablo'
+    },
+];
+// Tüm liste yüklemeleri arası paylaşılan cache — her launch()'ta bu
+// (genelde büyük) XMLTV dosyalarını yeniden indirmemek için. Sadece
+// sekme yenilendiğinde/uygulama yeniden açıldığında sıfırlanır.
+let _epgMultiCache=null, _epgMultiFetchingPromise=null;
+async function fetchEPGSingleSource(src){
+  for(const url of src.urls){
+    try{
+      const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
+      const attempts = isDirect
+        ? [()=>fetch(url,{cache:'no-store'}), ()=>fetch(STREAM_PROXY+encodeURIComponent(url))]
+        : [()=>fetch(STREAM_PROXY+encodeURIComponent(url)), ()=>fetch(url,{cache:'no-store'})];
+      for(const fn of attempts){
+        try{
+          const r=await fn();
+          if(!r.ok) continue;
+          const xml=await r.text();
+          if(!xml || xml.length<50) continue;
+          return parseXMLTV(xml);
+        }catch(e){}
+      }
+    }catch(e){}
+  }
+  return null; // bu kaynağın tüm URL'leri (ve tüm proxy denemeleri) başarısız
+}
+/* Tüm EPG_MULTI_SOURCES kaynaklarını paralel çekip aynı kanal (tvg-id)
+   altındaki programme dizilerini birleştirir. Bir kaynak tamamen
+   başarısız olursa (döndürdüğü null) sessizce atlanır — tek bir kaynağın
+   çökmesi diğer kaynaklardan gelen EPG'yi engellemez. */
+async function fetchEPGMultiSource(){
+  if(_epgMultiCache) return _epgMultiCache;
+  if(_epgMultiFetchingPromise) return _epgMultiFetchingPromise;
+  _epgMultiFetchingPromise=(async()=>{
+    const results=await Promise.all(EPG_MULTI_SOURCES.map(fetchEPGSingleSource));
+    const merged={};
+    results.forEach(res=>{
+      if(!res) return;
+      for(const ch in res){
+        if(!merged[ch]) merged[ch]=[];
+        merged[ch]=merged[ch].concat(res[ch]);
+      }
+    });
+    // Her kanal için programları başlangıç saatine göre sırala — birden
+    // fazla kaynaktan gelen aynı kanalın programları karışık sırada
+    // birleşmiş olabilir (epgNow/epgUpco sıralı beklemiyor olsa da EPG
+    // panelinin kronolojik görünmesi için).
+    for(const ch in merged){
+      merged[ch].sort((a,b)=>(a.start?+a.start:0)-(b.start?+b.start:0));
+    }
+    _epgMultiCache=merged;
+    _epgMultiFetchingPromise=null;
+    return merged;
+  })();
+  return _epgMultiFetchingPromise;
+}
+
 async function launch(){
   if(actPl===null||!pls[actPl])return;
   const pl=pls[actPl];
@@ -2809,14 +2913,14 @@ async function launch(){
       if(!pl.channels.length && !pl.vod.length && !pl.series.length) throw new Error('İçerik bulunamadı');
       pl.loaded=true;
       setLd(70);
-      if(pl.epg){setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPG(pl.epg);}catch(x){}}
+      setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPGMultiSource();}catch(x){}
     }catch(x){hideLoad();toast(x.message,'err');return;}
   }else{
     try{
       setLd(20);
       pl.channels=await fetchM3U(pl.url);
       if(!pl.channels.length)throw new Error('Kanal bulunamadı');
-      if(pl.epg){setLd(60);setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPG(pl.epg);}catch(x){}}
+      setLd(60);setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPGMultiSource();}catch(x){}
       pl.loaded=true;
       const split=splitEmbedVodFromChannels(pl.channels);
       pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
@@ -2850,7 +2954,14 @@ function updContentTypeUI(){
   const hasVod = vodList.length>0;
   const hasSeries = seriesList.length>0;
   const hasVodOrSeries = hasVod || hasSeries;
-  const hasEpg = epgData && Object.keys(epgData).length>0;
+  // [istek: "epg butonu sadece canlı yayın olan listelerde gözüksün vod
+  // olan listelerde gözükmesin"] EPG artık kendi verisinin (pl.epg) var
+  // olup olmamasına değil, aktif listenin İÇERİK TÜRÜNE bakıyor: liste
+  // VOD/dizi de içeriyorsa (yani salt canlı yayın değilse) EPG butonu
+  // hiç gösterilmiyor — EPG verisi otomatik/ortak kaynaktan geldiği için
+  // artık "bu liste için EPG var mı" sorusu anlamsız, "bu liste salt
+  // canlı yayın mı" sorusu geçerli.
+  const showEpg = !hasVodOrSeries;
 
   const vodTab=document.querySelector('.mmtab[data-m="vod"]');
   const seriesTab=document.querySelector('.mmtab[data-m="series"]');
@@ -2863,10 +2974,10 @@ function updContentTypeUI(){
 
   const epgTb=document.getElementById('epgtb');
   const epgOvBtn=document.getElementById('ov-epgbtn');
-  if(epgTb) epgTb.style.display = hasEpg ? '' : 'none';
-  if(epgOvBtn) epgOvBtn.style.display = hasEpg ? '' : 'none';
-  // EPG verisi yoksa açık kalmış EPG panelini de kapat.
-  if(!hasEpg && epgOpen){
+  if(epgTb) epgTb.style.display = showEpg ? '' : 'none';
+  if(epgOvBtn) epgOvBtn.style.display = showEpg ? '' : 'none';
+  // Liste VOD/dizi içerecek şekilde değiştiyse açık kalmış EPG panelini kapat.
+  if(!showEpg && epgOpen){
     epgOpen=false;
     document.getElementById('epg-panel')?.classList.remove('open');
     if(epgTb) epgTb.classList.remove('on');
@@ -6328,9 +6439,11 @@ function showOSD(ch,now){
 
 /* ══ EPG ══ */
 function toggleEPG(){
-  // EPG verisi olmayan listede (buton zaten gizli olsa da) 'E' tuşu ile
-  // veya başka bir yoldan tetiklenirse boş paneli açmasın.
-  if(!epgOpen && !(epgData && Object.keys(epgData).length>0)) return;
+  // [istek: "epg butonu sadece canlı yayın olan listelerde gözüksün"]
+  // Buton zaten VOD/dizi içeren listelerde gizli, ama 'E' tuşu kısayolu
+  // gizliyken de tetiklenebileceğinden burada da aynı kural uygulanıyor:
+  // liste VOD/dizi içeriyorsa panel hiç açılmasın.
+  if(!epgOpen && (vodList.length>0 || seriesList.length>0)) return;
   epgOpen=!epgOpen;
   document.getElementById('epg-panel').classList.toggle('open',epgOpen);
   document.getElementById('epgtb').classList.toggle('on',epgOpen);
