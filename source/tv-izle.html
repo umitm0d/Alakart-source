@@ -4183,6 +4183,14 @@ window.addEventListener('popstate',function(){
 /* ══ BUGÜN NE İZLESEM? ══ — vodList/seriesList üzerinden filtreye uyan
    rastgele bir içerik seçip openDetailModal ile aynı detay kartını açar. */
 let wtwType='all', wtwMinRating=0;
+// [özellik: "zar atınca aynı film dizi çıkmasın"] Bu oturumda (modal
+// bir kez açıldığından beri) zaten gösterilmiş öğelerin anahtarlarını
+// (vodKeyBase ile) tutar; rollWhatToWatch bu seti havuzdan çıkarır.
+// Filtreye uyan TÜM öğeler tükenirse (herkes bir kez gösterildiyse)
+// set sıfırlanıp aynı öğeler tekrar havuza girebilir — aksi halde az
+// sayıda öğe olan bir kategoride birkaç zar atışından sonra "sonuç yok"
+// hatası çıkardı.
+let wtwShown=new Set();
 function openWhatToWatch(){
   if(!vodList.length && !seriesList.length){toast('Önce bir liste yükleyin','err');return;}
   fillWtwCats();
@@ -4213,6 +4221,10 @@ function wtwPool(type){
   if(type==='series') return seriesList||[];
   return [...(vodList||[]),...(seriesList||[])];
 }
+function wtwItemKey(item){
+  const isVod=(vodList||[]).includes(item);
+  return vodKeyBase(item,isVod?'vod':'series');
+}
 document.addEventListener('click',ev=>{
   const segBtn=ev.target.closest('#wtwType .wtw-seg-btn, #wtwRating .wtw-seg-btn');
   if(!segBtn)return;
@@ -4229,6 +4241,10 @@ function rollWhatToWatch(){
   if(wtwMinRating>0) pool=pool.filter(it=>parseFloat(it.rating)>=wtwMinRating);
   const emptyEl=document.getElementById('wtwEmpty');
   if(!pool.length){emptyEl.style.display='block';return;}
+  // Daha önce gösterilenleri havuzdan çıkar; hepsi tükenmişse (yani bu
+  // filtrede gösterilecek yeni bir şey kalmamışsa) baştan başla.
+  let freshPool=pool.filter(it=>!wtwShown.has(wtwItemKey(it)));
+  if(!freshPool.length){wtwShown.clear();freshPool=pool;}
   emptyEl.style.display='none';
   const btn=document.getElementById('wtwRoll');
   const svg=btn.querySelector('svg');
@@ -4237,7 +4253,8 @@ function rollWhatToWatch(){
   setTimeout(()=>{
     svg.classList.remove('rolling');
     btn.disabled=false;
-    const pick=pool[Math.floor(Math.random()*pool.length)];
+    const pick=freshPool[Math.floor(Math.random()*freshPool.length)];
+    wtwShown.add(wtwItemKey(pick));
     const isVod=(vodList||[]).includes(pick);
     closeWhatToWatch();
     setTimeout(()=>openDetailModal(pick,isVod),290);
@@ -5822,15 +5839,18 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
      tamponlama/kasmayı önler. */
   const SEEK_FULL_SWIPE_SEC=600; // ekranın tam genişliği ≈ 10 dakika sarma (daha hızlı sarma hissi)
   let seekPreviewTime=0, seeking=false;
-  // [fix: "sarma yapmıyor, hemen sarma yapsın"] Önceden sürükleme sırasında
-  // sadece toast/progress bar önizleniyor, gerçek vid.currentTime SADECE
-  // parmak kalkınca uygulanıyordu — bu "geç" ve "sarmıyor" gibi hissettiriyordu.
-  // Artık sürükleme sırasında da gerçek zamana canlı olarak sarılıyor, ama
-  // her touchmove'da değil — SEEK_LIVE_THROTTLE_MS'de bir; bu hem akıcı
-  // görünmesini sağlar hem de HLS'i her piksel hareketinde ardı ardına
-  // seek çağrısına boğup tamponlama/kasmaya yol açmaz.
-  const SEEK_LIVE_THROTTLE_MS=150;
-  let lastLiveSeekAt=0, seekBaseTime=0;
+  // [fix: "sarma yapınca başa sarıyor"] Önceki deneme sürükleme sırasında
+  // her ~150ms'de bir doğrudan vid.currentTime atıyordu — ama art arda,
+  // önceki seek daha tamamlanmadan gelen hızlı vid.currentTime atamaları
+  // hls.js'te iç seek state'inin çakışmasına ve videonun 0'a (başa)
+  // sıçramasına yol açıyordu (bilinen bir "rapid seeking" sorunu). Artık
+  // sürüklerken gerçek seek YAPILMIYOR — sadece toast/ilerleme çubuğu
+  // önizlemesi güncelleniyor; gerçek vid.currentTime ataması parmak kısa
+  // bir süre (SEEK_IDLE_DEBOUNCE_MS) hareketsiz kaldığında YA DA parmak
+  // kalktığında yapılıyor. Bu, "hemen" hissi verirken (parmak durur
+  // durmaz sarma gerçekleşir) hls.js'i art arda seek'e boğmaz.
+  const SEEK_IDLE_DEBOUNCE_MS=90;
+  let seekBaseTime=0, seekDebounceTmr=null;
 
   function isVodPlaying(){
     return mediaMode!=='live' && !!curPlayItem && vodDuration()>0;
@@ -5908,16 +5928,11 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
       bar.classList.add('seekable','dragging');
       fill.classList.add('seekable');
       fill.style.width=Math.min(100,(newTime/dur)*100)+'%';
-      // Sürüklerken de canlı sarma: throttle aralığı dolmuşsa gerçek
-      // vid.currentTime'ı burada uygula (touchend'de zaten kesinleşecek).
-      // deltaSec her zaman SABİT seekBaseTime'a göre hesaplandığından
-      // (vid.currentTime'a göre DEĞİL), art arda gelen throttled seek'ler
-      // parmağın gittiğinden daha hızlı ilerlemeyi (kayma hatası) önler.
-      const now=Date.now();
-      if(now-lastLiveSeekAt>=SEEK_LIVE_THROTTLE_MS){
-        lastLiveSeekAt=now;
-        vid.currentTime=newTime;
-      }
+      // Parmak kısa bir süre dursa bile gerçek seek uygulanır ("hemen"
+      // hissi) — ama her piksel hareketinde DEĞİL, bu yüzden debounce
+      // ile erteleniyor (bkz. yukarıdaki not).
+      clearTimeout(seekDebounceTmr);
+      seekDebounceTmr=setTimeout(()=>{ if(seeking) vid.currentTime=seekPreviewTime; },SEEK_IDLE_DEBOUNCE_MS);
       ev.preventDefault();
       return;
     }
@@ -5974,6 +5989,7 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
 
     if(seeking){
       seeking=false;
+      clearTimeout(seekDebounceTmr);
       hideAll();
       hideSeekToast();
       document.getElementById('progbar').classList.remove('dragging');
