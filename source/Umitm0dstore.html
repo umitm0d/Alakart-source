@@ -15043,6 +15043,11 @@ body.low-perf .alarm-text {
         </div>
         <input id="forceNicknamePhotoInput" type="file" accept="image/jpeg,image/png,image/gif" style="display:none;">
         <div id="forcePhotoStatus" style="color:#9a9aa8; font-size:11px;">Profil fotoğrafı ekle (zorunlu) — dokunup seç</div>
+        <div id="forcePhotoUrlFallback" style="display:none; margin-top:10px;">
+          <div style="color:#ff9f43; font-size:10.5px; margin-bottom:6px;">Bu tarayıcıda dosya seçici açılmıyorsa, fotoğrafın linkini yapıştırabilirsin:</div>
+          <input id="forcePhotoUrlInput" type="text" placeholder="https://... (resim linki)" autocomplete="off" style="width:100%; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.15); color:#e0e0e8; border-radius:8px; padding:9px 11px; font-size:12.5px; box-sizing:border-box;">
+          <button id="forcePhotoUrlUseBtn" type="button" style="margin-top:6px; width:100%; background:rgba(255,159,67,0.12); border:1px solid rgba(255,159,67,0.35); color:#ff9f43; border-radius:8px; padding:8px; font-size:12px; font-weight:600; cursor:pointer;">Bu Linki Kullan</button>
+        </div>
       </div>
 
       <input id="forceNicknameInput" type="text" maxlength="40" placeholder="Kullanıcı adın" autocomplete="off" style="width:100%; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.15); color:#e0e0e8; border-radius:10px; padding:11px 14px; font-size:14px; box-sizing:border-box;">
@@ -26955,11 +26960,36 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       overlay.style.display = 'flex';
     }
 
+    // Fermata Auto ve benzeri araç-içi / gömülü WebView'larda <input type="file">
+    // tıklaması native dosya seçici veya kamera intent'ini açmıyor — .click() sessizce
+    // hiçbir şey yapmıyor ve 'change' olayı hiç tetiklenmiyor, kullanıcı sonsuza dek
+    // "Devam etmek için bir profil fotoğrafı seçmelisin" hatasında takılı kalıyor.
+    // Bu ortamları isEmbeddedWebViewForAuth() ile önceden tespit edip URL-yapıştır
+    // alternatifini baştan gösteriyoruz; ayrıca herhangi bir tarayıcıda seçici
+    // gerçekten açılmazsa (ör. izin reddi) birkaç saniye içinde 'change' gelmediğinde
+    // aynı alternatifi bir yedek olarak devreye sokuyoruz.
+    let forcePhotoPickerWatchdog = null;
+    function revealForcePhotoUrlFallback() {
+      const fallback = document.getElementById('forcePhotoUrlFallback');
+      if (fallback) fallback.style.display = 'block';
+    }
+    if (typeof isEmbeddedWebViewForAuth === 'function' && isEmbeddedWebViewForAuth()) {
+      revealForcePhotoUrlFallback();
+    }
+
     document.getElementById('forcePhotoPreviewWrap')?.addEventListener('click', function() {
-      document.getElementById('forceNicknamePhotoInput')?.click();
+      const input = document.getElementById('forceNicknamePhotoInput');
+      input?.click();
+      clearTimeout(forcePhotoPickerWatchdog);
+      forcePhotoPickerWatchdog = setTimeout(function() {
+        // Dosya seçici bu sürede ne bir seçim ne de bir iptal ile geri dönmediyse
+        // (change hiç ateşlenmediyse), muhtemelen bu WebView'da hiç açılmadı.
+        if (!forceNickPendingPhotoFile) revealForcePhotoUrlFallback();
+      }, 4000);
     });
 
     document.getElementById('forceNicknamePhotoInput')?.addEventListener('change', function(e) {
+      clearTimeout(forcePhotoPickerWatchdog);
       const file = e.target.files && e.target.files[0];
       const statusEl = document.getElementById('forcePhotoStatus');
       const errorEl = document.getElementById('forceNicknameError');
@@ -26983,6 +27013,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       };
       reader.readAsDataURL(file);
       if (statusEl) statusEl.textContent = 'Seçildi: ' + file.name;
+    });
+
+    // Yedek yol: dosya seçici açılmayan ortamda kullanıcı doğrudan bir resim
+    // linki yapıştırıp devam edebilsin. forceNickPendingPhotoFile bir File
+    // nesnesi olmak zorunda değil — uploadProfilePhoto çağrısı bunu ayırt eder
+    // (bkz. aşağıdaki forceNicknameSaveBtn handler'ındaki URL dalı).
+    document.getElementById('forcePhotoUrlUseBtn')?.addEventListener('click', function() {
+      const urlInput = document.getElementById('forcePhotoUrlInput');
+      const statusEl = document.getElementById('forcePhotoStatus');
+      const errorEl = document.getElementById('forceNicknameError');
+      const url = (urlInput?.value || '').trim();
+      if (errorEl) errorEl.style.display = 'none';
+      if (!/^https?:\/\/.+\.(jpe?g|png|gif|webp)(\?.*)?$/i.test(url)) {
+        if (errorEl) { errorEl.textContent = 'Geçerli bir resim linki gir (.jpg, .png, .gif veya .webp ile bitmeli).'; errorEl.style.display = 'block'; }
+        return;
+      }
+      forceNickPendingPhotoFile = { __isUrl: true, url: url };
+      const img = document.getElementById('forcePhotoPreviewImg');
+      const icon = document.getElementById('forcePhotoPreviewIcon');
+      if (img) { img.src = url; img.style.display = 'block'; }
+      if (icon) icon.style.display = 'none';
+      if (statusEl) statusEl.textContent = 'Link kullanılacak';
     });
 
     document.getElementById('forceNicknameSaveBtn')?.addEventListener('click', async function() {
@@ -27065,15 +27117,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (cloudNameLooksUnset || presetLooksUnset) {
         return { ok: false, error: 'Cloudinary ayarlanmadı — CLOUDINARY_CLOUD_NAME / CLOUDINARY_UPLOAD_PRESET doldurulmalı.' };
       }
-      if (!file || !PROFILE_PHOTO_ALLOWED_TYPES.includes(file.type)) {
-        return { ok: false, error: 'Sadece JPEG, PNG veya GIF resim yükleyebilirsin.' };
-      }
-      if (file.size > PROFILE_PHOTO_MAX_BYTES) {
-        return { ok: false, error: 'Resim en fazla 2MB olabilir.' };
+      // Gömülü WebView (Fermata Auto vb.) yedek yolu: file bir File nesnesi değil,
+      // { __isUrl: true, url } şeklinde bir işaretçi olabilir — dosya seçici hiç
+      // açılmayan ortamlarda kullanıcının yapıştırdığı harici resim linkidir.
+      // Cloudinary'nin unsigned upload endpoint'i 'file' alanında uzak bir URL
+      // string'ini de kabul ettiğinden, burada binary yerine doğrudan URL'i
+      // gönderiyoruz — geri kalan akış (DB'ye secure_url yazma) aynı kalıyor.
+      const isUrlPhoto = !!(file && file.__isUrl && file.url);
+      if (!isUrlPhoto) {
+        if (!file || !PROFILE_PHOTO_ALLOWED_TYPES.includes(file.type)) {
+          return { ok: false, error: 'Sadece JPEG, PNG veya GIF resim yükleyebilirsin.' };
+        }
+        if (file.size > PROFILE_PHOTO_MAX_BYTES) {
+          return { ok: false, error: 'Resim en fazla 2MB olabilir.' };
+        }
       }
       try {
         const formData = new FormData();
-        formData.append('file', file);
+        formData.append('file', isUrlPhoto ? file.url : file);
         formData.append('upload_preset', CLOUDINARY_UPLOAD_PRESET);
         // Not: Cloudinary imzasız (unsigned) yüklemelerde overwrite'ı her zaman false yapar,
         // yani sabit bir public_id göndersek bile ikinci yüklemede eski dosya korunurdu.
