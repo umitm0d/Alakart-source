@@ -7934,6 +7934,7 @@ function voiceHandleCommand(rawText){
   toast('Komut anlaşılamadı: "'+rawText+'"','warn');
 }
 
+let voiceMutedByListen=false;
 function voiceSetListeningUI(on){
   voiceListening=on;
   const btn=document.getElementById('voiceCmdBtn');
@@ -7943,6 +7944,19 @@ function voiceSetListeningUI(on){
   // olarak video merkezinde büyük, gözden kaçmayan bir modal gösteriliyor.
   const vlm=document.getElementById('voice-listen-modal');
   if(vlm) vlm.classList.toggle('show',on);
+  // [istek: "Sesli komut açılınca yayının sesi kapansın, sesler
+  // karışmasın"] Video DURDURULMUYOR (yayın akmaya devam eder, sadece
+  // sessize alınır) — dinleme bitince kullanıcının kendi mute durumuna
+  // geri dönülür (kullanıcı zaten sessizdeyse bu davranış onu bozmaz).
+  try{
+    if(on){
+      if(!vid.muted){ voiceMutedByListen=true; vid.muted=true; updVolIcon(0); }
+      else{ voiceMutedByListen=false; }
+    } else if(voiceMutedByListen){
+      vid.muted=false; updVolIcon(vid.volume);
+      voiceMutedByListen=false;
+    }
+  }catch(e){}
 }
 
 // [istek: "mikrofona basinca sesli komuttayken şuan yayinda olan oynamaya
@@ -8261,7 +8275,7 @@ document.addEventListener('touchend',(ev)=>{
   // barının hiç görünmediği bir duruma yol açtı. Sadece GERÇEK kontrol
   // öğeleri (buton/slider/ilerleme çubuğu/panel) burada olmalı, onların
   // ortak dış kapsayıcısı değil.
-  const GESTURE_BLOCK_SEL='.icbtn,.vol-wrap,.vol-sl,.prog-wrap,.ch-badge,#epg-panel,.ov-btn,button,input,#chpanel';
+  const GESTURE_BLOCK_SEL='.icbtn,.vol-wrap,.vol-sl,.prog-wrap,.ch-badge,#epg-panel,.ov-btn,button,input,#chpanel,#vodSettingsPanel,#vodSettingsScrim,#vs-lock-overlay,.vs-topbar';
   function isOnControl(target){return !!(target&&target.closest&&target.closest(GESTURE_BLOCK_SEL));}
   let gestureBlocked=false;
 
@@ -10310,15 +10324,40 @@ function vsToggleOrientLock(){
   }
 }
 
-/* ── PiP Modu ── native Picture-in-Picture API. */
+/* ── PiP Modu ── native Picture-in-Picture API.
+   [fix: "Pip çalışmıyor"] document.pictureInPictureEnabled bazı Android
+   WebView/Chrome sürümlerinde, ÜmitTV Store içinde bir <iframe srcdoc>
+   olarak çalıştığından, o iframe'in allow="picture-in-picture" iznine
+   sahip OLMADIĞI durumlarda false döner (bu izin Umitm0dstore.html'deki
+   iframe etiketinde tanımlanmalı — bu dosyanın kontrolü dışında).
+   Bazı WebView sürümlerinde ise bu bayrak yanlış/geç güncellenir. Bu
+   yüzden yalnızca bayrağa bakıp direkt vazgeçmek yerine, video meta
+   verisi yüklenmişse GERÇEKTEN deniyoruz; hata ancak tarayıcı fiilen
+   reddettiğinde (catch) kullanıcıya gösteriliyor — bu da genelde iframe
+   izninin eksik olduğu anlamına gelir. */
 function vsTogglePip(){
-  if(!document.pictureInPictureEnabled){ toast('Bu cihaz/tarayıcı PiP modunu desteklemiyor','warn'); return; }
   if(document.pictureInPictureElement){
     document.exitPictureInPicture().catch(()=>{});
-  } else {
-    vid.requestPictureInPicture().catch(()=>{ toast('PiP başlatılamadı','warn'); });
+    closeVodSettings();
+    return;
   }
-  closeVodSettings();
+  if(!('pictureInPictureEnabled' in document) || typeof vid.requestPictureInPicture!=='function'){
+    toast('Bu cihaz/tarayıcı PiP modunu desteklemiyor','warn');
+    return;
+  }
+  if(vid.readyState<1){
+    toast('Video henüz hazır değil, birkaç saniye sonra tekrar deneyin','warn');
+    return;
+  }
+  vid.requestPictureInPicture().then(()=>{
+    closeVodSettings();
+  }).catch((err)=>{
+    console.error('PiP hatası:',err);
+    // Store içinde çalışırken en sık sebep: kapsayıcı iframe'de
+    // allow="picture-in-picture" izni tanımlı değil.
+    const inFrame=(function(){try{return window.parent&&window.parent!==window;}catch(e){return true;}})();
+    toast(inFrame?'PiP başlatılamadı — ÜmitMod Store\'un izin ayarları güncellenmeli':'PiP başlatılamadı','warn');
+  });
 }
 
 /* ── Ekran Kilidi ── kilitliyken tüm dokunuşları yutan katman açılır; katmana dokununca kilit açılır. */
