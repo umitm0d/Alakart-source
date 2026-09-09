@@ -3933,20 +3933,15 @@
       flex-wrap: wrap;
     }
     /* [fix] TVBox'ta hız ve sadelik için Futbol / DM header'dan kaldırılıyor
-       (Store'a hızlı erişim öncelik). NOT (güncelleme): TV İzle badge'i
-       (#tvNavBadge) önceden burada tutulmuştu çünkü YANLIŞLIKLA canlı yayın
-       oynatıcının (liveOpenWatch/#liveWatchOverlay) tek giriş noktası
-       sanılmıştı — oysa #tvNavBadge sadece AYRI bir özelliği (openTv() →
-       #tvView içindeki #tvIframe, gömülü IPTV oynatıcı) açar; canlı yayın
-       balonu (#liveBallBtnTop → liveOpenWatch) tamamen bağımsız çalışır ve
-       bu badge'den etkilenmez. TVBox'ta zaten Store tek görünüm olduğu ve
-       kullanıcı istemediği için artık #tvNavBadge de gizleniyor. Elemanlar
-       DOM'da kalır (JS referansları/event listener'ları kırılmasın diye)
-       ama görünmez ve d-pad ızgarasına hiç girmezler. */
+       (Store'a hızlı erişim öncelik). NOT (güncelleme 2): TV İzle badge'i
+       (#tvNavBadge) ve "TV İzle ile Başla" rozeti (#tvStartToggle) önceden
+       burada gizleniyordu — kullanıcı isteğiyle TEKRAR görünür yapıldı:
+       TVBox kullanıcıları TV İzle'yi doğrudan header'dan açabilmeli ve
+       açılışta otomatik TV İzle ile başlama tercihini TV'nin kendi
+       ekranından da yönetebilmeli (bkz. app açılış akışındaki
+       umitmodGetStartWithTv kontrolü, artık tv-device'ı da kapsıyor). */
     html.tv-device #futbolNavBadge,
-    html.tv-device #dmNavBadge,
-    html.tv-device #tvNavBadge,
-    html.tv-device #tvStartToggle {
+    html.tv-device #dmNavBadge {
       display: none !important;
     }
     /* [fix: "TVBox'ta görünüm tek olacağı için görünümü gizle, çabuk
@@ -18813,13 +18808,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // [yeni özellik] "TV İzle ile Başla" açıksa (bkz. umitmodGetStartWithTv,
         // kullanıcı "Diğer" menüsündeki #tvStartToggle rozetinden yönetir),
         // kayıtlı son sekme ne olursa olsun uygulama doğrudan TV İzle (tam
-        // ekran canlı yayın oynatıcı) ile açılır. TVBox'ta TV İzle zaten
-        // ayrı bir özellik olarak gizli tutulduğundan (bkz. #tvNavBadge/
-        // #tvStartToggle için html.tv-device CSS kuralı) burada da tv-device
-        // için bu davranış devre dışı bırakılıp normal son-sekme akışına
-        // düşülüyor.
-        if (umitmodGetStartWithTv() && typeof openTv === 'function' && !document.documentElement.classList.contains('tv-device')) {
+        // ekran canlı yayın oynatıcı) ile açılır. TVBox dahil TÜM cihazlarda
+        // geçerli (artık #tvNavBadge/#tvStartToggle TV'de de görünür ve
+        // yönetilebilir — bkz. yukarıdaki html.tv-device CSS güncellemesi).
+        // TV login/açılış anında bu tercih işaretliyse uygulama doğrudan
+        // yatay tam ekrana da geçmeye çalışır (bkz. tvTryEnterLandscapeFullscreen).
+        if (umitmodGetStartWithTv() && typeof openTv === 'function') {
           openTv();
+          if (typeof tvTryEnterLandscapeFullscreen === 'function') tvTryEnterLandscapeFullscreen();
         } else {
           const lastTab = umitmodGetLastTab();
           if (lastTab === 'forum') openForum();
@@ -29955,6 +29951,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const __umitLastKeyActivate = new WeakMap();
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' && e.key !== ' ' && e.keyCode !== 13 && e.keyCode !== 32) return;
+      // [fix: "kumandada tek OK basışı yetmiyor, 2. basışta işlem görüyor"]
+      // GERÇEK kök neden: bazı satırların (ör. bildirim listesi öğeleri) HEM
+      // kendi özel 'keydown' dinleyicisi HEM de ayrı bir 'click' dinleyicisi
+      // vardı. Kendi keydown'ı zaten e.preventDefault() çağırıp eylemi bizzat
+      // çalıştırıyordu — ama bu genel köprü bunu (defaultPrevented) hiç kontrol
+      // etmediğinden event document'a kabarınca YİNE devreye girip el.click()
+      // ile AYNI eylemi bir kez daha (o elemanın kendi 'click' dinleyicisi
+      // üzerinden) tetikliyordu. Tek fiziksel basışta eylem iki kez koşunca
+      // (ör. aç/kapa tipi davranışlarda) sonuç görünürde "hiçbir şey olmadı"
+      // gibi kalıyor, kullanıcı ancak ikinci basışta gerçek etkiyi görüyormuş
+      // gibi hissediyordu. Elemanın kendi dinleyicisi zaten preventDefault
+      // çağırdıysa (defaultPrevented=true) burada tekrar işlem yapmıyoruz.
+      if (e.defaultPrevented) return;
       if (e.repeat) { e.preventDefault(); return; }
       const el = document.activeElement;
       if (!el || el === document.body) return;
@@ -55558,6 +55567,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // görünümleri gibi.
         document.querySelectorAll('main, .search-container, .stats-section, .categories-nav, .filter-section, .hero, .pagination-container, #siteFooter, header').forEach(el => { el.style.display = 'none'; });
       }
+      // [yeni özellik] "TV İzle ile Başla" işaretliyken açılışta (TV login/
+      // uygulama başlangıcı) doğrudan yatay tam ekrana geçmeyi dener.
+      // Tarayıcılar programatik requestFullscreen()'i genelde bir kullanıcı
+      // jestine (tıklama/tuş basışı) bağlı ister; sayfa yükleniş anında bu
+      // her zaman garanti değildir — bu yüzden hem Fullscreen hem Orientation
+      // Lock çağrıları try/catch + .catch() ile sarılı, biri veya ikisi de
+      // reddedilirse sessizce yutulur, uygulama akışını hiç etkilemez
+      // (aynı desen dosyanın başka yerlerindeki screen.orientation.lock
+      // çağrılarıyla tutarlı, bkz. satır ~35952).
+      function tvTryEnterLandscapeFullscreen() {
+        try {
+          const el = document.documentElement;
+          const fsReq = el.requestFullscreen ? el.requestFullscreen()
+            : (el.webkitRequestFullscreen ? el.webkitRequestFullscreen() : null);
+          if (fsReq && typeof fsReq.catch === 'function') fsReq.catch(() => {});
+        } catch (e) {}
+        try {
+          if (screen.orientation && typeof screen.orientation.lock === 'function') {
+            screen.orientation.lock('landscape').catch(() => {});
+          }
+        } catch (e) {}
+      }
+      window.tvTryEnterLandscapeFullscreen = tvTryEnterLandscapeFullscreen;
       function openTv() {
         const forumViewEl = document.getElementById('forumView');
         if (forumViewEl && forumViewEl.style.display !== 'none' && typeof closeForum === 'function') closeForum();
