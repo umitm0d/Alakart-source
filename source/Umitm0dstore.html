@@ -55377,6 +55377,46 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         return new TextDecoder('utf-8').decode(bytes);
       }
+      // [fix: "TV İzle içindeki son izlenen kanal / kaldığın yerden devam
+      // her açılışta sıfırlanıyor"] TV İzle, about:srcdoc origin'inde
+      // çalıştığından kendi localStorage'ı her yeni srcdoc atamasında boş
+      // başlar. TV İzle içindeki umitTvSyncStorageToStore() bu sayfanın
+      // "umittv_*" anahtarlarını postMessage ile buraya (tv-storage-sync
+      // handler'ına, aşağıda) gönderip GERÇEK (kalıcı) localStorage'a
+      // yazdırıyor; biz de burada srcdoc'u yazmadan hemen önce o kalıcı
+      // veriyi geri toplayıp HTML'in başındaki #tvStorageSnapshot script
+      // tag'ine JSON olarak gömüyoruz — TV İzle açılır açılmaz (kendi
+      // ilk <script> bloğunda, bkz. tv-izle.html başı) bunu okuyup kendi
+      // (yeni, boş) localStorage'ına geri yazıyor.
+      const TV_STORAGE_PREFIX = 'umittv_';
+      function tvCollectPersistedStorage() {
+        const out = {};
+        try {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.indexOf(TV_STORAGE_PREFIX) === 0) out[k] = localStorage.getItem(k);
+          }
+        } catch (e) {}
+        return out;
+      }
+      function tvInjectStorageSnapshot(html) {
+        try {
+          const snap = JSON.stringify(tvCollectPersistedStorage());
+          // JSON içinde kapanan script tag'i dizisi geçerse (teorik olarak
+          // kanal ismi vb. serbest metin barındırdığından) HTML parser'ın
+          // script tag'ini erken kapatmasını önlemek için kaçış
+          // uyguluyoruz. Regex'in kendisinde de aynı diziyi çıplak
+          // yazmamak için karakter kodundan (\x3c = '<') oluşturuyoruz —
+          // aksi halde bu KAYNAK dosyanın kendisi (build script'in
+          // <script> regex'i) burada yanlışlıkla script'i erken kapatmış
+          // sayabilir.
+          const closeTagPattern = new RegExp('\x3c\\/script', 'gi');
+          const safeSnap = snap.replace(closeTagPattern, '\x3c\\/script');
+          return html.replace('__TV_STORAGE_SNAPSHOT__', () => safeSnap);
+        } catch (e) {
+          return html;
+        }
+      }
       function ensureTvLoaded() {
         if (tvLoaded) return;
         tvLoaded = true;
@@ -55385,7 +55425,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const srcEl = document.getElementById('tvSourceB64');
         if (!iframe || !srcEl) return;
         try {
-          const html = b64ToUtf8Tv(srcEl.textContent.trim());
+          let html = b64ToUtf8Tv(srcEl.textContent.trim());
+          html = tvInjectStorageSnapshot(html);
           iframe.addEventListener('load', () => {
             if (overlay) overlay.style.display = 'none';
             tvSendTheme();
@@ -55398,6 +55439,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } catch (e) {
           console.error('TV İzle yüklenemedi:', e);
           if (overlay) overlay.innerHTML = '<i class="fas fa-triangle-exclamation"></i> TV İzle yüklenemedi.';
+
         }
       }
 
@@ -55435,6 +55477,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!d || d.source !== 'umitmod-tv') return;
         if (d.type === 'theme-request') tvSendTheme();
         else if (d.type === 'tvstate-request') tvSendTvState();
+        // [fix: "son izlenen kanal/kaldığın yerden devam sıfırlanıyor"]
+        // TV İzle (about:srcdoc, kendi localStorage'ı kalıcı değil) kendi
+        // "umittv_*" anahtarlarını burada periyodik olarak gönderir; biz
+        // bunları Store'un GERÇEK (tarayıcı kalıcı) localStorage'ına
+        // yazıyoruz. Bir sonraki ensureTvLoaded() çağrısında
+        // tvInjectStorageSnapshot() bu veriyi geri okuyup TV İzle'ye
+        // enjekte eder (bkz. yukarısı).
+        else if (d.type === 'storage-sync' && d.data && typeof d.data === 'object') {
+          try {
+            for (const k in d.data) {
+              if (Object.prototype.hasOwnProperty.call(d.data, k) && k.indexOf(TV_STORAGE_PREFIX) === 0) {
+                localStorage.setItem(k, d.data[k]);
+              }
+            }
+          } catch (e) {}
+        }
       });
       function tvHideStoreChrome() {
         // [fix] header artık burada da gizleniyor — bkz. #tvView'in üstündeki
