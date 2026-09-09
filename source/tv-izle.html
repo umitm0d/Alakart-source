@@ -6885,6 +6885,77 @@ function toggleMute(){vid.muted=!vid.muted;updVolIcon(vid.muted?0:vid.volume);}
 function nextCh(){let n=curIdx+1;if(n>=channels.length)n=0;playIdx(n);}
 function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
 
+/* ══ MEDIA SESSION (araç konsolu / Bluetooth AVRCP / kulaklık / kilit
+   ekranı medya tuşları) ══
+   [istek: "Kanal değişmeler araç konsoluna duyarlı olsun, radyo nasıl
+   değişiyorsa kanallarda öyle değişsin"]
+   Media Session API, tarayıcının işletim sistemine/araç ünitesine
+   "şu an bir medya oynatılıyor" bilgisini ve kabul ettiği kontrolleri
+   bildirir — araçtaki fiziksel ileri/geri, oynat/duraklat düğmeleri
+   (Bluetooth AVRCP üzerinden Android'e, oradan tarayıcıya iletilir) bu
+   şekilde yakalanır; radyoda "istasyon değiştir" tuşunun çalışma
+   mantığıyla birebir aynı kanal (araç kanal DEĞİŞTİRME tuşuna bastığında
+   radyonun istasyon değiştirmesi gibi).
+   Canlı TV izlerken ileri/geri = SONRAKİ/ÖNCEKİ KANAL (nextCh/prevCh) —
+   VOD/dizi izlerken ise aynı tuşlar 10sn ileri/geri SARMA yapar (bkz.
+   vodCommitSeek), çünkü VOD'da "sıradaki kanal" kavramı yok; oynat/
+   duraklat her iki modda da aynı (togglePlay). Tarayıcı Media Session'ı
+   desteklemiyorsa (eski WebView) tüm blok sessizce hiçbir şey yapmaz. */
+function setupMediaSession(){
+  if(!('mediaSession' in navigator))return;
+  try{
+    navigator.mediaSession.setActionHandler('play',()=>{ vid.play().catch(()=>{}); });
+    navigator.mediaSession.setActionHandler('pause',()=>{ vid.pause(); });
+    navigator.mediaSession.setActionHandler('nexttrack',()=>{
+      if(mediaMode!=='live'){ vodCommitSeek(Math.min(vodDuration()||Infinity,vid.currentTime+10)); return; }
+      nextCh();
+    });
+    navigator.mediaSession.setActionHandler('previoustrack',()=>{
+      if(mediaMode!=='live'){ vodCommitSeek(Math.max(0,vid.currentTime-10)); return; }
+      prevCh();
+    });
+    // Bazı araç üniteleri/kulaklıklar ileri-geri sarma (seekforward/
+    // seekbackward) action'larını da gönderebiliyor — VOD'da bunları da
+    // aynı 10sn sarma davranışına bağlıyoruz (canlı yayında sarma zaten
+    // anlamsız olduğundan handler kaydedilmez, tarayıcı otomatik olarak
+    // desteklenmiyor sayar).
+    navigator.mediaSession.setActionHandler('seekforward',()=>{
+      if(mediaMode==='live')return;
+      vodCommitSeek(Math.min(vodDuration()||Infinity,vid.currentTime+10));
+    });
+    navigator.mediaSession.setActionHandler('seekbackward',()=>{
+      if(mediaMode==='live')return;
+      vodCommitSeek(Math.max(0,vid.currentTime-10));
+    });
+  }catch(e){ /* setActionHandler bilinmeyen bir action için atarsa (bazı eski tarayıcılar) sessizce yut */ }
+}
+// vid.play()/vid.pause() çağrıları mediaSession.playbackState'i KENDİLİĞİNDEN
+// güncellemez — araç ekranındaki oynat/duraklat ikonunun gerçek durumla
+// (özellikle kullanıcı videonun kendi play/pause butonuna bassa bile) senkron
+// kalması için video'nun kendi play/pause event'lerine bağlanıyoruz.
+function updMediaSessionPlaybackState(){
+  if(!('mediaSession' in navigator))return;
+  try{ navigator.mediaSession.playbackState=vid.paused?'paused':'playing'; }catch(e){}
+}
+vid.addEventListener('play',updMediaSessionPlaybackState);
+vid.addEventListener('pause',updMediaSessionPlaybackState);
+// Kanal (veya VOD) değiştiğinde araç ekranında/kilit ekranında görünen
+// başlık+sanatçı+kapak resmini günceller — "radyo istasyon değişince ekranda
+// istasyon adı değişir" ile aynı deneyim. `now` (varsa) EPG'den o anki
+// programı verir, radyoda "şu an çalan program" satırına karşılık gelir.
+function updMediaSessionMeta(ch,now){
+  if(!('mediaSession' in navigator)||!ch)return;
+  try{
+    const artwork=ch.logo?[{src:ch.logo,sizes:'256x256',type:'image/png'}]:[];
+    navigator.mediaSession.metadata=new MediaMetadata({
+      title:ch.name||'ÜmitTV',
+      artist:now&&now.title?now.title:'Canlı Yayın',
+      album:'ÜmitTV',
+      artwork
+    });
+  }catch(e){}
+}
+
 /* ══ SWIPE / GESTURE ══
    Normal modda: yatay sürtme = kanal değiştir, sol yarı dikey = parlaklık,
    sağ yarı dikey = ses.
@@ -7893,6 +7964,7 @@ function playIdx(idx){
   showOSD(ch,now);
   if(epgOpen)renderEPG();
   closeMobileMenu();
+  updMediaSessionMeta(ch,now);
   updFavOverlay();
   showChTransition(ch);
   streamLoad(ch.url);
@@ -7975,6 +8047,7 @@ function openSinglePlayFromInput(){
 /* ══ INIT ══ */
 loadPls();
 initCastButton();
+setupMediaSession();
 (function initSinglePlayIfRequested(){
   const u=getSinglePlayUrl();
   if(u){ enterSinglePlayMode(u); return; }
