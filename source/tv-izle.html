@@ -1671,6 +1671,63 @@ body{
   max-height:calc(45vh - 38px);
 }
 
+/* ══ TAM EKRAN FALLBACK (html.fs-fallback) ══
+   Bazı gömülü TV kutusu WebView'ları (ör. Arçelik/Vestel TV'lerin dahili
+   tarayıcısı) Fullscreen API'yi (requestFullscreen) desteklemiyor veya
+   sessizce reddediyor — bu durumda :fullscreen sözde-seçicisi HİÇ
+   tetiklenmiyor ve topbar/sidebar sonsuza dek ekranda kalıyor, video asla
+   gerçek tam ekran olmuyor. doFullscreen() artık bunu algılayıp
+   <html> öğesine "fs-fallback" class'ı ekliyor — aşağıdaki kurallar,
+   yukarıdaki :fullscreen bloğuyla birebir aynı sonucu (header'ları gizle,
+   video+kanal listesini tam ekran fixed overlay yap) salt CSS ile,
+   tarayıcının gerçek Fullscreen API desteğine ihtiyaç duymadan üretir. */
+html.fs-fallback #topbar,html.fs-fallback #sidebar,html.fs-fallback #sb{display:none;}
+html.fs-fallback #chpanel{display:none;}
+html.fs-fallback #chpanel.fs-open{
+  display:flex!important;
+  position:fixed;left:0;top:0;bottom:0;z-index:250;
+  left:env(safe-area-inset-left,0px);
+  top:env(safe-area-inset-top,0px);
+  bottom:env(safe-area-inset-bottom,0px);
+  width:82vw;max-width:340px;
+  margin:0;border:none;
+  transform:translateX(0);
+  box-shadow:4px 0 30px rgba(0,0,0,.7);
+}
+html.fs-fallback #chpanel.fs-open #mob-cats{
+  display:flex!important;
+  flex-wrap:nowrap;
+}
+html.fs-fallback{overflow:hidden!important;}
+html.fs-fallback #app{position:fixed;inset:0;z-index:9999;}
+html.fs-fallback #pw{width:100vw;height:100vh;}
+html.fs-fallback #pw.shov #ov{opacity:1;pointer-events:auto;}
+html.fs-fallback #ov{opacity:0;pointer-events:none;}
+html.fs-fallback #vid{
+  width:100vw!important; height:100vh!important;
+  position:fixed!important; top:0!important; left:0!important;
+}
+html.fs-fallback #vid:not([data-fit]){
+  object-fit:cover!important;
+}
+html.fs-fallback #vid[data-fit="contain"]{
+  object-fit:contain!important;
+}
+html.fs-fallback #epg-panel{
+  position:fixed!important;
+  left:0;right:0;bottom:0;
+  z-index:230;
+  height:0;
+}
+html.fs-fallback #epg-panel.open{
+  height:auto!important;
+  max-height:45vh;
+}
+html.fs-fallback #epg-items{
+  height:auto;
+  max-height:calc(45vh - 38px);
+}
+
 
 #dbl-hint{
   position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
@@ -7364,7 +7421,7 @@ function toggleVoiceCommand(){
 
   function showHint(id,show){document.getElementById(id).classList.toggle('show',show);}
   function hideAll(){['gh-left','gh-right','gh-center','gh-mute'].forEach(id=>showHint(id,false));}
-  const isFs=()=>!!document.fullscreenElement;
+  const isFs=()=>!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
   /* Sol/sağ kenar şeritlerinde parlaklık/ses ayarı — hem normal modda hem
      tam ekranda (merkez şeridin dışında) aynı davranışı uygulamak için
      ortak fonksiyon haline getirildi. */
@@ -7398,6 +7455,7 @@ function toggleVoiceCommand(){
   }
   document.getElementById('fs-chlist-backdrop').addEventListener('click',closeFsChlist);
   window.closeFsChlist=closeFsChlist;
+  window.openFsChlist=openFsChlist;
 
   function muteHintUpdate(){
     const muted=vid.muted;
@@ -7611,7 +7669,7 @@ function toggleVoiceCommand(){
         clearTimeout(dblTimer);
         const hint=document.getElementById('dbl-hint');
         const lbl=document.getElementById('dbl-lbl');
-        const isFsNow=!!document.fullscreenElement;
+        const isFsNow=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
         lbl.textContent=isFsNow?'Tam Ekrandan Çık':'Tam Ekran';
         hint.classList.add('show');
         setTimeout(()=>hint.classList.remove('show'),900);
@@ -7943,7 +8001,24 @@ document.addEventListener('keydown',ev=>{
   switch(ev.key){
     case'ArrowUp':ev.preventDefault();prevCh();break;
     case'ArrowDown':ev.preventDefault();nextCh();break;
-    case'ArrowLeft':ev.preventDefault();navCat(-1);break;
+    case'ArrowLeft':
+      ev.preventDefault();
+      // Tam ekranda (canlı yayın) ArrowLeft artık kategori değiştirmek yerine
+      // kanal listesi panelini açıp kapatıyor — kumandada (TV kutusu D-pad)
+      // dokunmatik kaydırma jesti mümkün olmadığından bu davranış eskiden
+      // sadece parmakla sağa kaydırınca (openFsChlist) tetikleniyordu, kumanda
+      // kullanıcıları tam ekranda kanal listesine hiç erişemiyordu.
+      if((!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback'))&&mediaMode==='live'){
+        const cp=document.getElementById('chpanel');
+        if(cp.classList.contains('fs-open')){
+          if(typeof closeFsChlist==='function')closeFsChlist();
+        } else if(typeof openFsChlist==='function'){
+          openFsChlist();
+        }
+      } else {
+        navCat(-1);
+      }
+      break;
     case'ArrowRight':ev.preventDefault();navCat(1);break;
     case'Enter':ev.preventDefault();if(numBuf){jumpNum(parseInt(numBuf));numBuf='';}break;
     case' ':ev.preventDefault();togglePlay();break;
@@ -7973,10 +8048,47 @@ function hideControls(){
 }
 
 /* ══ FULLSCREEN ══ */
+/* Tam ekran: önce gerçek Fullscreen API denenir. Bazı TV kutusu/Smart TV
+   WebView'ları (ör. Arçelik gibi dahili tarayıcılar) bu API'yi hiç
+   desteklemez veya sessizce reddeder — bu durumda :fullscreen sözde-seçicisi
+   asla tetiklenmediğinden topbar/sidebar ekranda kalıp video gerçek anlamda
+   tam ekran olmuyordu (header'lar video üstünde donuk kalıyordu). Artık
+   requestFullscreen bir Promise döndürüyorsa onun reddini, döndürmüyorsa
+   (eski/kısıtlı WebView tarzı) kısa bir süre sonra durumu kontrol ederek
+   API'nin gerçekten işe yarayıp yaramadığını doğruluyoruz; işe yaramadıysa
+   aynı görsel sonucu (ver css'teki html.fs-fallback kuralları) salt CSS
+   class'ıyla üretiyoruz. */
+function applyFsFallback(on){
+  document.documentElement.classList.toggle('fs-fallback',on);
+}
 function doFullscreen(){
   const el=document.getElementById('app');
-  if(!document.fullscreenElement){(el.requestFullscreen||el.webkitRequestFullscreen||el.mozRequestFullScreen).call(el);}
-  else{(document.exitFullscreen||document.webkitExitFullscreen||document.mozCancelFullScreen).call(document);}
+  const exiting=!!document.fullscreenElement || document.documentElement.classList.contains('fs-fallback');
+  if(!exiting){
+    let usedRealApi=false;
+    try{
+      const req=el.requestFullscreen||el.webkitRequestFullscreen||el.mozRequestFullScreen;
+      if(req){
+        usedRealApi=true;
+        const p=req.call(el);
+        if(p&&typeof p.catch==='function'){
+          p.catch(()=>applyFsFallback(true));
+        } else {
+          // Promise döndürmeyen eski API'lerde başarıyı doğrudan test
+          // edemiyoruz — kısa bir gecikmeyle document.fullscreenElement'in
+          // gerçekten set olup olmadığına bakıp gerekirse fallback'e düşüyoruz.
+          setTimeout(()=>{ if(!document.fullscreenElement) applyFsFallback(true); },250);
+        }
+      }
+    }catch(e){ usedRealApi=false; }
+    if(!usedRealApi) applyFsFallback(true);
+  } else {
+    applyFsFallback(false);
+    try{
+      const exit=document.exitFullscreen||document.webkitExitFullscreen||document.mozCancelFullScreen;
+      if(document.fullscreenElement&&exit) exit.call(document);
+    }catch(e){}
+  }
 }
 
 /* ══ EKRAN YANSITMA (CAST) ══
