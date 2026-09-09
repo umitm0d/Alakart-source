@@ -3,6 +3,45 @@
 <head>
 <meta charset="UTF-8">
 <script>
+/* [fix: "ÜmitMod Store içinde son izlenen kanal/kaldığı yerden devam
+   hatırlanmıyor, her açılışta sıfırlanıyor"]
+   Kök sebep: TV İzle, Store içinde <iframe srcdoc="..."> ile çalışıyor.
+   srcdoc iframe'ler tarayıcıda "about:srcdoc" adında SABİT ama Store'un
+   kendi origin'inden TAMAMEN AYRI bir origin'de çalışır. Bu origin'in
+   localStorage'ı, iframe her yeni srcdoc atamasında (Store kapatılıp
+   TV sekmesine tekrar girildiğinde/sayfa yenilendiğinde tvLoaded=false
+   olup ensureTvLoaded() yeniden çalıştığında) SIFIRDAN başlar — bu
+   sayfanın içindeki TÜM localStorage.setItem çağrıları (son izlenen
+   kanal/liste, VOD-dizi kaldığı-yer ilerlemesi, favoriler, kanal
+   yeniden adlandırma, kullanıcı kategorileri vb.) o oturumda çalışır
+   ama bir SONRAKİ açılışta kaybolur. Kanal değiştirme/sarma
+   mantığının kendisinde bug yoktu; veri hiç kalıcı olmuyordu.
+   Çözüm: Store (Umitm0dstore.html), srcdoc HTML'ini iframe'e yazmadan
+   HEMEN ÖNCE kendi (gerçek, kalıcı) localStorage'ındaki "umittv_*"
+   anahtarlarını bu HTML'in başına küçük bir JSON script tag'i olarak
+   enjekte ediyor (bkz. #tvStorageSnapshot). Burada, sayfanın geri
+   kalanı hiç çalışmadan (ilk <script> bloğu, en üstte) o snapshot'ı
+   gerçek localStorage'a geri yazıyoruz — böylece findLastChIdx,
+   watchProgress, favoriler vb. sanki hiç kaybolmamış gibi çalışır.
+   Standalone açılışta (Store yokken) bu script tag'i boş/yok olur,
+   hiçbir şey yapmaz — normal tarayıcı localStorage'ı zaten kalıcıdır. */
+(function(){
+  try{
+    var snapEl=document.getElementById('tvStorageSnapshot');
+    if(snapEl && snapEl.textContent && snapEl.textContent.trim() && snapEl.textContent.indexOf('__TV_STORAGE_SNAPSHOT__')===-1){
+      var snap=JSON.parse(snapEl.textContent);
+      for(var k in snap){
+        if(Object.prototype.hasOwnProperty.call(snap,k) && localStorage.getItem(k)===null){
+          // Sadece o anahtar bu (yeni) origin'de henüz yoksa dolduruyoruz;
+          // aynı iframe kapatılmadan (tvLoaded kalıcı) tekrar snapshot
+          // enjekte edilirse kullanıcının o oturumdaki en güncel
+          // değişikliklerinin üzerine yazmasın diye.
+          localStorage.setItem(k,snap[k]);
+        }
+      }
+    }
+  }catch(e){}
+})();
 /* Tema FOUC-önleyici: sayfa çizilmeden önce kayıtlı/oto tercihi uygula.
    Bu sadece STANDALONE açılış (parent yok) veya parent'ın henüz mesaj
    göndermediği ilk an için geçerlidir — ÜmitMod Store içinde iframe
@@ -1658,7 +1697,7 @@ select:focus-visible, textarea:focus-visible,
   position: relative;
   z-index: 2;
 }
-</style>
+</style><script id="tvStorageSnapshot" type="application/json">__TV_STORAGE_SNAPSHOT__</script>
 </head>
 <body>
 
@@ -3083,6 +3122,18 @@ const EPG_MULTI_SOURCES = [
 // sekme yenilendiğinde/uygulama yeniden açıldığında sıfırlanır.
 let _epgMultiCache=null, _epgMultiFetchingPromise=null;
 async function fetchEPGSingleSource(src){
+  // [fix: "Kablo TV EPG bilgisi gelmiyor"] Bu fonksiyon eskiden HER hatayı
+  // (network hatası, HTTP 4xx/5xx, boş/çok kısa gövde, XML parse hatası)
+  // sessizce yutup null döndürüyordu — bir kaynak (ör. EPG-Kablo) tüm
+  // URL'lerinde başarısız olsa bile konsolda hiçbir iz kalmıyordu, bu
+  // yüzden "gelmiyor" şikayeti geldiğinde ASIL arızanın (worker düşmüş mü,
+  // dropbox linki mi kırılmış, XML mi bozuk) hangisi olduğunu ayırt etmek
+  // imkansızdı. Artık her deneme (URL + attempt) başarısız olduğunda
+  // sebebiyle birlikte console.warn ile loglanıyor; kaynağın TÜM
+  // denemeleri tükenirse de toplu bir özet uyarısı basılıyor. Davranış
+  // (başarısız kaynağın diğerlerini engellememesi) DEĞİŞMEDİ — sadece artık
+  // görünür.
+  const failLog=[];
   for(const url of src.urls){
     try{
       const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
@@ -3092,14 +3143,27 @@ async function fetchEPGSingleSource(src){
       for(const fn of attempts){
         try{
           const r=await fn();
-          if(!r.ok) continue;
+          if(!r.ok){ failLog.push(url+' -> HTTP '+r.status); continue; }
           const xml=await r.text();
-          if(!xml || xml.length<50) continue;
-          return parseXMLTV(xml);
-        }catch(e){}
+          if(!xml || xml.length<50){ failLog.push(url+' -> boş/çok kısa yanıt ('+(xml?xml.length:0)+' byte)'); continue; }
+          const parsed=parseXMLTV(xml);
+          const chCount=Object.keys(parsed.programmes||{}).length;
+          if(chCount===0){
+            // XML geçerli ama içinde HİÇ <programme> yoksa (ör. sunucu
+            // hata sayfası döndürdü ama 200 OK ile) bunu da başarısızlık
+            // sayıp diğer URL/proxy denemesine geçiyoruz — aksi halde
+            // "başarılı ama boş" bir kaynak, henüz denenmemiş daha iyi bir
+            // yedek URL'i (varsa) hiç şansı olmadan ekarte ederdi.
+            failLog.push(url+' -> XML parse edildi ama 0 kanal/programme içeriyor');
+            continue;
+          }
+          if(failLog.length) console.warn('[EPG-'+(src.label||'?')+'] '+failLog.length+' önceki denemede sorun oldu, şu kaynaktan başarıyla alındı:',url,failLog);
+          return parsed;
+        }catch(e){ failLog.push(url+' -> '+(e&&e.message?e.message:e)); }
       }
-    }catch(e){}
+    }catch(e){ failLog.push(url+' -> '+(e&&e.message?e.message:e)); }
   }
+  console.warn('[EPG-'+(src.label||'?')+'] TÜM kaynaklar/proxy denemeleri başarısız oldu, bu kaynak atlanıyor:',failLog);
   return null; // bu kaynağın tüm URL'leri (ve tüm proxy denemeleri) başarısız
 }
 /* Tüm EPG_MULTI_SOURCES kaynaklarını paralel çekip aynı kanal (tvg-id)
@@ -3117,6 +3181,19 @@ async function fetchEPGMultiSource(){
   _epgMultiFetchingPromise=(async()=>{
     const results=await Promise.all(EPG_MULTI_SOURCES.map(fetchEPGSingleSource));
     const merged={}, mergedNames={};
+    // [fix: "Kablo TV EPG bilgisi gelmiyor" — teşhis] Hangi kaynağın
+    // gerçekten veri getirip getirmediğini (fetchEPGSingleSource'daki
+    // console.warn'lara ek olarak) tek bakışta özetliyoruz — kaynak
+    // başarısız mı (null döndü) yoksa başarılı ama az/çok kanal mı
+    // getirdiğini burada görmek, "kablo kanalları EPG'de neden yok"
+    // sorusunun kaynak arızası mı yoksa isim eşleşmesi sorunu mu
+    // olduğunu ayırt etmeye yardımcı olur.
+    const sourceSummary=results.map((res,i)=>{
+      const label=EPG_MULTI_SOURCES[i].label||('#'+i);
+      if(!res) return label+': BAŞARISIZ';
+      return label+': '+Object.keys(res.programmes||{}).length+' kanal';
+    });
+    console.log('[EPG] Kaynak özeti —',sourceSummary.join(' | '));
     results.forEach(res=>{
       if(!res) return;
       const {programmes,names}=res;
@@ -7510,7 +7587,22 @@ function renderEPG(){
   const el=document.getElementById('epg-items');el.innerHTML='';
   if(!channels[curIdx]){return;}
   const items=epgUpco(channels[curIdx].tvg_id,channels[curIdx].name);
-  if(!items.length){el.innerHTML='<div style="color:var(--text2);padding:14px;font-size:.78rem">Bu kanal için EPG yok</div>';return;}
+  if(!items.length){
+    // [fix: "Kablo TV EPG bilgisi gelmiyor" — kullanıcıya görünür ipucu]
+    // Eskiden hem "kaynaklar tamamen çekilemedi" hem de "kaynak geldi
+    // ama bu kanal hiçbirinde bulunamadı (isim eşleşmesi yok)" durumları
+    // aynı tek satırla ("Bu kanal için EPG yok") gösteriliyordu — kullanıcı
+    // arızanın nerede olduğunu ayırt edemiyordu. _epgMultiCache tamamen
+    // boşsa (hiçbir kaynaktan tek bir kanal bile gelmemişse) bu, EPG
+    // sunucularının/proxy'nin o an erişilemez olduğuna işaret eder ve
+    // ayrı bir mesajla gösterilir (bkz. console.warn'lar — F12/geliştirici
+    // konsolunda hangi kaynağın neden başarısız olduğu görülebilir).
+    const noSourcesAtAll = !_epgMultiCache || Object.keys(_epgMultiCache).length===0;
+    el.innerHTML = noSourcesAtAll
+      ? '<div style="color:var(--text2);padding:14px;font-size:.78rem">EPG kaynaklarına şu an ulaşılamıyor (sunucu/bağlantı sorunu olabilir) — daha sonra tekrar deneyin</div>'
+      : '<div style="color:var(--text2);padding:14px;font-size:.78rem">Bu kanal için EPG yok</div>';
+    return;
+  }
   const now=Date.now();
   items.forEach(p=>{
     const cur=p.start&&p.stop&&+p.start<=now&&+p.stop>now;
@@ -8340,6 +8432,61 @@ window.addEventListener('message',function(ev){
   if(!d||d.source!=='umitmod-store'||d.type!=='theme')return;
   umitTvApplyTheme(d.theme==='light'?'light':'dark');
 });
+
+/* ══ STORE'A LOCALSTORAGE KALICILIK KÖPRÜSÜ ══
+   [fix: "son izlenen kanal/kaldığın yerden devam her açılışta sıfırlanıyor,
+   dizi/film sarma sonrası ilerleme kaydı tutmuyor"]
+   Bu sayfa Store içinde <iframe srcdoc="..."> ile çalıştığından, kendi
+   localStorage'ı "about:srcdoc" origin'ine bağlıdır ve iframe her yeni
+   srcdoc atamasında (Store'a her giriş/çıkışta DEĞİL ama Store'un
+   "Yenile" butonuna basılması, tab'ın kapanıp yeniden açılması, sayfa
+   yenilenmesi gibi ensureTvLoaded()'ın sıfırdan çalıştığı durumlarda)
+   BAŞTAN başlar. Bu yüzden bu sayfanın YAPTIĞI localStorage.setItem
+   çağrıları (kanal değişimi, VOD/dizi ilerleme kaydı — bkz. saveProgress/
+   saveLastWatched) tek oturumda çalışır ama kalıcı olmaz.
+   Çözüm: bu sayfadaki tüm "umittv_*" anahtarlarını periyodik olarak (ve
+   sayfa kapanırken/gizlenirken) Store'a postMessage ile gönderiyoruz;
+   Store bunları kendi GERÇEK (kalıcı) localStorage'ına yazıyor (bkz.
+   Umitm0dstore.html'deki tv-storage-sync handler'ı) ve bir sonraki
+   ensureTvLoaded() çağrısında bu değerleri #tvStorageSnapshot script
+   tag'i üzerinden HTML'in başına geri enjekte ediyor (bkz. dosyanın en
+   üstündeki bootstrap script). Standalone (Store'suz) açılışta
+   window.parent===window olduğundan bu fonksiyon hiçbir şey göndermez —
+   tarayıcının kendi localStorage'ı zaten kalıcı olduğundan buna gerek yok. */
+const UMITTV_PERSIST_PREFIX='umittv_';
+function umitTvCollectPersistKeys(){
+  const out={};
+  try{
+    for(let i=0;i<localStorage.length;i++){
+      const k=localStorage.key(i);
+      if(k && k.indexOf(UMITTV_PERSIST_PREFIX)===0){
+        out[k]=localStorage.getItem(k);
+      }
+    }
+  }catch(e){}
+  return out;
+}
+let _umitTvLastSyncSnapshot='';
+function umitTvSyncStorageToStore(force){
+  if(!(window.parent && window.parent!==window))return; // standalone: gerek yok
+  const snap=umitTvCollectPersistKeys();
+  const serialized=JSON.stringify(snap);
+  if(!force && serialized===_umitTvLastSyncSnapshot)return; // değişiklik yoksa mesaj trafiği açma
+  _umitTvLastSyncSnapshot=serialized;
+  try{
+    window.parent.postMessage({source:'umitmod-tv',type:'storage-sync',data:snap},'*');
+  }catch(e){}
+}
+// Kanal/VOD ilerlemesi çok sık (her ~5sn) localStorage'a yazıldığından
+// (bkz. saveProgress), her yazımda ayrı mesaj göndermek yerine kısa
+// aralıklarla (2sn) "kirli mi?" diye kontrol edip öyleyse gönderiyoruz —
+// hem debounce hem de sekme arka plandayken bile veri kaybını önlüyor.
+setInterval(()=>umitTvSyncStorageToStore(false),2000);
+// Sekme kapanırken/gizlenirken (kullanıcı Store'da başka bir yere geçti,
+// tarayıcıyı kapattı vb.) elde kalan en güncel değişikliği kaçırmamak
+// için senkron bir son gönderim daha yapıyoruz.
+window.addEventListener('pagehide',()=>umitTvSyncStorageToStore(true));
+document.addEventListener('visibilitychange',()=>{ if(document.hidden) umitTvSyncStorageToStore(true); });
 
 /* ══ DIŞARIDAN YAYIN DURDUR/DEVAM (Store sekme geçişleri) ══
    Store, başka bir sekmeye geçildiğinde yayının arkada gereksiz yere
