@@ -295,6 +295,30 @@ body{
 #whatBtn:hover{border-color:rgba(139,92,246,.7);box-shadow:0 0 16px rgba(139,92,246,.35);}
 .tbbtn:hover{border-color:var(--bord2);color:var(--text);}
 .tbbtn.on{border-color:var(--acc);color:var(--acc);}
+/* [istek: "sesli komut butonunu sığdırın önüne koy ve icon renkli ve
+   büyük olsun"] Diğer araç çubuğu butonlarından belirgin şekilde ayrılsın
+   diye ikon 14px yerine 20px (yukarıdaki svg width/height) ve rengi hep
+   canlı turuncu-kırmızı gradyan — dinlemiyorken de sönük değil, aktif
+   dursun ki kolayca fark edilsin. Dinlerken (voice-listening class'ı)
+   nabız gibi büyüyüp küçülen bir halka animasyonu ekleniyor — mikrofonun
+   gerçekten dinlediğini görsel olarak da belli etsin diye. */
+#voiceCmdBtn{
+  background:linear-gradient(135deg,#f97316,#ef4444);
+  border:1px solid rgba(255,255,255,.25);
+  color:#fff;
+  padding:8px 11px;
+  box-shadow:0 2px 10px rgba(239,68,68,.35);
+}
+#voiceCmdBtn:hover{color:#fff;border-color:rgba(255,255,255,.4);box-shadow:0 3px 14px rgba(239,68,68,.5);}
+#voiceCmdBtn.voice-listening{
+  background:linear-gradient(135deg,#ef4444,#dc2626);
+  animation:voiceCmdPulse 1.1s ease-in-out infinite;
+}
+@keyframes voiceCmdPulse{
+  0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55);}
+  50%{box-shadow:0 0 0 9px rgba(239,68,68,0);}
+}
+#voiceCmdBtn.voice-unsupported{opacity:.4;cursor:not-allowed;filter:grayscale(1);}
 
 #body{
   flex:1;display:flex;overflow:hidden;
@@ -1834,6 +1858,9 @@ select:focus-visible, textarea:focus-visible,
       </button>
       <button class="tbbtn hm" onclick="toggleHelp()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M20 5H4a1 1 0 00-1 1v10a1 1 0 001 1h3v3l4-3h9a1 1 0 001-1V6a1 1 0 00-1-1zm-9 10H9v-2h2v2zm3.5-4c-.5.7-1.2 1-1.5 1.3V13h-2v-2.5l.8-.5c.7-.5 1.2-.9 1.2-1.5a1 1 0 00-2 0h-2a3 3 0 016 0c0 1.2-.7 2-2.5 3z"/></svg>
+      </button>
+      <button class="tbbtn" id="voiceCmdBtn" onclick="toggleVoiceCommand()" title="Sesli Komut">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 003-3V5a3 3 0 00-6 0v6a3 3 0 003 3zm5-3a5 5 0 01-10 0H5a7 7 0 006 6.92V21h2v-3.08A7 7 0 0019 11h-2z"/></svg>
       </button>
       <button class="tbbtn" id="tb-fitbtn" onclick="cycleFit()" title="Görüntü Modu (Z)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M21 3H3v18h18V3zm-2 16H5V5h14v14zm-4-4h-4v-4h4v4z"/></svg>
@@ -6955,6 +6982,219 @@ function updMediaSessionMeta(ch,now){
     });
   }catch(e){}
 }
+
+/* ══ SESLİ KOMUT ══
+   [istek: "Sesli komut özelliği getirelim atv aç dediğinde, sonraki
+   kanalı aç, önceki kanal aç dediklerinde kanallar değişsin, duraklat,
+   10 saniye 1 dakika 2,3,5,10 dk 10 dakika 30 saniye gibi ileri-geri sar
+   dediğin sarsın sesli komut butonunu sığdırın önüne koy ve icon renkli
+   ve büyük olsun"]
+   Web Speech API (SpeechRecognition), Türkçe (tr-TR) tek seferlik dinleme
+   modunda kullanılıyor — sürekli (continuous) dinleme yerine buton her
+   basıldığında bir komut dinler, sonucu işler, otomatik kapanır. Bu hem
+   pil/veri tasarrufu sağlar hem de "sürekli her sesi komut sanma"
+   riskini ortadan kaldırır (kullanıcı ne zaman komut vereceğini kendi
+   seçiyor — tam da fiziksel bir "bas konuş" düğmesi gibi).
+   Tarayıcı desteklemiyorsa (SpeechRecognition yok) buton soluk/tıklanamaz
+   hale getirilip dokunulduğunda bilgilendirici bir toast gösterilir. */
+const VoiceSR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let voiceRecognition = null;
+let voiceListening = false;
+
+// Sesli komut eşleştirmesinde Türkçe küçük harfe çevirme + noktalama/
+// gereksiz kelime temizliği. "İ/I" harflerinin İngilizce toLowerCase()'de
+// yanlış küçülmesini (İ→i̇, I→ı değil i) önlemek için Türkçe'ye özel
+// karakter eşlemesi elle yapılıyor.
+function voiceNormalize(s){
+  return (s||'')
+    .replace(/İ/g,'i').replace(/I/g,'ı')
+    .toLowerCase()
+    .replace(/[.,!?;:'"]/g,'')
+    .trim();
+}
+// Sayı kelimelerini (bir, iki, on, otuz...) rakama çevirir — "3 dakika
+// ileri sar" hem rakamla hem "üç dakika ileri sar" yazıyla gelebiliyor,
+// SpeechRecognition genelde rakamla döndürüyor ama telaffuza göre yazıyla
+// da gelebilir; ikisini de yakalamak için basit bir sayı-kelime tablosu.
+const VOICE_NUM_WORDS={sıfır:0,bir:1,iki:2,üç:3,dört:4,beş:5,altı:6,yedi:7,sekiz:8,dokuz:9,on:10,
+  yirmi:20,otuz:30,kırk:40,elli:50};
+function voiceWordsToNumber(text){
+  // Basit birleşik sayılar için (ör. "yirmi beş") onlar+birler toplanır;
+  // IPTV sarma komutlarında pratikte 1-60 aralığı yeterli.
+  const parts=text.trim().split(/\s+/);
+  let total=0,found=false;
+  parts.forEach(w=>{
+    if(w in VOICE_NUM_WORDS){ total+=VOICE_NUM_WORDS[w]; found=true; }
+  });
+  return found?total:null;
+}
+// Metindeki ilk sayıyı (rakam ya da yazıyla) ve varsa birimini (saniye/
+// dakika) çıkarır. Birim belirtilmemişse ("10 sar" gibi eksik komutlarda)
+// null döner — çağıran taraf bunu geçersiz komut sayıp yoksayar, yanlışlıkla
+// rastgele bir süre sarmayı önlemek için.
+function voiceExtractDuration(text){
+  const numMatch=text.match(/\d+/);
+  let amount=numMatch?parseInt(numMatch[0],10):voiceWordsToNumber(text);
+  if(amount==null)return null;
+  const isMinute=/dakika|dakikayı|dk\b/.test(text);
+  const isSecond=/saniye|sn\b/.test(text);
+  if(!isMinute && !isSecond)return null;
+  return isMinute ? amount*60 : amount;
+}
+// Kanal adını sesli komuttan bulur: hem tam/kısmi eşleşme hem Türkçe
+// karakter normalizasyonu (ş/s, ç/c, ğ/g, ı/i, ö/o, ü/u) ile — konuşma
+// tanımanın döndürdüğü metin çoğu zaman kanal adıyla birebir aynı olsa
+// da telaffuz farkları/otomatik düzeltmeler yüzünden küçük sapmalar
+// olabiliyor (ör. "atv" yerine "ey ti vi" algılanması gibi durumlar hariç
+// tutulur — o durumda zaten eşleşme bulunamaz ve kullanıcıya bildirilir).
+function voiceDeaccent(s){
+  return (s||'').toLowerCase()
+    .replace(/ı/g,'i').replace(/ş/g,'s').replace(/ç/g,'c')
+    .replace(/ğ/g,'g').replace(/ö/g,'o').replace(/ü/g,'u');
+}
+function voiceFindChannelIdx(spokenName){
+  const target=voiceDeaccent(spokenName);
+  if(!target)return -1;
+  // Önce tam eşleşme, sonra "içeriyor" — tam eşleşme yanlışlıkla en kısa
+  // adı (ör. "TV") her komutta seçmesini önler.
+  let idx=channels.findIndex(c=>voiceDeaccent(c.name)===target);
+  if(idx>=0)return idx;
+  idx=channels.findIndex(c=>voiceDeaccent(c.name).includes(target));
+  if(idx>=0)return idx;
+  // Kullanıcı kanal adının sadece bir kısmını söylemiş olabilir (ör.
+  // kanal adı "TRT 1 HD" ama komut "trt bir aç") — kelime kelime kesişim
+  // oranına bakarak en iyi adayı seçiyoruz.
+  const words=target.split(/\s+/).filter(w=>w.length>1);
+  if(!words.length)return -1;
+  let best=-1,bestScore=0;
+  channels.forEach((c,i)=>{
+    const cn=voiceDeaccent(c.name);
+    const score=words.filter(w=>cn.includes(w)).length;
+    if(score>bestScore){bestScore=score;best=i;}
+  });
+  return bestScore>0?best:-1;
+}
+
+function voiceApplySeek(seconds,forward){
+  if(mediaMode==='live'){
+    // Canlı yayında gerçek "sarma" yok — DVR olmayan bir yayında ileri/geri
+    // sarma isteği anlamsız olduğundan kullanıcıya net bilgi veriyoruz,
+    // sessizce hiçbir şey yapmamak yerine.
+    toast('Canlı yayında sarma yapılamaz','warn');
+    return;
+  }
+  const target=forward
+    ? Math.min(vodDuration()||Infinity, vid.currentTime+seconds)
+    : Math.max(0, vid.currentTime-seconds);
+  vodCommitSeek(target);
+  const dirTxt=forward?'ileri':'geri';
+  const durTxt=seconds>=60 ? (seconds/60)+' dakika' : seconds+' saniye';
+  toast(durTxt+' '+dirTxt+' sarıldı','ok');
+}
+
+// Tek bir konuşma metnini komuta çevirip uygular. Sırasıyla en spesifik
+// (sarma — sayı+birim gerektirir) komutlardan en genele doğru kontrol
+// ediliyor ki "3 dakika ileri sar" gibi bir cümle yanlışlıkla "ileri"
+// kelimesi geçtiği için kanal değiştirme komutuyla karışmasın.
+function voiceHandleCommand(rawText){
+  const text=voiceNormalize(rawText);
+  if(!text)return;
+
+  // "aç" ile biten ve kanal adı içeren komutlar: "atv aç", "trt 1 aç",
+  // "show tv'yi aç" gibi. Kanal değiştirme/duraklatma/sarma komutlarıyla
+  // çakışmasın diye bunlar EN SONA bırakılıyor (aşağıda), önce daha
+  // spesifik/sabit kalıplar kontrol ediliyor.
+
+  // İleri/geri sarma: "X saniye/dakika ileri/geri sar"
+  const seekFwd=/(ileri|ileriye)\s*(sar|al|atla)|(sar|al|atla).*(ileri|ileriye)/.test(text);
+  const seekBack=/(geri|geriye)\s*(sar|al|atla)|(sar|al|atla).*(geri|geriye)/.test(text);
+  if(seekFwd||seekBack){
+    const dur=voiceExtractDuration(text);
+    if(dur==null){
+      toast('Süre anlaşılamadı, tekrar dener misin? (ör. "10 saniye ileri sar")','warn');
+      return;
+    }
+    voiceApplySeek(dur,seekFwd);
+    return;
+  }
+
+  // Sonraki / önceki kanal
+  if(/sonraki\s*kanal|sıradaki\s*kanal/.test(text)){ nextCh(); return; }
+  if(/önceki\s*kanal|geri\s*al\b/.test(text)){ prevCh(); return; }
+
+  // Oynat / duraklat
+  if(/^duraklat$|\bduraklat\b/.test(text)){ if(!vid.paused) vid.pause(); return; }
+  if(/^(oynat|devam\s*et|başlat)$|\b(oynat|devam\s*et)\b/.test(text)){ if(vid.paused) vid.play().catch(()=>{}); return; }
+
+  // Sessiz aç/kapat
+  if(/sesi\s*kapat|sessize\s*al/.test(text)){ if(!vid.muted) toggleMute(); return; }
+  if(/sesi\s*aç/.test(text)){ if(vid.muted) toggleMute(); return; }
+
+  // Kanal adıyla açma: "<kanal adı> aç" ya da "<kanal adı>'ye/'ya geç"
+  const openMatch=text.match(/^(.+?)\s*(aç|ac|'?y[ae]\s*geç|geç)$/);
+  const channelPhrase=openMatch?openMatch[1]:text;
+  const idx=voiceFindChannelIdx(channelPhrase);
+  if(idx>=0){
+    playIdx(idx);
+    toast(channels[idx].name+' açılıyor','ok');
+    return;
+  }
+
+  toast('Komut anlaşılamadı: "'+rawText+'"','warn');
+}
+
+function voiceSetListeningUI(on){
+  voiceListening=on;
+  const btn=document.getElementById('voiceCmdBtn');
+  if(btn) btn.classList.toggle('voice-listening',on);
+}
+
+function toggleVoiceCommand(){
+  if(!VoiceSR){
+    toast('Bu tarayıcı sesli komutu desteklemiyor','err');
+    return;
+  }
+  if(voiceListening){
+    try{ voiceRecognition && voiceRecognition.stop(); }catch(e){}
+    return;
+  }
+  if(!voiceRecognition){
+    voiceRecognition=new VoiceSR();
+    voiceRecognition.lang='tr-TR';
+    voiceRecognition.continuous=false;
+    voiceRecognition.interimResults=false;
+    voiceRecognition.maxAlternatives=1;
+    voiceRecognition.onresult=(ev)=>{
+      const said=ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
+      if(said) voiceHandleCommand(said);
+    };
+    voiceRecognition.onerror=(ev)=>{
+      // 'no-speech' (hiç konuşulmadı) ve 'aborted' (kullanıcı kendi durdurdu)
+      // sık karşılaşılan/zararsız durumlar — bunlar için hata toast'ı
+      // göstermek gürültü olur, sessizce geçilir.
+      if(ev.error!=='no-speech' && ev.error!=='aborted'){
+        toast('Sesli komut hatası: '+ev.error,'err');
+      }
+    };
+    voiceRecognition.onend=()=>{ voiceSetListeningUI(false); };
+  }
+  try{
+    voiceRecognition.start();
+    voiceSetListeningUI(true);
+    toast('Dinliyorum...','info');
+  }catch(e){
+    // Bazı tarayıcılarda art arda hızlı start() çağrıları InvalidStateError
+    // fırlatır (önceki oturum tam kapanmadan yenisi başlatılmaya
+    // çalışılırsa) — kullanıcıya kısa bir "tekrar dene" mesajı yeterli.
+    toast('Sesli komut başlatılamadı, tekrar dener misin?','err');
+  }
+}
+(function initVoiceButtonSupport(){
+  if(!VoiceSR){
+    const btn=document.getElementById('voiceCmdBtn');
+    if(btn) btn.classList.add('voice-unsupported');
+  }
+})();
 
 /* ══ SWIPE / GESTURE ══
    Normal modda: yatay sürtme = kanal değiştir, sol yarı dikey = parlaklık,
