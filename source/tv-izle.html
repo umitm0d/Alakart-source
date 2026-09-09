@@ -548,6 +548,20 @@ body{
   flex:1;position:relative;background:#000;
   overflow:hidden;
   min-height:0;
+  /* [fix: "standalone açınca sarma çalışıyor, ÜmitMod Store içine srcdoc
+     iframe olarak gömülüyken filmlerde ileri/geri sarma çalışmıyor"]
+     touch-action varsayılan (auto) kalınca, bu sayfa Store'un içinde iç
+     içe (nested) bir iframe olarak çalışırken bazı Android WebView'lar
+     yatay touchmove'u JS'e (preventDefault) ulaşmadan ÖNCE üst sayfanın
+     kendi pan/scroll gesture recognizer'ına yönlendirebiliyor — standalone
+     açılışta (tam sayfa, html{overflow:hidden}, dış scroll konteyner yok)
+     bu native gesture-claim hiç devreye girmediği için sorun görünmüyordu.
+     touch-action:none ile tarayıcıya bu bölgede kendi
+     kaydırma/yakınlaştırma jestlerini hiç uygulamamasını, dokunuşu
+     doğrudan JS'e (touchstart/touchmove handler'larımıza) bırakmasını
+     söylüyoruz — nested iframe/gömülü bağlamda da sarma jesti güvenilir
+     çalışsın diye. */
+  touch-action:none;
 }
 #vid{
   position:absolute;
@@ -634,6 +648,9 @@ body{
 .prog-bar.seekable:hover .prog-fill-knob,.prog-bar.seekable.dragging .prog-fill-knob{transform:translateY(-50%) scale(1);}
 .prog-bar-hit{
   position:absolute;left:0;right:0;top:-12px;bottom:-12px; /* dokunma alanını dikeyde genişletir */
+  /* bkz. #pw'deki touch-action:none notu — seekbar'ın kendi dokunma
+     alanı için de aynı nested-iframe/WebView jest-çakışması geçerli. */
+  touch-action:none;
 }
 /* Sarma sırasında ortada beliren "+10sn / -25sn / 01:24" göstergesi. */
 #seek-toast{
@@ -6928,7 +6945,15 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
     startedInCenter=sx>=W()*CENTER_L&&sx<=W()*CENTER_R;
     seeking=false;
     if(isVodPlaying()){seekPreviewTime=vid.currentTime;seekBaseTime=vid.currentTime;}
-  },{passive:true});
+    // [fix: "Store içine gömülüyken sarma çalışmıyor" — bkz. #pw'deki
+    // touch-action:none notu] Bu listener artık {passive:false}: touch-action
+    // CSS'i çoğu durumda yeterli olsa da, bazı WebView sürümlerinde jestin en
+    // başında (touchstart anında) da preventDefault çağırmak, üst sayfanın
+    // (nested iframe/Store) olası bir pan/scroll gesture'ı "claim" etmesini
+    // baştan engelliyor. Tek parmak dışındaki durumlarda (pinch-zoom vb.)
+    // zaten yukarıdaki erken return ile hiç preventDefault çağrılmıyor.
+    ev.preventDefault();
+  },{passive:false});
 
   pw.addEventListener('touchmove',ev=>{
     if(gestureBlocked)return;
@@ -7177,7 +7202,20 @@ function vodDuration(){
    sürükleyerek sarmada (jest sistemi) AYNI kök sebepten kaynaklanıyordu;
    ikisi de artık bu TEK doğrulamalı/tekrar denemeli fonksiyonu kullanıyor:
    atamadan hemen sonra gerçekten o noktaya ulaşılıp ulaşılmadığı kontrol
-   edilip, ulaşılmadıysa kısa aralıklarla (üzerine binmeden) tekrar denenir. */
+   edilip, ulaşılmadıysa kısa aralıklarla (üzerine binmeden) tekrar denenir.
+   [fix: "standalone'da sarma tutuyor, ÜmitMod Store içine srcdoc iframe
+   olarak gömülüyken (aynı WebView process'i Store'un kendi RTDB
+   dinleyicileri/animasyonlarıyla paylaşılıyor) sarma yine başa/yanlış
+   yere dönüyor"] Eski hali toplam ~10 deneme × 120ms (~1.2sn) ile
+   sınırlıydı ve hls.startLoad(target) zorlaması SADECE 5. denemede
+   (tries===5) bir kez tetikleniyordu — CPU/network standalone'a göre
+   daha yavaş/paylaşımlı olduğunda segment bu dar pencerede
+   yetişmiyor, verify() 10. denemede sessizce pes edip video en son
+   tutan (genelde hedefin öncesindeki) noktada kalıyordu. Artık: (1)
+   toplam deneme sayısı 10'dan 20'ye (~2.4sn'ye kadar), (2) startLoad
+   zorlaması sadece BİR kez değil, tutmuyorsa 5 denemede bir (5, 10,
+   15) tekrar tekrar deneniyor — embed'deki ek gecikmeye rağmen segment
+   gelene kadar birden fazla fırsat tanınıyor. */
 let vodSeekVerifyToken=0;
 function vodCommitSeek(target){
   const myToken=++vodSeekVerifyToken;
@@ -7187,15 +7225,17 @@ function vodCommitSeek(target){
   const verify=()=>{
     if(myToken!==vodSeekVerifyToken)return; // yeni bir seek başladı, bu zinciri bırak
     tries++;
-    if(Math.abs(vid.currentTime-target)>1.5 && tries<10){
+    if(Math.abs(vid.currentTime-target)>1.5 && tries<20){
       // [umidotivi'deki _doSeek yaklaşımı] Düz vid.currentTime ataması art
-      // arda (5. denemeden sonra) hâlâ tutmuyorsa, hedef nokta muhtemelen
+      // arda (her 5. denemeden sonra) hâlâ tutmuyorsa, hedef nokta muhtemelen
       // hls.js'in mevcut buffer/fragman zincirinin dışında ve normal
       // currentTime ataması sessizce yok sayılıyor. Bu noktada hls.js'i
       // eski segment yüklemesini durdurup hedef noktadan yeniden
       // başlatmaya zorluyoruz — umidotivi'nin DVR/VOD sarma kurtarmasıyla
       // aynı desen (stopLoad → currentTime ata → kısa gecikmeyle startLoad).
-      if(tries===5 && typeof hls!=='undefined' && hls){
+      // Tek seferlik değil: ilk zorlama da yetmezse (embed'deki ek CPU/
+      // network gecikmesi yüzünden) 10 ve 15. denemelerde tekrar deneniyor.
+      if(tries%5===0 && typeof hls!=='undefined' && hls){
         try{ hls.stopLoad(); }catch(e){}
         vid.currentTime=target;
         setTimeout(()=>{
