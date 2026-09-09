@@ -6437,7 +6437,14 @@ function loadVodStream(url){
   vid.ontimeupdate=updVodProg;
   vid.ondurationchange=updVodProg;
 
-  const isM3u8=/\.m3u8($|\?)/i.test(url) || isXtreamRedirectUrl(url);
+  // [fix: ".ts VOD/film linkleri de aynı 'Bu formatta oynatılamadı'
+  // hatasını verebiliyordu — bkz. streamLoad'daki wrapRawTsAsHlsPlaylist
+  // notu] .mp4/.mkv gibi gerçek konteyner dosyalarının aksine .ts native
+  // <video>'da (Safari dışında) desteklenmiyor; bu yüzden .ts burada da
+  // isM3u8 yoluna (HLS.js) dahil ediliyor, .mp4/.mkv gibi diğer VOD
+  // konteynerları ise native <video> yolunda kalmaya devam ediyor.
+  const isRawTsVod=/\.ts($|\?)/i.test(url);
+  const isM3u8=/\.m3u8($|\?)/i.test(url) || isXtreamRedirectUrl(url) || isRawTsVod;
   const needsDirect = DIRECT_DOMAINS.some(d=>url.includes(d)) && !DIRECT_EXCEPTIONS.some(d=>url.includes(d));
   const needsStreamProxy = !needsDirect && REFERER_PROTECTED_DOMAINS.some(d=>url.includes(d));
   // [fix: "ip.gw25.net gibi Xtream linkleri redirect zincirini takip
@@ -6448,9 +6455,11 @@ function loadVodStream(url){
   // deniyoruz; hata halinde normal STREAM_PROXY/STREAM_PROXY2 zincirine
   // (bkz. ERROR handler'daki fallback) yine düşülebilir.
   const needsXtreamResolve = isXtreamRedirectUrl(url);
+  const wrapVodIfTs=(u)=>isRawTsVod?wrapRawTsAsHlsPlaylist(u):u;
 
   if(isM3u8 && typeof Hls!=='undefined' && Hls.isSupported()){
-    const startVodHls=(streamUrl)=>{
+    const startVodHls=(rawStreamUrl)=>{
+      const streamUrl=wrapVodIfTs(rawStreamUrl);
       if(hls){hls.destroy();hls=null;}
       hls=new Hls({
         enableWorker:true,
@@ -6546,13 +6555,17 @@ function loadVodStream(url){
         fallbackDone=true;
         console.error('VOD HLS hatası:',d);
         hls.destroy();hls=null;
-        if(!streamUrl.includes(XTREAM_RESOLVE_PROXY)&&needsXtreamResolve){
+        // [fix: ".ts sarmalandığında streamUrl artık bir Blob URL'i —
+        // proxy adres kontrollerinin ASIL (sarmalanmamış) rawStreamUrl
+        // üzerinden yapılması gerekir, yoksa .includes() hep false
+        // dönüp fallback zinciri yanlış adımı tekrar tekrar dener.]
+        if(!rawStreamUrl.includes(XTREAM_RESOLVE_PROXY)&&needsXtreamResolve){
           setStatus('Yedek bağlantı deneniyor...','buf');
           startVodHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(url));
-        }else if(!streamUrl.includes(STREAM_PROXY)&&!streamUrl.includes(STREAM_PROXY2)){
+        }else if(!rawStreamUrl.includes(STREAM_PROXY)&&!rawStreamUrl.includes(STREAM_PROXY2)){
           setStatus('Yedek bağlantı deneniyor...','buf');
           startVodHls(STREAM_PROXY+encodeURIComponent(url));
-        }else if(!streamUrl.includes(STREAM_PROXY2)){
+        }else if(!rawStreamUrl.includes(STREAM_PROXY2)){
           setStatus('Yedek bağlantı deneniyor...','buf');
           startVodHls(STREAM_PROXY2+encodeURIComponent(url));
         }else{
@@ -7316,7 +7329,12 @@ function playResolvedEmbedUrl(url){
   if(hls){hls.destroy();hls=null;}
   vid.pause(); vid.removeAttribute('src'); vid.load();
   vid.dataset.fit=curFit;
-  const isM3u8=/\.m3u8($|\?)/i.test(url)||url.includes('/hls/');
+  // [fix: ".ts yayınları — bkz. streamLoad'daki wrapRawTsAsHlsPlaylist notu]
+  // Aynı sebeple burada da çıplak .ts linkleri native <video>'ya değil,
+  // sahte tek-segmentli m3u8 ile sarılıp HLS.js'e veriliyor.
+  const isRawTsEmbed=/\.ts($|\?)/i.test(url);
+  const isM3u8=/\.m3u8($|\?)/i.test(url)||url.includes('/hls/')||isRawTsEmbed;
+  const hlsSourceUrl=isRawTsEmbed?wrapRawTsAsHlsPlaylist(url):url;
   if(isM3u8 && typeof Hls!=='undefined' && Hls.isSupported()){
     hls=new Hls({enableWorker:true,maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:30});
     hls.on(Hls.Events.MANIFEST_PARSED,()=>{vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);});
@@ -7337,12 +7355,35 @@ function playResolvedEmbedUrl(url){
       showSpin(false);
       toast('Bulunan bağlantı oynatılamadı','err');
     });
-    hls.attachMedia(vid); hls.loadSource(url);
+    hls.attachMedia(vid); hls.loadSource(hlsSourceUrl);
   }else{
     vid.src=url; vid.load(); vid.play().catch(()=>{});
     vid.oncanplay=()=>{showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);};
     vid.onerror=()=>{showSpin(false);toast('Bulunan bağlantı oynatılamadı','err');};
   }
+}
+
+// [fix: ".ts yayınları 'Bu formatta oynatılamadı' hatası veriyordu"]
+// Çıplak bir .ts adresini HLS.js'in anlayacağı bir "manifest"e çevirir:
+// tek segmentli, ENDLIST'siz (canlı sayılan) bir m3u8 metni üretip
+// bunu bir Blob URL olarak döndürür. HLS.js bu Blob URL'i normal bir
+// .m3u8 gibi indirip parse eder, içindeki tek satırlık segment adresini
+// (yani asıl .ts linkini) kendi TS demux/remux motoruyla çekip MSE
+// üzerinden oynatır. ENDLIST etiketi bilerek KONULMAZ; bu sayede
+// HLS.js akışı "canlı" (live) sayar ve segmenti periyodik olarak
+// yeniden ister — tıpkı sürekli akan gerçek bir TS yayını gibi.
+// EXTINF süresi rastgele büyük bir değer (yayının sonu gelmediği
+// müddetçe hiç bitmeyecek şekilde); gerçek süre zaten kullanılmıyor.
+function wrapRawTsAsHlsPlaylist(tsUrl){
+  const playlist =
+    '#EXTM3U\n'+
+    '#EXT-X-VERSION:3\n'+
+    '#EXT-X-TARGETDURATION:600\n'+
+    '#EXT-X-MEDIA-SEQUENCE:0\n'+
+    '#EXTINF:600.0,\n'+
+    tsUrl+'\n';
+  const blob=new Blob([playlist],{type:'application/vnd.apple.mpegurl'});
+  return URL.createObjectURL(blob);
 }
 
 function streamLoad(rawUrl){
@@ -7379,12 +7420,25 @@ function streamLoad(rawUrl){
   // eder (sender ekranı önizleme gibi kalır, gerçek görüntü Cast cihazında).
   if(typeof gcastSession!=='undefined' && gcastSession) loadCurrentIntoCastSession();
 
-  // Tekli .ts yayınları (m3u8 manifest DEĞİL, doğrudan MPEG-TS akışı):
-  // HLS.js bir .m3u8/.ts manifest listesi bekler, çıplak bir .ts akışını
-  // "manifest parse hatası" ile reddeder ve ekran siyah kalır. Bu yüzden
-  // .ts uzantılı linkleri HLS.js'e hiç sokmadan doğrudan <video> ile
-  // (tarayıcının native MSE/Media Source demux'ı üzerinden) açıyoruz.
-  const isRawTs=/\.ts($|\?)/i.test(rawUrl);
+  // [fix: ".ts yayınları 'Bu formatta oynatılamadı' hatası veriyordu"]
+  // Kök sebep: bu link doğrudan native <video> etiketine (vid.src=...)
+  // veriliyordu. Chrome/Firefox/Edge/Android WebView'in native
+  // demux'ı MPEG-TS konteynerini DOĞRUDAN desteklemiyor (yalnızca
+  // Safari destekler) — bu yüzden "Bu formatta oynatılamadı" hatası
+  // çıkıyordu. HLS.js'in kendisi de çözüm değil: hls.loadSource(url)
+  // verilen adresi "manifest metni" sanıp parse etmeye çalışır; çıplak
+  // bir .ts adresi geçerli bir #EXTM3U metni DÖNDÜRMEZ (video binary
+  // datası döner), bu yüzden HLS.js de "manifest parse hatası" ile
+  // reddeder. Çözüm: .ts linkini olduğu gibi hiçbir yere vermeden,
+  // onu SARAN, tek segmentli sahte bir HLS playlist (m3u8 metni)
+  // üretip bunu bir Blob URL olarak HLS.js'e manifest diye veriyoruz
+  // (bkz. wrapRawTsAsHlsPlaylist). Playlist'te ENDLIST YOK — bu da
+  // HLS.js'in bunu "canlı yayın" sayıp segmenti periyodik olarak
+  // yeniden çekmesini sağlıyor, tıpkı gerçek bir canlı TS akışı gibi.
+  // Böylece .ts içeriği yine HLS.js'in kendi TS demux/remux motorundan
+  // geçip MSE üzerinden oynatılıyor — native <video>'nun konteyner
+  // desteğine hiç ihtiyaç kalmıyor.
+  const isRawTs=false;
   // .mp4 linkleri de m3u8 manifest DEĞİLDİR — HLS.js'e verilirse "manifest
   // parse hatası" ile reddedilir. Ayrıca bazı sağlayıcılar (red23.eu gibi)
   // .mp4 isteğinde 302 ile FARKLI bir domaine (anti-hotlink/token korumalı)
@@ -7457,9 +7511,25 @@ function streamLoad(rawUrl){
   // domain+token'a yönlenebiliyor, tarayıcı bunu takip edemeyebiliyor.
   const needsXtreamResolve = !needsDirect && isXtreamRedirectUrl(rawUrl);
 
+  // [fix: ".ts yayınları] Bu değişken startHls fonksiyon gövdesi
+  // tarafından kullanılıyor (closure); JS'te const'lar aynı bloğun
+  // kalanında normal erişilebilir olduğundan ve startHls'in gerçek
+  // çağrıları bu satırdan SONRA yapıldığından güvenlidir — yine de
+  // netlik için fonksiyon tanımından hemen önce tutuluyor.
+  const isTsExtension=/\.ts($|\?)/i.test(rawUrl);
   function startHls(streamUrl){
+    // [fix: ".ts yayınları — bkz. wrapRawTsAsHlsPlaylist tanımındaki ana
+    // not] streamUrl burada HER ZAMAN gerçek (proxy'li olabilir ama
+    // sarmalanmamış) adres olarak tutulur — aşağıdaki tüm .includes()
+    // fallback kontrolleri bu adres üzerinden çalışır. Sarmalama SADECE
+    // HLS.js'e verilecek son kaynak (loadSourceUrl) için, en sonda
+    // yapılır; Hls.isSupported() değilse (nadir) native <video>'ya da
+    // ham streamUrl değil, aynı sarmalı kaynak verilmeli — çünkü native
+    // zaten .ts'i açamadığı için bu kod yoluna hiç girmemesi gerekirdi,
+    // ama garanti olsun diye o dalda da sarmalı kaynağı kullanıyoruz.
+    const loadSourceUrl=isTsExtension?wrapRawTsAsHlsPlaylist(streamUrl):streamUrl;
     if(typeof Hls==='undefined'||!Hls.isSupported()){
-      vid.src=streamUrl; vid.load();
+      vid.src=loadSourceUrl; vid.load();
       vid.play().catch(e=>console.warn('Native play hatası:',e));
       return;
     }
@@ -7570,15 +7640,24 @@ function streamLoad(rawUrl){
       }else{
         setStatus('Akış hatası','err');
         showSpin(false);
-        vid.src=rawUrl;vid.load();vid.play().catch(()=>{});
+        // [fix] .ts için son çare native <video>'ya düşmek eskiden bu
+        // hatanın asıl kaynağıydı (bkz. yukarıdaki ana yorum) — bu yüzden
+        // .ts ise burada native'e düşmüyoruz; native fallback yalnızca
+        // .ts OLMAYAN akışlar için anlamlı (o durumda zaten HLS.js
+        // desteklenmiyor demektir).
+        if(!isTsExtension){ vid.src=rawUrl;vid.load();vid.play().catch(()=>{}); }
       }
     });
 
     hls.attachMedia(vid);
-    hls.loadSource(streamUrl);
+    hls.loadSource(loadSourceUrl);
   }
 
-  // ── Karar: hangi URL ile başlanacak ──
+  // ── Karar: hangi URL ile başlanacak (isTsExtension yukarıda, startHls
+  //    tanımından önce belirlendi; sarmalama startHls İÇİNDE, loadSource
+  //    çağrısına hemen önce yapılıyor — fallback zincirindeki
+  //    streamUrl.includes(...) kontrolleri gerçek proxy adresine baksın
+  //    diye, Blob URL'e değil) ──
   if(needsXtreamResolve){
     startHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl));  // Xtream redirect-zinciri → sunucu taraflı çözüm
   }else if(needsStreamProxy){
@@ -7588,7 +7667,7 @@ function streamLoad(rawUrl){
   }else if(rawUrl.startsWith('http:')){
     startHls(STREAM_PROXY+encodeURIComponent(rawUrl));       // Mixed content → proxy zorunlu
   }else{
-    startHls(rawUrl);                                        // Normal HLS → önce direkt dene
+    startHls(rawUrl);                                        // Normal HLS → önce direkt dene (.ts dahil)
   }
 
   vid.onwaiting=()=>{showSpin(true);setStatus('Tamponlanıyor...','buf');};
