@@ -91,13 +91,21 @@ if(typeof Hls==='undefined'){
 <!-- mpegts.js: HLS.js'in wrap hilesi çalışmayan sonsuz MPEG-TS akışları
      (uzantılı veya uzantısız) için gerçek HTTP-TS demux desteği.
      Mert Stream / ExoPlayer'ın native TS açabilmesinin web karşılığı. -->
-<script src="https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js"></script>
 <script>
-if(typeof mpegts==='undefined'){
-  var mtsScript=document.createElement('script');
-  mtsScript.src='https://unpkg.com/mpegts.js@1.7.3/dist/mpegts.min.js';
-  document.head.appendChild(mtsScript);
-}
+window._mpegtsReady=new Promise(function(resolve){
+  function tryLoad(urls,i){
+    if(i>=urls.length){resolve(false);return;}
+    var s=document.createElement('script');
+    s.onload=function(){resolve(true);};
+    s.onerror=function(){tryLoad(urls,i+1);};
+    s.src=urls[i];
+    document.head.appendChild(s);
+  }
+  tryLoad([
+    'https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.min.js',
+    'https://unpkg.com/mpegts.js@1.7.3/dist/mpegts.min.js'
+  ],0);
+});
 </script>
 <!-- Google Cast Web Sender SDK — PWA/standalone modda Remote Playback API'nin
      (video.remote.prompt) izin sorunlarına takılmadan, Chromecast cihazlarını
@@ -6484,7 +6492,7 @@ function loadVodStream(url){
   const wrapVodIfTs=(u)=>isRawTsVod?wrapRawTsAsHlsPlaylist(u):u;
 
   // [fix: VOD .ts yayınları — mpegts.js ile doğrudan demux]
-  if(isRawTsVod && typeof mpegts!=='undefined' && mpegts.getFeatureList().mseMp2tSupported){
+  if(isRawTsVod && typeof mpegts!=='undefined'){
     const proxyUrl=(url.startsWith('http:')||needsStreamProxy||needsXtreamResolve)
       ? STREAM_PROXY+encodeURIComponent(url) : url;
     playWithMpegts(proxyUrl, url);
@@ -7413,7 +7421,41 @@ function playResolvedEmbedUrl(url){
 // wrapRawTsAsHlsPlaylist blob hilesi yerine mpegts.js kullanarak
 // MPEG-TS akışını doğrudan MSE'ye besler — ExoPlayer/Mert Stream
 // native davranışının web karşılığı.
+function _hlsFallbackForTs(streamUrl, rawUrl){
+  const tsWrapUrl=wrapRawTsAsHlsPlaylist(streamUrl);
+  if(hls){hls.destroy();hls=null;}
+  hls=new Hls({enableWorker:true,liveSyncDurationCount:3,liveMaxLatencyDurationCount:Infinity,
+    backBufferLength:0,maxBufferLength:12,maxMaxBufferLength:24,capLevelToPlayerSize:true,
+    fragLoadingMaxRetry:3,manifestLoadingMaxRetry:1,manifestLoadingTimeOut:8000,startLevel:-1,
+    xhrSetup:function(xhr){xhr.withCredentials=false;try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}}
+  });
+  hls.on(Hls.Events.MANIFEST_PARSED,()=>{vid.play().catch(()=>{});setFit(curFit);setStatus((channels[curIdx]?.name||''),'ok');});
+  hls.on(Hls.Events.ERROR,(_,d)=>{
+    if(!d.fatal)return;
+    hls.destroy();hls=null;
+    setStatus('Bu formatta oynatılamadı','err');
+    showSpin(false);
+    toast('Tarayıcı bu yayını oynatamıyor. VLC gibi bir oynatıcıda deneyin.','err');
+    showExternalPlayerHint(rawUrl);
+  });
+  hls.attachMedia(vid);
+  hls.loadSource(tsWrapUrl);
+}
+
 function playWithMpegts(streamUrl, rawUrl){
+  // mpegts.js henüz yüklenmediyse Promise ile bekle
+  if(typeof mpegts==='undefined'){
+    setStatus('Bağlanıyor...','buf');
+    (window._mpegtsReady||Promise.resolve(false)).then(ok=>{
+      if(ok && typeof mpegts!=='undefined'){
+        playWithMpegts(streamUrl,rawUrl);
+      }else{
+        // mpegts CDN'e ulaşılamadı → HLS blob wrap
+        _hlsFallbackForTs(streamUrl, rawUrl);
+      }
+    });
+    return;
+  }
   if(window._mts){try{window._mts.destroy();}catch(e){}window._mts=null;}
   setStatus('Bağlanıyor...','buf');
   const player=mpegts.createPlayer({
@@ -7451,23 +7493,7 @@ function playWithMpegts(streamUrl, rawUrl){
       setStatus('Yedek bağlantı deneniyor...','buf');
       playWithMpegts(STREAM_PROXY2+encodeURIComponent(rawUrl), rawUrl);
     }else{
-      // Son çare: wrapRawTsAsHlsPlaylist blob ile dene
-      setStatus('HLS modunda deneniyor...','buf');
-      if(hls){hls.destroy();hls=null;}
-      hls=new Hls({enableWorker:true,liveSyncDurationCount:3,liveMaxLatencyDurationCount:Infinity,
-        backBufferLength:0,maxBufferLength:12,maxMaxBufferLength:24,capLevelToPlayerSize:true,
-        fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1,manifestLoadingTimeOut:6000,startLevel:-1});
-      hls.on(Hls.Events.MANIFEST_PARSED,()=>{vid.play().catch(()=>{});setStatus((channels[curIdx]?.name||''),'ok');});
-      hls.on(Hls.Events.ERROR,(_,d)=>{
-        if(!d.fatal)return;
-        hls.destroy();hls=null;
-        setStatus('Bu formatta oynatılamadı','err');
-        showSpin(false);
-        toast('Tarayıcı bu yayını oynatamıyor. VLC gibi bir oynatıcıda deneyin.','err');
-        showExternalPlayerHint(rawUrl);
-      });
-      hls.attachMedia(vid);
-      hls.loadSource(wrapRawTsAsHlsPlaylist(rawUrl));
+      _hlsFallbackForTs(rawUrl, rawUrl);
     }
   });
   player.on(mpegts.Events.MEDIA_INFO,()=>{
@@ -7650,7 +7676,7 @@ function streamLoad(rawUrl){
     // wrapRawTsAsHlsPlaylist blob hilesi yerine mpegts.js kullanıyoruz.
     // mpegts.js HTTP üzerinden akan MPEG-TS'i gerçekten demux eder —
     // Mert Stream/ExoPlayer'ın native yaptığının web karşılığı.
-    if(isTsExtension && typeof mpegts!=='undefined' && mpegts.getFeatureList().mseMp2tSupported){
+    if(isTsExtension && typeof mpegts!=='undefined'){
       playWithMpegts(streamUrl, rawUrl);
       return;
     }
@@ -7769,7 +7795,7 @@ function streamLoad(rawUrl){
         // binary TS dönüyorsa — mpegts.js ile dene, o da başarısız olursa blob wrap.
         tsWrapTried=true;
         setStatus('TS yayını deneniyor...','buf');
-        if(typeof mpegts!=='undefined' && mpegts.getFeatureList().mseMp2tSupported){
+        if(typeof mpegts!=='undefined'){
           playWithMpegts(rawUrl, rawUrl);
         }else{
           const tsWrapUrl=wrapRawTsAsHlsPlaylist(rawUrl);
