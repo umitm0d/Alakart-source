@@ -55655,6 +55655,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
   <script>
     (function() {
       let tvLoaded = false;
+      // [bugfix: "gömülüyken Xtream yayınları açmıyor"] KÖK NEDEN:
+      // ensureTvLoaded() tvLoaded=true bayrağını iframe.srcdoc atanmadan
+      // ÖNCE, senkron olarak set ediyordu (sadece "yükleme başlatıldı"
+      // anlamına geliyordu — "iframe gerçekten hazır" değil). Ama
+      // tvSendLoadAndLaunch() TAM OLARAK bu bayrağa bakıp "tvLoaded true
+      // ise hemen gönder" kararı veriyordu. Sonuç: openXtreamInTv() ilk
+      // açılışta openTv()->ensureTvLoaded() çağırır çağırmaz tvLoaded
+      // true olduğu için, iframe'in 'load' event'i HENÜZ ateşlenmeden ve
+      // içindeki tv-izle.html kendi message dinleyicisini bağlamadan
+      // load-and-launch postMessage'ı hemen gönderiliyordu — mesaj boşa
+      // gidiyor, kanal/Xtream hiç açılmıyordu. Çözüm: "srcdoc atandı" ile
+      // "iframe gerçekten yüklendi" ayrı bayraklara ayrıldı; gönderim
+      // kararı SADECE tvIframeReady'e bakıyor.
+      let tvIframeReady = false;
       // Sekmeler arası geçişte yayının arkada gereksiz yere internet/pil
       // harcamaya devam etmemesi için otomatik durdur/devam mekanizması.
       // tvManuallyStopped: kullanıcı durdur butonuna kendi basmışsa true olur,
@@ -55662,6 +55676,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // tvAutoPaused: sekme değişimi yüzünden otomatik durduysa true olur.
       let tvManuallyStopped = false;
       let tvAutoPaused = false;
+      // [bugfix, bkz. ensureTvLoaded] iframe henüz gerçekten hazır değilken
+      // gelen bir load-and-launch isteği burada bekletilir, 'load'
+      // event'inde otomatik gönderilir.
+      let tvPendingLaunch = null;
       function tvPostToIframe(type) {
         const iframe = document.getElementById('tvIframe');
         if (!iframe || !iframe.contentWindow) return;
@@ -55723,6 +55741,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       function ensureTvLoaded() {
         if (tvLoaded) return;
         tvLoaded = true;
+        tvIframeReady = false;
         const iframe = document.getElementById('tvIframe');
         const overlay = document.getElementById('tvLoadingOverlay');
         const srcEl = document.getElementById('tvSourceB64');
@@ -55731,12 +55750,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           let html = b64ToUtf8Tv(srcEl.textContent.trim());
           html = tvInjectStorageSnapshot(html);
           iframe.addEventListener('load', () => {
+            tvIframeReady = true;
             if (overlay) overlay.style.display = 'none';
             tvSendTheme();
             tvSendTvState();
             // TVBox D-pad: aynı sebeple (bkz. ensureStudioLoaded), TV İzle
             // iframe'ine de yüklenince otomatik focus veriyoruz.
             iframe.focus();
+            // [bugfix] iframe hazır olur olmaz, tam da bu bekleme
+            // yüzünden kuyrukta bırakılmış bir load-and-launch isteği
+            // varsa (bkz. tvSendLoadAndLaunch) şimdi gönderiliyor.
+            if (tvPendingLaunch) {
+              const p = tvPendingLaunch;
+              tvPendingLaunch = null;
+              tvSendLoadAndLaunch(p);
+            }
           }, { once: true });
           iframe.srcdoc = html;
         } catch (e) {
@@ -55981,13 +56009,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const send = () => {
           try { iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'load-and-launch', payload: payload }, '*'); } catch (e) {}
         };
-        if (tvLoaded) {
-          // İframe zaten yüklüyse (ör. kullanıcı daha önce TV İzle'yi
-          // açıp kapatmışsa) contentWindow hemen hazırdır.
+        if (tvIframeReady) {
+          // iframe zaten fiilen yüklenmiş (load event'i ateşlenmiş) —
+          // contentWindow ve içindeki message dinleyicisi hazır.
           send();
         } else {
-          const iframeEl = document.getElementById('tvIframe');
-          iframeEl.addEventListener('load', () => { send(); }, { once: true });
+          // Henüz hazır değil: srcdoc atanmamış olabilir (ilk açılış) YA
+          // DA atanmış ama 'load' event'i henüz gelmemiş olabilir. İki
+          // durumda da isteği kuyruğa alıp ensureTvLoaded()'ın load
+          // handler'ının otomatik göndermesine bırakıyoruz — sabit bir
+          // tek seferlik 'load' dinleyicisi eklemek, ensureTvLoaded()
+          // zaten kendi 'load' dinleyicisini bağlamışsa (about:srcdoc
+          // + { once:true }) burada ikinci bir dinleyici DOM'da iframe
+          // henüz o an mevcut değilse bağlanamayabilir; bu yüzden merkezi
+          // kuyruk (tvPendingLaunch) daha güvenilir.
+          tvPendingLaunch = payload;
         }
       }
       // M3U Listeleri kartındaki "TV İzle'de Aç" butonu bunu çağırır.
