@@ -1356,6 +1356,7 @@ html.tv-device #pw.shov #ov{opacity:1;pointer-events:auto;}
 }
 .vcard-typebadge.tb-vod{background:rgba(249,115,22,.85);}
 .vcard-typebadge.tb-series{background:rgba(139,92,246,.85);}
+.vcard-typebadge.tb-warn{background:rgba(239,68,68,.85);}
 .vcard-resume{
   position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,.4);
 }
@@ -3863,6 +3864,13 @@ async function xtLoadAll(xt){
     rating:c.rating||'',
     year:(c.releasedate||c.release_date||'').slice(0,4),
     ext:c.container_extension||'mp4',
+    // [özellik: "MKV/AVI gibi tarayıcının native <video> ile decode
+    // edemeyeceği konteynerleri baştan işaretle"] MediaError code 4
+    // (MEDIA_ERR_SRC_NOT_SUPPORTED) genelde bu uzantılarda HEVC/AC3 gibi
+    // Chrome/Android WebView'ın oynatamadığı codec kombinasyonlarından
+    // gelir — kullanıcıyı 3 proxy denemesiyle boşuna bekletmek yerine
+    // kart üzerinde ve oynatma anında baştan uyaralım.
+    browserUnsupported:['mkv','avi','wmv','flv','ts','m2ts','divx','vob'].includes((c.container_extension||'mp4').toLowerCase()),
     added:parseInt(c.added,10)||0,
     url:baseUrl+'/movie/'+encodeURIComponent(user)+'/'+encodeURIComponent(pass)+'/'+c.stream_id+'.'+(c.container_extension||'mp4')
   }));
@@ -3951,6 +3959,9 @@ async function xtFetchSeriesInfo(xt,seriesId,specials){
       duration:ep.info&&ep.info.duration||'',
       still:ep.info&&(ep.info.movie_image||ep.info.cover)||'',
       ext:ep.container_extension||'mp4',
+      // [özellik: bkz. vod map'indeki aynı isimli alan/not — dizi
+      // bölümlerinde de MKV/AVI vb. konteynerler tarayıcıda oynatılamaz]
+      browserUnsupported:['mkv','avi','wmv','flv','ts','m2ts','divx','vob'].includes((ep.container_extension||'mp4').toLowerCase()),
       url:baseUrl+'/series/'+encodeURIComponent(xt.user)+'/'+encodeURIComponent(xt.pass)+'/'+ep.id+'.'+(ep.container_extension||'mp4')
     }));
     seasonsOut.push({season:parseInt(seasonNum,10),episodes:list});
@@ -5692,7 +5703,17 @@ function vcFillPoolCard(d,item,isVod,showTypeBadge){
   // sekmesinde her kartın türünü ayırt etmek için sağ üstte küçük bir
   // "Film"/"Dizi" rozeti gösterilir; normal Filmler/Diziler sekmelerinde
   // (zaten tek tür listelendiğinden) gereksiz olduğundan gizli kalır.
-  if(showTypeBadge){
+  // [özellik: "MKV/AVI gibi tarayıcının oynatamayacağı içerikleri kart
+  // üzerinde baştan işaretle"] browserUnsupported true ise, normal
+  // Film/Dizi tür rozetinin yerine (varsa) kırmızı bir uzantı uyarısı
+  // gösteriyoruz — kullanıcı açmadan önce bu içeriğin tarayıcıda
+  // çalışmayacağını görsün. showTypeBadge'den bağımsız çalışır (Filmler/
+  // Diziler sekmelerinde tür rozeti zaten gizliyken de bu uyarı çıkmalı).
+  if(item.browserUnsupported){
+    els.typeBadge.style.display='';
+    els.typeBadge.textContent=(item.ext||'').toUpperCase();
+    els.typeBadge.className='vcard-typebadge tb-warn';
+  }else if(showTypeBadge){
     els.typeBadge.style.display='';
     els.typeBadge.textContent=isVod?'FİLM':'DİZİ';
     els.typeBadge.className='vcard-typebadge'+(isVod?' tb-vod':' tb-series');
@@ -7234,6 +7255,20 @@ function closeDetailModal(fromPopstate){
 function playVod(item){
   curPlayItem={kind:'vod',id:item.id,name:item.name,url:item.url,poster:item.poster};
   openPlayerOverlay(item.name, item.poster);
+  // [özellik: "MKV/AVI vb. konteynerler için 3 proxy'yi boşuna deneyip
+  // kullanıcıyı 15sn bekletmek yerine anında harici oynatıcı öner"]
+  // xtLoadAll'da işaretlenen browserUnsupported true ise loadVodStream'in
+  // tüm proxy/HLS/mpegts zincirine hiç girmiyoruz — sonuç zaten code 4
+  // (MEDIA_ERR_SRC_NOT_SUPPORTED) ile bitecek, o yüzden doğrudan
+  // vodGiveUp'un verdiği "harici oynatıcı" yönlendirmesine gidiyoruz.
+  if(item.browserUnsupported){
+    showSpin(false);
+    setStatus('Bu codec tarayıcıda desteklenmiyor','err');
+    toast('Bu film ('+(item.ext||'').toUpperCase()+') tarayıcının oynatamadığı bir konteyner/codec kullanıyor. VLC gibi harici bir oynatıcı deneyin.','err');
+    showExternalPlayerHint(item.url);
+    updVodSettingsBtnVisibility();
+    return;
+  }
   loadVodStream(item.url);
   maybeOfferResume('vod',item.id);
   updVodSettingsBtnVisibility();
@@ -7249,6 +7284,16 @@ function playEpisode(ep,series){
   // ep.still'e değil, her zaman güvenilir olan series.poster'a bakıyor.
   curPlayItem={kind:'ep',id:ep.id,name:series.name+' — '+((ep.isFirst||ep.isFinal)?ep.title:ep.episode_num+'. '+ep.title),url:ep.url,poster:series.poster,seriesId:series.id,seriesName:series.name,seriesPoster:series.poster};
   openPlayerOverlay(curPlayItem.name, curPlayItem.poster);
+  // [özellik: bkz. playVod'daki aynı isimli not — dizi bölümlerinde de
+  // browserUnsupported ise proxy zincirine girmeden erken uyar]
+  if(ep.browserUnsupported){
+    showSpin(false);
+    setStatus('Bu codec tarayıcıda desteklenmiyor','err');
+    toast('Bu bölüm ('+(ep.ext||'').toUpperCase()+') tarayıcının oynatamadığı bir konteyner/codec kullanıyor. VLC gibi harici bir oynatıcı deneyin.','err');
+    showExternalPlayerHint(ep.url);
+    updVodSettingsBtnVisibility();
+    return;
+  }
   loadVodStream(ep.url);
   maybeOfferResume('ep',ep.id);
   updVodSettingsBtnVisibility();
@@ -8261,8 +8306,24 @@ function vodFinalFallbackMpegts(url){
 }
 function vodGiveUp(url){
   showSpin(false);
-  setStatus('Bu formatta oynatılamadı','err');
-  toast('Tarayıcı bu dosya formatını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
+  // [fix: "MKV/HEVC/AC3 içerikler için 'bağlantı yeniden deneniyor'
+  // hissi veren yanlış/genel hata mesajı"] vid.error.code MediaError
+  // sabitlerinden biridir: code 4 = MEDIA_ERR_SRC_NOT_SUPPORTED (proxy
+  // dosyayı başarıyla getirdi ama tarayıcı bu konteyneri/codec'i decode
+  // edemiyor — genelde MKV+HEVC/AC3), code 2 = MEDIA_ERR_NETWORK (proxy
+  // zinciri de başarısız oldu). İkisini aynı "format desteklenmiyor"
+  // mesajıyla karıştırmak yerine kullanıcıya doğru teşhisi veriyoruz.
+  const err = vid.error;
+  if(err && err.code===4){
+    setStatus('Bu codec tarayıcıda desteklenmiyor','err');
+    toast('Bu içerik tarayıcının oynatamadığı bir codec/konteyner kullanıyor (ör. MKV+HEVC/AC3). VLC gibi harici bir oynatıcı deneyin.','err');
+  }else if(err && err.code===2){
+    setStatus('Bağlantı kurulamadı','err');
+    toast('Sunucuya bağlanılamadı — proxy zinciri de başarısız oldu.','err');
+  }else{
+    setStatus('Bu formatta oynatılamadı','err');
+    toast('Tarayıcı bu dosya formatını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
+  }
   showExternalPlayerHint(url);
 }
 
