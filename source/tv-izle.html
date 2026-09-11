@@ -1771,9 +1771,20 @@ html.vod-skin #ppbtn svg{width:26px;height:26px;}
 .ep-thumb-num{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-weight:800;color:var(--text2);font-size:1rem;}
 .ep-resume-fill{position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--acc);}
 .ep-info{flex:1;min-width:0;}
-.ep-title{font-size:.85rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.ep-title{font-size:.85rem;font-weight:600;display:flex;align-items:center;gap:0;min-width:0;}
+.ep-title-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.ep-final-badge{flex-shrink:0;}
 .ep-sub{font-size:.68rem;color:var(--text2);margin-top:2px;display:flex;align-items:center;gap:6px;}
 .ep-continue-badge{color:var(--acc3);font-weight:700;}
+/* [istek: "Final olanda final rozeti olsun"] Dizi bölüm listesinde
+   "Son Bölüm"/"Final" olarak işaretlenmiş bölümün başlığının yanında
+   görünen küçük vurgulu rozet. */
+.ep-final-badge{
+  display:inline-block;margin-left:7px;padding:1px 7px;border-radius:5px;
+  background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.5);
+  color:#ef4444;font-size:.62rem;font-weight:800;letter-spacing:.4px;
+  vertical-align:middle;
+}
 
 /* Video üzerindeki "Devam Et" onay çubuğu (oynatma başında birkaç sn görünür) */
 #resume-hint{
@@ -3872,6 +3883,7 @@ function injectSpecialEpisodes(seasonsOut,specials){
       if(hasEp1) return; // sağlayıcı zaten normal şekilde 1. bölümü koymuş, dupe etme
       epObj.episode_num=1;
       epObj.season=1;
+      epObj.isFirst=true;
       s1.episodes.unshift(epObj);
     }else{
       // son / final: en yüksek sezonun sonuna eklenir
@@ -3880,6 +3892,7 @@ function injectSpecialEpisodes(seasonsOut,specials){
       const maxNum=last.episodes.reduce((m,e)=>Math.max(m,e.episode_num||0),0);
       epObj.episode_num=maxNum+1;
       epObj.season=last.season;
+      epObj.isFinal=true;
       last.episodes.push(epObj);
     }
   });
@@ -4117,23 +4130,78 @@ function splitEmbedVodFromChannels(chs){
         url:c.url
       });
     }else if(hasOzelBolumWord(c.name)){
-      // [istek: "İlk bölüm olanları canlı yayın kısmına eklemiş"] sayısal
-      // olmayan bölüm sözcüğü (İlk/Son Bölüm, Final) taşıyan tek seferlik
-      // VOD içeriği — live.push() yerine burada VOD'a düşer.
+      // [istek: "Dizilerin ilk bölümleri filmlerde gözüküyor. Son bölüm
+      // ilk bölüm final bölümü yazan listeleride dizilerin bölümlerine
+      // eklesin ilk olanı en başa son final yazanları son bölüm olarak
+      // göstersin. Final olanda final rozeti olsun"]
+      // ÖNCEDEN: "İlk Bölüm"/"Son Bölüm"/"Final" sözcüğü taşıyan (sayısal
+      // bölüm numarası OLMAYAN) tekil VOD içeriği, sayısal bölümlü diğer
+      // kayıtlarla hiç eşleştirilmeden doğrudan vod.push() ile FİLMLER
+      // listesine düşüyordu — aynı dizinin 2., 3., 4. bölümü "Diziler"
+      // sekmesinde bir seri olarak dururken, dizinin ilk/son bölümü ayrı
+      // ayrı birer "film" gibi görünüyordu.
+      // ARTIK: isim OZEL_BOLUM_STRIP_RE ile temizlenip dizi adı elde
+      // edilir, sayısal bölümlü dalın kullandığı AYNI key ((group)+isim)
+      // ile seriesMap'e bakılır — böylece "Daha 17 - 2. Bölüm" ile
+      // "Daha 17 - İlk Bölüm" birbirini bulup TEK dizi altında birleşir.
+      // "ilk" → episode_num, o an sezon 1'deki en küçük numaradan bir
+      // KÜÇÜK verilir (yoksa 1'den başlar) ki sıralamada her zaman en
+      // başa düşsün — sağlayıcı ileride gerçek "1. Bölüm"ü ayrıca
+      // gönderirse bile ilk bölüm kaydı 0 numarayla önünde durur.
+      // "son"/"final" → en yüksek sezonun en büyük numarasından BİR
+      // FAZLASI verilir ki listenin en sonuna düşsün; "final" sözcüğü
+      // geçiyorsa ep.isFinal=true işaretlenir (bkz. ep-row render'ı,
+      // "FİNAL" rozeti buradan geliyor).
+      const upper=c.name.toUpperCase();
+      const isIlk=/(?<![\p{L}\p{N}])[İI]LK\s*B[ÖO]L[ÜU]M(?![\p{L}\p{N}])/u.test(upper);
+      const isFinal=/(?<![\p{L}\p{N}])F[İI]NAL(?![\p{L}\p{N}])/u.test(upper);
       const ratingM2=c.name.match(/⭐\s*([\d.]+)\s*$/);
-      const cleanedName=c.name
+      const seriesName=c.name
         .replace(/⭐\s*[\d.]+\s*$/,'')
         .replace(OZEL_BOLUM_STRIP_RE,'')
         .replace(/[-–—:]\s*$/,'')
-        .trim();
-      vod.push({
-        id:'m3u_ozelbolum_'+i,
-        name:cleanedName||c.name,
-        rating:ratingM2?ratingM2[1]:'',
-        poster:c.logo||'',
-        group:c.group||'DİĞER',
-        url:c.url
-      });
+        .trim()||c.name;
+      const key=(c.group||'')+'|'+seriesName.toLowerCase();
+      if(!seriesMap.has(key)){
+        seriesMap.set(key,{
+          id:'m3u_series_'+key,
+          name:seriesName,
+          poster:c.logo||'',
+          rating:ratingM2?ratingM2[1]:'',
+          group:c.group||'DİĞER',
+          seasons:new Map()
+        });
+      }
+      const s=seriesMap.get(key);
+      if(!s.poster && c.logo) s.poster=c.logo;
+      if(isIlk){
+        const season=1;
+        if(!s.seasons.has(season)) s.seasons.set(season,[]);
+        const eps=s.seasons.get(season);
+        const minNum=eps.length?Math.min(...eps.map(e=>e.episode_num)):1;
+        eps.push({
+          id:'m3u_ozelbolum_'+i,
+          title:'İlk Bölüm',
+          episode_num:Math.min(0,minNum-1),
+          season,
+          url:c.url,
+          isFirst:true
+        });
+      }else{
+        const seasonNums=Array.from(s.seasons.keys());
+        const season=seasonNums.length?Math.max(...seasonNums):1;
+        if(!s.seasons.has(season)) s.seasons.set(season,[]);
+        const eps=s.seasons.get(season);
+        const maxNum=eps.length?Math.max(...eps.map(e=>e.episode_num)):0;
+        eps.push({
+          id:'m3u_ozelbolum_'+i,
+          title:isFinal?'Final':'Son Bölüm',
+          episode_num:maxNum+1,
+          season,
+          url:c.url,
+          isFinal:true
+        });
+      }
     }else if(isEmbedUrl(c.url)||isFilmGroup(c.group)){
       const m=c.name.match(/^(.*?)\s*⭐\s*([\d.]+)\s*$/);
       vod.push({
@@ -5963,7 +6031,7 @@ function renderSeriesDetail(activeSeason){
     // çıkma ihtimali kalmıyor; sadece tüm bölümlerde aynı afiş görünür.
     const thumbInner = series.poster
       ? `<img src="${e(series.poster)}" loading="lazy" onerror="this.style.display='none'">`
-      : `<div class="ep-thumb-num">${ep.episode_num}</div>`;
+      : `<div class="ep-thumb-num">${(ep.isFirst||ep.isFinal)?'':ep.episode_num}</div>`;
     let resumeBar='';
     if(prog&&prog.duration){
       const pct=Math.min(100,Math.round(prog.time/prog.duration*100));
@@ -5972,14 +6040,14 @@ function renderSeriesDetail(activeSeason){
     // [istek: "dizi film indirme özelliği ekle"] Bölüm için indirme butonu
     const canDlEp = ep.url && !/\.m3u8($|\?)/i.test(ep.url);
     const dlBtnHtml = canDlEp
-      ? `<button class="dl-btn" style="padding:5px 10px;font-size:.68rem;" title="Bölümü İndir" onclick="event.stopPropagation();downloadVodItem({name:'${e(series.name+' S-Bölüm'+ep.episode_num)}',url:'${e(ep.url)}'},true);">
+      ? `<button class="dl-btn" style="padding:5px 10px;font-size:.68rem;" title="Bölümü İndir" onclick="event.stopPropagation();downloadVodItem({name:'${e(series.name+' - '+((ep.isFirst||ep.isFinal)?ep.title:'Bölüm '+ep.episode_num))}',url:'${e(ep.url)}'},true);">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
          </button>`
       : '';
     row.innerHTML=`
       <div class="ep-thumb">${thumbInner}${resumeBar}</div>
       <div class="ep-info">
-        <div class="ep-title">${ep.episode_num}. ${e(ep.title)}</div>
+        <div class="ep-title"><span class="ep-title-txt">${(ep.isFirst||ep.isFinal)?e(ep.title):(ep.episode_num+'. '+e(ep.title))}</span>${ep.isFinal?'<span class="ep-final-badge">FİNAL</span>':''}</div>
         <div class="ep-sub">${ep.duration?e(ep.duration):''}${prog?` · <span class="ep-continue-badge">${fmtMinLeft(prog.time,prog.duration)||'Devam et'}</span>`:''}</div>
       </div>
       ${dlBtnHtml}`;
@@ -7147,7 +7215,7 @@ function playEpisode(ep,series){
   // [fix: aynı sağlayıcı-kaynaklı yanlış görsel sorunu — bkz. ep-thumb
   // render notundaki açıklama] Oynatıcı ekranındaki poster da artık
   // ep.still'e değil, her zaman güvenilir olan series.poster'a bakıyor.
-  curPlayItem={kind:'ep',id:ep.id,name:series.name+' — '+ep.episode_num+'. '+ep.title,url:ep.url,poster:series.poster,seriesId:series.id,seriesName:series.name,seriesPoster:series.poster};
+  curPlayItem={kind:'ep',id:ep.id,name:series.name+' — '+((ep.isFirst||ep.isFinal)?ep.title:ep.episode_num+'. '+ep.title),url:ep.url,poster:series.poster,seriesId:series.id,seriesName:series.name,seriesPoster:series.poster};
   openPlayerOverlay(curPlayItem.name, curPlayItem.poster);
   loadVodStream(ep.url);
   maybeOfferResume('ep',ep.id);
