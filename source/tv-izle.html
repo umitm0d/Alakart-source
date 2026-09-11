@@ -1946,9 +1946,19 @@ html.vod-skin #ppbtn svg{width:26px;height:26px;}
    dokunmatik ekranda kolayca kapanabildiği için, kullanıcıyı panelin
    "Canlı TV" sekmesinden tekrar açılabileceği konusunda bilgilendirir.
    "Bir daha gösterme" onaylanırsa CHINFO_KEY ile localStorage'a yazılır
-   ve bir daha hiç açılmaz. */
+   ve bir daha hiç açılmaz.
+   [bugfix: "kanal listesi açıkken bilgi modalına basınca kanal
+   listesinin arkaplanında oluyor"] z-index eskiden 120'ydi — bu değer
+   #chpanel'in henüz tam ekranda 250/320'ye çıkarılmadığı bir döneme
+   aitti (aşağıdaki eski yorumdaki "z-index (120): #chpanel...z-index:60"
+   notu buna işaret ediyor). #chpanel sonradan mobilde 60, tam ekranda
+   250/320'ye yükseltildiğinde bu modal güncellenmemiş ve kanal paneli
+   açıkken onun ALTINDA kalmaya başlamıştı — #voice-listen-modal'da aynı
+   sorun için uygulanan çözümle (bkz. o modalin yorumu, z-index:971)
+   aynı mantıkla burada da z-index kod tabanındaki en yüksek katmanların
+   (#chpanel:320, mini player:970/971) üstüne, 972'ye çekildi. */
 #chinfo-modal{
-  position:fixed;inset:0;z-index:120;
+  position:fixed;inset:0;z-index:972;
   display:none;align-items:center;justify-content:center;
   background:var(--scrim);backdrop-filter:blur(10px);padding:20px;
 }
@@ -7317,6 +7327,71 @@ function pwMiniStopProgressTick(){
   const fill=document.getElementById('pwMiniProgressFill');
   if(fill) fill.style.width='0%';
 }
+
+/* ══════════════════════════════════════════════════════════════
+   ÜST SEKMELER ARASI SAĞ-SOL SÜRTME İLE GEÇİŞ
+   [istek: "Sağ sol sürtmelerde sekmeler arasi hızlı geçiş yapabilelim"]
+   #vodgrid-wrap (Keşfet/Filmler/Diziler/Son Eklenenler grid alanı)
+   üzerinde yatay bir sürtme algılanınca .mmtab sekmeleri arasında bir
+   önceki/sonrakine geçilir — Canlı TV'ye swipe ile GİRİLMEZ (solda
+   Keşfet/Filmler sekmesindeyken sağa sürtüp Canlı TV'ye dönmek, kanal
+   panelinin kendi jestleriyle karışabileceğinden ve "Canlı TV" sekmesi
+   zaten kendine özgü bir açma davranışına sahip olduğundan — bkz.
+   onLiveTabClick — kapsam dışı bırakıldı); sadece görünür VOD sekmeleri
+   (Keşfet/Filmler/Diziler/Son Eklenenler) kendi aralarında dolaşılabilir.
+   Yatay kaydırmalı iç bileşenlerle (kategori çubuğu #vodcats, film/dizi
+   satırları .disc-row, sezon sekmeleri .sd-seasons, oyuncu listesi
+   .dm-cast, hero slider #discHero, EPG şeridi) çakışmaması için dokunuş
+   bu öğelerden BİRİNİN içinde başladıysa jest tamamen devre dışı kalır
+   — böylece kategori/satır kaydırma her zaman öncelikli kalır, sekme
+   geçişi sadece grid'in "boş" alanında sürtünce devreye girer. Dikey
+   kaydırmayla (grid'i yukarı/aşağı kaydırma) karışmaması için yatay
+   hareket dikey hareketten belirgin şekilde büyük olmalı. */
+(function initTabSwipe(){
+  const TAB_SWIPE_BLOCK_SEL='#vodcats,.disc-row,.sd-seasons,.dm-cast,#discHero,#epg-items,.vcard,button,input,a';
+  const SWIPE_MIN_DX=50;
+  const SWIPE_MAX_DY_RATIO=0.55;
+  function visibleTabs(){
+    return Array.from(document.querySelectorAll('#mmtabs .mmtab'))
+      .filter(b=>b.offsetParent!==null && b.dataset.m!=='live');
+  }
+  function goAdjacentTab(dir){
+    const tabs=visibleTabs();
+    if(tabs.length<2) return;
+    const curBtn=tabs.find(b=>b.classList.contains('on'));
+    let idx=curBtn?tabs.indexOf(curBtn):-1;
+    // Mevcut sekme Canlı TV ise (listede yok) veya bulunamadıysa en
+    // baştan/sondan başlanır; aksi halde bir komşuya geçilir.
+    if(idx===-1){ idx = dir>0 ? -1 : tabs.length; }
+    const nextIdx=idx+dir;
+    if(nextIdx<0 || nextIdx>=tabs.length) return; // uçlarda döngü yapma
+    const nextBtn=tabs[nextIdx];
+    if(nextBtn) setMediaMode(nextBtn.dataset.m);
+  }
+  let sx=0, sy=0, tracking=false, blocked=false;
+  const wrap=document.getElementById('vodgrid-wrap');
+  if(!wrap) return;
+  wrap.addEventListener('touchstart',ev=>{
+    if(ev.touches.length!==1){tracking=false;return;}
+    if(ev.target && ev.target.closest && ev.target.closest(TAB_SWIPE_BLOCK_SEL)){
+      blocked=true; tracking=false; return;
+    }
+    blocked=false;
+    sx=ev.touches[0].clientX; sy=ev.touches[0].clientY;
+    tracking=true;
+  },{passive:true});
+  wrap.addEventListener('touchend',ev=>{
+    if(!tracking || blocked){tracking=false;return;}
+    tracking=false;
+    const t=ev.changedTouches && ev.changedTouches[0];
+    if(!t) return;
+    const dx=t.clientX-sx, dy=t.clientY-sy;
+    if(Math.abs(dx)<SWIPE_MIN_DX) return;
+    if(Math.abs(dy)>Math.abs(dx)*SWIPE_MAX_DY_RATIO) return; // çok dikey — grid kaydırma sayılır
+    goAdjacentTab(dx<0 ? 1 : -1); // sola sürtme → sonraki sekme, sağa → önceki
+  },{passive:true});
+  wrap.addEventListener('touchcancel',()=>{tracking=false;});
+})();
 
 /* [bugfix: mini player modal arkasında kayboluyor] Herhangi bir modal
    (afiş detay, "izlemeye devam et", sil-onay, kütüphane arama,
