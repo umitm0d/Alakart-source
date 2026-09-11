@@ -9087,6 +9087,45 @@ function streamLoad(rawUrl){
       armLiveHealthyReset();
     });
 
+    // [fix: manifestParsingError = format uyuşmazlığı, ağ sorunu değil]
+    // Bazı Xtream sunucuları .m3u8 istendiğinde gerçek bir HLS manifestosu
+    // değil, ham MPEG-TS binary'si döndürüyor. HLS.js bu durumu ağ erişim
+    // sorunuyla AYNI ErrorTypes.NETWORK_ERROR türü altında ama farklı bir
+    // `details` (manifestParsingError) ile bildiriyor. Bu, "erişilemiyor"
+    // değil "yanlış format" demektir — ne networkErrorCount retry'ı (aynı
+    // TS içeriğini tekrar tekrar m3u8 sanmaya devam eder, asla düzelmez)
+    // ne de proxy zinciri (xtreamResolve/streamProxy — sorun erişim değil)
+    // bunu çözer; doğrudan TS-wrap/mpegts fallback'ine atlanır. Fonksiyon
+    // olarak çıkarıldı çünkü hem bu hızlı yoldan hem de zincirin sonundaki
+    // eski !tsWrapTried dalından çağrılıyor.
+    const runTsWrapFallback=()=>{
+      tsWrapTried=true;
+      setStatus('TS yayını deneniyor...','buf');
+      if(typeof mpegts!=='undefined'){
+        playWithMpegts(rawUrl, rawUrl);
+      }else{
+        const tsWrapUrl=wrapRawTsAsHlsPlaylist(rawUrl);
+        if(hls){hls.destroy();hls=null;}
+        hls=new Hls({enableWorker:true,lowLatencyMode:false,liveSyncDurationCount:3,
+          liveMaxLatencyDurationCount:Infinity,backBufferLength:0,maxBufferLength:12,
+          maxMaxBufferLength:24,capLevelToPlayerSize:true,startFragPrefetch:true,
+          fragLoadingMaxRetry:2,fragLoadingRetryDelay:300,
+          manifestLoadingMaxRetry:1,manifestLoadingRetryDelay:300,
+          manifestLoadingTimeOut:6000,levelLoadingMaxRetry:1,startLevel:-1});
+        hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();vid.play().catch(()=>{});setFit(curFit);setStatus((channels[curIdx]?.name||''),'ok');armLiveHealthyReset();});
+        hls.on(Hls.Events.ERROR,(_,d2)=>{
+          if(!d2.fatal)return;
+          hls.destroy();hls=null;
+          showSpin(false);
+          setStatus('Bu formatta oynatılamadı','err');
+          toast('Tarayıcı bu yayını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
+          showExternalPlayerHint(rawUrl);
+        });
+        hls.attachMedia(vid);
+        hls.loadSource(tsWrapUrl);
+      }
+    };
+
     hls.on(Hls.Events.ERROR,(_,d)=>{
       if(!d.fatal)return;
 
@@ -9100,6 +9139,9 @@ function streamLoad(rawUrl){
         }
       }
 
+      // [fix: manifestParsingError tespiti — bkz. runTsWrapFallback notu]
+      const isFormatMismatch = d.type===Hls.ErrorTypes.NETWORK_ERROR && d.details===Hls.ErrorDetails.MANIFEST_PARSING_ERROR;
+
       // [player güçlendirme: "Exo/VLC gibi çalışsın"] VLC/ExoPlayer gerçek
       // bir ağ hatasında bağlantıyı hemen terk etmez — kısa bir gecikmeyle
       // AYNI kaynağı birkaç kez daha dener, çünkü çoğu NETWORK_ERROR aslında
@@ -9110,7 +9152,10 @@ function streamLoad(rawUrl){
       // sıfırdan yeniden başlatıp 2 kez daha deniyoruz, ancak bunu proxy
       // zincirine düşmeden ÖNCE yapıyoruz ki gerçekten erişilemez olmayan
       // bir kaynak gereksiz yere proxy'ye yönlendirilip yavaşlamasın.
-      if(d.type===Hls.ErrorTypes.NETWORK_ERROR){
+      // manifestParsingError İSTİSNA: format uyuşmazlığında retry içeriği
+      // asla düzeltmez (sunucu her seferinde aynı ham TS'i döndürür), bu
+      // yüzden bu türde retry döngüsüne hiç girmiyoruz.
+      if(d.type===Hls.ErrorTypes.NETWORK_ERROR && !isFormatMismatch){
         networkErrorCount++;
         if(networkErrorCount<=2){
           setStatus('Bağlantı yeniden deneniyor...','buf');
@@ -9124,7 +9169,12 @@ function streamLoad(rawUrl){
       console.error('HLS hatası:',d);
       hls.destroy();hls=null;
 
-      if(needsXtreamResolve && !streamUrl.includes('x-real-ip.umitm0d')){
+      if(isFormatMismatch && !tsWrapTried){
+        // Format uyuşmazlığında proxy zinciri (xtreamResolve/streamProxy)
+        // tamamen atlanır — proxy üzerinden de aynı ham TS içerik gelir,
+        // sorun erişim değil sunucunun .m3u8 yerine TS döndürmesidir.
+        runTsWrapFallback();
+      }else if(needsXtreamResolve && !streamUrl.includes('x-real-ip.umitm0d')){
         setStatus('Yedek bağlantı deneniyor...','buf');
         startHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl));
       }else if(needsStreamProxy && !streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
@@ -9139,31 +9189,7 @@ function streamLoad(rawUrl){
       }else if(!tsWrapTried){
         // [fix: uzantısız TS yayınları] URL .ts ile bitmese bile sunucu
         // binary TS dönüyorsa — mpegts.js ile dene, o da başarısız olursa blob wrap.
-        tsWrapTried=true;
-        setStatus('TS yayını deneniyor...','buf');
-        if(typeof mpegts!=='undefined'){
-          playWithMpegts(rawUrl, rawUrl);
-        }else{
-          const tsWrapUrl=wrapRawTsAsHlsPlaylist(rawUrl);
-          if(hls){hls.destroy();hls=null;}
-          hls=new Hls({enableWorker:true,lowLatencyMode:false,liveSyncDurationCount:3,
-            liveMaxLatencyDurationCount:Infinity,backBufferLength:0,maxBufferLength:12,
-            maxMaxBufferLength:24,capLevelToPlayerSize:true,startFragPrefetch:true,
-            fragLoadingMaxRetry:2,fragLoadingRetryDelay:300,
-            manifestLoadingMaxRetry:1,manifestLoadingRetryDelay:300,
-            manifestLoadingTimeOut:6000,levelLoadingMaxRetry:1,startLevel:-1});
-          hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();vid.play().catch(()=>{});setFit(curFit);setStatus((channels[curIdx]?.name||''),'ok');armLiveHealthyReset();});
-          hls.on(Hls.Events.ERROR,(_,d2)=>{
-            if(!d2.fatal)return;
-            hls.destroy();hls=null;
-            showSpin(false);
-            setStatus('Bu formatta oynatılamadı','err');
-            toast('Tarayıcı bu yayını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
-            showExternalPlayerHint(rawUrl);
-          });
-          hls.attachMedia(vid);
-          hls.loadSource(tsWrapUrl);
-        }
+        runTsWrapFallback();
       }else{
         setStatus('Bu formatta oynatılamadı','err');
         showSpin(false);
