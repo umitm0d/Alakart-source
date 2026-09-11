@@ -20479,12 +20479,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     
     // Manuel bildirim kontrolü (Service Worker çalışmazsa)
+    // [fix: "Store içine gömülüyken TV İzle'de sarma yapınca video başa
+    // dönüyor" — kalan kök neden] umitPauseBackgroundForTv/Live zaten
+    // checkForAppUpdate'i durduruyordu ama BU 20sn'lik fetch döngüsü ile
+    // aşağıdaki 30sn'lik bildirim döngüsü (bkz. dosyanın ilerisi) hiç
+    // hesaba katılmamıştı — ikisi de TV/Canlı Yayın izlenirken paylaşımlı
+    // WebView process'inde segment indirmesiyle ağ rekabetine giriyordu.
+    // Interval ID'sini window.__umitManualNotifIntervalId'de tutuyoruz ki
+    // umitPauseBackgroundForTv/Live bunu durdurup kapanışta geri
+    // başlatabilsin (bkz. o fonksiyonlar).
     function startManualNotificationCheck() {
       dlog('Manuel bildirim kontrolü başlatıldı');
       let lastIds = new Set();
       let isFirst = true;
       
-      setInterval(async () => {
+      window.__umitManualNotifIntervalId = setInterval(async () => {
         try {
           const response = await fetch(NOTIFICATION_API + '?t=' + Date.now());
           const data = await response.json();
@@ -21746,11 +21755,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     });
     
     // Her 30 saniyede bir bildirimleri kontrol et
-    setInterval(async () => {
+    // [fix: "sarma yapınca başa dönüyor" — bkz. yukarısındaki
+    // startManualNotificationCheck'teki aynı not] Tick, umitPauseBackground
+    // ForTv/Live tarafından durdurup yeniden başlatabilsin diye adlı bir
+    // fonksiyona çıkarıldı; interval ID'si window.__umitNotif30IntervalId'de.
+    async function umitNotifPoll30Tick() {
       fetchNotifications();
       // IndexedDB'ye kaydet ki diğer sekmeler de bilsin
       await dbSet('lastNotificationCheck', Date.now());
-    }, 30000);
+    }
+    window.__umitNotif30IntervalId = setInterval(umitNotifPoll30Tick, 30000);
 
     // ==================== FIREBASE (İndirme Sayacı + Puanlama) ====================
     // 1) https://console.firebase.google.com adresinden ücretsiz proje oluştur
@@ -33151,10 +33165,50 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       } catch (e) {}
     }
+    // [fix: "sarma yapınca başa dönüyor" — checkForAppUpdate'ten SONRA
+    // fark edilen 2 ek arka plan ağ döngüsü] stopAppUpdateFallbackPolling
+    // tek başına yeterli değildi: startManualNotificationCheck (20sn'de
+    // bir fetch) ve umitNotifPoll30Tick (30sn'de bir fetch+IndexedDB
+    // yazma) hiç durdurulmuyordu, ikisi de TV İzle/Canlı Yayın'la aynı
+    // paylaşımlı WebView process'inde segment indirmesiyle ağ rekabetine
+    // giriyordu. Yalnızca PAUSE anında GERÇEKTEN çalışıyor olanı tekrar
+    // başlatıyoruz (was-running bayrakları) — SW zaten çalışıp manuel
+    // kontrol hiç başlamamışsa resume'da onu gereksiz yere başlatmayız.
+    function umitPauseNotifPollers() {
+      try {
+        if (window.__umitNotif30IntervalId) {
+          clearInterval(window.__umitNotif30IntervalId);
+          window.__umitNotif30IntervalId = null;
+          window.__umitNotif30WasRunning = true;
+        }
+      } catch (e) {}
+      try {
+        if (window.__umitManualNotifIntervalId) {
+          clearInterval(window.__umitManualNotifIntervalId);
+          window.__umitManualNotifIntervalId = null;
+          window.__umitManualNotifWasRunning = true;
+        }
+      } catch (e) {}
+    }
+    function umitResumeNotifPollers() {
+      try {
+        if (window.__umitNotif30WasRunning && !window.__umitNotif30IntervalId && typeof umitNotifPoll30Tick === 'function') {
+          window.__umitNotif30IntervalId = setInterval(umitNotifPoll30Tick, 30000);
+        }
+        window.__umitNotif30WasRunning = false;
+      } catch (e) {}
+      try {
+        if (window.__umitManualNotifWasRunning && !window.__umitManualNotifIntervalId && typeof startManualNotificationCheck === 'function') {
+          startManualNotificationCheck();
+        }
+        window.__umitManualNotifWasRunning = false;
+      } catch (e) {}
+    }
     function umitPauseBackgroundForLive() {
       // [Çoklu tema fix] Otomatik saat-bazlı tema sistemi kaldırıldı, bu yüzden
       // burada duraklatılacak bir tema timer'ı artık yok — ilgili blok silindi.
       try { stopAppUpdateFallbackPolling(); } catch (e) {}
+      try { umitPauseNotifPollers(); } catch (e) {}
       document.getElementById('marqueeBar')?.classList.add('marquee-paused');
 
       const isTvDevice = document.documentElement.classList.contains('tv-device');
@@ -33176,6 +33230,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function umitResumeBackgroundAfterLive() {
       // [Çoklu tema fix] Aynı sebeple: devam ettirilecek bir tema timer'ı yok.
       try { startAppUpdateFallbackPolling(); } catch (e) {}
+      try { umitResumeNotifPollers(); } catch (e) {}
       document.getElementById('marqueeBar')?.classList.remove('marquee-paused');
       umitStopJankMonitor();
       __umitJankWarned = false;
@@ -33206,6 +33261,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // filter donması) hedefliyoruz.
     function umitPauseBackgroundForTv() {
       try { stopAppUpdateFallbackPolling(); } catch (e) {}
+      try { umitPauseNotifPollers(); } catch (e) {}
       document.getElementById('marqueeBar')?.classList.add('marquee-paused');
       if (document.documentElement.classList.contains('tv-device')) {
         document.body.classList.add('tv-izle-watching');
@@ -33213,6 +33269,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     function umitResumeBackgroundAfterTv() {
       try { startAppUpdateFallbackPolling(); } catch (e) {}
+      try { umitResumeNotifPollers(); } catch (e) {}
       document.getElementById('marqueeBar')?.classList.remove('marquee-paused');
       document.body.classList.remove('tv-izle-watching');
     }
