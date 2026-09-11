@@ -8775,18 +8775,69 @@ function playWithMpegts(streamUrl, rawUrl){
   },{
     enableWorker:true,
     enableStashBuffer:true,
-    stashInitialSize:128,
+    // [fix: "atlaya ziplaya izletiyor"] 128KB'lık stash buffer, Cloudflare
+    // Worker proxy'lerinden gelen küçük ağ jitter'larını yutamayacak kadar
+    // küçüktü — her ufak gecikmede buffer boşalıp mpegts.js'in kendi
+    // toparlanma mekanizmaları (aşağıdaki latency-chasing dahil) devreye
+    // giriyor, bu da görünür atlama/zıplama olarak hissediliyordu.
+    // 384KB'a çıkarmak açılışı ~birkaç yüz ms geciktirir ama jitter'ı
+    // büyük ölçüde emer.
+    stashInitialSize:384,
     lazyLoad:false,
+    // [fix: "atlaya ziplaya izletiyor"] liveBufferLatencyChasing, tampon
+    // canlı uçtan çok uzaklaşınca ("gecikme birikti") ileri doğru bir SEEK
+    // yaparak yakalanmaya çalışır — bu, tam olarak kullanıcıların
+    // tarif ettiği "atlama/zıplama" hissi. Eski eşikler (6.0sn tetik,
+    // 0.5sn'e kadar sıkı seek) Xtream yayınlarının düzensiz zaman
+    // damgalarında sık sık tetikleniyor, üstelik 0.5sn gibi çok az bir
+    // pay bırakarak seek sonrası hemen yeniden tamponlanmaya (yani bir
+    // atlama daha) yol açıyordu. Eşiği gevşetip (10sn) seek sonrası daha
+    // rahat bir pay (2sn) bırakarak hem tetiklenme sıklığını hem de
+    // ardışık atlama zincirini azaltıyoruz — karşılığında canlı gecikme
+    // birkaç saniye daha fazla olabilir, bu IPTV için görünür atlamadan
+    // daha iyi bir takas.
     liveBufferLatencyChasing:true,
-    liveBufferLatencyMaxLatency:6.0,
-    liveBufferLatencyMinRemain:0.5,
+    liveBufferLatencyMaxLatency:10.0,
+    liveBufferLatencyMinRemain:2.0,
     statisticsInfoReportInterval:600
   });
   window._mts=player;
   player.attachMediaElement(vid);
   player.load();
   player.play().catch(()=>{});
-  let mptsRetried=false;
+  let mptsRetried=false, mptsFallbackDone=false;
+
+  // [fix: "bazı yayınlar açılmıyor"] Önceden SADECE mpegts.Events.ERROR
+  // (kütüphanenin kendi hata bildirimi) proxy/HLS-wrap zincirine
+  // düşüyordu. Ancak konsol loglarında görüldüğü gibi bazı akışlarda
+  // asıl hata mpegts.js'in event'i üzerinden değil, doğrudan native
+  // <video> elementinin onerror'ı üzerinden geliyor (örn. MediaSource
+  // endOfStream'in demuxer hiç başlamadan çağrılması — sunucu/proxy'nin
+  // veriyi çok erken kesmesi durumunda oluşur). Bu durumda kod hiçbir
+  // fallback denemeden direkt "Bu formatta oynatılamadı" gösteriyordu —
+  // STREAM_PROXY2 ve son çare HLS-wrap denemesi hiç yapılmıyordu. Artık
+  // her iki hata kaynağı da (mpegts.Events.ERROR VE vid.onerror) AYNI
+  // zincirden geçiyor, "oynatılamıyor" ekranı sadece zincirin tamamı
+  // (proxy1 → proxy2 → HLS-wrap, o da kendi içinde) tükendiğinde çıkıyor.
+  const mpegtsFallbackChain=()=>{
+    if(mptsFallbackDone)return;
+    mptsFallbackDone=true;
+    if(window._mts===player){
+      try{player.destroy();}catch(e){}
+      window._mts=null;
+    }
+    const proxyUrl=STREAM_PROXY+encodeURIComponent(rawUrl);
+    if(!streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
+      setStatus('Proxy üzerinden bağlanıyor...','buf');
+      playWithMpegts(proxyUrl, rawUrl);
+    }else if(!streamUrl.includes(STREAM_PROXY2)){
+      setStatus('Yedek bağlantı deneniyor...','buf');
+      playWithMpegts(STREAM_PROXY2+encodeURIComponent(rawUrl), rawUrl);
+    }else{
+      _hlsFallbackForTs(rawUrl, rawUrl);
+    }
+  };
+
   player.on(mpegts.Events.ERROR,(errType,errDetail)=>{
     console.error('mpegts hata:',errType,errDetail);
     // [player güçlendirme: "Exo/VLC gibi çalışsın"] mpegts.js hatalarının
@@ -8807,21 +8858,7 @@ function playWithMpegts(streamUrl, rawUrl){
         return;
       }catch(e){}
     }
-    if(window._mts===player){
-      try{player.destroy();}catch(e){}
-      window._mts=null;
-    }
-    // Fallback: proxy üzerinden tekrar dene
-    const proxyUrl=STREAM_PROXY+encodeURIComponent(rawUrl);
-    if(!streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
-      setStatus('Proxy üzerinden bağlanıyor...','buf');
-      playWithMpegts(proxyUrl, rawUrl);
-    }else if(!streamUrl.includes(STREAM_PROXY2)){
-      setStatus('Yedek bağlantı deneniyor...','buf');
-      playWithMpegts(STREAM_PROXY2+encodeURIComponent(rawUrl), rawUrl);
-    }else{
-      _hlsFallbackForTs(rawUrl, rawUrl);
-    }
+    mpegtsFallbackChain();
   });
   player.on(mpegts.Events.MEDIA_INFO,()=>{
     setStatus((channels[curIdx]?.name||''),'ok');
@@ -8837,10 +8874,7 @@ function playWithMpegts(streamUrl, rawUrl){
   vid.ontimeupdate=null;
   vid.onerror=()=>{
     console.error('Video hatası (mpegts native)',vid.error);
-    setStatus('Bu formatta oynatılamadı','err');
-    toast('Tarayıcı bu yayını oynatamıyor. VLC gibi bir oynatıcıda deneyin.','err');
-    showExternalPlayerHint(rawUrl);
-    showSpin(false);
+    mpegtsFallbackChain();
   };
 }
 
