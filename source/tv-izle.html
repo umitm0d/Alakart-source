@@ -711,6 +711,61 @@ body{
   flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden;
 }
 
+/* ══ MINI PLAYER (PIP-benzeri küçültme) ══ — [özellik: "video mini
+   pencereye küçülsün"] VOD/dizi bölümü oynarken kullanıcı Keşfet/
+   Filmler/Diziler/Son Eklenenler sekmeleri arasında gezinirse, video
+   durup #main tamamen gizlenmek yerine ekranın bir köşesinde küçük,
+   sürüklenebilir bir kutuya (.pw-mini) dönüşür — oynatım kesintisiz
+   sürer, kullanıcı arka planda grid'i gezebilir. Küçültülen eleman
+   klonlanmaz, doğrudan CANLI #main elementi küçülüp büyüyor; CSS
+   transition boyut/konum animasyonunu sağlıyor. Konum sabit sağ-alt
+   değil — left/top custom property'leriyle serbestçe sürüklenip en
+   yakın köşeye "snap" edilebiliyor (bkz. pipInitDragPointerUp). */
+#main.pw-mini{
+  position:fixed;z-index:310;
+  left:var(--pwmini-x,auto);top:var(--pwmini-y,auto);
+  right:var(--pwmini-r,12px);bottom:var(--pwmini-b,12px);
+  width:248px;height:140px;
+  border-radius:12px;overflow:hidden;
+  box-shadow:0 8px 28px rgba(0,0,0,.55);
+  touch-action:none;
+  transition:width .38s cubic-bezier(.16,1,.3,1),height .38s cubic-bezier(.16,1,.3,1),
+    left .32s cubic-bezier(.16,1,.3,1),top .32s cubic-bezier(.16,1,.3,1),
+    right .32s cubic-bezier(.16,1,.3,1),bottom .32s cubic-bezier(.16,1,.3,1),
+    border-radius .38s cubic-bezier(.16,1,.3,1);
+}
+#main.pw-mini.pw-mini-dragging{
+  transition:width .38s cubic-bezier(.16,1,.3,1),height .38s cubic-bezier(.16,1,.3,1),
+    border-radius .38s cubic-bezier(.16,1,.3,1);
+  box-shadow:0 14px 40px rgba(0,0,0,.65);
+}
+#main.pw-mini #pw{touch-action:none;}
+/* Mini moddayken oynatıcının kendi kontrol/ayar/jest katmanları
+   tıklanamaz olur — sadece kutunun tamamını kaplayan görünmez
+   .pw-mini-hit dokunma alanı aktif kalır. Video görüntüsü serbestçe
+   akmaya devam eder, sadece üstteki UI'lar devre dışı kalır. */
+#main.pw-mini #ov,
+#main.pw-mini #dbl-hint,
+#main.pw-mini .vs-panel,
+#main.pw-mini #vs-lock-overlay,
+#main.pw-mini #resume-hint,
+#main.pw-mini #vod-back-btn{
+  display:none!important;
+}
+#main.pw-mini #spin{width:28px;height:28px;border-width:2.5px;}
+.pw-mini-hit{
+  display:none;position:absolute;inset:0;z-index:311;
+  background:transparent;border:0;cursor:grab;
+}
+#main.pw-mini .pw-mini-hit{display:block;}
+#main.pw-mini.pw-mini-dragging .pw-mini-hit{cursor:grabbing;}
+/* Sürüklerken kutunun içine "buraya bırak" hissi veren ince kenarlık —
+   sadece görsel geri bildirim, işlevi etkilemez. */
+#main.pw-mini.pw-mini-dragging{outline:2px solid rgba(249,115,22,.65);outline-offset:-2px;}
+@media(max-width:640px){
+  #main.pw-mini{width:190px;height:107px;}
+}
+
 #pw{
   flex:1;position:relative;background:#000;
   overflow:hidden;
@@ -2730,6 +2785,7 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px rgba(249
 
       <div id="pw">
         <video id="vid" autoplay playsinline webkit-playsinline></video>
+        <button class="pw-mini-hit" id="pwMiniHit" title="Tam ekrana dön / sürükleyerek taşı" aria-label="Tam ekrana dön"></button>
         <iframe id="embedFrame" style="display:none;position:absolute;inset:0;width:100%;height:100%;border:0;background:#000" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>
         <div id="spin"></div>
 
@@ -3377,6 +3433,11 @@ let curVodCat='__ALL__', curSeriesCat='__ALL__';
 let vodCatList=[], seriesCatList=[]; // buildVodCats() tarafından doldurulan, sürüklenebilir sağlayıcı grup adları (aktif mediaMode'a göre)
 let openSeries=null;      // { series, seasons, info } — açık dizi detay kartı
 let curPlayItem=null;     // şu an oynayan vod/bölüm nesnesi ({kind:'vod'|'ep', ...})
+/* [özellik: "video mini pencereye küçülsün"] pipActive: mini-player
+   modunda mıyız. pipReturnMode: mini'ye küçültülmeden hemen önceki
+   mediaMode ('vod'|'series') — mini kutuya tıklanınca hangi sekmeye
+   dönüp #main'i tekrar tam ekran yapacağımızı hatırlamak için. */
+let pipActive=false, pipReturnMode=null;
 const PROGKEY='umittv_progress';
 let watchProgress={};
 function loadProgress(){try{const r=localStorage.getItem(PROGKEY);if(r)watchProgress=JSON.parse(r);}catch(e){watchProgress={};}}
@@ -5144,6 +5205,48 @@ function toggleMenu(){
 }
 function setMediaMode(mode){
   const prevMode=mediaMode;
+  // [özellik: "yayın açıkken keşif/dizi/filmlere basıldığında video mini
+  // pencereye geçsin"] Bir VOD/dizi bölümü ÇALARKEN (curPlayItem dolu,
+  // mevcut mod canlı değil) kullanıcı başka bir VOD sekmesine (Keşfet/
+  // Filmler/Diziler/Son Eklenenler) geçerse, normal akışın videoyu
+  // durdurup #main'i gizlemesi yerine mini-player'a küçültüp erken
+  // çıkıyoruz — oynatım kesintisiz sürer, grid görünür olur. "Canlı TV"
+  // sekmesine (mode==='live') geçilirse bu devreye girmez: o zaten kendi
+  // akışını başlatacağından mini-player anlamsız olurdu.
+  if(prevMode!=='live' && mode!=='live' && curPlayItem && !pipActive){
+    pipShrinkToMini();
+    mediaMode=mode;
+    document.querySelectorAll('.mmtab').forEach(b=>b.classList.toggle('on',b.dataset.m===mode));
+    document.getElementById('sidebar').style.display='none';
+    document.getElementById('chpanel').style.display='none';
+    document.getElementById('vodview').style.display='flex';
+    document.getElementById('live-search-wrap').style.display='none';
+    document.getElementById('vod-search-wrap').style.display=(mode==='discover')?'none':'';
+    if(document.getElementById('mob-cats')) syncMobCatsVisibility();
+    openSeries=null;
+    document.getElementById('seriesdetail').style.display='none';
+    document.getElementById('vodgrid').style.display= mode==='discover' ? 'none' : 'grid';
+    document.getElementById('discoverview').style.display = mode==='discover' ? 'block' : 'none';
+    if(mode==='discover') document.getElementById('vodcats').style.display='none';
+    if(mode==='discover'){
+      initDiscoverView();
+    }else{
+      discoverHeroStop();
+      if(mode==='new'){
+        document.getElementById('vodcats').style.display='none';
+        renderNewGrid();
+      }else{
+        document.getElementById('vodcats').style.display='flex';
+        buildVodCats();
+        renderVodGrid();
+      }
+    }
+    return;
+  }
+  // Mini-player aktifken Canlı TV'ye veya (Geri ile) VOD'a dönülüyorsa
+  // önce normal tam-oynatıcı durumuna genişletiyoruz ki aşağıdaki eski
+  // mantık #main/curPlayItem state'ini her zamanki gibi temiz bulsun.
+  if(pipActive) pipExpandFromMini(true);
   mediaMode=mode;
   document.querySelectorAll('.mmtab').forEach(b=>b.classList.toggle('on',b.dataset.m===mode));
   document.getElementById('sidebar').style.display= mode==='live' ? '' : 'none';
@@ -6744,6 +6847,12 @@ function playEpisode(ep,series){
 }
 
 function openPlayerOverlay(title,poster){
+  // [özellik: "video mini pencereye küçülsün"] Mini-player aktifken
+  // yeni bir VOD/bölüm oynatılmaya başlanırsa (kullanıcı grid'den başka
+  // bir içerik seçip Oynat'a bastıysa) önce mini modundan çıkıp normal
+  // tam-oynatıcı DOM durumuna dönüyoruz — aksi halde #main .pw-mini
+  // class'ıyla küçük kutuda kalır ve yeni içerik de mini boyutta açılırdı.
+  if(pipActive) pipExpandFromMini(true);
   // Video oynatıcı her zaman #main içinde yaşar; VOD/dizi izlerken de
   // grid görünümünü gizleyip player'ı gösteriyoruz, ama sekme seçimini
   // (Filmler/Diziler) canlıya sıfırlamadan — kullanıcı "Geri"ye basınca
@@ -6764,6 +6873,11 @@ function openPlayerOverlay(title,poster){
 /* VOD/bölüm oynatırken üst sekme ve grid'e geri dönmek için. */
 function closeVodPlayer(fromPopstate){
   closeEmbedPlayer();
+  // [özellik: "video mini pencereye küçülsün"] Oynatıcı tamamen
+  // kapatılıyorsa mini-player state'i ve .pw-mini class'ı da temizlenir
+  // — aksi halde bir sonraki VOD açılışında #main küçük kutuda başlardı.
+  pipActive=false; pipReturnMode=null;
+  document.getElementById('main')?.classList.remove('pw-mini');
   if(hls){hls.destroy();hls=null;}
   // [fix: "VOD kapatılınca/bölüm değişince arkada 'zombi' fallback zinciri
   // devam edip Cannot set properties of null + takılma yapıyordu"]
@@ -6801,6 +6915,152 @@ function closeVodPlayer(fromPopstate){
   document.getElementById('chpanel').style.display='';
   umitOverlayClosed(fromPopstate);
 }
+
+/* [özellik: "yayın açıkken keşif/dizi/filmlere basıldığında video
+   mini pencereye geçsin, geri dönünce yerine otursun"]
+   pipShrinkToMini(): #main'in .pw-mini class'ıyla küçük bir kutuya
+   dönüşmesini tetikler. Gerçek <video> elementi klonlanmaz — oynatım
+   kesintisiz sürsün diye doğrudan CANLI #main elementi küçültülüyor;
+   CSS transition (width/height/right/bottom) büyüme/küçülme
+   animasyonunu sağlıyor. Aynı anda #vodview (grid) görünür yapılıp
+   mediaMode güncellenir ki kullanıcı Filmler/Diziler/Keşfet arasında
+   gezinebilsin. Yalnızca bir VOD/dizi bölümü ÇALARKEN (curPlayItem
+   dolu, mediaMode canlı değil) anlamlıdır — canlı TV'de veya oynatıcı
+   zaten kapalıyken çağrılırsa no-op (bkz. setMediaMode çağrı yeri). */
+function pipShrinkToMini(){
+  if(pipActive) return;
+  if(mediaMode==='live' || !curPlayItem) return;
+  const mainEl=document.getElementById('main');
+  if(!mainEl) return;
+  pipActive=true;
+  pipReturnMode=mediaMode;
+  // Her küçülmede kutuyu varsayılan sağ-alt köşeye sıfırlıyoruz (bir
+  // önceki sürükleme konumundan kalan left/top custom property'lerini
+  // temizleyerek) — kullanıcı isterse tekrar istediği köşeye sürükleyebilir.
+  mainEl.style.setProperty('--pwmini-x','auto');
+  mainEl.style.setProperty('--pwmini-y','auto');
+  mainEl.style.setProperty('--pwmini-r','12px');
+  mainEl.style.setProperty('--pwmini-b','12px');
+  mainEl.classList.add('pw-mini');
+  closeVodSettings();
+  document.getElementById('vod-back-btn').style.display='none';
+}
+
+/* pipExpandFromMini(skipDom): mini kutuya doğrudan tıklanınca
+   (skipDom=false/omitted) .pw-mini kaldırılır VE grid'den tam
+   oynatıcıya dönüşün tüm DOM görünürlük işi burada yapılır — #main aynı
+   CSS transition'la (bu kez tersine) küçük kutudan tam oynatıcı
+   konumuna geri büyür, mediaMode küçültülmeden ÖNCEKİ değerine
+   (pipReturnMode) döner. setMediaMode() mini-player aktifken başka bir
+   moda (ör. Canlı TV) geçerken de bu fonksiyonu skipDom=true ile çağırır
+   — o durumda DOM görünürlüğünü zaten setMediaMode'un kendi (hedef mod
+   neyse ona göre) devam eden kodu belirleyeceğinden burada sadece
+   .pw-mini class'ı ve pip state'i temizlenir, çift/çakışan DOM yazımı
+   ve görsel "titreme" önlenir. */
+function pipExpandFromMini(skipDom){
+  if(!pipActive) return;
+  const mainEl=document.getElementById('main');
+  if(!mainEl) return;
+  pipActive=false;
+  mainEl.classList.remove('pw-mini');
+  if(skipDom){ pipReturnMode=null; return; }
+  document.querySelectorAll('.mmtab').forEach(b=>b.classList.toggle('on',b.dataset.m===pipReturnMode));
+  document.getElementById('sidebar').style.display='none';
+  document.getElementById('chpanel').style.display='none';
+  document.getElementById('vodview').style.display='none';
+  document.getElementById('live-search-wrap').style.display='none';
+  document.getElementById('vod-search-wrap').style.display='none';
+  mainEl.style.display='';
+  mediaMode=pipReturnMode||mediaMode;
+  document.getElementById('vod-back-btn').style.display='flex';
+  pipReturnMode=null;
+}
+
+/* Mini kutunun sürüklenip ekranın istediği köşesine bırakılabilmesini
+   sağlayan pointer-event tabanlı sürükleme. Tek bir #pwMiniHit üzerinde
+   hem "tıkla → tam ekrana dön" hem "sürükle → taşı" davranışını ayırt
+   etmemiz gerekiyor: pointerdown'da henüz karar vermeden başlangıç
+   konumunu kaydediyoruz; pointermove toplam hareket PIP_DRAG_THRESHOLD'ı
+   (8px) geçerse .pw-mini-dragging class'ı eklenip (CSS transition'ları
+   kapatır, anlık takip sağlar) gerçek sürüklemeye geçiyoruz — bu eşiğin
+   altında kalan hareketler (titrek dokunuş) sürükleme SAYILMAZ.
+   pointerup'ta: sürükleme hiç başlamadıysa normal tıklama kabul edilip
+   pipExpandFromMini() çağrılır; sürükleme başladıysa kutu bırakıldığı
+   noktaya EN YAKIN köşeye (sağ-üst/sağ-alt/sol-üst/sol-alt) "snap"
+   edilir — ekranın herhangi bir rastgele noktasında asılı kalmak yerine
+   her zaman bir köşeye yaslanmış, kenardan taşmayan bir konumda oturur. */
+const PIP_DRAG_THRESHOLD=8;
+let pipDrag=null;
+function pipInitDragPointerDown(ev){
+  const mainEl=document.getElementById('main');
+  if(!mainEl || !mainEl.classList.contains('pw-mini')) return;
+  const rect=mainEl.getBoundingClientRect();
+  pipDrag={
+    startX:ev.clientX, startY:ev.clientY,
+    boxLeft:rect.left, boxTop:rect.top,
+    boxW:rect.width, boxH:rect.height,
+    moved:false, pointerId:ev.pointerId
+  };
+  ev.target.setPointerCapture&&ev.target.setPointerCapture(ev.pointerId);
+}
+function pipInitDragPointerMove(ev){
+  if(!pipDrag || ev.pointerId!==pipDrag.pointerId) return;
+  const dx=ev.clientX-pipDrag.startX, dy=ev.clientY-pipDrag.startY;
+  if(!pipDrag.moved && Math.hypot(dx,dy)<PIP_DRAG_THRESHOLD) return;
+  const mainEl=document.getElementById('main');
+  if(!mainEl) return;
+  if(!pipDrag.moved){
+    pipDrag.moved=true;
+    mainEl.classList.add('pw-mini-dragging');
+  }
+  // Ekran sınırları dışına taşmasın diye clamp ediliyor.
+  const margin=4;
+  let newLeft=pipDrag.boxLeft+dx, newTop=pipDrag.boxTop+dy;
+  newLeft=Math.max(margin,Math.min(window.innerWidth-pipDrag.boxW-margin,newLeft));
+  newTop=Math.max(margin,Math.min(window.innerHeight-pipDrag.boxH-margin,newTop));
+  mainEl.style.setProperty('--pwmini-x',newLeft+'px');
+  mainEl.style.setProperty('--pwmini-y',newTop+'px');
+  mainEl.style.setProperty('--pwmini-r','auto');
+  mainEl.style.setProperty('--pwmini-b','auto');
+}
+function pipInitDragPointerUp(ev){
+  if(!pipDrag || ev.pointerId!==pipDrag.pointerId) return;
+  const wasMoved=pipDrag.moved;
+  const mainEl=document.getElementById('main');
+  if(wasMoved && mainEl){
+    mainEl.classList.remove('pw-mini-dragging');
+    // Bırakılan konuma en yakın köşeye yasla (sağ-üst/sağ-alt/sol-üst/
+    // sol-alt) — kutunun merkezini ekranın yatay/dikey orta noktasıyla
+    // kıyaslayarak hangi yarıda olduğunu buluyoruz.
+    const rect=mainEl.getBoundingClientRect();
+    const cx=rect.left+rect.width/2, cy=rect.top+rect.height/2;
+    const goRight=cx>window.innerWidth/2;
+    const goBottom=cy>window.innerHeight/2;
+    const margin=12;
+    mainEl.style.setProperty('--pwmini-r',goRight?margin+'px':'auto');
+    mainEl.style.setProperty('--pwmini-b',goBottom?margin+'px':'auto');
+    mainEl.style.setProperty('--pwmini-x',goRight?'auto':margin+'px');
+    mainEl.style.setProperty('--pwmini-y',goBottom?'auto':margin+'px');
+  }else if(mainEl){
+    // Hareket eşiği geçilmediyse normal tıklama — tam ekrana dön.
+    pipExpandFromMini();
+  }
+  pipDrag=null;
+}
+(function initPipMiniDrag(){
+  const hit=document.getElementById('pwMiniHit');
+  if(!hit) return;
+  hit.addEventListener('pointerdown',pipInitDragPointerDown);
+  hit.addEventListener('pointermove',pipInitDragPointerMove);
+  hit.addEventListener('pointerup',pipInitDragPointerUp);
+  hit.addEventListener('pointercancel',()=>{
+    if(pipDrag){
+      document.getElementById('main')?.classList.remove('pw-mini-dragging');
+      pipDrag=null;
+    }
+  });
+})();
+
 
 /* [fix: "player .mp4/.avi/.ogg vb. bazı yayınları açamıyor"] Eskiden bu
    fonksiyon sadece ".m3u8 mi değil mi" bakıp değilse doğrudan
@@ -7830,6 +8090,30 @@ async function resolveAndPlayEmbed(rawUrl){
       }catch(e2){}
     }
   }catch(e){}
+
+  // [fix: "redirect linkleri (kısa link/Xtream token) embed çözümlemede
+  // bulunamıyor"] Doğrudan fetch ve STREAM_PROXY ikisi de sonuç veremediyse,
+  // son çare olarak XTREAM_RESOLVE_PROXY'yi dene — bu worker redirect
+  // zincirini SUNUCU tarafında (redirect:'follow') çözüp içeriği kendi
+  // CORS izinli origin'inden döndürüyor, bazı token korumalı/redirect'li
+  // (kısa link servisleri dahil) linkler için diğer ikisinden daha
+  // güvenilir olabiliyor.
+  if(!streamUrl){
+    try{
+      const r3=await fetch(XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl),{cache:'no-store'});
+      if(r3.ok){
+        const finalUrl3=r3.url||rawUrl;
+        if(finalUrl3.includes('.m3u8')||finalUrl3.includes('.mp4')){
+          streamUrl=finalUrl3;
+        }else{
+          const t3=await r3.text();
+          let m=t3.match(/https?:\/\/[^\s"'<>]+\.m3u8[^\s"'<>]*/);
+          if(m) streamUrl=m[0];
+          if(!streamUrl){ m=t3.match(/https?:\/\/[^\s"'<>]+\.mp4[^\s"'<>]*/); if(m) streamUrl=m[0]; }
+        }
+      }
+    }catch(e3){}
+  }
 
   if(streamUrl){
     setStatus('Film bulundu, oynatılıyor...','buf');
@@ -10332,6 +10616,9 @@ function showChTransition(ch){
 function playIdx(idx){
   if(idx<0||idx>=channels.length)return;
   curPlayItem=null; // canlı yayına dönünce VOD ilerleme takibi durur
+  // Mini-player hâlâ aktifse (normalde setMediaMode('live') zaten
+  // genişletir, ama emniyet için burada da) küçük kutu state'i temizlenir.
+  if(pipActive){ pipActive=false; pipReturnMode=null; document.getElementById('main')?.classList.remove('pw-mini'); }
   document.documentElement.classList.remove('vod-skin');
   document.getElementById('resume-hint')?.classList.remove('show');
   const vbb=document.getElementById('vod-back-btn'); if(vbb)vbb.style.display='none';
