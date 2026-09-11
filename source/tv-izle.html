@@ -2359,12 +2359,24 @@ html.fs-fallback #epg-items{
    edilsin diye #voiceCmdBtn'deki turuncu-kırmızı gradyan ve nabız
    animasyonu buraya da taşındı. voiceSetListeningUI() tarafından
    show/hide edilir (bkz. JS). */
+/* [bugfix: "sesli komut modalı kanal listesi açıkken altında kalıyor"]
+   position:absolute idi ve #pw içinde konumlanıyordu — #chpanel
+   mobil/tablette position:fixed (z-index 60, tam ekranda 250) olduğundan,
+   kanal paneli açıkken #pw'nin (position:relative, z-index:auto) içinde
+   kalan bu modal görsel olarak panelin ALTINDA eziliyordu; z-index:401
+   değeri kendi konumlandığı bağlamda hiçbir işe yaramıyordu çünkü panel
+   ayrı bir positioned eleman zincirinde daha üstte çiziliyordu. Mini
+   player için uygulanan aynı çözüm (bkz. #main.pw-mini, z-index:970)
+   burada da uygulanıyor: position:fixed'e çevrildi (artık gerçek viewport
+   merkezine göre konumlanıyor, #pw'nin sınırlarına bağlı değil) ve
+   z-index kod tabanındaki en yüksek katmanların (#chpanel:320,
+   .detail-modal:320, mini player:970) üstünde, 971'e çekildi. */
 #voice-listen-modal{
-  position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+  position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
   background:var(--hint-bg);backdrop-filter:blur(14px);
   border:1px solid rgba(239,68,68,.45);border-radius:18px;
   padding:26px 34px;display:none;flex-direction:column;align-items:center;gap:10px;
-  pointer-events:none;z-index:401;animation:fir .18s ease;
+  pointer-events:none;z-index:971;animation:fir .18s ease;
   box-shadow:0 8px 32px rgba(0,0,0,.4);
 }
 #voice-listen-modal.show{display:flex;}
@@ -5352,11 +5364,21 @@ function setMediaMode(mode){
   // mevcut mod canlı değil) kullanıcı başka bir VOD sekmesine (Keşfet/
   // Filmler/Diziler/Son Eklenenler) geçerse, normal akışın videoyu
   // durdurup #main'i gizlemesi yerine mini-player'a küçültüp erken
-  // çıkıyoruz — oynatım kesintisiz sürer, grid görünür olur. "Canlı TV"
-  // sekmesine (mode==='live') geçilirse bu devreye girmez: o zaten kendi
-  // akışını başlatacağından mini-player anlamsız olurdu.
-  if(prevMode!=='live' && mode!=='live' && curPlayItem && !pipActive){
-    pipShrinkToMini();
+  // çıkıyoruz — oynatım kesintisiz sürer, grid görünür olur.
+  // [bugfix: "mini player sekmeleri değiştirince kapanıyor ekrandan"]
+  // Bu blok eskiden SADECE prevMode!=='live' iken çalışıyordu — yani
+  // Canlı TV oynarken (mediaMode==='live') Filmler/Diziler/Keşfet'e
+  // geçilince bu şarta hiç girmiyor, aşağıdaki eski akışa düşüyor ve
+  // orada (prevMode==='live' && mode!=='live') HLS tamamen destroy
+  // edilip video durduruluyordu — mini-player'a küçülmek yerine yayın
+  // sıfırdan kapanıyordu. Artık canlı yayın da (curIdx>=0 ile, VOD'un
+  // curPlayItem'ı gibi) mini-player'a küçülebiliyor; "Canlı TV" sekmesine
+  // (mode==='live') geçilirse hâlâ devreye girmiyor, çünkü o zaten kendi
+  // akışını (aynı/farklı kanal) başlatacağından mini-player anlamsız olurdu.
+  const hasLivePlaying = prevMode==='live' && curIdx>=0;
+  const hasVodPlaying = prevMode!=='live' && curPlayItem;
+  if(mode!=='live' && (hasLivePlaying||hasVodPlaying) && !pipActive){
+    pipShrinkToMini(hasLivePlaying);
     mediaMode=mode;
     document.querySelectorAll('.mmtab').forEach(b=>b.classList.toggle('on',b.dataset.m===mode));
     document.getElementById('sidebar').style.display='none';
@@ -7018,7 +7040,7 @@ function closeVodPlayer(fromPopstate){
   // [özellik: "video mini pencereye küçülsün"] Oynatıcı tamamen
   // kapatılıyorsa mini-player state'i ve .pw-mini class'ı da temizlenir
   // — aksi halde bir sonraki VOD açılışında #main küçük kutuda başlardı.
-  pipActive=false; pipReturnMode=null;
+  pipActive=false; pipReturnMode=null; pipIsLive=false;
   document.getElementById('main')?.classList.remove('pw-mini');
   if(hls){hls.destroy();hls=null;}
   // [fix: "VOD kapatılınca/bölüm değişince arkada 'zombi' fallback zinciri
@@ -7066,16 +7088,26 @@ function closeVodPlayer(fromPopstate){
    CSS transition (width/height/right/bottom) büyüme/küçülme
    animasyonunu sağlıyor. Aynı anda #vodview (grid) görünür yapılıp
    mediaMode güncellenir ki kullanıcı Filmler/Diziler/Keşfet arasında
-   gezinebilsin. Yalnızca bir VOD/dizi bölümü ÇALARKEN (curPlayItem
-   dolu, mediaMode canlı değil) anlamlıdır — canlı TV'de veya oynatıcı
-   zaten kapalıyken çağrılırsa no-op (bkz. setMediaMode çağrı yeri). */
-function pipShrinkToMini(){
+   gezinebilsin. VOD/dizi bölümü ÇALARKEN (curPlayItem dolu, mediaMode
+   canlı değil) VEYA canlı bir kanal çalarken (fromLive=true, curIdx>=0)
+   anlamlıdır — hiçbir şey oynatılmıyorken veya oynatıcı zaten
+   kapalıyken çağrılırsa no-op (bkz. setMediaMode çağrı yeri).
+   [bugfix: "mini player sekmeleri değiştirince kapanıyor ekrandan"]
+   fromLive parametresi eklendi: canlı yayın mini-player'a küçülürken
+   pipIsLive=true işaretlenir ki pipExpandFromMini() ve mini kutunun
+   kapat (✕) butonu doğru akışa (canlı TV'ye geri dönüş / yayını
+   kapatma) yönlendirilebilsin — aksi halde ikisi de VOD'a özgü kod
+   (closeVodPlayer/curPlayItem) çalıştırıp canlı state'i bozardı. */
+let pipIsLive=false;
+function pipShrinkToMini(fromLive){
   if(pipActive) return;
-  if(mediaMode==='live' || !curPlayItem) return;
+  if(fromLive){ if(curIdx<0) return; }
+  else{ if(mediaMode==='live' || !curPlayItem) return; }
   const mainEl=document.getElementById('main');
   if(!mainEl) return;
   pipActive=true;
-  pipReturnMode=mediaMode;
+  pipIsLive=!!fromLive;
+  pipReturnMode=fromLive?'live':mediaMode;
   // Her küçülmede kutuyu varsayılan sağ-alt köşeye sıfırlıyoruz (bir
   // önceki sürükleme konumundan kalan left/top custom property'lerini
   // temizleyerek) — kullanıcı isterse tekrar istediği köşeye sürükleyebilir.
@@ -7089,7 +7121,7 @@ function pipShrinkToMini(){
   // Mini player chrome'unu güncelle: başlık şeridine oynayan içeriğin
   // adı yazılır ve ilerleme çubuğu takibi başlatılır.
   const lbl=document.getElementById('pwMiniLabel');
-  if(lbl) lbl.textContent=curPlayItem?curPlayItem.name:'';
+  if(lbl) lbl.textContent = fromLive ? (channels[curIdx]?channels[curIdx].name:'') : (curPlayItem?curPlayItem.name:'');
   pwMiniStartProgressTick();
 }
 
@@ -7103,16 +7135,37 @@ function pipShrinkToMini(){
    — o durumda DOM görünürlüğünü zaten setMediaMode'un kendi (hedef mod
    neyse ona göre) devam eden kodu belirleyeceğinden burada sadece
    .pw-mini class'ı ve pip state'i temizlenir, çift/çakışan DOM yazımı
-   ve görsel "titreme" önlenir. */
+   ve görsel "titreme" önlenir.
+   [bugfix: "mini player sekmeleri değiştirince kapanıyor ekrandan"]
+   Mini kutu canlı yayını gösteriyorsa (pipIsLive) DOM'u VOD durumuna
+   (vod-back-btn, vodview gizli/açık vb.) DEĞİL, Canlı TV durumuna
+   (sidebar/chpanel/live-search-wrap görünür, #main tam oynatıcı) geri
+   döndürüyoruz — aksi halde canlıdan küçültülüp genişletilen yayın
+   yanlışlıkla VOD kromu içinde açılırdı. */
 function pipExpandFromMini(skipDom){
   if(!pipActive) return;
   const mainEl=document.getElementById('main');
   if(!mainEl) return;
   pipActive=false;
+  const wasLive=pipIsLive;
+  pipIsLive=false;
   mainEl.classList.remove('pw-mini');
   pwMiniStopProgressTick();
   if(skipDom){ pipReturnMode=null; return; }
   document.querySelectorAll('.mmtab').forEach(b=>b.classList.toggle('on',b.dataset.m===pipReturnMode));
+  if(wasLive){
+    document.getElementById('sidebar').style.display='';
+    document.getElementById('chpanel').style.display='';
+    document.getElementById('vodview').style.display='none';
+    document.getElementById('live-search-wrap').style.display='';
+    document.getElementById('vod-search-wrap').style.display='none';
+    if(document.getElementById('mob-cats')) syncMobCatsVisibility();
+    mainEl.style.display='';
+    mediaMode='live';
+    document.getElementById('vod-back-btn').style.display='none';
+    pipReturnMode=null;
+    return;
+  }
   document.getElementById('sidebar').style.display='none';
   document.getElementById('chpanel').style.display='none';
   document.getElementById('vodview').style.display='none';
@@ -7209,12 +7262,20 @@ function pipInitDragPointerUp(ev){
   });
 })();
 
-/* Mini player chrome davranışı: kapat (✕) butonu oynatıcıyı tamamen
-   kapatır (closeVodPlayer), genişlet butonu tam ekrana döner
-   (pipExpandFromMini) — ikisi de #pwMiniHit'in sürükleme/tıklama
-   mantığıyla çakışmasın diye kendi pointerdown/click olaylarını
+/* Mini player chrome davranışı: kapat (✕) butonu VOD/dizi oynarken
+   oynatıcıyı tamamen kapatır (closeVodPlayer), genişlet butonu tam
+   ekrana döner (pipExpandFromMini) — ikisi de #pwMiniHit'in sürükleme/
+   tıklama mantığıyla çakışmasın diye kendi pointerdown/click olaylarını
    stopPropagation ile durdurur. İlerleme çubuğu, mini moddayken video
-   zaman güncellemelerini dinleyip genişliği günceller. */
+   zaman güncellemelerini dinleyip genişliği günceller.
+   [bugfix: "mini player sekmeleri değiştirince kapanıyor ekrandan"]
+   closeBtn her zaman closeVodPlayer() çağırıyordu — bu VOD'a özgü
+   temizlik yapar (curPlayItem=null, vod-skin kaldırma vb.) ve canlı
+   yayın mini-player'dayken (pipIsLive) çağrılırsa state'i bozardı.
+   Canlı TV'de "kapat" kavramı yok (bu uygulamada Canlı TV her zaman bir
+   kanal gösterir) — o yüzden pipIsLive iken ✕ butonu da tam ekrana
+   genişletme (pipExpandFromMini) ile aynı, en güvenli davranışa denk
+   düşer: yayın kesilmeden Canlı TV'ye geri döner. */
 (function initPipMiniChrome(){
   const closeBtn=document.getElementById('pwMiniClose');
   const expandBtn=document.getElementById('pwMiniExpand');
@@ -7222,7 +7283,7 @@ function pipInitDragPointerUp(ev){
     closeBtn?.addEventListener(evName,ev=>{ ev.stopPropagation(); });
     expandBtn?.addEventListener(evName,ev=>{ ev.stopPropagation(); });
   });
-  closeBtn?.addEventListener('click',()=>{ closeVodPlayer(); });
+  closeBtn?.addEventListener('click',()=>{ if(pipIsLive) pipExpandFromMini(); else closeVodPlayer(); });
   expandBtn?.addEventListener('click',()=>{ pipExpandFromMini(); });
 })();
 function pwMiniUpdateProgress(){
@@ -10846,7 +10907,7 @@ function playIdx(idx){
   curPlayItem=null; // canlı yayına dönünce VOD ilerleme takibi durur
   // Mini-player hâlâ aktifse (normalde setMediaMode('live') zaten
   // genişletir, ama emniyet için burada da) küçük kutu state'i temizlenir.
-  if(pipActive){ pipActive=false; pipReturnMode=null; document.getElementById('main')?.classList.remove('pw-mini'); }
+  if(pipActive){ pipActive=false; pipReturnMode=null; pipIsLive=false; document.getElementById('main')?.classList.remove('pw-mini'); }
   document.documentElement.classList.remove('vod-skin');
   document.getElementById('resume-hint')?.classList.remove('show');
   const vbb=document.getElementById('vod-back-btn'); if(vbb)vbb.style.display='none';
