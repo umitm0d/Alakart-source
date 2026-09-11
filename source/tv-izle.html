@@ -7553,7 +7553,23 @@ function loadVodStream(url){
     // .mp4/.webm/.ogg/.mov/.avi/.mkv/.wmv ve benzeri doğrudan dosya
     // akışları (m3u8 manifest değil): önce doğrudan dene, CORS/Referer/
     // bağlantı hatası alırsa proxy zincirine düş.
-    vodPlayDirectWithFallback(url,needsStreamProxy?STREAM_PROXY+encodeURIComponent(url):url,0);
+    // [fix: "Xtream .mp4/.mkv filmler 'Desteklenmeyen Format' hatası
+    // veriyor, hiç açılmıyor"] needsXtreamResolve daha önce SADECE isM3u8
+    // dalında kontrol ediliyordu — .mp4 gibi bilinen konteyner uzantılı
+    // Xtream linkleri (host/movie/user/pass/ID.mp4) isM3u8=false olduğu
+    // için bu else dalına düşüyor ve needsXtreamResolve HİÇ dikkate
+    // alınmadan doğrudan native <video>'ya veriliyordu. Panel sunucu
+    // tarafında 302 ile token'lı başka bir domaine yönlendiriyorsa (ör.
+    // ip.gw25.net → trn03.tulix.tv) tarayıcı bu redirect zincirini/CORS'u
+    // aşamayıp sessizce başarısız oluyor, zincir hiçbir zaman
+    // XTREAM_RESOLVE_PROXY'yi denemeden "Desteklenmeyen Format"a
+    // düşüyordu. Artık redirect linkleri STREAM_PROXY'den ÖNCE
+    // XTREAM_RESOLVE_PROXY ile deneniyor (worker sunucu tarafında
+    // redirect:'follow' ile çözüp binary içeriği relay ediyor).
+    const startUrl = needsXtreamResolve
+      ? XTREAM_RESOLVE_PROXY+encodeURIComponent(url)
+      : (needsStreamProxy ? STREAM_PROXY+encodeURIComponent(url) : url);
+    vodPlayDirectWithFallback(url,startUrl,0,false,needsXtreamResolve);
   }
 }
 
@@ -7571,7 +7587,7 @@ function loadVodStream(url){
    onerror ile aynı şekilde bir sonraki adıma geçiliyor. */
 const VOD_DIRECT_WATCHDOG_MS=9000;
 const VOD_DIRECT_RETRY_WATCHDOG_MS=5000; // retry denemesi zaten bir kez başarısız oldu, daha kısa beklensin
-function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
+function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,usedXtreamResolve){
   showSpin(true);
   setStatus(step===0?'Bağlanıyor...':'Yedek bağlantı deneniyor...','buf');
   const myAttempt=++vodDirectAttemptToken;
@@ -7592,13 +7608,20 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
     // SRC_NOT_SUPPORTED) aynı URL'yi tekrar denemek anlamsız, direkt bir
     // sonraki proxy adımına geçilir.
     if(!retried && !skipRetry){
-      setTimeout(()=>vodPlayDirectWithFallback(originalUrl,triedUrl,step,true),400);
+      setTimeout(()=>vodPlayDirectWithFallback(originalUrl,triedUrl,step,true,usedXtreamResolve),400);
       return;
     }
     if(step===0 && !triedUrl.includes(STREAM_PROXY)){
-      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY+encodeURIComponent(originalUrl),1);
+      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY+encodeURIComponent(originalUrl),1,false,usedXtreamResolve);
     }else if(step<=1 && !triedUrl.includes(STREAM_PROXY2)){
-      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY2+encodeURIComponent(originalUrl),2);
+      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY2+encodeURIComponent(originalUrl),2,false,usedXtreamResolve);
+    }else if(!usedXtreamResolve && !triedUrl.includes('x-real-ip.umitm0d')){
+      // [fix: aynı yukarıdaki not] Xtream redirect linkiyle başlanmadıysa
+      // (isXtreamRedirectUrl false döndüyse ama yine de STREAM_PROXY1/2
+      // başarısız oldu), son çare olarak XTREAM_RESOLVE_PROXY'yi de bir
+      // kez deniyoruz — bazı redirect'ler sadece bu worker'ın
+      // redirect:'follow' + CORS relay'iyle aşılabiliyor.
+      vodPlayDirectWithFallback(originalUrl,XTREAM_RESOLVE_PROXY+encodeURIComponent(originalUrl),3,false,true);
     }else{
       vodFinalFallback(originalUrl);
     }
@@ -7647,7 +7670,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
     // ulaşılamaz), normal proxy fallback zincirinden bir sonraki adıma geç.
     vid.onerror=()=>{
       if(resumeToken!==vodDirectAttemptToken)return;
-      vodPlayDirectWithFallback(originalUrl,triedUrl,step,true);
+      vodPlayDirectWithFallback(originalUrl,triedUrl,step,true,usedXtreamResolve);
     };
     vid.play().catch(()=>{});
   };
@@ -8147,6 +8170,29 @@ function openFmtInNewTab(){
    Üç native denemenin (doğrudan+proxy1+proxy2) hepsi tükendikten SONRA,
    pes etmeden önceki son iki adım olarak burada devreye giriyor. */
 function vodFinalFallback(url){
+  // [fix: "Xtream redirect linkleri son çare aşamasında da açılmıyor"]
+  // Buraya kadar gelindiyse doğrudan/proxy1/proxy2 hepsi başarısız oldu.
+  // Link bir Xtream redirect kalıbındaysa ve henüz XTREAM_RESOLVE_PROXY
+  // hiç denenmediyse, HLS.js/mpegts zorlamadan ÖNCE bunu bir kez daha
+  // deniyoruz — worker sunucu tarafında redirect'i çözüp içeriği relay
+  // ettiğinden, buraya kadar gelen native/proxy1/proxy2 denemelerinin
+  // hiçbiri aslında bunu gerçekten test etmemiş olabilir.
+  if(isXtreamRedirectUrl(url) && !url.includes('x-real-ip.umitm0d')){
+    setStatus('Yedek bağlantı (redirect çözümü) deneniyor...','buf');
+    vid.pause();vid.removeAttribute('src');vid.load();
+    const resolvedUrl=XTREAM_RESOLVE_PROXY+encodeURIComponent(url);
+    vid.src=resolvedUrl; vid.load();
+    let xrSettled=false;
+    const toNextStage=()=>{ if(xrSettled)return; xrSettled=true; vodFinalFallbackAfterResolve(url); };
+    vid.oncanplay=()=>{ if(xrSettled)return; xrSettled=true; showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit); };
+    vid.onerror=toNextStage;
+    setTimeout(toNextStage,7000);
+    vid.play().catch(()=>{});
+    return;
+  }
+  vodFinalFallbackAfterResolve(url);
+}
+function vodFinalFallbackAfterResolve(url){
   if(typeof Hls!=='undefined' && Hls.isSupported()){
     setStatus('Alternatif motor deneniyor...','buf');
     if(hls){try{hls.destroy();}catch(e){}hls=null;}
