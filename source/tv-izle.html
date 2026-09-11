@@ -3811,12 +3811,38 @@ function xtEpgUrl(host,user,pass){
 }
 
 /* Xtream player_api.php'nin bulunduğu birden fazla erişim yolunu dener
-   (M3U fetch'teki proxy/doğrudan mantığıyla aynı desen). */
+   (M3U fetch'teki proxy/doğrudan mantığıyla aynı desen).
+   [fix: "TV İzle, ÜmitMod Store içine srcdoc iframe olarak gömülüyken
+   Xtream listeleri (canlı/film/dizi) HİÇ açılmıyor — aynı hesap
+   standalone açılışta sorunsuz yükleniyordu"]
+   Kök sebep: Bu sayfa GitHub Pages'te HTTPS üzerinden sunuluyor, ama
+   gerçek Xtream panellerinin büyük kısmı http:// player_api.php
+   üstünde çalışıyor. Standalone açılışta bazı Android WebView/TVBox
+   tarayıcıları bu mixed-content (https sayfadan http isteği) durumunu
+   toleranslı karşılayabiliyor; ama about:srcdoc iframe içinde çalışan
+   belge farklı/daha kısıtlı bir origin olarak ele alındığından aynı
+   http:// isteği burada sessizce (network hatası fırlatmadan ya da
+   fetch reddiyle) engelleniyor. isDirect=false durumunda kod zaten
+   önce STREAM_PROXY'yi deniyordu ama o da başarısız olursa (worker
+   geçici hata/timeout) ikinci deneme YİNE doğrudan http:// fetch'ine
+   düşüyordu — embed'de bu ikinci deneme de baştan başarısız olacağı
+   için xtLoadAll'daki tüm istekler (get_live_streams/get_vod_streams/
+   get_series) aynı anda başarısız olup "İçerik bulunamadı" hatasıyla
+   liste hiç açılmıyordu. Çözüm: mixed-content (http:// API, https://
+   sayfa) veya iframe içi (about:srcdoc) durumunda ASLA doğrudan
+   http:// fetch'ine düşme — STREAM_PROXY başarısız olursa STREAM_PROXY2
+   ile tekrar dene, doğrudan denemeyi en sona (üçüncü sıraya) at. */
+const _tvInIframe=(function(){try{return window.self!==window.top;}catch(e){return true;}})();
 async function xtFetchJSON(apiUrl){
-  const isDirect = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
+  const isDirectDomain = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
+  const isMixedContent = location.protocol==='https:' && apiUrl.startsWith('http:');
+  // Mixed-content veya embed (srcdoc) durumunda doğrudan fetch güvenilmez —
+  // proxy zincirini önceliklendir, doğrudan denemeyi en sona at.
+  const forceProxyFirst = isMixedContent || _tvInIframe;
+  const isDirect = isDirectDomain && !forceProxyFirst;
   const attempts = isDirect
-    ? [()=>fetch(apiUrl,{cache:'no-store'}), ()=>fetch(STREAM_PROXY+encodeURIComponent(apiUrl))]
-    : [()=>fetch(STREAM_PROXY+encodeURIComponent(apiUrl)), ()=>fetch(apiUrl,{cache:'no-store'})];
+    ? [()=>fetch(apiUrl,{cache:'no-store'}), ()=>fetch(STREAM_PROXY+encodeURIComponent(apiUrl)), ()=>fetch(STREAM_PROXY2+encodeURIComponent(apiUrl))]
+    : [()=>fetch(STREAM_PROXY+encodeURIComponent(apiUrl)), ()=>fetch(STREAM_PROXY2+encodeURIComponent(apiUrl)), ()=>fetch(apiUrl,{cache:'no-store'})];
   let lastErr=null;
   for(const fn of attempts){
     try{
