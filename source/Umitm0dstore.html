@@ -8973,6 +8973,37 @@ body.low-perf .alarm-text {
       will-change: auto;
     }
 
+    /* ==================== TV İZLE AÇIKKEN ARKA PLANI DONDUR ====================
+       [fix: "Store içine gömülüyken TV İzle'de sarma yapınca video başa
+       dönüyor"] KÖK NEDEN: tv-izle.html'in kendi kodundaki vodCommitSeek
+       yorumunda da belirtildiği gibi, TV İzle ile Store AYNI WebView
+       process'ini paylaşıyor. Store'un arka planda sürekli çalışan işleri
+       (özellikle checkForAppUpdate — 15 saniyede bir güncelleme kontrolü
+       için ağ isteği atan yedek polling, ve kayan yazı/backdrop-filter
+       animasyonları TVBox'ta) bu paylaşımlı process üzerinde CPU/ağ
+       rekabeti yaratıyor. Segment indirmesi bu yüzden hls.js'in seek
+       yeniden-deneme penceresi (bkz. vodCommitSeek, ~2.4sn) içinde
+       yetişemeyince, tarayıcı vid.currentTime atamasını sessizce yok
+       sayıp videoyu en son tutan (genelde başa yakın) noktada bırakıyor —
+       "sarma başa dönüyor" hissi tam olarak buradan geliyor. Canlı Yayın
+       için bu zaten umitPauseBackgroundForLive() ile çözülmüştü ama TV
+       İzle'ye hiç uygulanmamıştı. body.tv-izle-watching, TV İzle açıkken
+       aynı mantıkla eklenir (bkz. umitPauseBackgroundForTv); #tvView
+       (TV İzle'nin kendi toolbar'ı/yükleniyor spinner'ı) kasıtlı olarak
+       muaf tutuluyor ki TV İzle'nin kendi arayüzü donmasın — bu kural
+       yalnızca Store'un KENDİ arka plan öğelerini (header, kartlar,
+       bildirim zili vb.) etkiler; TV İzle iframe'in İÇİ ayrı bir document
+       olduğundan bu CSS zaten oraya hiç ulaşamaz. */
+    body.tv-izle-watching *:not(#tvView):not(#tvView *) {
+      animation: none !important;
+      transition: none !important;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+    }
+    body.tv-izle-watching #marqueeBarInner {
+      animation-play-state: paused !important;
+    }
+
     /* Kumanda ile kartlara odaklanınca (D-pad :focus) düşük performansta
        öncesi 80px'lik inset glow + kalın kenarlık + transform aynı anda
        hesaplanıyor ve zayıf TVBox GPU'sunda "titreme" gibi görünen bir
@@ -33158,6 +33189,34 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // ==================== TV İZLE AÇIKKEN ARKA PLANI DONDUR ====================
+    // [fix: "Store içine gömülüyken TV İzle'de sarma yapınca video başa
+    // dönüyor"] umitPauseBackgroundForLive/umitResumeBackgroundAfterLive ile
+    // BİREBİR AYNI gerekçe (bkz. yukarısındaki uzun açıklama): TV İzle de
+    // kendi HLS akışını Store ile paylaşılan WebView process'inde decode
+    // ediyor, Store'un arka plan işleri (özellikle checkForAppUpdate'in
+    // 15sn'lik ağ isteği) bu paylaşımlı process üzerinde segment
+    // yüklemesiyle CPU/ağ rekabetine giriyor ve sarma sırasında
+    // vodCommitSeek'in yeniden-deneme penceresini (~2.4sn) kaçırmasına yol
+    // açıyor. openTv()/closeTv() bu iki fonksiyonu çağırır. Canlı Yayın'ın
+    // TVBox'a özel izleyici/sohbet dinleyici teardown'ı burada KASITLI
+    // olarak tekrarlanmadı — TV İzle'nin bunlarla bir ilgisi yok, gereksiz
+    // yere Canlı Yayın akışını bozmasın diye sadece ortak/genel yükü
+    // (güncelleme polling'i + kayan yazı + TVBox'ta animasyon/backdrop-
+    // filter donması) hedefliyoruz.
+    function umitPauseBackgroundForTv() {
+      try { stopAppUpdateFallbackPolling(); } catch (e) {}
+      document.getElementById('marqueeBar')?.classList.add('marquee-paused');
+      if (document.documentElement.classList.contains('tv-device')) {
+        document.body.classList.add('tv-izle-watching');
+      }
+    }
+    function umitResumeBackgroundAfterTv() {
+      try { startAppUpdateFallbackPolling(); } catch (e) {}
+      document.getElementById('marqueeBar')?.classList.remove('marquee-paused');
+      document.body.classList.remove('tv-izle-watching');
+    }
+
     // ---- Chat paneli: izleme ekranı HANGİ YOLDAN açılırsa açılsın kapalı başlasın ----
     // liveChatPanelOpen state'i, önceki bir izleme oturumu liveCloseWatch()
     // ÇAĞRILMADAN sonlanırsa (ör. mini oynatıcıdan tam ekrana dönüş, sekme/
@@ -55776,6 +55835,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           tvAutoPaused = false;
         }
         tvUpdateStopBtn();
+        // [fix: "sarma yapınca video başa dönüyor"] bkz. umitPauseBackgroundForTv
+        // tanımındaki uzun açıklama — Store'un arka plan yükünü (güncelleme
+        // polling'i, kayan yazı, TVBox'ta animasyon/backdrop-filter) TV İzle
+        // açıkken geçici olarak durdurur, segment yüklemesine daha fazla
+        // CPU/ağ payı bırakır.
+        if (typeof umitPauseBackgroundForTv === 'function') umitPauseBackgroundForTv();
       }
       function closeTv() {
         const tvViewEl = document.getElementById('tvView');
@@ -55800,6 +55865,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           tvPostToIframe('stream-pause');
           tvAutoPaused = true;
         }
+        // openTv()'de durdurulan Store arka plan işlerini (bkz.
+        // umitPauseBackgroundForTv) normale döndür.
+        if (typeof umitResumeBackgroundAfterTv === 'function') umitResumeBackgroundAfterTv();
       }
       window.openTv = openTv;
       window.closeTv = closeTv;
