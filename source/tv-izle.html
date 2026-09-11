@@ -3849,6 +3849,32 @@ const SXE_RE=/\bS\s*(\d{1,2})\s*[\s.:xXeEbB]{0,2}\s*(?:B|E)\s*(\d{1,3})\b/i;
    yok — bu yüzden ayrı bir regex: başlığın SONUNDA "N. Bölüm"/"Bölüm N"
    arar, bulursa sezon=1 kabul edilir. */
 const BOLUM_ONLY_RE=/(\d{1,4})\s*\.?\s*Bölüm\b|\bBölüm\s*(\d{1,4})\b/i;
+/* [istek: "İlk bölüm olanları canlı yayın kısmına eklemiş, ilk/son/final
+   olanları da VOD olarak göstersin"] BOLUM_ONLY_RE ve SXE_RE yalnızca
+   SAYISAL bölüm numarası taşıyan başlıkları ("1. Bölüm", "S1 B01")
+   yakalıyor. Bazı sağlayıcılar tek bölümlük VOD içeriğini (bir dizinin
+   ilk/son bölümü ya da sezon finali) sayı yerine "İlk Bölüm", "Son
+   Bölüm" veya "Final" SÖZCÜĞÜYLE işaretliyor — matchSeasonEpisode()
+   bunlarda hep null döndüğünden bu girdiler hiçbir sinyale takılmayıp
+   live.push()'a düşüyor, "CANLI" rozetiyle Canlı TV listesinde
+   görünüyordu. Türkçe İ/I harf sorununu (locale-bağımlı toUpperCase/
+   i-flag tutarsızlığı) FILM_GROUP_RE/DIZI_GROUP_RE'deki gibi [İI]
+   karakter sınıfıyla, uppercase edilmiş metin üzerinde çözüyoruz. */
+// NOT: \b (kelime sınırı) burada KASITLI olarak kullanılmadı — JS'te \b,
+// \w'ye (yalnızca ASCII harf/rakam) dayanır ve Türkçe "İ" (U+0130) \w
+// sayılmadığından "boşluk + İLK" gibi durumlarda sınır hiç oluşmuyor,
+// yani \b[İI]LK\b tam olarak bu raporun konusu olan "İlk Bölüm" başlığını
+// SESSİZCE eşleştiremiyordu (test sırasında yakalandı). Bunun yerine
+// harf/rakam OLMAYAN komşuları arayan Unicode-farkında lookaround
+// kullanılıyor.
+const OZEL_BOLUM_RE=/(?<![\p{L}\p{N}])(?:[İI]LK\s*B[ÖO]L[ÜU]M|SON\s*B[ÖO]L[ÜU]M|F[İI]NAL)(?![\p{L}\p{N}])/u;
+function hasOzelBolumWord(name){ return OZEL_BOLUM_RE.test((name||'').toUpperCase()); }
+// Sadece tespit için değil, VOD'a taşırken başlıktan bu ibareyi de
+// temizliyoruz (bkz. aşağıdaki vod.push dalı) — burada saf kozmetik bir
+// temizlik olduğundan (sınıflandırmayı etkilemiyor) basit /i bayrağı
+// yeterli, Türkçe İ/I ayrımına takılsa bile en kötü ihtimalle başlıkta
+// tek bir harf kalabilir.
+const OZEL_BOLUM_STRIP_RE=/[İI]lk\s*B[öÖ]l[üÜ]m|Son\s*B[öÖ]l[üÜ]m|Final\s*B[öÖ]l[üÜ]m|Final/i;
 function matchSeasonEpisode(name){
   const m=name.match(SXE_RE);
   if(m) return {season:parseInt(m[1],10),episode:parseInt(m[2],10)};
@@ -3893,6 +3919,24 @@ function splitEmbedVodFromChannels(chs){
         title:'Bölüm '+se.episode,
         episode_num:se.episode,
         season:se.season,
+        url:c.url
+      });
+    }else if(hasOzelBolumWord(c.name)){
+      // [istek: "İlk bölüm olanları canlı yayın kısmına eklemiş"] sayısal
+      // olmayan bölüm sözcüğü (İlk/Son Bölüm, Final) taşıyan tek seferlik
+      // VOD içeriği — live.push() yerine burada VOD'a düşer.
+      const ratingM2=c.name.match(/⭐\s*([\d.]+)\s*$/);
+      const cleanedName=c.name
+        .replace(/⭐\s*[\d.]+\s*$/,'')
+        .replace(OZEL_BOLUM_STRIP_RE,'')
+        .replace(/[-–—:]\s*$/,'')
+        .trim();
+      vod.push({
+        id:'m3u_ozelbolum_'+i,
+        name:cleanedName||c.name,
+        rating:ratingM2?ratingM2[1]:'',
+        poster:c.logo||'',
+        group:c.group||'DİĞER',
         url:c.url
       });
     }else if(isEmbedUrl(c.url)||isFilmGroup(c.group)){
