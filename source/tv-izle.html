@@ -717,6 +717,28 @@ body{
   width:100%; height:100%;
   object-fit:contain;
   display:block;
+  /* [istek: "arka plan siyah olsun, gri/play ikonu gözükmesin"] src boşken,
+     yüklenirken veya (özellikle Android WebView'da) bir hata/erişim
+     bekleme durumundayken tarayıcı <video> elementinin İÇİNE kendi
+     varsayılan gri dolgusunu ve/veya büyük bir "oynat" ikonunu çizebilir
+     — bu native render, elementin CSS background'ından bağımsız çalışır.
+     Kendi arka planımızı açıkça siyah vererek (üstteki #pw zaten siyah
+     ama #vid'in kendisi görünmez saydamlığı üzerine bindiğinden ayrıca
+     gerekiyor) ve aşağıdaki pseudo-element kurallarıyla WebKit/Chromium'un
+     dahili "büyük play düğmesi" ve kontrol paneli katmanlarını
+     bastırarak, spin/durum göstergemiz dışında hiçbir native UI
+     sızmasın istiyoruz. */
+  background:#000;
+}
+#vid::-webkit-media-controls,
+#vid::-webkit-media-controls-panel,
+#vid::-webkit-media-controls-start-playback-button,
+#vid::-webkit-media-controls-play-button,
+#vid::-webkit-media-controls-overlay-play-button{
+  display:none!important;
+  -webkit-appearance:none;
+  opacity:0!important;
+  pointer-events:none!important;
 }
 #vid[data-fit="cover"]{
   object-fit:cover;
@@ -5413,7 +5435,7 @@ document.getElementById('vodgrid').addEventListener('click',(ev)=>{
     openCatPickModalForVod(card._item,card._isVod?'vod':'series');
     return;
   }
-  openDetailModal(card._item,card._isVod);
+  openDetailModal(card._item,card._isVod,card);
 });
 
 /* ══ DİZİ DETAY: sezon sekmeleri + bölüm listesi, aynı kart alanı içinde ══
@@ -5609,7 +5631,7 @@ function renderSeriesDetail(activeSeason){
    çekilip modal güncellenir. "Oynat" burada tetiklenir; dizilerde
    "Sezonlar" butonu mevcut sezon/bölüm ekranına götürür. */
 const TMDB_API_KEY='778bc93a59f5372fd28e7e9992ff6986';
-let dmCurItem=null, dmCurIsVod=false, dmFetchToken=0;
+let dmCurItem=null, dmCurIsVod=false, dmFetchToken=0, dmCurOriginEl=null;
 const TMDB_PROXIES=[STREAM_PROXY2,'https://api.allorigins.win/raw?url='];
 async function tmdbFetch(url){
   const doFetch=async(u)=>{
@@ -6191,8 +6213,121 @@ function rollWhatToWatch(){
   },550);
 }
 
-function openDetailModal(item,isVod){
-  dmCurItem=item; dmCurIsVod=isVod;
+/* [özellik: "kart basınca afiş yerinden çıkıp sol üstte konumlanan
+   modal poster konumuna akıp gitsin"] FLIP (First-Last-Invert-Play)
+   tekniği: tıklanan .vcard-poster'ın ekrandaki eski konumunu/boyutunu
+   al (First), modal açılıp .dm-poster hedef konuma yerleştikten sonra
+   yeni konumu al (Last), aradaki farkı transform ile tersine çevirip
+   (Invert) bir sonraki frame'de gerçek boyuta/konuma geçiş
+   animasyonuyla (Play) getir. Görünen şey: kartın posteri koptuğu
+   yerden modalin sol üst köşesindeki afiş kutusuna doğru uçup
+   büyüyerek/küçülerek yerleşiyor. Gerçek .dm-poster, animasyon
+   süresince gizlenip klon üstünü kapatıyor; animasyon bitince klon
+   kaldırılıp gerçek poster gösteriliyor (böylece TMDB'den farklı/daha
+   kaliteli bir afiş verisi geldiğinde bile son görüntü doğru olur). */
+/* Ortak "uçan klon" oluşturucu — hem açılışta (kart→modal) hem
+   kapanışta (modal→kart) aynı klonlama/animasyon mantığı kullanılır,
+   sadece from/to rect'leri ve görünürlük gizleme hedefi yer değiştirir. */
+function _dmFlipFly(fromEl,fromRect,toRect,srcUrl,hideEl,onDone){
+  const clone=document.createElement('div');
+  clone.className='dm-flip-clone';
+  clone.style.cssText=`position:fixed;z-index:70;pointer-events:none;`+
+    `left:${fromRect.left}px;top:${fromRect.top}px;`+
+    `width:${fromRect.width}px;height:${fromRect.height}px;`+
+    `border-radius:${getComputedStyle(fromEl).borderRadius};overflow:hidden;`+
+    `box-shadow:0 12px 32px rgba(0,0,0,.45);`+
+    `transition:left .42s cubic-bezier(.16,1,.3,1),top .42s cubic-bezier(.16,1,.3,1),`+
+    `width .42s cubic-bezier(.16,1,.3,1),height .42s cubic-bezier(.16,1,.3,1),`+
+    `border-radius .42s cubic-bezier(.16,1,.3,1),opacity .42s ease;`;
+  if(srcUrl){
+    const img=document.createElement('img');
+    img.src=srcUrl;
+    img.style.cssText='width:100%;height:100%;object-fit:cover;display:block;';
+    clone.appendChild(img);
+  }
+  document.body.appendChild(clone);
+  if(hideEl) hideEl.style.visibility='hidden';
+
+  requestAnimationFrame(()=>{
+    clone.style.left=toRect.left+'px';
+    clone.style.top=toRect.top+'px';
+    clone.style.width=toRect.width+'px';
+    clone.style.height=toRect.height+'px';
+    clone.style.borderRadius=toRect.__radius||getComputedStyle(fromEl).borderRadius;
+  });
+
+  const cleanup=()=>{
+    if(hideEl) hideEl.style.visibility='';
+    clone.remove();
+    if(onDone) onDone();
+  };
+  clone.addEventListener('transitionend',(ev)=>{
+    if(ev.propertyName==='width') cleanup();
+  });
+  setTimeout(cleanup,520); // güvenlik ağı: transitionend kaçırılırsa
+}
+
+/* [özellik: "kart basınca afiş yerinden çıkıp sol üstte konumlanan
+   modal poster konumuna akıp gitsin"] FLIP (First-Last-Invert-Play)
+   tekniği: tıklanan .vcard-poster'ın ekrandaki eski konumunu/boyutunu
+   al (First), modal açılıp .dm-poster hedef konuma yerleştikten sonra
+   yeni konumu al (Last), aradaki farkı transform ile tersine çevirip
+   (Invert) bir sonraki frame'de gerçek boyuta/konuma geçiş
+   animasyonuyla (Play) getir. Görünen şey: kartın posteri koptuğu
+   yerden modalin sol üst köşesindeki afiş kutusuna doğru uçup
+   büyüyerek/küçülerek yerleşiyor. Gerçek .dm-poster, animasyon
+   süresince gizlenip klon üstünü kapatıyor; animasyon bitince klon
+   kaldırılıp gerçek poster gösteriliyor (böylece TMDB'den farklı/daha
+   kaliteli bir afiş verisi geldiğinde bile son görüntü doğru olur). */
+function flyPosterIntoModal(originCardEl){
+  if(!originCardEl) return;
+  const originPoster=originCardEl.querySelector('.vcard-poster');
+  if(!originPoster) return;
+  const fromRect=originPoster.getBoundingClientRect();
+  // Ekran dışında/boyutsuz ise (virtualized grid'de geri dönüştürülmüş
+  // veya scroll dışı kart) anlamsız bir uçuş olur — sessizce atla.
+  if(fromRect.width<2||fromRect.height<2) return;
+  const srcImg=originPoster.querySelector('img');
+  const srcUrl=srcImg&&srcImg.src?srcImg.src:'';
+
+  requestAnimationFrame(()=>{
+    const dmPosterBox=document.querySelector('#detailModal .dm-poster');
+    if(!dmPosterBox) return;
+    const toRect=dmPosterBox.getBoundingClientRect();
+    if(toRect.width<2||toRect.height<2) return;
+    toRect.__radius=getComputedStyle(dmPosterBox).borderRadius;
+    _dmFlipFly(originPoster,fromRect,toRect,srcUrl,dmPosterBox,null);
+  });
+}
+
+/* [özellik: "geri tuşuna basınca aynı şekilde geri yerine gitsin"]
+   Kapanışın tersi: modaldeki .dm-poster'ın güncel konumundan (First),
+   modal açılırken kaydedilen orijin kartın (dmCurOriginEl) GÜNCEL
+   ekran konumuna (Last — kart scroll/resize ile yer değiştirmiş
+   olabilir, bu yüzden kapanış anında yeniden ölçülür) doğru aynı klon
+   tekniğiyle uçar. Kart artık DOM'da yoksa (virtualized grid'de geri
+   dönüştürülmüş/scroll dışı kalmış) ya da .dm-poster gizliyse (fragman
+   oynatılıyorken genişlemiş durumda vs.) sessizce atlanır — modal
+   yine de normal fade+slide ile kapanır. */
+function flyPosterBackToOrigin(originCardEl){
+  if(!originCardEl||!document.body.contains(originCardEl)) return false;
+  const dmPosterBox=document.querySelector('#detailModal .dm-poster');
+  if(!dmPosterBox) return false;
+  const fromRect=dmPosterBox.getBoundingClientRect();
+  if(fromRect.width<2||fromRect.height<2) return false;
+  const originPoster=originCardEl.querySelector('.vcard-poster');
+  if(!originPoster) return false;
+  const toRect=originPoster.getBoundingClientRect();
+  if(toRect.width<2||toRect.height<2) return false;
+  const srcImg=dmPosterBox.querySelector('img');
+  const srcUrl=srcImg&&srcImg.src?srcImg.src:'';
+  toRect.__radius=getComputedStyle(originPoster).borderRadius;
+  _dmFlipFly(dmPosterBox,fromRect,toRect,srcUrl,dmPosterBox,null);
+  return true;
+}
+
+function openDetailModal(item,isVod,originCardEl){
+  dmCurItem=item; dmCurIsVod=isVod; dmCurOriginEl=originCardEl||null;
   // [fix: "dizi açıp kapattıktan sonra başka dizi/film açılınca eskisinin
   // sezon/bölüm modalı hâlâ açık kalıyor"] Bir dizinin sezon/bölüm
   // görünümü (_openSeriesDetailInner) #dmBody'nin TÜM içeriğini
@@ -6218,6 +6353,7 @@ function openDetailModal(item,isVod){
   requestAnimationFrame(()=>requestAnimationFrame(()=>dmEl.classList.add('dm-in')));
   document.getElementById('dmBody').scrollTop=0;
   document.getElementById('dmPoster').src=item.poster||'';
+  if(originCardEl) flyPosterIntoModal(originCardEl);
   removeDmTrailerOverlay();
   document.getElementById('dmTitle').textContent=item.name;
   const metaBits=[];
@@ -6453,6 +6589,14 @@ function closeDetailModal(fromPopstate){
   closeDmTrailer(); // açık fragman varsa arkada çalmaya devam etmesin
   openSeries=null; // eski dizinin sezon/bölüm state'i bir sonraki açılışa sızmasın
   const dmEl=document.getElementById('detailModal');
+  // [özellik: "geri tuşuna basınca aynı şekilde geri yerine gitsin"]
+  // Modal kapanmadan ÖNCE, afiş hâlâ .dm-poster'ın yerindeyken (ve
+  // orijin kart hâlâ ekranda/DOM'daysa) ters FLIP'i başlatıyoruz.
+  // Klon position:fixed olduğu için modal arkaplanı solup kaybolsa
+  // bile klon üstte bağımsız uçmaya devam eder. Kart bulunamazsa
+  // (recycle edilmiş/DOM dışı) false döner ve modal sadece normal
+  // fade+slide ile kapanır — davranış hiç değişmez.
+  flyPosterBackToOrigin(dmCurOriginEl);
   // Kapanış animasyonu: '.dm-in' kaldırılınca CSS transition tersine
   // oynuyor (solma + aşağı kayma); transition süresi kadar bekleyip
   // GERÇEKTEN display:none yapıyoruz — aksi halde modal anında kaybolup
@@ -6460,6 +6604,7 @@ function closeDetailModal(fromPopstate){
   dmEl.classList.remove('dm-in');
   setTimeout(()=>{ if(!dmEl.classList.contains('dm-in')) dmEl.style.display='none'; },320);
   dmCurItem=null;
+  dmCurOriginEl=null;
   umitOverlayClosed(fromPopstate);
 }
 
@@ -11299,4 +11444,3 @@ function updDiscoverTabVisibility(){
 </script>
 </body>
 </html>
- 
