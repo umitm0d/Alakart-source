@@ -5435,7 +5435,7 @@ document.getElementById('vodgrid').addEventListener('click',(ev)=>{
     openCatPickModalForVod(card._item,card._isVod?'vod':'series');
     return;
   }
-  openDetailModal(card._item,card._isVod);
+  openDetailModal(card._item,card._isVod,card);
 });
 
 /* ══ DİZİ DETAY: sezon sekmeleri + bölüm listesi, aynı kart alanı içinde ══
@@ -6213,7 +6213,78 @@ function rollWhatToWatch(){
   },550);
 }
 
-function openDetailModal(item,isVod){
+/* [özellik: "kart basınca afiş yerinden çıkıp sol üstte konumlanan
+   modal poster konumuna akıp gitsin"] FLIP (First-Last-Invert-Play)
+   tekniği: tıklanan .vcard-poster'ın ekrandaki eski konumunu/boyutunu
+   al (First), modal açılıp .dm-poster hedef konuma yerleştikten sonra
+   yeni konumu al (Last), aradaki farkı transform ile tersine çevirip
+   (Invert) bir sonraki frame'de gerçek boyuta/konuma geçiş
+   animasyonuyla (Play) getir. Görünen şey: kartın posteri koptuğu
+   yerden modalin sol üst köşesindeki afiş kutusuna doğru uçup
+   büyüyerek/küçülerek yerleşiyor. Gerçek .dm-poster, animasyon
+   süresince gizlenip klon üstünü kapatıyor; animasyon bitince klon
+   kaldırılıp gerçek poster gösteriliyor (böylece TMDB'den farklı/daha
+   kaliteli bir afiş verisi geldiğinde bile son görüntü doğru olur). */
+function flyPosterIntoModal(originCardEl){
+  if(!originCardEl) return;
+  const originPoster=originCardEl.querySelector('.vcard-poster');
+  if(!originPoster) return;
+  const fromRect=originPoster.getBoundingClientRect();
+  // Ekran dışında/boyutsuz ise (virtualized grid'de geri dönüştürülmüş
+  // veya scroll dışı kart) anlamsız bir uçuş olur — sessizce atla.
+  if(fromRect.width<2||fromRect.height<2) return;
+  const srcImg=originPoster.querySelector('img');
+  const srcUrl=srcImg&&srcImg.src?srcImg.src:'';
+
+  requestAnimationFrame(()=>{
+    const dmPosterBox=document.querySelector('#detailModal .dm-poster');
+    if(!dmPosterBox) return;
+    const toRect=dmPosterBox.getBoundingClientRect();
+    if(toRect.width<2||toRect.height<2) return;
+
+    const clone=document.createElement('div');
+    clone.className='dm-flip-clone';
+    clone.style.cssText=`position:fixed;z-index:70;pointer-events:none;`+
+      `left:${fromRect.left}px;top:${fromRect.top}px;`+
+      `width:${fromRect.width}px;height:${fromRect.height}px;`+
+      `border-radius:${getComputedStyle(originPoster).borderRadius};overflow:hidden;`+
+      `box-shadow:0 12px 32px rgba(0,0,0,.45);`+
+      `transition:left .42s cubic-bezier(.16,1,.3,1),top .42s cubic-bezier(.16,1,.3,1),`+
+      `width .42s cubic-bezier(.16,1,.3,1),height .42s cubic-bezier(.16,1,.3,1),`+
+      `border-radius .42s cubic-bezier(.16,1,.3,1),opacity .42s ease;`;
+    if(srcUrl){
+      const img=document.createElement('img');
+      img.src=srcUrl;
+      img.style.cssText='width:100%;height:100%;object-fit:cover;display:block;';
+      clone.appendChild(img);
+    }
+    document.body.appendChild(clone);
+
+    // Gerçek modal posterini klon animasyonu bitene kadar gizle ki
+    // ikisi üst üste binip titremesin.
+    dmPosterBox.style.visibility='hidden';
+
+    // Bir sonraki frame'de hedef konum/boyuta geçiş tetiklenir.
+    requestAnimationFrame(()=>{
+      clone.style.left=toRect.left+'px';
+      clone.style.top=toRect.top+'px';
+      clone.style.width=toRect.width+'px';
+      clone.style.height=toRect.height+'px';
+      clone.style.borderRadius=getComputedStyle(dmPosterBox).borderRadius;
+    });
+
+    const cleanup=()=>{
+      dmPosterBox.style.visibility='';
+      clone.remove();
+    };
+    clone.addEventListener('transitionend',(ev)=>{
+      if(ev.propertyName==='width') cleanup();
+    });
+    setTimeout(cleanup,520); // güvenlik ağı: transitionend kaçırılırsa
+  });
+}
+
+function openDetailModal(item,isVod,originCardEl){
   dmCurItem=item; dmCurIsVod=isVod;
   // [fix: "dizi açıp kapattıktan sonra başka dizi/film açılınca eskisinin
   // sezon/bölüm modalı hâlâ açık kalıyor"] Bir dizinin sezon/bölüm
@@ -6240,6 +6311,7 @@ function openDetailModal(item,isVod){
   requestAnimationFrame(()=>requestAnimationFrame(()=>dmEl.classList.add('dm-in')));
   document.getElementById('dmBody').scrollTop=0;
   document.getElementById('dmPoster').src=item.poster||'';
+  if(originCardEl) flyPosterIntoModal(originCardEl);
   removeDmTrailerOverlay();
   document.getElementById('dmTitle').textContent=item.name;
   const metaBits=[];
