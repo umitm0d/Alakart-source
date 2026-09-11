@@ -878,6 +878,13 @@ html.tv-device #pw.shov #ov{opacity:1;pointer-events:auto;}
 .ov-acts-row{
   display:flex;gap:7px;overflow-x:auto;scrollbar-width:none;
   padding-bottom:2px;-webkit-overflow-scrolling:touch;
+  /* .ov-bot artık touch-action:none (bkz. yukarıdaki not) — bu satır
+     (favori/EPG/sığdır/klasör vb. ikincil aksiyon butonları) kendi yatay
+     kaydırmasını korumalı, o yüzden pan-x burada açıkça geri veriliyor.
+     Oynat/duraklat/ses satırı (.ctrl-row) bundan ETKİLENMEZ — o zaten
+     kaydırılmıyor, .ov-bot'un touch-action:none'ını miras almaya devam
+     eder. */
+  touch-action:pan-x;
 }
 .ov-acts-row::-webkit-scrollbar{display:none;}
 /* [istek: "Player butonlarını daha modern ve yeni nesile uygun yap"]
@@ -916,7 +923,25 @@ html.tv-device #pw.shov #ov{opacity:1;pointer-events:auto;}
   transform:scale(1.06);
 }
 
-.ov-bot{display:flex;flex-direction:column;gap:8px;}
+.ov-bot{display:flex;flex-direction:column;gap:8px;
+  /* [fix: "Ses ve parlaklık ekranın ortasında sağ ve solundaki sürtmelerde
+     çalışsın, player butonlarının orda bile çalışıyor bunu düzelt"]
+     #ov/#pw'de touch-action:none var ama bu değer element bazlı miras
+     ALINMAZ — her yeni pozisyonlanmış/flex konteyner tarayıcının kendi
+     varsayılanına (auto) döner. .ov-bot (alt kontrol barının tamamı: ilerleme
+     çubuğu + buton sırası) bu yüzden touch-action:auto kalıyordu; parmak bu
+     bölgedeki BOŞLUKLARA (butonlar arası, kenarlara yakın alanlar) değince
+     tarayıcı burada kendi dikey pan/scroll davranışını "claim" edip
+     touchmove'u preventDefault'tan önce yutabiliyor, bu da tam olarak
+     kullanıcının bildirdiği "player butonlarının olduğu satırda ses/
+     parlaklık sürtmesi çalışmıyor" sorununa yol açıyordu. touch-action:none
+     ile bu bölge de #pw ile aynı davranışa alınıp dokunuş güvenilir şekilde
+     bizim touchstart/touchmove handler'ımıza (applyBrightnessOrVolume) düşüyor
+     — GESTURE_BLOCK_SEL zaten gerçek buton/slider hedeflerini (isOnControl)
+     ayrıca koruduğundan, butona TAM basmak hâlâ normal şekilde tıklama olarak
+     çalışır, sadece aradaki boşluklar artık jest sistemine açık. */
+  touch-action:none;
+}
 .prog-wrap{display:flex;flex-direction:column;gap:5px;}
 /* [istek: "Player butonlarını daha modern ve yeni nesile uygun yap"]
    İnce bir çizgi yerine hafif kabarık, yumuşak bir "pill" taban — Apple
@@ -3658,7 +3683,49 @@ async function xtLoadAll(xt){
   ]);
 
   const baseUrl=xtNormHost(host);
-  const live=(liveRaw||[]).map((c,i)=>({
+
+  // [istek: "İlk bölüm olanları canlı yayın kısmına eklemiş, ilk/son/final
+  // olanları da VOD olarak göstersin"] Xtream sağlayıcıları bazı dizilerin
+  // ilk/son bölümünü veya sezon finalini get_series_info'ya HİÇ koymayıp
+  // bunun yerine ayrı bir "Canlı" kanal olarak (adında "İlk Bölüm"/
+  // "Son Bölüm"/"Final" geçecek şekilde) get_live_streams içine
+  // gömüyor — bu yüzden dizi bölüm listesinde eksik kalıyor ve aynı içerik
+  // yanlışlıkla Canlı TV'de "CANLI" rozetiyle beliriyordu. Burada
+  // get_live_streams sonuçları arasından bu kalıba uyan kanallar ayıklanır,
+  // adı temizlenip dizi listesindeki (get_series) en yakın isimle eşleştirilir
+  // (titlesMatch — Türkçe karakter/aksan farkına duyarsız) ve eşleşme
+  // bulunursa hem canlı listeden ÇIKARILIR hem de series_id'sine göre
+  // specialEpisodes haritasına eklenir. _openSeriesDetailInner bu haritayı
+  // xtFetchSeriesInfo sonrası kullanıp eksik bölümü sezon listesine
+  // otomatik olarak ekliyor (bkz. injectSpecialEpisodes).
+  const specialLiveRaw=[], normalLiveRaw=[];
+  (liveRaw||[]).forEach(c=>{
+    if(hasOzelBolumWord(c.name)) specialLiveRaw.push(c); else normalLiveRaw.push(c);
+  });
+  const specialEpisodes={}; // series_id -> [{kind:'ilk'|'son'|'final', title, url, stream_id}]
+  specialLiveRaw.forEach(c=>{
+    const upper=(c.name||'').toUpperCase();
+    const kind = /[İI]LK\s*B[ÖO]L[ÜU]M/.test(upper) ? 'ilk'
+               : /SON\s*B[ÖO]L[ÜU]M/.test(upper) ? 'son'
+               : 'final';
+    const cleanedName=c.name
+      .replace(/⭐\s*[\d.]+\s*$/,'')
+      .replace(OZEL_BOLUM_STRIP_RE,'')
+      .replace(/[-–—:]\s*$/,'')
+      .trim();
+    const match=(seriesRaw||[]).find(s=>titlesMatch(s.name,cleanedName));
+    if(!match) { normalLiveRaw.push(c); return; } // eşleşen dizi yoksa güvenli tarafta kal: canlıda göster
+    const sid=match.series_id;
+    if(!specialEpisodes[sid]) specialEpisodes[sid]=[];
+    specialEpisodes[sid].push({
+      kind,
+      title:cleanedName||c.name,
+      url:baseUrl+'/live/'+encodeURIComponent(user)+'/'+encodeURIComponent(pass)+'/'+c.stream_id+'.m3u8',
+      stream_id:c.stream_id
+    });
+  });
+
+  const live=(normalLiveRaw||[]).map((c,i)=>({
     num:parseInt(c.num,10)||i+1,
     name:c.name||'Kanal '+(i+1),
     group:(catName(liveCats,c.category_id)||'DİĞER').toUpperCase().trim(),
@@ -3691,13 +3758,63 @@ async function xtLoadAll(xt){
     added:parseInt(c.last_modified,10)||parseInt(c.added,10)||0
   }));
 
-  return {live,vod,series};
+  return {live,vod,series,specialEpisodes};
 }
 
+/* [istek: "İlk bölüm olanları canlı yayın kısmına eklemiş, ilk/son/final
+   olanları da VOD olarak göstersin. İlk bölüm canlı yayında gözüküyor
+   dizi bölümlerinde gözükmüyor düzelt"] xtLoadAll sırasında canlı
+   listeden ayıklanıp series_id bazında toplanan "İlk/Son/Final Bölüm"
+   kanallarını, gerçek get_series_info sonucuna (seasonsOut) enjekte eder:
+   - "ilk": episode_num'u en küçük bölümden KÜÇÜKSE zaten var demektir,
+     yoksa sezon 1'e episode_num 1 olarak (mevcut 1. bölümün önüne) eklenir.
+     Sezon 1 hiç yoksa yeni sezon 1 oluşturulur.
+   - "son"/"final": son sezonun sonuna, mevcut en yüksek episode_num'dan
+     bir fazla numarayla eklenir (sezon finali/son bölüm mantıksal olarak
+     dizinin en sonunda yer alır).
+   Böylece bölüm sırasıyla numaralandırma bozulmadan, tekrar/duplikasyon
+   olmadan eksik bölüm tamamlanmış olur. */
+function injectSpecialEpisodes(seasonsOut,specials){
+  if(!specials||!specials.length) return seasonsOut;
+  specials.forEach(sp=>{
+    const epObj={
+      id:'xt_special_'+sp.stream_id,
+      title:sp.title,
+      episode_num:0, // aşağıda gerçek numarayla değiştirilir
+      season:1,
+      duration:'',
+      still:'',
+      ext:'m3u8',
+      url:sp.url,
+      isSpecialLive:true // ilk kez izlerken/çalarken canlı akış (.m3u8) olduğunu belirtir
+    };
+    if(sp.kind==='ilk'){
+      let s1=seasonsOut.find(s=>s.season===1);
+      if(!s1){ s1={season:1,episodes:[]}; seasonsOut.unshift(s1); seasonsOut.sort((a,b)=>a.season-b.season); }
+      const hasEp1=s1.episodes.some(e=>e.episode_num===1);
+      if(hasEp1) return; // sağlayıcı zaten normal şekilde 1. bölümü koymuş, dupe etme
+      epObj.episode_num=1;
+      epObj.season=1;
+      s1.episodes.unshift(epObj);
+    }else{
+      // son / final: en yüksek sezonun sonuna eklenir
+      let last=seasonsOut[seasonsOut.length-1];
+      if(!last){ last={season:1,episodes:[]}; seasonsOut.push(last); }
+      const maxNum=last.episodes.reduce((m,e)=>Math.max(m,e.episode_num||0),0);
+      epObj.episode_num=maxNum+1;
+      epObj.season=last.season;
+      last.episodes.push(epObj);
+    }
+  });
+  return seasonsOut;
+}
 /* Bir dizinin sezon/bölüm listesini getirir (get_series_info). Sonuçlar
    dizi kartına tıklanınca istek üstüne (lazy) çekilir — tüm dizilerin
-   bölümlerini baştan indirmek gereksiz yavaşlığa yol açar. */
-async function xtFetchSeriesInfo(xt,seriesId){
+   bölümlerini baştan indirmek gereksiz yavaşlığa yol açar. specials
+   verilirse (xtLoadAll'ın specialEpisodes haritasından o dizinin girdisi)
+   canlı listeden ayıklanmış İlk/Son/Final Bölüm kanalları sezon listesine
+   enjekte edilir — bkz. injectSpecialEpisodes. */
+async function xtFetchSeriesInfo(xt,seriesId,specials){
   const url=xtActionUrl(xt.host,xt.user,xt.pass,'get_series_info','series_id='+encodeURIComponent(seriesId));
   const data=await xtFetchJSON(url);
   const baseUrl=xtNormHost(xt.host);
@@ -3716,6 +3833,7 @@ async function xtFetchSeriesInfo(xt,seriesId){
     }));
     seasonsOut.push({season:parseInt(seasonNum,10),episodes:list});
   });
+  injectSpecialEpisodes(seasonsOut,specials);
   return {seasons:seasonsOut, info:data&&data.info||{}};
 }
 
@@ -4148,7 +4266,7 @@ async function launch(){
     try{
       setLd(15);setLdMsg('Canlı kanallar yükleniyor...');
       const res=await xtLoadAll(pl.xtream);
-      pl.channels=res.live; pl.vod=res.vod; pl.series=res.series;
+      pl.channels=res.live; pl.vod=res.vod; pl.series=res.series; pl.specialEpisodes=res.specialEpisodes||{};
       if(!pl.channels.length && !pl.vod.length && !pl.series.length) throw new Error('İçerik bulunamadı');
       pl.loaded=true;
       setLd(70);
@@ -5656,7 +5774,13 @@ async function _openSeriesDetailInner(series){
   if(!curXtream){ toast('Bölüm bilgisi bu kaynak türü için desteklenmiyor','warn'); backToDetailInfo(); return; }
 
   try{
-    const {seasons,info}=await xtFetchSeriesInfo(curXtream,series.id);
+    // [istek: "İlk bölüm dizi bölümlerinde gözükmüyor düzelt"] Aktif
+    // listenin specialEpisodes haritasından bu dizinin (series.id) İlk/
+    // Son/Final Bölüm girdileri varsa xtFetchSeriesInfo'ya geçirilip
+    // sezon listesine enjekte edilir (bkz. injectSpecialEpisodes).
+    const activePl=pls[actPl];
+    const specials=activePl&&activePl.specialEpisodes&&activePl.specialEpisodes[series.id];
+    const {seasons,info}=await xtFetchSeriesInfo(curXtream,series.id,specials);
     openSeries={series,seasons,info};
     renderSeriesDetail(seasons.length?seasons[0].season:1);
   }catch(x){
