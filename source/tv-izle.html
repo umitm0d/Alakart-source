@@ -691,6 +691,55 @@ body{
 #main{
   flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden;
 }
+/* [özellik: "yayın açıkken keşif/dizi/filmlere basıldığında video mini
+   pencereye (pip-in-page) geçsin, geri dönünce FLIP ile yerine
+   büyüyerek otursun"] Mini modda #main normal akıştan (flex item)
+   çıkarılıp fixed konumlandırılan küçük bir dikdörtgene dönüştürülür.
+   #pw içindeki gerçek <video> elementi object-fit:contain sayesinde bu
+   küçük kutuya sığar; oynatıcının kontrol çubuğu/ayarlar paneli/dokunma
+   katmanları mini modda tamamen gizlenip pointer-events:none yapılır ki
+   kullanıcı arkadaki grid'le (aynı anda görünen #vodview) sorunsuz
+   etkileşebilsin — sadece mini kutunun kendisi tıklanabilir kalır (bkz.
+   .pw-mini-hit). transform/width/height geçişleri CSS transition ile
+   yumuşatılır; JS tarafında (pipShrinkToMini/pipExpandFromMini) FLIP
+   tekniğiyle .dm-poster'daki aynı yöntem kullanılmaz çünkü burada
+   küçültülen eleman zaten CANLI/gerçek video elementi — klonlamaya
+   gerek yok, doğrudan #main'in kendisi animasyonlu şekilde küçülüp
+   büyüyor. */
+#main.pw-mini{
+  position:fixed;z-index:65;
+  right:12px;bottom:12px;
+  width:168px;height:94px;
+  border-radius:12px;overflow:hidden;
+  box-shadow:0 8px 28px rgba(0,0,0,.55);
+  transition:width .38s cubic-bezier(.16,1,.3,1),height .38s cubic-bezier(.16,1,.3,1),
+    right .38s cubic-bezier(.16,1,.3,1),bottom .38s cubic-bezier(.16,1,.3,1),
+    border-radius .38s cubic-bezier(.16,1,.3,1);
+}
+#main.pw-mini #pw{touch-action:auto;}
+/* Mini moddayken oynatıcının kendi kontrol/ayar/jest katmanları
+   tıklanamaz olur — sadece kutunun tamamını kaplayan görünmez
+   .pw-mini-hit dokunma alanı aktif kalır (bkz. HTML'deki eklenen
+   buton). Video görüntüsü serbestçe akmaya devam eder, sadece üstteki
+   UI'lar devre dışı kalır. */
+#main.pw-mini #ov,
+#main.pw-mini #dbl-hint,
+#main.pw-mini .vs-panel,
+#main.pw-mini #vs-lock-overlay,
+#main.pw-mini #resume-hint,
+#main.pw-mini #vod-back-btn{
+  display:none!important;
+}
+#main.pw-mini #spin{width:22px;height:22px;border-width:2px;}
+.pw-mini-hit{
+  display:none;position:absolute;inset:0;z-index:66;
+  background:transparent;border:0;cursor:pointer;
+}
+#main.pw-mini .pw-mini-hit{display:block;}
+@media(max-width:640px){
+  #main.pw-mini{width:132px;height:74px;right:10px;bottom:10px;}
+}
+
 
 #pw{
   flex:1;position:relative;background:#000;
@@ -2631,6 +2680,7 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px rgba(249
 
       <div id="pw">
         <video id="vid" autoplay playsinline webkit-playsinline></video>
+        <button class="pw-mini-hit" id="pwMiniHit" onclick="pipExpandFromMini()" title="Tam ekrana dön" aria-label="Tam ekrana dön"></button>
         <iframe id="embedFrame" style="display:none;position:absolute;inset:0;width:100%;height:100%;border:0;background:#000" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe>
         <div id="spin"></div>
 
@@ -5038,6 +5088,49 @@ function toggleMenu(){
 }
 function setMediaMode(mode){
   const prevMode=mediaMode;
+  // [özellik: "yayın açıkken keşif/dizi/filmlere basıldığında video
+  // mini pencereye geçsin"] Bir VOD/dizi bölümü ÇALARKEN (curPlayItem
+  // dolu, mevcut mod canlı değil) kullanıcı başka bir VOD sekmesine
+  // (Keşfet/Filmler/Diziler/Son Eklenenler) geçerse, normal akışın
+  // videoyu durdurup #main'i gizlemesi yerine mini-player'a küçültüp
+  // erken çıkıyoruz — oynatım kesintisiz sürer, grid görünür olur.
+  // "Canlı TV" sekmesine (mode==='live') geçilirse bu devreye girmez:
+  // o zaten kendi akışını başlatacağından mini-player anlamsız olurdu,
+  // eski davranış (VOD durdurulup canlı yayına dönülür) korunuyor.
+  if(prevMode!=='live' && mode!=='live' && curPlayItem && !pipActive){
+    pipShrinkToMini();
+    mediaMode=mode;
+    document.querySelectorAll('.mmtab').forEach(b=>b.classList.toggle('on',b.dataset.m===mode));
+    document.getElementById('sidebar').style.display='none';
+    document.getElementById('chpanel').style.display='none';
+    document.getElementById('vodview').style.display='flex';
+    document.getElementById('live-search-wrap').style.display='none';
+    document.getElementById('vod-search-wrap').style.display=(mode==='discover')?'none':'';
+    if(document.getElementById('mob-cats')) syncMobCatsVisibility();
+    openSeries=null;
+    document.getElementById('seriesdetail').style.display='none';
+    document.getElementById('vodgrid').style.display= mode==='discover' ? 'none' : 'grid';
+    document.getElementById('discoverview').style.display = mode==='discover' ? 'block' : 'none';
+    if(mode==='discover') document.getElementById('vodcats').style.display='none';
+    if(mode==='discover'){
+      initDiscoverView();
+    }else{
+      discoverHeroStop();
+      if(mode==='new'){
+        document.getElementById('vodcats').style.display='none';
+        renderNewGrid();
+      }else{
+        document.getElementById('vodcats').style.display='flex';
+        buildVodCats();
+        renderVodGrid();
+      }
+    }
+    return;
+  }
+  // Mini-player aktifken Canlı TV'ye veya (Geri ile) VOD'a dönülüyorsa
+  // önce normal tam-oynatıcı durumuna genişletiyoruz ki aşağıdaki eski
+  // mantık #main/curPlayItem state'ini her zamanki gibi temiz bulsun.
+  if(pipActive) pipExpandFromMini(true);
   mediaMode=mode;
   document.querySelectorAll('.mmtab').forEach(b=>b.classList.toggle('on',b.dataset.m===mode));
   document.getElementById('sidebar').style.display= mode==='live' ? '' : 'none';
@@ -5632,6 +5725,11 @@ function renderSeriesDetail(activeSeason){
    "Sezonlar" butonu mevcut sezon/bölüm ekranına götürür. */
 const TMDB_API_KEY='778bc93a59f5372fd28e7e9992ff6986';
 let dmCurItem=null, dmCurIsVod=false, dmFetchToken=0, dmCurOriginEl=null;
+/* [özellik: "video mini pencereye küçülsün"] pipActive: mini-player
+   modunda mıyız. pipReturnMode: mini'ye küçültülmeden hemen önceki
+   mediaMode ('vod'|'series') — mini kutuya tıklanınca hangi sekmeye
+   dönüp #main'i tekrar tam ekran yapacağımızı hatırlamak için. */
+let pipActive=false, pipReturnMode=null;
 const TMDB_PROXIES=[STREAM_PROXY2,'https://api.allorigins.win/raw?url='];
 async function tmdbFetch(url){
   const doFetch=async(u)=>{
@@ -6326,6 +6424,60 @@ function flyPosterBackToOrigin(originCardEl){
   return true;
 }
 
+/* [özellik: "yayın açıkken keşif/dizi/filmlere basıldığında video
+   mini pencereye geçsin, geri dönünce yerine otursun"]
+   pipShrinkToMini(): #main'in .pw-mini class'ıyla sağ-alt köşede küçük
+   bir kutuya dönüşmesini tetikler. Gerçek <video> elementi klonlanmaz
+   (detay modalindeki afiş FLIP'inin aksine) — oynatım kesintisiz
+   sürsün diye doğrudan CANLI #main elementi küçültülüyor; CSS
+   transition (width/height/right/bottom) büyüme/küçülme animasyonunu
+   sağlıyor. Aynı anda #vodview (grid) görünür yapılıp mediaMode
+   güncellenir ki kullanıcı Filmler/Diziler/Keşfet arasında gezinebilsin.
+   Yalnızca bir VOD/dizi bölümü ÇALARKEN (curPlayItem dolu, mediaMode
+   canlı değil) anlamlıdır — canlı TV'de veya oynatıcı zaten kapalıyken
+   çağrılırsa no-op. */
+function pipShrinkToMini(){
+  if(pipActive) return;
+  if(mediaMode==='live' || !curPlayItem) return;
+  const mainEl=document.getElementById('main');
+  if(!mainEl) return;
+  pipActive=true;
+  pipReturnMode=mediaMode;
+  mainEl.classList.add('pw-mini');
+  closeVodSettings();
+  document.getElementById('vod-back-btn').style.display='none';
+}
+
+/* pipExpandFromMini(skipDom): mini kutuya doğrudan tıklanınca
+   (skipDom=false/omitted) .pw-mini kaldırılır VE grid'den tam
+   oynatıcıya dönüşün tüm DOM görünürlük işi burada yapılır — #main aynı
+   CSS transition'la (bu kez tersine) sağ-alt köşedeki küçük kutudan tam
+   oynatıcı konumuna geri büyür, mediaMode küçültülmeden ÖNCEKİ değerine
+   (pipReturnMode) döner. setMediaMode() mini-player aktifken başka bir
+   moda (ör. Canlı TV) geçerken de bu fonksiyonu skipDom=true ile çağırır
+   — o durumda DOM görünürlüğünü zaten setMediaMode'un kendi (hedef mod
+   neyse ona göre) devam eden kodu belirleyeceğinden burada sadece
+   .pw-mini class'ı ve pip state'i temizlenir, çift/çakışan DOM yazımı
+   ve görsel "titreme" önlenir. */
+function pipExpandFromMini(skipDom){
+  if(!pipActive) return;
+  const mainEl=document.getElementById('main');
+  if(!mainEl) return;
+  pipActive=false;
+  mainEl.classList.remove('pw-mini');
+  if(skipDom){ pipReturnMode=null; return; }
+  document.querySelectorAll('.mmtab').forEach(b=>b.classList.toggle('on',b.dataset.m===pipReturnMode));
+  document.getElementById('sidebar').style.display='none';
+  document.getElementById('chpanel').style.display='none';
+  document.getElementById('vodview').style.display='none';
+  document.getElementById('live-search-wrap').style.display='none';
+  document.getElementById('vod-search-wrap').style.display='none';
+  mainEl.style.display='';
+  mediaMode=pipReturnMode||mediaMode;
+  document.getElementById('vod-back-btn').style.display='flex';
+  pipReturnMode=null;
+}
+
 function openDetailModal(item,isVod,originCardEl){
   dmCurItem=item; dmCurIsVod=isVod; dmCurOriginEl=originCardEl||null;
   // [fix: "dizi açıp kapattıktan sonra başka dizi/film açılınca eskisinin
@@ -6632,6 +6784,12 @@ function playEpisode(ep,series){
 }
 
 function openPlayerOverlay(title,poster){
+  // [özellik: "video mini pencereye küçülsün"] Mini-player aktifken
+  // yeni bir VOD/bölüm oynatılmaya başlanırsa (kullanıcı grid'den başka
+  // bir içerik seçip Oynat'a bastıysa) önce mini modundan çıkıp normal
+  // tam-oynatıcı DOM durumuna dönüyoruz — aksi halde #main .pw-mini
+  // class'ıyla küçük kutuda kalır ve yeni içerik de mini boyutta açılırdı.
+  if(pipActive) pipExpandFromMini(true);
   // Video oynatıcı her zaman #main içinde yaşar; VOD/dizi izlerken de
   // grid görünümünü gizleyip player'ı gösteriyoruz, ama sekme seçimini
   // (Filmler/Diziler) canlıya sıfırlamadan — kullanıcı "Geri"ye basınca
@@ -6652,6 +6810,11 @@ function openPlayerOverlay(title,poster){
 /* VOD/bölüm oynatırken üst sekme ve grid'e geri dönmek için. */
 function closeVodPlayer(fromPopstate){
   closeEmbedPlayer();
+  // [özellik: "video mini pencereye küçülsün"] Oynatıcı tamamen
+  // kapatılıyorsa mini-player state'i ve .pw-mini class'ı da temizlenir
+  // — aksi halde bir sonraki VOD açılışında #main küçük kutuda başlardı.
+  pipActive=false; pipReturnMode=null;
+  document.getElementById('main')?.classList.remove('pw-mini');
   if(hls){hls.destroy();hls=null;}
   // [fix: "VOD kapatılınca/bölüm değişince arkada 'zombi' fallback zinciri
   // devam edip Cannot set properties of null + takılma yapıyordu"]
