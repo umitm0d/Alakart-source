@@ -11775,6 +11775,36 @@ function vsUnlockTap(){
 ══════════════════════════════════════════════════════════════ */
 let dlAbortController = null;
 
+/* [istek: "Indir diyince indirme yapmıyor, tarayıcıda açılıyor"] KÖK NEDEN:
+   bu fonksiyon film/dizi linkini DOĞRUDAN fetch() ile çekmeye çalışıyordu.
+   Xtream panelleri (ör. red23.eu gibi) film/dizi endpoint'lerinde CORS
+   başlığı (Access-Control-Allow-Origin) döndürmüyor — tarayıcı bu yüzden
+   fetch'i CORS hatasıyla reddediyor, catch bloğu da "indirilemedi" diyip
+   window.open(url,'_blank') ile linki yeni sekmede/tarayıcıda açıyordu
+   (kullanıcının gördüğü tam olarak buydu: "İndir" deyince tarayıcıda
+   video açılıyordu). Oysa oynatma tarafında (loadVodStream/playWithMpegts
+   vb.) tam olarak bu CORS engelini aşmak için STREAM_PROXY/STREAM_PROXY2
+   Cloudflare Worker zinciri zaten var ve güvenilir şekilde çalışıyor —
+   indirme burada hiç kullanmıyordu. Artık aynı zinciri (doğrudan → proxy1 →
+   proxy2, DIRECT_DOMAINS'teki kendi-worker'lı linkler için proxy'siz)
+   deniyoruz; blob indirme sadece TÜM adaylar tükendiğinde yeni sekmede
+   açmaya düşer. */
+function dlCandidateUrls(url){
+  // Kendi proxy/worker altyapısını barındıran linkler (workers.dev vb.)
+  // asla ek proxy'den geçirilmez — DIRECT_EXCEPTIONS hariç, oynatma
+  // tarafındaki mantıkla birebir aynı.
+  const isDirectHost = !DIRECT_EXCEPTIONS.some(d=>url.includes(d))
+    && DIRECT_DOMAINS.some(d=>url.includes(d));
+  if(isDirectHost) return [url];
+  // http (şifresiz) linkler tarayıcıda mixed-content'e takılabildiğinden
+  // önce proxy denenir; https linklerde önce doğrudan denenir (çoğu zaman
+  // CORS izinlidir, gereksiz proxy trafiğinden kaçınmak için).
+  const direct = url.startsWith('http:')
+    ? [STREAM_PROXY+encodeURIComponent(url), STREAM_PROXY2+encodeURIComponent(url), url]
+    : [url, STREAM_PROXY+encodeURIComponent(url), STREAM_PROXY2+encodeURIComponent(url)];
+  return direct;
+}
+
 async function downloadVodItem(item, isVod){
   if(!item || !item.url){ toast('İndirme linki bulunamadı','warn'); return; }
   const url = item.url;
@@ -11797,10 +11827,38 @@ async function downloadVodItem(item, isVod){
   dlAbortController = new AbortController();
   toast('İndiriliyor: ' + item.name,'info');
 
-  try{
-    const resp = await fetch(url, { signal: dlAbortController.signal });
-    if(!resp.ok) throw new Error('HTTP ' + resp.status);
+  const candidates = dlCandidateUrls(url);
+  let resp=null, lastErr=null;
+  for(let i=0;i<candidates.length;i++){
+    try{
+      // [fix: "birden fazla aday denenirken önceki denemenin kalıcı
+      // AbortError'ı sonrakini de iptal ediyor sanılabilir"] Aynı
+      // AbortController TÜM adaylarda kasıtlı olarak paylaşılıyor —
+      // kullanıcı indirmeyi iptal ederse (signal.abort) döngü de dursun
+      // isteniyor, bu yüzden ayrı controller kullanılmıyor.
+      const r = await fetch(candidates[i], { signal: dlAbortController.signal });
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      resp = r;
+      break;
+    }catch(err){
+      lastErr = err;
+      if(err.name === 'AbortError') break; // kullanıcı iptal etti, aday denemeyi bırak
+      // bu aday başarısız (CORS/ağ hatası) — sıradaki adaya geç
+    }
+  }
 
+  if(!resp){
+    dlAbortController = null;
+    if(lastErr && lastErr.name === 'AbortError'){
+      toast('İndirme iptal edildi','info');
+    } else {
+      console.error('İndirme hatası (tüm adaylar başarısız):', lastErr);
+      toast('İndirme başarısız — sunucuya ulaşılamadı','err');
+    }
+    return;
+  }
+
+  try{
     const contentType = resp.headers.get('content-type') || 'video/mp4';
     let ext = 'mp4';
     if(contentType.includes('mkv') || url.endsWith('.mkv')) ext = 'mkv';
@@ -11821,8 +11879,9 @@ async function downloadVodItem(item, isVod){
     if(err.name === 'AbortError'){
       toast('İndirme iptal edildi','info');
     } else {
-      console.error('İndirme hatası:', err);
-      // CORS hatası veya erişilemez ise yeni sekmede aç
+      console.error('İndirme hatası (blob):', err);
+      // Response alınabildi ama blob'a çevirirken/indirirken sorun çıktıysa
+      // (ör. çok büyük dosya, bellek kısıtı) son çare yeni sekmede aç.
       toast('Direkt indirme başarısız — yeni sekmede açılıyor','warn');
       window.open(url, '_blank');
     }
