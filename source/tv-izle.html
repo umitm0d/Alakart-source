@@ -7255,20 +7255,6 @@ function closeDetailModal(fromPopstate){
 function playVod(item){
   curPlayItem={kind:'vod',id:item.id,name:item.name,url:item.url,poster:item.poster};
   openPlayerOverlay(item.name, item.poster);
-  // [özellik: "MKV/AVI vb. konteynerler için 3 proxy'yi boşuna deneyip
-  // kullanıcıyı 15sn bekletmek yerine anında harici oynatıcı öner"]
-  // xtLoadAll'da işaretlenen browserUnsupported true ise loadVodStream'in
-  // tüm proxy/HLS/mpegts zincirine hiç girmiyoruz — sonuç zaten code 4
-  // (MEDIA_ERR_SRC_NOT_SUPPORTED) ile bitecek, o yüzden doğrudan
-  // vodGiveUp'un verdiği "harici oynatıcı" yönlendirmesine gidiyoruz.
-  if(item.browserUnsupported){
-    showSpin(false);
-    setStatus('Bu codec tarayıcıda desteklenmiyor','err');
-    toast('Bu film ('+(item.ext||'').toUpperCase()+') tarayıcının oynatamadığı bir konteyner/codec kullanıyor. VLC gibi harici bir oynatıcı deneyin.','err');
-    showExternalPlayerHint(item.url);
-    updVodSettingsBtnVisibility();
-    return;
-  }
   loadVodStream(item.url);
   maybeOfferResume('vod',item.id);
   updVodSettingsBtnVisibility();
@@ -7284,16 +7270,6 @@ function playEpisode(ep,series){
   // ep.still'e değil, her zaman güvenilir olan series.poster'a bakıyor.
   curPlayItem={kind:'ep',id:ep.id,name:series.name+' — '+((ep.isFirst||ep.isFinal)?ep.title:ep.episode_num+'. '+ep.title),url:ep.url,poster:series.poster,seriesId:series.id,seriesName:series.name,seriesPoster:series.poster};
   openPlayerOverlay(curPlayItem.name, curPlayItem.poster);
-  // [özellik: bkz. playVod'daki aynı isimli not — dizi bölümlerinde de
-  // browserUnsupported ise proxy zincirine girmeden erken uyar]
-  if(ep.browserUnsupported){
-    showSpin(false);
-    setStatus('Bu codec tarayıcıda desteklenmiyor','err');
-    toast('Bu bölüm ('+(ep.ext||'').toUpperCase()+') tarayıcının oynatamadığı bir konteyner/codec kullanıyor. VLC gibi harici bir oynatıcı deneyin.','err');
-    showExternalPlayerHint(ep.url);
-    updVodSettingsBtnVisibility();
-    return;
-  }
   loadVodStream(ep.url);
   maybeOfferResume('ep',ep.id);
   updVodSettingsBtnVisibility();
@@ -7587,23 +7563,7 @@ function loadVodStream(url){
     // .mp4/.webm/.ogg/.mov/.avi/.mkv/.wmv ve benzeri doğrudan dosya
     // akışları (m3u8 manifest değil): önce doğrudan dene, CORS/Referer/
     // bağlantı hatası alırsa proxy zincirine düş.
-    // [fix: "Xtream .mp4/.mkv filmler 'Desteklenmeyen Format' hatası
-    // veriyor, hiç açılmıyor"] needsXtreamResolve daha önce SADECE isM3u8
-    // dalında kontrol ediliyordu — .mp4 gibi bilinen konteyner uzantılı
-    // Xtream linkleri (host/movie/user/pass/ID.mp4) isM3u8=false olduğu
-    // için bu else dalına düşüyor ve needsXtreamResolve HİÇ dikkate
-    // alınmadan doğrudan native <video>'ya veriliyordu. Panel sunucu
-    // tarafında 302 ile token'lı başka bir domaine yönlendiriyorsa (ör.
-    // ip.gw25.net → trn03.tulix.tv) tarayıcı bu redirect zincirini/CORS'u
-    // aşamayıp sessizce başarısız oluyor, zincir hiçbir zaman
-    // XTREAM_RESOLVE_PROXY'yi denemeden "Desteklenmeyen Format"a
-    // düşüyordu. Artık redirect linkleri STREAM_PROXY'den ÖNCE
-    // XTREAM_RESOLVE_PROXY ile deneniyor (worker sunucu tarafında
-    // redirect:'follow' ile çözüp binary içeriği relay ediyor).
-    const startUrl = needsXtreamResolve
-      ? XTREAM_RESOLVE_PROXY+encodeURIComponent(url)
-      : (needsStreamProxy ? STREAM_PROXY+encodeURIComponent(url) : url);
-    vodPlayDirectWithFallback(url,startUrl,0,false,needsXtreamResolve);
+    vodPlayDirectWithFallback(url,needsStreamProxy?STREAM_PROXY+encodeURIComponent(url):url,0);
   }
 }
 
@@ -7621,7 +7581,7 @@ function loadVodStream(url){
    onerror ile aynı şekilde bir sonraki adıma geçiliyor. */
 const VOD_DIRECT_WATCHDOG_MS=9000;
 const VOD_DIRECT_RETRY_WATCHDOG_MS=5000; // retry denemesi zaten bir kez başarısız oldu, daha kısa beklensin
-function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,usedXtreamResolve){
+function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
   showSpin(true);
   setStatus(step===0?'Bağlanıyor...':'Yedek bağlantı deneniyor...','buf');
   const myAttempt=++vodDirectAttemptToken;
@@ -7642,37 +7602,13 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,usedXtreamR
     // SRC_NOT_SUPPORTED) aynı URL'yi tekrar denemek anlamsız, direkt bir
     // sonraki proxy adımına geçilir.
     if(!retried && !skipRetry){
-      setTimeout(()=>vodPlayDirectWithFallback(originalUrl,triedUrl,step,true,usedXtreamResolve),400);
+      setTimeout(()=>vodPlayDirectWithFallback(originalUrl,triedUrl,step,true),400);
       return;
     }
-    // [fix: "container_extension mp4 diyor ama içerik aslında MKV/HEVC —
-    // xtLoadAll'daki uzantı bazlı browserUnsupported bunu yakalayamıyor,
-    // proxy1→proxy2'nin TAMAMI boşuna deneniyordu (proxy'ler relay yapar,
-    // transcode etmez, yani code 3/4'te bu iki adım hiçbir zaman farklı
-    // bir sonuç vermez)"] skipRetry=true (code 3 veya 4) geldiğinde proxy1/
-    // proxy2 adımlarını atlayıp doğrudan vodFinalFallback'e geçiyoruz.
-    // [DÜZELTME: "bu film 2-5 sürümünde HLS.js ile açılıyordu, code 4
-    // sonrası tamamen durdurunca (önceki sürüm) artık hiç açılmıyordu"]
-    // vodFinalFallback'i (HLS.js + mpegts.js fallback zinciri) ATLAMIYORUZ
-    // — bazı Xtream ".mp4" uzantılı linkler native <video>'da code 4 verse
-    // de aslında HLS.js'in demux edebildiği bir akış olabiliyor (bu filmde
-    // olduğu gibi); o zincir kendi içinde zaten hızlı başarısız olup
-    // (MANIFEST_PARSED gelmezse ~7sn watchdog) mpegts.js'e düşüyor, gerçek
-    // MKV/HEVC içeriklerde de sonunda vodGiveUp'a ulaşıyor — sadece
-    // anlamsız proxy1/proxy2 relay denemelerini (bunlar transcode
-    // yapmadığından code 4'ü asla çözemez) atlıyoruz.
-    if(skipRetry){ vodFinalFallback(originalUrl,true); return; }
     if(step===0 && !triedUrl.includes(STREAM_PROXY)){
-      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY+encodeURIComponent(originalUrl),1,false,usedXtreamResolve);
+      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY+encodeURIComponent(originalUrl),1);
     }else if(step<=1 && !triedUrl.includes(STREAM_PROXY2)){
-      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY2+encodeURIComponent(originalUrl),2,false,usedXtreamResolve);
-    }else if(!usedXtreamResolve && !triedUrl.includes('x-real-ip.umitm0d')){
-      // [fix: aynı yukarıdaki not] Xtream redirect linkiyle başlanmadıysa
-      // (isXtreamRedirectUrl false döndüyse ama yine de STREAM_PROXY1/2
-      // başarısız oldu), son çare olarak XTREAM_RESOLVE_PROXY'yi de bir
-      // kez deniyoruz — bazı redirect'ler sadece bu worker'ın
-      // redirect:'follow' + CORS relay'iyle aşılabiliyor.
-      vodPlayDirectWithFallback(originalUrl,XTREAM_RESOLVE_PROXY+encodeURIComponent(originalUrl),3,false,true);
+      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY2+encodeURIComponent(originalUrl),2);
     }else{
       vodFinalFallback(originalUrl);
     }
@@ -7721,7 +7657,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,usedXtreamR
     // ulaşılamaz), normal proxy fallback zincirinden bir sonraki adıma geç.
     vid.onerror=()=>{
       if(resumeToken!==vodDirectAttemptToken)return;
-      vodPlayDirectWithFallback(originalUrl,triedUrl,step,true,usedXtreamResolve);
+      vodPlayDirectWithFallback(originalUrl,triedUrl,step,true);
     };
     vid.play().catch(()=>{});
   };
@@ -7729,11 +7665,10 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,usedXtreamR
   vid.onerror=()=>{
     // [player güçlendirme] MediaError.code'a göre ayrım: MEDIA_ERR_DECODE(3)
     // ve MEDIA_ERR_SRC_NOT_SUPPORTED(4) codec/container düzeyinde bir kısıt
-    // olduğundan aynı URL'yi retry etmek zaman kaybı — advance() içindeki
-    // skipRetry kontrolü bu durumda artık proxy zincirine de girmeden
-    // doğrudan vodGiveUp'a düşer (bkz. advance() içindeki ilgili not).
-    // MEDIA_ERR_NETWORK(2) ve MEDIA_ERR_ABORTED(1) gibi geçici durumlarda
-    // ise normal retry-sonra-fallback akışı işlemeye devam eder.
+    // olduğundan aynı URL'yi retry etmek zaman kaybı — doğrudan proxy
+    // zincirine (belki proxy sunucu tarafında farklı bir demux/aktarım
+    // uygular) geçiliyor. MEDIA_ERR_NETWORK(2) ve MEDIA_ERR_ABORTED(1) gibi
+    // geçici durumlarda ise normal retry-sonra-fallback akışı işliyor.
     // Video zaten oynamaya başlamışsa (settled) bu artık ilk açılış hatası
     // değil, oynatma SIRASINDA oluşan bir kesintidir — ayrı kurtarma yolu.
     if(settled){recoverMidPlayback('onerror-midplay');return;}
@@ -8144,59 +8079,21 @@ function openCurrentInExternalPlayer(){
   fmtModalUrl=url;
   openInDevicePlayer();
 }
-/* [istek: "Harici player açınca tarayıcı link açılıyor, açmasın; harici
-   playerda açıldıysa 'harici playerda açıldı' diye bilgi/modal göstersin,
-   tarayıcıda açmasın"]
-   Eski davranış: intent:// tetiklendikten 900ms sonra hâlâ sayfa
-   görünürdeyse (visibilitychange sinyali gelmediyse) "demek ki intent
-   çalışmadı" varsayımıyla otomatik olarak location.href=url ile linki
-   TARAYICIDA açıyordu. Sorun: visibilitychange bazı cihaz/WebView
-   kombinasyonlarında harici uygulama gerçekten açılmışken bile ya geç
-   ya da hiç tetiklenmiyor — bu da her harici player denemesinde
-   istenmeyen bir şekilde tarayıcıda linkin de açılmasına yol açıyordu.
-   Yeni davranış: intent:// denendikten sonra ARTIK otomatik tarayıcı
-   fallback'i YOK. Onun yerine kullanıcıya "Harici oynatıcıda açıldı"
-   bilgilendirmesi (toast + kısa onay modalı) gösteriliyor. Kullanıcı
-   harici oynatıcı gerçekten açılmadıysa "Yeni Sekmede Aç" (openFmtInNewTab)
-   veya tekrar "Cihazda Aç" seçeneklerini fmt-modal üzerinden kendisi
-   kullanabilir — otomatik/istemsiz tarayıcı açılışı olmaz. */
 function openInDevicePlayer(){
   if(!fmtModalUrl) return;
   const url=fmtModalUrl;
   closeFmtModal();
   const isAndroid=/Android/i.test(navigator.userAgent);
   const intentUrl=isAndroid?buildAndroidIntentUrl(url):null;
-  if(!intentUrl){
-    // Android değil ya da intent URL kurulamadı (http/https dışı vb.) —
-    // bu durumda zaten yönlendirilecek "harici" bir intent mekanizması
-    // olmadığından linki doğrudan açıyoruz (eski davranışla aynı).
-    location.href=url;
-    return;
-  }
+  if(!intentUrl){location.href=url;return;}
+  let handedOff=false;
+  const onHide=()=>{handedOff=true;};
+  document.addEventListener('visibilitychange',onHide,{once:true});
   location.href=intentUrl;
-  showExternalPlayerOpenedNotice();
-}
-/* Harici oynatıcıya devredildiğini bildiren kısa bilgilendirme. Sayfa
-   gizlenirse (gerçekten başka bir uygulamaya geçildiyse) modalı otomatik
-   kapatıyoruz; sayfa görünür kalsa bile ARTIK tarayıcıda linki otomatik
-   açmıyoruz — kullanıcı isterse modal üzerindeki butonlarla kendisi
-   "Yeni Sekmede Aç"a basabilir. */
-function showExternalPlayerOpenedNotice(){
-  toast('Harici oynatıcıda açıldı','ok');
-  const modal=document.getElementById('extplayer-opened-modal');
-  if(!modal) return;
-  modal.classList.add('show');
-  const onHide=()=>{
-    if(document.hidden){
-      modal.classList.remove('show');
-      document.removeEventListener('visibilitychange',onHide);
-    }
-  };
-  document.addEventListener('visibilitychange',onHide);
-  setTimeout(()=>document.removeEventListener('visibilitychange',onHide),5000);
-}
-function closeExtPlayerOpenedModal(){
-  document.getElementById('extplayer-opened-modal')?.classList.remove('show');
+  setTimeout(()=>{
+    document.removeEventListener('visibilitychange',onHide);
+    if(!handedOff && !document.hidden) location.href=url;
+  },900);
 }
 function openFmtInNewTab(){
   if(!fmtModalUrl) return;
@@ -8221,36 +8118,7 @@ function openFmtInNewTab(){
    AYNI URL'yi kendi demux/remux motorlarıyla MSE üzerinden denemesidir.
    Üç native denemenin (doğrudan+proxy1+proxy2) hepsi tükendikten SONRA,
    pes etmeden önceki son iki adım olarak burada devreye giriyor. */
-function vodFinalFallback(url,skipNativeRetry){
-  // [fix: "Xtream redirect linkleri son çare aşamasında da açılmıyor"]
-  // Buraya kadar gelindiyse doğrudan/proxy1/proxy2 hepsi başarısız oldu.
-  // Link bir Xtream redirect kalıbındaysa ve henüz XTREAM_RESOLVE_PROXY
-  // hiç denenmediyse, HLS.js/mpegts zorlamadan ÖNCE bunu bir kez daha
-  // deniyoruz — worker sunucu tarafında redirect'i çözüp içeriği relay
-  // ettiğinden, buraya kadar gelen native/proxy1/proxy2 denemelerinin
-  // hiçbiri aslında bunu gerçekten test etmemiş olabilir.
-  // [fix: "code 3/4 (codec/konteyner uyumsuz) durumunda bu adım da native
-  // <video> kullandığından yine aynı code 4'ü verip 7sn boşuna bekletiyordu"]
-  // skipNativeRetry=true ise (advance()'teki skipRetry'den geliyor) bu
-  // native deneme adımını tamamen atlayıp doğrudan HLS.js/mpegts.js
-  // fallback'ine geçiyoruz — bu filmde olduğu gibi asıl kurtarma zaten
-  // orada gerçekleşiyor, native ile tekrar denemenin bir anlamı yok.
-  if(!skipNativeRetry && isXtreamRedirectUrl(url) && !url.includes('x-real-ip.umitm0d')){
-    setStatus('Yedek bağlantı (redirect çözümü) deneniyor...','buf');
-    vid.pause();vid.removeAttribute('src');vid.load();
-    const resolvedUrl=XTREAM_RESOLVE_PROXY+encodeURIComponent(url);
-    vid.src=resolvedUrl; vid.load();
-    let xrSettled=false;
-    const toNextStage=()=>{ if(xrSettled)return; xrSettled=true; vodFinalFallbackAfterResolve(url); };
-    vid.oncanplay=()=>{ if(xrSettled)return; xrSettled=true; showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit); };
-    vid.onerror=toNextStage;
-    setTimeout(toNextStage,7000);
-    vid.play().catch(()=>{});
-    return;
-  }
-  vodFinalFallbackAfterResolve(url);
-}
-function vodFinalFallbackAfterResolve(url){
+function vodFinalFallback(url){
   if(typeof Hls!=='undefined' && Hls.isSupported()){
     setStatus('Alternatif motor deneniyor...','buf');
     if(hls){try{hls.destroy();}catch(e){}hls=null;}
@@ -8319,24 +8187,8 @@ function vodFinalFallbackMpegts(url){
 }
 function vodGiveUp(url){
   showSpin(false);
-  // [fix: "MKV/HEVC/AC3 içerikler için 'bağlantı yeniden deneniyor'
-  // hissi veren yanlış/genel hata mesajı"] vid.error.code MediaError
-  // sabitlerinden biridir: code 4 = MEDIA_ERR_SRC_NOT_SUPPORTED (proxy
-  // dosyayı başarıyla getirdi ama tarayıcı bu konteyneri/codec'i decode
-  // edemiyor — genelde MKV+HEVC/AC3), code 2 = MEDIA_ERR_NETWORK (proxy
-  // zinciri de başarısız oldu). İkisini aynı "format desteklenmiyor"
-  // mesajıyla karıştırmak yerine kullanıcıya doğru teşhisi veriyoruz.
-  const err = vid.error;
-  if(err && err.code===4){
-    setStatus('Bu codec tarayıcıda desteklenmiyor','err');
-    toast('Bu içerik tarayıcının oynatamadığı bir codec/konteyner kullanıyor (ör. MKV+HEVC/AC3). VLC gibi harici bir oynatıcı deneyin.','err');
-  }else if(err && err.code===2){
-    setStatus('Bağlantı kurulamadı','err');
-    toast('Sunucuya bağlanılamadı — proxy zinciri de başarısız oldu.','err');
-  }else{
-    setStatus('Bu formatta oynatılamadı','err');
-    toast('Tarayıcı bu dosya formatını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
-  }
+  setStatus('Bu formatta oynatılamadı','err');
+  toast('Tarayıcı bu dosya formatını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
   showExternalPlayerHint(url);
 }
 
