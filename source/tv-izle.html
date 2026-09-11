@@ -1793,6 +1793,16 @@ html.vod-skin #ppbtn svg{width:26px;height:26px;}
 }
 .fmt-close:active{opacity:1;}
 
+/* [istek: "harici playerda açıldı bilgi modalı"] — #fmt-modal ile birebir
+   aynı görsel dil ve aynı konteyner (video katmanı) içinde, o yüzden aynı
+   position:absolute + z-index kullanılıyor. */
+#extplayer-opened-modal{
+  position:absolute;inset:0;z-index:55;
+  display:none;align-items:center;justify-content:center;
+  background:var(--scrim);backdrop-filter:blur(10px);padding:20px;
+}
+#extplayer-opened-modal.show{display:flex;animation:ctIn .2s ease;}
+
 /* ══ "CANLI TV" KANAL LİSTESİ BİLGİLENDİRME MODALI ══ — #fmt-modal ile
    aynı görsel dil (scrim + blur + parlayan kart). Kanal paneli (#chpanel)
    dokunmatik ekranda kolayca kapanabildiği için, kullanıcıyı panelin
@@ -3050,6 +3060,25 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px rgba(249
               <button class="fmt-btn sec" onclick="openFmtInNewTab()">Yeni Sekmede Aç</button>
             </div>
             <button class="fmt-close" onclick="closeFmtModal()">Kapat</button>
+          </div>
+        </div>
+
+        <!-- [istek: "harici playerda açıldıysa bilgi modalı çıksın, tarayıcıda
+             açmasın"] Cihazda Aç → intent:// tetiklendikten sonra gösterilen
+             bilgilendirme; sayfa gizlenirse (gerçekten harici uygulamaya
+             geçildiyse) otomatik kapanır, aksi halde kullanıcı "Tamam" ile
+             kapatır veya "Yeni Sekmede Aç" ile açıkça tarayıcıda açmayı
+             seçebilir — otomatik/istemsiz tarayıcı yönlendirmesi yok. -->
+        <div id="extplayer-opened-modal">
+          <div class="fmt-card">
+            <div class="fmt-ico"><svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg></div>
+            <div class="fmt-ttl">Harici Oynatıcıda Açıldı</div>
+            <div class="fmt-txt">Yayın harici oynatıcıya (VLC, MX Player vb.) gönderildi. Açılmadıysa cihazınızda uygun bir oynatıcı kurulu olmayabilir; yeni sekmede açmayı deneyebilirsiniz.</div>
+            <div class="fmt-btns">
+              <button class="fmt-btn" onclick="closeExtPlayerOpenedModal()">Tamam</button>
+              <button class="fmt-btn sec" onclick="openFmtInNewTab();closeExtPlayerOpenedModal()">Yeni Sekmede Aç</button>
+            </div>
+            <button class="fmt-close" onclick="closeExtPlayerOpenedModal()">Kapat</button>
           </div>
         </div>
 
@@ -7881,21 +7910,59 @@ function openCurrentInExternalPlayer(){
   fmtModalUrl=url;
   openInDevicePlayer();
 }
+/* [istek: "Harici player açınca tarayıcı link açılıyor, açmasın; harici
+   playerda açıldıysa 'harici playerda açıldı' diye bilgi/modal göstersin,
+   tarayıcıda açmasın"]
+   Eski davranış: intent:// tetiklendikten 900ms sonra hâlâ sayfa
+   görünürdeyse (visibilitychange sinyali gelmediyse) "demek ki intent
+   çalışmadı" varsayımıyla otomatik olarak location.href=url ile linki
+   TARAYICIDA açıyordu. Sorun: visibilitychange bazı cihaz/WebView
+   kombinasyonlarında harici uygulama gerçekten açılmışken bile ya geç
+   ya da hiç tetiklenmiyor — bu da her harici player denemesinde
+   istenmeyen bir şekilde tarayıcıda linkin de açılmasına yol açıyordu.
+   Yeni davranış: intent:// denendikten sonra ARTIK otomatik tarayıcı
+   fallback'i YOK. Onun yerine kullanıcıya "Harici oynatıcıda açıldı"
+   bilgilendirmesi (toast + kısa onay modalı) gösteriliyor. Kullanıcı
+   harici oynatıcı gerçekten açılmadıysa "Yeni Sekmede Aç" (openFmtInNewTab)
+   veya tekrar "Cihazda Aç" seçeneklerini fmt-modal üzerinden kendisi
+   kullanabilir — otomatik/istemsiz tarayıcı açılışı olmaz. */
 function openInDevicePlayer(){
   if(!fmtModalUrl) return;
   const url=fmtModalUrl;
   closeFmtModal();
   const isAndroid=/Android/i.test(navigator.userAgent);
   const intentUrl=isAndroid?buildAndroidIntentUrl(url):null;
-  if(!intentUrl){location.href=url;return;}
-  let handedOff=false;
-  const onHide=()=>{handedOff=true;};
-  document.addEventListener('visibilitychange',onHide,{once:true});
+  if(!intentUrl){
+    // Android değil ya da intent URL kurulamadı (http/https dışı vb.) —
+    // bu durumda zaten yönlendirilecek "harici" bir intent mekanizması
+    // olmadığından linki doğrudan açıyoruz (eski davranışla aynı).
+    location.href=url;
+    return;
+  }
   location.href=intentUrl;
-  setTimeout(()=>{
-    document.removeEventListener('visibilitychange',onHide);
-    if(!handedOff && !document.hidden) location.href=url;
-  },900);
+  showExternalPlayerOpenedNotice();
+}
+/* Harici oynatıcıya devredildiğini bildiren kısa bilgilendirme. Sayfa
+   gizlenirse (gerçekten başka bir uygulamaya geçildiyse) modalı otomatik
+   kapatıyoruz; sayfa görünür kalsa bile ARTIK tarayıcıda linki otomatik
+   açmıyoruz — kullanıcı isterse modal üzerindeki butonlarla kendisi
+   "Yeni Sekmede Aç"a basabilir. */
+function showExternalPlayerOpenedNotice(){
+  toast('Harici oynatıcıda açıldı','ok');
+  const modal=document.getElementById('extplayer-opened-modal');
+  if(!modal) return;
+  modal.classList.add('show');
+  const onHide=()=>{
+    if(document.hidden){
+      modal.classList.remove('show');
+      document.removeEventListener('visibilitychange',onHide);
+    }
+  };
+  document.addEventListener('visibilitychange',onHide);
+  setTimeout(()=>document.removeEventListener('visibilitychange',onHide),5000);
+}
+function closeExtPlayerOpenedModal(){
+  document.getElementById('extplayer-opened-modal')?.classList.remove('show');
 }
 function openFmtInNewTab(){
   if(!fmtModalUrl) return;
