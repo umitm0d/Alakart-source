@@ -18478,6 +18478,34 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // [fix: "TV izlede tam ekrandayken yayın güncelleme modali gözükmüyor"]
+    // KÖK NEDEN: TV İzle'nin kendi oynatıcısı (iframe İÇİNDE) kullanıcı "tam
+    // ekran" butonuna bastığında kendi document'ında requestFullscreen()
+    // çağırıyor. Tarayıcı bir document'ta fullscreen'e geçtiğinde, o
+    // document'ın (ve üstündeki tüm sayfaların) render'ı tarayıcının
+    // "top-layer" katmanının ALTINDA kalır — Store sayfasındaki
+    // #liveUpdateConfirmModal position:fixed + yüksek z-index olsa bile bu
+    // durumda EKRANA HİÇ ÇİZİLMEZ (DOM'da "show" class'ı olsa bile). Üst
+    // sayfanın kendi document.fullscreenElement'i bu durumda null kalır
+    // (fullscreen iframe'in KENDİ document'ında olduğu için) — bu yüzden
+    // üst sayfadan durumu görebilmek için #tvIframe sandbox'sız/aynı origin
+    // olduğundan iframe.contentDocument.fullscreenElement'e ayrıca bakmamız
+    // gerekiyor. Modalı göstermeden HEMEN ÖNCE her iki taraftaki fullscreen'i
+    // de kapatıyoruz ki modal kesin olarak görünür olsun.
+    function exitAnyFullscreenForUpdateModal() {
+      try {
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+          (document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen && document.webkitExitFullscreen())?.catch?.(() => {});
+        }
+      } catch (e) {}
+      try {
+        const iframe = document.getElementById('tvIframe');
+        const doc = iframe && iframe.contentDocument;
+        if (doc && (doc.fullscreenElement || doc.webkitFullscreenElement)) {
+          (doc.exitFullscreen ? doc.exitFullscreen() : doc.webkitExitFullscreen && doc.webkitExitFullscreen())?.catch?.(() => {});
+        }
+      } catch (e) {} // cross-origin ihtimaline karşı güvenlik ağı
+    }
     // ---- TV İzle/Canlı yayın izlerken gelen güncelleme için onay modali ----
     // .perf-modal class'ı (universal d-pad modal sistemi zaten tanıyor) yeniden
     // kullanılıyor: modal açılınca ilk buton ("Güncelle") otomatik odaklanır,
@@ -18503,6 +18531,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return;
       }
       if (modal.classList.contains('show')) return; // zaten açık, tekrar gösterme
+      // [fix: "TV izlede tam ekrandayken güncelleme modali gözükmüyor"]
+      // bkz. exitAnyFullscreenForUpdateModal tanımındaki ayrıntılı açıklama —
+      // fullscreen top-layer içindeyken bu modal hiç render edilemiyordu.
+      exitAnyFullscreenForUpdateModal();
       const content = modal.querySelector('.perf-modal-content');
       content?.classList.remove('leaving');
       modal.classList.add('show');
@@ -21389,6 +21421,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // kullanıcı henüz oturum açmamışken futbol/gol sesi duyması "TV login"
       // şikayetinin asıl kaynağıydı.
       if (typeof isAuthGateVisible === 'function' && isAuthGateVisible()) return;
+      // [fix: "TV'de futbol sekmesi gizli olmasına rağmen hâlâ gol/kart
+      // bildirimi geliyor"] Futbol sekmesi TV cihazlarında tamamen
+      // erişilemez (bkz. html.tv-device #futbolNavBadge CSS kuralı ve
+      // futbolLivePollAllowedOnThisDevice). Erişilemeyen bir özelliğin
+      // sesi/titreşimi de TV'de hiç tetiklenmemeli — bu kontrol hem
+      // client-side polling (futbolLiveDetectEvents) hem de sunucudan gelen
+      // PLAY_MATCH_SOUND push'u (favori takım bildirimi) için TEK noktadan
+      // geçerli, çünkü ikisi de bu fonksiyona buradan ulaşıyor.
+      if (document.documentElement.classList.contains('tv-device')) return;
       if (matchEvent === 'goal') playGoalSound();
       else if (matchEvent === 'penalty' || matchEvent === 'redcard') playWhistleSound('short');
       else if (matchEvent === 'halftime' || matchEvent === 'fulltime') playWhistleSound('long');
@@ -21483,6 +21524,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // yapılıp, login ekranı açıksa bu olay sessizce atlanıp kuyruktaki
       // sıradakine geçiliyor.
       if (typeof isAuthGateVisible === 'function' && isAuthGateVisible()) {
+        showNextMatchToast();
+        return;
+      }
+      // TV cihazlarında Futbol tamamen erişilemez (bkz. queueMatchToast'taki
+      // aynı kontrolün gerekçesi) — kuyruğa girdikten sonra bir şekilde
+      // cihaz TV olarak işaretlenmişse (ör. geç tespit) gösterim anında da
+      // engellenir.
+      if (document.documentElement.classList.contains('tv-device')) {
         showNextMatchToast();
         return;
       }
@@ -21596,6 +21645,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // ilgili hiçbir görsel/sesli şey görünmemeli.
       if (!notifGoalToastEnabled) return;
       if (typeof isAuthGateVisible === 'function' && isAuthGateVisible()) return;
+      // [fix: "TV'de futbol sekmesi gizli olmasına rağmen hâlâ gol/kart
+      // bildirimi geliyor"] bkz. playMatchEventSound'daki aynı kontrolün
+      // gerekçesi — TV'de Futbol'a hiç erişilemediği için bu toast da hiç
+      // gösterilmemeli (ne client-side polling'den ne sunucu push'undan).
+      if (document.documentElement.classList.contains('tv-device')) return;
       matchToastQueue.push(data);
       showNextMatchToast();
     }
@@ -36335,10 +36389,65 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           }
         });
     }
+
+    // [fix: "uygulama arkaplana alındığında TV İzle açıksa yayın pip'e
+    // geçsin"] TV İzle (#tvView) kendi videosunu Store'un DOM'unda DEĞİL,
+    // about:srcdoc bir iframe'in (#tvIframe) içinde oynatıyor — bu yüzden
+    // yukarıdaki liveTryEnterNativePip() (sadece #livePlayerVideo'ya bakıyor)
+    // TV İzle'yi hiç göremiyordu. #tvIframe sandbox'sız bir srcdoc iframe
+    // olduğundan (about:srcdoc, sandbox yoksa parent'ın origin'ini miras
+    // alır) contentDocument'ına doğrudan erişilebiliyor — iframe'in kendi
+    // koduna hiç dokunmadan içindeki <video> elementini bulup PIP isteğini
+    // buradan tetikliyoruz. tv-izle.html'in video elementine sabit bir id
+    // vermiş olma ihtimaline karşı önce yaygın adayları deniyoruz, bulamazsa
+    // iframe içindeki İLK <video> etiketine düşüyoruz (genelde TV İzle'de
+    // aynı anda tek bir video oynar).
+    function tvFindPlayingVideo() {
+      const iframe = document.getElementById('tvIframe');
+      if (!iframe) return null;
+      let doc;
+      try { doc = iframe.contentDocument; } catch (e) { return null; } // cross-origin ihtimaline karşı güvenlik ağı
+      if (!doc) return null;
+      const candidates = ['#tvPlayerVideo', '#player', '#video', 'video'];
+      for (const sel of candidates) {
+        const el = doc.querySelector(sel);
+        if (el && el.tagName === 'VIDEO') return el;
+      }
+      return null;
+    }
+    function tvTryEnterNativePip() {
+      const tvViewEl = document.getElementById('tvView');
+      if (!tvViewEl || tvViewEl.style.display === 'none') { dlog('[TV PIP] TV İzle açık değil, istenmiyor'); return; }
+      const video = tvFindPlayingVideo();
+      if (!video) { dlog('[TV PIP] iframe içinde video elementi bulunamadı'); return; }
+      if (video.readyState < 2) { dlog('[TV PIP] video henüz hazır değil (readyState=' + video.readyState + ')'); return; }
+      if (typeof video.requestPictureInPicture !== 'function') { dlog('[TV PIP] requestPictureInPicture bu tarayıcıda yok'); return; }
+      if (document.pictureInPictureElement === video) { dlog('[TV PIP] zaten PIP\'te'); return; }
+      if (video.paused) {
+        dlog('[TV PIP] video duraklatılmış, yine de PIP isteniyor + play() deneniyor');
+        video.play().catch(() => {});
+      }
+      video.requestPictureInPicture()
+        .then(() => { dlog('[TV PIP] native PIP\'e geçildi'); })
+        .catch((err) => {
+          dlog('[TV PIP] requestPictureInPicture reddedildi:', err && err.name, err && err.message);
+          if (typeof pushDebugLog === 'function') {
+            pushDebugLog('warn', '[TV PIP] arkaplana alınca native PIP başarısız: ' + (err && err.name) + ' - ' + (err && err.message), null, true);
+          }
+        });
+    }
+    // Her iki izleme modunu (Canlı Yayın + TV İzle) tek bir çağrıda dener —
+    // aynı anda ikisi de açık olamayacağı için (openTv/liveOpenWatch
+    // birbirini kapatıyor) sırayla denemek güvenli, hangisi aktifse o PIP'e
+    // geçer.
+    function anyTryEnterNativePip() {
+      liveTryEnterNativePip();
+      tvTryEnterNativePip();
+    }
     document.addEventListener('visibilitychange', () => {
       dlog('[PIP] visibilitychange tetiklendi, hidden=' + document.hidden);
       if (document.hidden) {
-        liveTryEnterNativePip();
+        anyTryEnterNativePip();
       } else if (document.pictureInPictureElement === document.getElementById('livePlayerVideo')) {
         // Uygulama öne dönünce native PIP'ten çıkılıyor — aksi halde mini
         // kutu "pip-hidden" kaldığı için sürüklenemez/tıklanamaz hale
@@ -36346,9 +36455,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // bizim kutumuz görünmez+tıklanamaz oluyordu). Öne dönüşte kontrol
         // tekrar bizim sürüklenebilir kutuya geçsin diye PIP kapatılır.
         document.exitPictureInPicture().catch(() => {});
+      } else if (document.pictureInPictureElement && document.pictureInPictureElement === tvFindPlayingVideo()) {
+        // [fix: "TV İzle pip'ten dönünce video donmuş/kontrolsüz kalıyor"]
+        // Canlı Yayın'daki mini kutu deseniyle aynı sebepten: uygulama öne
+        // dönünce TV İzle videosu da native PIP'ten çıkarılıp kontrol
+        // iframe içindeki normal oynatıcıya geri bırakılıyor.
+        document.exitPictureInPicture().catch(() => {});
       }
     });
-    window.addEventListener('pagehide', () => { dlog('[PIP] pagehide tetiklendi'); liveTryEnterNativePip(); });
+    window.addEventListener('pagehide', () => { dlog('[PIP] pagehide tetiklendi'); anyTryEnterNativePip(); });
     // [fix: "PWA da olmuyor pip"] Kod tarafında önceki tur mantığı doğruydu
     // (overlayOpen/liveMiniActive/sohbetEmbeddedActive üçü de kontrol
     // ediliyor) — asıl şüphe, bu dosyada BAŞKA bir yerde zaten belgelenmiş
@@ -36362,9 +36477,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // pencere/uygulama odağı kaybettiğinde (görev değişimi, ana ekrana
     // dönme) Page Visibility API'den FARKLI bir mekanizmayla ateşlenir ve
     // App24 gibi sarmalayıcılarda genelde daha güvenilir çalışır. Üçü de
-    // aynı korumalı fonksiyonu (liveTryEnterNativePip, zaten idempotent —
-    // video zaten PIP'teyse tekrar denemez) çağırdığı için birden fazla
-    // olay aynı anda ateşlense bile sorun olmaz.
+    // aynı korumalı fonksiyonu (artık anyTryEnterNativePip — Canlı Yayın VE
+    // TV İzle'yi birlikte dener, zaten idempotent — video zaten PIP'teyse
+    // tekrar denemez) çağırdığı için birden fazla olay aynı anda ateşlense
+    // bile sorun olmaz.
     // window 'blur' hem gerçek uygulama geçişinde hem de sayfa İÇİNDEKİ
     // sıradan odak kaymalarında (bir <select> açılması, ekran klavyesinin
     // kapanması, başka bir elemente tıklanması) ateşlenebilir — bunların
@@ -36376,7 +36492,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       setTimeout(() => {
         if (document.hasFocus()) { dlog('[PIP] blur ama hasFocus=true, sayfa içi odak kayması — atlanıyor'); return; }
         dlog('[PIP] window blur + hasFocus=false, gerçek uygulama geçişi olarak kabul ediliyor');
-        liveTryEnterNativePip();
+        anyTryEnterNativePip();
       }, 50);
     });
 
@@ -40072,7 +40188,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
       } catch (e) { /* ağ hatasında sessizce geç, bir sonraki tick'te tekrar denenir */ }
     }
+    // [fix: "TV'de futbol sekmesi gizli olmasına rağmen hâlâ gol/kart
+    // bildirimi geliyor"] html.tv-device #futbolNavBadge CSS ile gizleniyor
+    // (bkz. yukarısı, ~satır 3943) ama bu SADECE görünürlüğü kapatıyordu —
+    // futbolStartLivePoll() sayfa açılır açılmaz, cihaz TV olsun olmasın
+    // HERKES için tetikleniyordu (bkz. az yukarısındaki "gol takibini
+    // uygulama genelinde başlat" notu). Sonuç: TV'de kullanıcının hiç
+    // erişemediği bir özellik için arka planda sürekli ağ isteği atılıyor VE
+    // gol/kart olduğunda hâlâ ses/toast tetikleniyordu. TV'de Futbol
+    // tamamen erişilemez olduğundan, polling de TV'de hiç başlatılmıyor.
+    function futbolLivePollAllowedOnThisDevice() {
+      return !document.documentElement.classList.contains('tv-device');
+    }
     function futbolStartLivePoll() {
+      if (!futbolLivePollAllowedOnThisDevice()) return;
       if (futbolLivePollTimerId) return;
       futbolLivePollTimerId = setInterval(futbolLiveRefreshCurrentDay, FUTBOL_LIVE_POLL_MS);
     }
@@ -40083,11 +40212,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // pil tasarrufu için polling durur; geri dönüldüğünde hemen bir kez
     // tazelenip yeniden başlar. ARTIK Futbol ekranının açık olup olmamasına
     // bakmıyor — sekme foreground'daysa (kullanıcı Sohbet'te de olsa) gol
-    // takibi çalışmaya devam eder.
+    // takibi çalışmaya devam eder. TV cihazlarında ise (bkz.
+    // futbolLivePollAllowedOnThisDevice) hiç çalışmaz.
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         futbolStopLivePoll();
-      } else {
+      } else if (futbolLivePollAllowedOnThisDevice()) {
         futbolLiveRefreshCurrentDay();
         futbolStartLivePoll();
       }
@@ -40097,7 +40227,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // çalışmaya başlar, böylece Sohbet/Forum/ana ekrandayken de gol
     // olduğunda ses+toast tetiklenir. Sekme o an gizliyse (arka plan
     // tab'ı/kilit ekranı) visibilitychange zaten devreye girip başlatacağı
-    // için burada gereksiz istek atılmaz.
+    // için burada gereksiz istek atılmaz. TV cihazlarında futbolStartLivePoll
+    // kendi içinde no-op olduğu için burada ayrıca kontrol etmeye gerek yok.
     if (!document.hidden) {
       futbolStartLivePoll();
     }
