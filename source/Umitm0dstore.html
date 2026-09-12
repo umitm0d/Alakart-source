@@ -14137,6 +14137,16 @@ body.low-perf .alarm-text {
       opacity: 0;
       overflow: hidden;
       position: relative;
+      /* [fix: "gol bildirimleri sağ/sol/yukarı/aşağı kaydırılarak
+         kapatılabilsin"] touch-action:none, tarayıcının kaydırmayı sayfa
+         scroll'una/geri-git gesture'ına yormasını engelleyip tüm pointer
+         hareketini JS'teki swipe-to-dismiss mantığına bırakıyor — aksi
+         halde özellikle dikey kaydırmada mobil tarayıcı sayfayı kaydırmaya
+         çalışıp toast'ı hiç sürükleyemeyebiliyordu. cursor:grab ise
+         masaüstünde/fare ile de kaydırılabileceğini ipucu olarak veriyor.
+       */
+      touch-action: none;
+      cursor: grab;
     }
     .match-toast.show {
       transform: translateY(0);
@@ -15430,6 +15440,45 @@ body.low-perf .alarm-text {
     </div>
   </div>
 
+  <!-- [fix: "TV İzle canlı yayın izlerken güncelleme gelince otomatik
+       yeniden yükleme yayını kesiyor"] Canlı yayın izlenirken yeni sürüm
+       algılanırsa artık otomatik reload YAPILMIYOR — bunun yerine bu modal
+       gösterilip kullanıcıya sorulyor. "Evet" -> applyAppUpdateNow, "Hayır" ->
+       modal kapanır, güncelleme yayın bitene/kapatılana kadar bekletilir
+       (bkz. announceAppUpdate + liveUpdateConfirmModal JS). .perf-modal
+       class'ı kasıtlı olarak yeniden kullanıldı: universal d-pad modal
+       sistemi (CLASS_MODALS listesi) zaten bu class'ı tanıyor, yani bu modal
+       kumanda/d-pad ile otomatik olarak ilk butona odaklanıp ok tuşlarıyla
+       gezilebilir hale geliyor — ayrıca bir ID_MODALS girişi eklemeye
+       gerek yok. -->
+  <div class="perf-modal" id="liveUpdateConfirmModal">
+    <div class="perf-modal-content">
+      <div class="perf-modal-icon">
+        <i class="fas fa-rocket"></i>
+        <i class="fas fa-arrow-up"></i>
+      </div>
+      <h2 class="perf-modal-title">Ümit Uygulamayı Geliştirdi!</h2>
+      <p class="perf-modal-desc">
+        Yeni bir güncelleme hazır.<br>
+        <strong>Şimdi güncellensin mi?</strong>
+      </p>
+      <p class="perf-modal-hint">
+        <i class="fas fa-circle-info"></i>
+        Güncellemek için canlı yayın kısa süreliğine yeniden başlatılacak.
+      </p>
+      <div class="perf-modal-buttons">
+        <button class="perf-modal-btn perf-modal-btn-low" id="liveUpdateConfirmYes">
+          <i class="fas fa-check"></i>
+          <span>Güncelle</span>
+        </button>
+        <button class="perf-modal-btn perf-modal-btn-high" id="liveUpdateConfirmNo">
+          <i class="fas fa-clock"></i>
+          <span>Sonra</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Yukarı Çıkma Butonu -->
   <button class="scroll-to-top" id="scrollToTop" aria-label="Yukarı Çık" tabindex="0">
     <i class="fas fa-arrow-up"></i>
@@ -15438,6 +15487,7 @@ body.low-perf .alarm-text {
   <!-- Bildirim Toast (Mobil için) -->
   <div class="notification-toast" id="notificationToast">
     <div class="notification-toast-content">
+
       <i class="fas fa-bell notification-toast-icon"></i>
       <div class="notification-toast-text">
         <div class="notification-toast-title" id="notificationToastTitle">Yeni Bildirim!</div>
@@ -18127,6 +18177,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function tryApplyPendingAppUpdate() {
       if (!pendingAppUpdateVersion) return;
       if (isUserComposingContent()) return;
+      // [fix] Kullanıcı canlı yayın/TV İzle onay modalinde "Sonra" dediyse
+      // veya modal hâlâ açık bekliyorsa, izleme bitene kadar otomatik
+      // uygulama YAPILMASIN — aksi halde 1sn'lik watcher, kullanıcı henüz
+      // karar vermemişken veya "Sonra" dedikten hemen sonra hâlâ yayın
+      // açıkken sayfayı yeniden yükleyip yayını yine kesebilirdi.
+      const stillWatchingLive = (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen)
+        || document.body.classList.contains('tv-izle-watching');
+      if (stillWatchingLive) return;
       applyAppUpdateNow(pendingAppUpdateVersion);
     }
     // Yazı alanlarındaki her değişiklikte bekleyen güncelleme var mı kontrol et.
@@ -18243,6 +18301,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       dlog('[Update] Yeni sürüm bulundu:', remoteVersion, '(mevcut:', APP_BUILD_VERSION + ')');
       pendingAppUpdateVersion = remoteVersion;
+      // [fix: "TV izle/canlı yayın izlerken güncelleme gelince otomatik
+      // yeniden yükleniyor, yayın kesiliyor"] Kullanıcı o an canlı yayın
+      // izliyorsa (Canlı Yayın izleme ekranı VEYA TV İzle) sessizce/otomatik
+      // reload YAPMIYORUZ — applyAppUpdateNow bir window.location.replace()
+      // olduğu için yayını anında kesip video/ses akışını sıfırlıyordu.
+      // Bunun yerine kumanda/d-pad ile kullanılabilir bir onay modali
+      // gösterip kararı kullanıcıya bırakıyoruz (bkz. showLiveUpdateConfirm).
+      const isWatchingLiveNow = (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen)
+        || document.body.classList.contains('tv-izle-watching');
+      if (isWatchingLiveNow) {
+        dlog('[Update] Canlı yayın/TV İzle açıkken güncelleme bulundu, otomatik reload ERTELENDİ — kullanıcıya soruluyor.');
+        showLiveUpdateConfirm(remoteVersion);
+        ensurePendingUpdateWatcher();
+        return;
+      }
       if (isUserComposingContent()) {
         showToast('Ümit yenilik ekledi! İşin bitince otomatik güncellenecek 🚀', 'downloading');
         ensurePendingUpdateWatcher();
@@ -18251,6 +18324,46 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         setTimeout(() => applyAppUpdateNow(remoteVersion), 1200);
       }
     }
+
+    // ---- TV İzle/Canlı yayın izlerken gelen güncelleme için onay modali ----
+    // .perf-modal class'ı (universal d-pad modal sistemi zaten tanıyor) yeniden
+    // kullanılıyor: modal açılınca ilk buton ("Güncelle") otomatik odaklanır,
+    // ok tuşlarıyla "Sonra" butonuna geçilebilir, Enter/OK ile seçilir.
+    function showLiveUpdateConfirm(remoteVersion) {
+      const modal = document.getElementById('liveUpdateConfirmModal');
+      if (!modal) { // modal DOM'da yoksa eski (otomatik) davranışa düş
+        setTimeout(() => applyAppUpdateNow(remoteVersion), 1200);
+        return;
+      }
+      if (modal.classList.contains('show')) return; // zaten açık, tekrar gösterme
+      modal.classList.add('show');
+      // Modal DOM'a yeni eklendiği/gizliyken odak alamayacağı için, universal
+      // d-pad sistemi genelde MutationObserver ile ilk butona odaklanıyor —
+      // ama gösterme anını burada elimizle de garantiliyoruz (bkz. perfModal
+      // ile aynı desen), TVBox'ta bazı WebView'lerde MutationObserver
+      // tetiklenmesi bir sonraki frame'e kayabiliyor.
+      requestAnimationFrame(() => {
+        document.getElementById('liveUpdateConfirmYes')?.focus();
+      });
+    }
+    function hideLiveUpdateConfirm() {
+      document.getElementById('liveUpdateConfirmModal')?.classList.remove('show');
+    }
+    document.getElementById('liveUpdateConfirmYes')?.addEventListener('click', () => {
+      hideLiveUpdateConfirm();
+      showToast('Güncelleniyor...', 'downloading');
+      setTimeout(() => applyAppUpdateNow(pendingAppUpdateVersion), 400);
+    });
+    document.getElementById('liveUpdateConfirmNo')?.addEventListener('click', () => {
+      hideLiveUpdateConfirm();
+      // Kullanıcı "Sonra" dedi — güncelleme sessizce beklemede kalır.
+      // ensurePendingUpdateWatcher() zaten çalışıyor: yayın/TV İzle
+      // kapatılıp kullanıcı yazı yazmıyor/meşgul değilken tryApplyPendingAppUpdate
+      // güncellemeyi otomatik uygular. Ayrıca canlı yayın/TV İzle kapanınca
+      // (liveCloseWatch/closeTv) hemen tekrar denenmesi için burada da bir
+      // fırsat penceresi bırakıyoruz — bkz. aşağıdaki watcher.
+      showToast('Tamam, yayın bitince güncellenecek', 'info');
+    });
 
     // [fix: "güncelleme yaparken 2 kez güncelliyor, çakışma var"] checkForAppUpdate
     // iki ayrı yerden tetiklenebiliyor: 15sn'lik fallback polling (her zaman aktif)
@@ -21083,14 +21196,93 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       container.appendChild(el);
       requestAnimationFrame(() => el.classList.add('show'));
       const displayMs = (data.matchEvent === 'goal' || data.matchEvent === 'penalty') ? 4200 : 3200;
-      setTimeout(() => {
-        el.classList.remove('show');
+      let autoTimeoutId = null;
+      let dismissed = false;
+      // Kapanış (otomatik süre dolması VEYA kullanıcı kaydırması) tek bir
+      // fonksiyonda toplanıyor ki iki yoldan da AYNI temizleme (kuyruktaki
+      // bir sonraki toast'a geçme) çalışsın ve ikisi çakışıp elemanı iki
+      // kez remove etmeye/showNextMatchToast'ı iki kez çağırmaya çalışmasın.
+      function finishAndAdvance() {
+        if (dismissed) return;
+        dismissed = true;
+        if (autoTimeoutId) { clearTimeout(autoTimeoutId); autoTimeoutId = null; }
         setTimeout(() => {
           el.remove();
           matchToastShowing = false;
           showNextMatchToast();
         }, 350);
-      }, displayMs);
+      }
+      // ---- Dört yöne kaydırarak kapatma (sağ/sol/yukarı/aşağı) ----
+      // Elle kaydırma sırasında CSS transition'ı devre dışı bırakıp anlık
+      // parmak takibi yapıyoruz; bırakınca ya eşiği geçtiyse aynı yöne
+      // "fırlatma" animasyonuyla (transition geri açılıp) kapanıyor, ya da
+      // eşiği geçmediyse yumuşakça eski yerine geri dönüyor.
+      let dragging = false, moved = false;
+      let startX = 0, startY = 0, dx = 0, dy = 0, activePointerId = null;
+      const SWIPE_START_THRESHOLD = 6;
+      const SWIPE_DISMISS_THRESHOLD = 60;
+      function onPointerDown(e) {
+        if (dismissed) return;
+        activePointerId = e.pointerId;
+        dragging = true; moved = false;
+        startX = e.clientX; startY = e.clientY;
+        dx = 0; dy = 0;
+      }
+      function onPointerMove(e) {
+        if (!dragging || e.pointerId !== activePointerId) return;
+        dx = e.clientX - startX;
+        dy = e.clientY - startY;
+        if (!moved) {
+          if (Math.abs(dx) < SWIPE_START_THRESHOLD && Math.abs(dy) < SWIPE_START_THRESHOLD) return;
+          moved = true;
+          el.style.transition = 'none';
+          if (autoTimeoutId) { clearTimeout(autoTimeoutId); autoTimeoutId = null; } // kaydırırken otomatik süre durur
+          try { el.setPointerCapture(e.pointerId); } catch (err) {}
+        }
+        e.preventDefault && e.preventDefault();
+        // Kaydırma yönü hangi eksende baskınsa (yatay/dikey) o eksende
+        // hareket ettirilip, diğer eksen hafifçe (yarı oranda) eşlik eder —
+        // bu tüm 4 yönü tek bir sürükleme mantığıyla doğal hissettirir.
+        if (Math.abs(dx) >= Math.abs(dy)) {
+          el.style.transform = `translate(${dx}px, ${dy * 0.25}px)`;
+        } else {
+          el.style.transform = `translate(${dx * 0.25}px, ${dy}px)`;
+        }
+        el.style.opacity = String(Math.max(0.15, 1 - Math.max(Math.abs(dx), Math.abs(dy)) / 220));
+      }
+      function onPointerUp(e) {
+        if (!dragging || e.pointerId !== activePointerId) return;
+        dragging = false;
+        try { el.releasePointerCapture(e.pointerId); } catch (err) {}
+        if (!moved) return;
+        const passedThreshold = Math.max(Math.abs(dx), Math.abs(dy)) > SWIPE_DISMISS_THRESHOLD;
+        el.style.transition = 'transform 0.3s ease, opacity 0.3s ease';
+        if (passedThreshold) {
+          // Aynı yönde ekrandan tamamen çıkacak kadar fırlat.
+          const flyX = Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? window.innerWidth : -window.innerWidth) : dx * 3;
+          const flyY = Math.abs(dy) > Math.abs(dx) ? (dy > 0 ? window.innerHeight : -window.innerHeight) : dy * 3;
+          el.style.transform = `translate(${flyX}px, ${flyY}px)`;
+          el.style.opacity = '0';
+          el.classList.remove('show');
+          finishAndAdvance();
+        } else {
+          // Eşiği geçmedi: yumuşakça eski konumuna geri dön, otomatik
+          // kapanma süresi kaldığı yerden (kısaltılmış, min 900ms) devam etsin.
+          el.style.transform = '';
+          el.style.opacity = '';
+          autoTimeoutId = setTimeout(closeNormally, Math.max(900, displayMs - 800));
+        }
+      }
+      function closeNormally() {
+        if (dismissed) return;
+        el.classList.remove('show');
+        finishAndAdvance();
+      }
+      el.addEventListener('pointerdown', onPointerDown);
+      el.addEventListener('pointermove', onPointerMove);
+      el.addEventListener('pointerup', onPointerUp);
+      el.addEventListener('pointercancel', onPointerUp);
+      autoTimeoutId = setTimeout(closeNormally, displayMs);
     }
 
     function queueMatchToast(data) {
@@ -33935,6 +34127,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (typeof liveTeardownChatListener === 'function') liveTeardownChatListener();
       // Geri tuşu zincirini (sohbet -> canlı yayın -> özet) senkronize et.
       if (typeof window.pwaNotifySohbetNavChanged === 'function') window.pwaNotifySohbetNavChanged();
+      // [fix] Canlı yayın izlerken bekletilen bir güncelleme varsa (kullanıcı
+      // "Sonra" dedi veya modal hâlâ soruyordu), yayın kapanır kapanmaz hemen
+      // uygulanmayı dener — 1sn'lik watcher'ı beklemeye gerek yok.
+      if (pendingAppUpdateVersion && typeof tryApplyPendingAppUpdate === 'function') {
+        tryApplyPendingAppUpdate();
+      }
     }
     document.getElementById('liveWatchBackBtn')?.addEventListener('click', liveCloseWatch);
     document.getElementById('liveWatchManageBtn')?.addEventListener('click', () => {
@@ -56360,6 +56558,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // openTv()'de durdurulan Store arka plan işlerini (bkz.
         // umitPauseBackgroundForTv) normale döndür.
         if (typeof umitResumeBackgroundAfterTv === 'function') umitResumeBackgroundAfterTv();
+        // [fix] TV İzle izlerken bekletilen bir güncelleme varsa (kullanıcı
+        // "Sonra" dedi veya modal hâlâ soruyordu), TV İzle kapanır kapanmaz
+        // hemen uygulanmayı dener — 1sn'lik watcher'ı beklemeye gerek yok.
+        if (pendingAppUpdateVersion && typeof tryApplyPendingAppUpdate === 'function') {
+          tryApplyPendingAppUpdate();
+        }
       }
       window.openTv = openTv;
       window.closeTv = closeTv;
