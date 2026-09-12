@@ -567,25 +567,43 @@ button,[role="button"],.mmtab,.tbbtn{-webkit-user-select:none;user-select:none;-
 #chlist::-webkit-scrollbar-thumb{background:var(--bord);}
 
 /* ══ KANAL LİSTESİ ↔ EPG "KART ÇEVİRME" (FLIP) ══
-   [özellik: "Epg butona basilinca kanal listesi animasylu şekilde arkasını
-   dönsün sadece o kanalin epgsi gözüksün"] #chFlipWrap perspective taşıyan
-   dış kutu; #chFlipInner asıl dönen eleman (transform-style:preserve-3d).
-   İçindeki iki .chflip-face (chlist önde, EPG paneli arkada, 180°
-   döndürülmüş) backface-visibility:hidden ile birbirinin İÇİNDEN
-   görünmesi engelleniyor — sadece dönüşün o anki açısına göre öndeki yüz
-   görünür kalıyor. */
-#chFlipWrap{flex:1;overflow:hidden;position:relative;perspective:1600px;}
+   [fix: "epgyi koyunca UI'de aşırı donma yaptı"] İlk sürümde
+   #chFlipInner'a KALICI OLARAK transform-style:preserve-3d + #chFlipWrap'e
+   KALICI perspective uygulanıyordu. Bu, içindeki #chlist'in (sanallaştırılmış,
+   onlarca mutlak-konumlu <div> barındıran) her zaman ayrı bir 3D compositor
+   katmanında kalmasına yol açıyordu — kanal listesini normal şekilde
+   kaydırırken bile tarayıcı/WebView bu katmanı sürekli yeniden oluşturmak
+   zorunda kalıyor, bu da ciddi donmaya (özellikle Android WebView'da)
+   sebep oluyordu. Çözüm: 3D bağlamı (perspective/preserve-3d/backface-
+   visibility) SADECE ANİMASYON SIRASINDA (.flipping class'ı, ~550ms)
+   aktif olsun; animasyon bitince 2D'ye dönülüp arka yüz basitçe
+   display:none/flex ile gösterilip gizlensin — normal kullanımda
+   (listeyi kaydırırken) #chlist tekrar sade, hafif bir katmanda kalır. */
+#chFlipWrap{flex:1;overflow:hidden;position:relative;}
+#chFlipWrap.flipping{perspective:1600px;}
 #chFlipInner{
   position:relative;width:100%;height:100%;
+}
+#chFlipWrap.flipping #chFlipInner{
   transform-style:preserve-3d;transition:transform .55s cubic-bezier(.4,.1,.2,1);
 }
-#chFlipWrap.flipped #chFlipInner{transform:rotateY(180deg);}
+#chFlipWrap.flipping.flipped #chFlipInner{transform:rotateY(180deg);}
 .chflip-face{
-  position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;
+  position:absolute;inset:0;
   display:flex;flex-direction:column;
 }
-.chflip-face.chflip-front{transform:rotateY(0deg);}
-.chflip-face.chflip-back{transform:rotateY(180deg);background:var(--bg2);}
+/* Animasyon sırasında iki yüz de üst üste (preserve-3d içinde, 0°/180°
+   döndürülmüş) durur — backface-visibility ile arkadaki içerik saklanır. */
+#chFlipWrap.flipping .chflip-face{backface-visibility:hidden;-webkit-backface-visibility:hidden;}
+#chFlipWrap.flipping .chflip-face.chflip-front{transform:rotateY(0deg);}
+#chFlipWrap.flipping .chflip-face.chflip-back{transform:rotateY(180deg);background:var(--bg2);}
+/* Animasyon bitip sade 2D moda dönülünce: .flipped class'ı hangi yüzün
+   görünür kalacağını basit display ile belirler — 3D transform/katman
+   tamamen devre dışı, #chlist normal (hafif) akışına geri döner. */
+#chFlipWrap:not(.flipping) .chflip-front{display:flex;}
+#chFlipWrap:not(.flipping).flipped .chflip-front{display:none;}
+#chFlipWrap:not(.flipping) .chflip-back{display:none;background:var(--bg2);}
+#chFlipWrap:not(.flipping).flipped .chflip-back{display:flex;}
 #chFlipEpgHdr{
   flex-shrink:0;display:flex;align-items:center;gap:10px;
   padding:10px 12px;border-bottom:1px solid var(--bord);
@@ -10708,15 +10726,30 @@ function chFlipTargetChannel(){
   if(channels[curIdx]) return channels[curIdx];
   return filtered[0]||null;
 }
+let chFlipAnimTimer=null;
 function openChFlipEpg(ch){
   ch = ch || chFlipTargetChannel();
   if(!ch){toast('Gösterilecek kanal yok','err');return;}
   document.getElementById('chFlipEpgChName').textContent=ch.name;
   renderChFlipEpgList(ch);
-  document.getElementById('chFlipWrap').classList.add('flipped');
+  // [fix: "epgyi koyunca UI'de aşırı donma yaptı"] 3D bağlam (perspective/
+  // preserve-3d) sadece dönüş animasyonu SÜRERKEN (.flipping, ~600ms)
+  // eklenip transform bitince kaldırılıyor — böylece kanal listesi normal
+  // kaydırılırken kalıcı bir 3D compositor katmanında kalmıyor (donmanın
+  // asıl sebebi buydu).
+  const wrap=document.getElementById('chFlipWrap');
+  clearTimeout(chFlipAnimTimer);
+  wrap.classList.add('flipping');
+  requestAnimationFrame(()=>wrap.classList.add('flipped'));
+  chFlipAnimTimer=setTimeout(()=>wrap.classList.remove('flipping'),600);
 }
 function closeChFlipEpg(){
-  document.getElementById('chFlipWrap').classList.remove('flipped');
+  const wrap=document.getElementById('chFlipWrap');
+  if(!wrap.classList.contains('flipped'))return; // zaten kapalı, gereksiz animasyon/reflow'u atla
+  clearTimeout(chFlipAnimTimer);
+  wrap.classList.add('flipping');
+  requestAnimationFrame(()=>wrap.classList.remove('flipped'));
+  chFlipAnimTimer=setTimeout(()=>wrap.classList.remove('flipping'),600);
 }
 function renderChFlipEpgList(ch){
   const el=document.getElementById('chFlipEpgList');
