@@ -55768,7 +55768,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const tvLevel = getTvNavLevel();
         if (tvLevel === 1 && typeof closeTv === 'function') {
           pushDebugLog('info', "popstate(ana): TV İzle'den mağazaya dönülüyor");
-          closeTv();
+          // [fix: "geri tuşuna basınca çıkış yapılıyor ama arkada hâlâ
+          // yayının sesi geliyor, UI donuyor"] Bu GERÇEK bir çıkış — sekme
+          // değişimi değil, kullanıcı TV İzle'yi tamamen kapatıp mağazaya
+          // dönüyor. fullyStop=true ile iframe içindeki video/ses/HLS akışı
+          // postMessage'a güvenmeden anında sonlandırılır (bkz. closeTv
+          // tanımındaki ayrıntılı açıklama).
+          closeTv(true);
           if (typeof openStoreHome === 'function') openStoreHome();
           lastTvNavLevel = 0;
           return;
@@ -56871,7 +56877,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // CPU/ağ payı bırakır.
         if (typeof umitPauseBackgroundForTv === 'function') umitPauseBackgroundForTv();
       }
-      function closeTv() {
+      // [fix: "TV İzle açıkken geri tuşuna basınca çıkış yapılıyor ama
+      // arkada hâlâ yayının sesi geliyor ve UI donuyor"] KÖK NEDEN: closeTv()
+      // sadece tvView'i gizleyip iframe'e 'stream-pause' postMessage'ı
+      // GÖNDERİYORDU — bu asenkron bir istek, iframe içindeki tv-izle
+      // kodunun bunu YAKALAYIP video/HLS'i gerçekten durdurmasına bağlıydı.
+      // İframe o an ağır iş yapıyorsa (segment indirme/decode) veya UI zaten
+      // donmaya başlamışsa bu mesaj hiç işlenmeyebiliyor/gecikebiliyordu —
+      // video/ses öğesi DOM'da (görünmez halde) canlı kalıp CPU/ağ/GPU
+      // tüketmeye devam ediyor, bu da genel UI donmasını daha da
+      // kötüleştiriyordu. Bu davranış BİLEREK böyleydi ama sadece "başka bir
+      // sekmeye geçildi, TV'ye dönünce kaldığı yerden devam etsin" senaryosu
+      // için doğruydu (bkz. openTv() içindeki tvAutoPaused/stream-resume).
+      // Geri tuşuyla TV İzle'den GERÇEKTEN çıkışta ise devam ettirilecek bir
+      // şey yok — bu yüzden closeTv artık iki moda ayrıldı:
+      //   closeTv()      -> eskisi gibi: sekme değişimi, yayın canlı kalır,
+      //                      sadece duraklatma istenir (kaldığı yerden devam).
+      //   closeTv(true)  -> tam kapatma: postMessage istemekle YETİNMEZ,
+      //                      iframe'in srcdoc'unu hemen boşaltıp (about:blank
+      //                      davranışı) İÇİNDEKİ video/audio/HLS/worker'ı
+      //                      tarayıcı seviyesinde KESİN olarak sonlandırır.
+      //                      tvLoaded=false yapılır ki TV'ye tekrar girilince
+      //                      ensureTvLoaded() sıfırdan yeniden yüklesin.
+      function closeTv(fullyStop) {
         const tvViewEl = document.getElementById('tvView');
         if (tvViewEl) tvViewEl.style.display = 'none';
         document.getElementById('tvNavBadge')?.classList.remove('active');
@@ -56887,10 +56915,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (notifBellElC) notifBellElC.style.display = '';
         const liveBallElC = document.getElementById('liveBallBtnTop');
         if (liveBallElC) liveBallElC.style.display = '';
-        // Başka bir sekmeye geçilirken yayın hâlâ açıksa (kullanıcı manuel
-        // durdurmamışsa) otomatik olarak durdur — arkada boşuna veri/pil
-        // harcamasın. TV sekmesine dönülünce openTv() otomatik devam ettirir.
-        if (tvLoaded && !tvManuallyStopped) {
+        if (fullyStop) {
+          // Tam kapatma: postMessage'a GÜVENMEDEN iframe'i hemen sıfırlıyoruz.
+          // Bu, içindeki her şeyi (video/audio element'leri, HLS.js worker'ları,
+          // fetch/XHR istekleri) tarayıcının kendisinin anında sonlandırmasını
+          // garantiler — iframe'in kendi JS'inin postMessage'ı işleyip
+          // işlemediğine bağlı değildir.
+          const iframe = document.getElementById('tvIframe');
+          if (iframe) {
+            try { iframe.srcdoc = ''; } catch (e) {}
+            try { iframe.src = 'about:blank'; } catch (e) {}
+          }
+          tvLoaded = false;
+          tvIframeReady = false;
+          tvPendingLaunch = null;
+          tvManuallyStopped = false;
+          tvAutoPaused = false;
+          const overlay = document.getElementById('tvLoadingOverlay');
+          if (overlay) {
+            overlay.style.display = 'flex';
+            overlay.innerHTML = '<i class="fas fa-spinner fa-spin" style="font-size:22px;"></i> TV İzle yükleniyor...';
+          }
+        } else if (tvLoaded && !tvManuallyStopped) {
+          // Başka bir sekmeye geçilirken yayın hâlâ açıksa (kullanıcı manuel
+          // durdurmamışsa) otomatik olarak durdur — arkada boşuna veri/pil
+          // harcamasın. TV sekmesine dönülünce openTv() otomatik devam ettirir.
           tvPostToIframe('stream-pause');
           tvAutoPaused = true;
         }
