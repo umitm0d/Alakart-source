@@ -72,16 +72,29 @@
      defer/async'siz (render-blocking) yükleniyordu — bu iframe srcdoc olarak
      yazıldığı anda tarayıcının ana thread'ini indirme+parse+çalıştırma
      boyunca bloke ediyordu (iframe'ler ayrı thread değil, aynı renderer
-     process'i paylaşır). defer eklendi: script arka planda indirilir, DOM
-     parse'ını bloklamaz, DOMContentLoaded hemen öncesinde çalışır — Hls
-     global objesi ilk gerçek kullanım yeri olan streamLoad()'dan çok önce
-     (kullanıcı henüz kanal seçmeden) hazır olacağı için davranış değişmez.
-     Senkron unpkg fallback ve window.HlsLoaded ataması da bu yüzden
-     DOMContentLoaded'a taşındı (defer script çalışana kadar Hls tanımsız
-     olacağından eski haliyle her zaman false/fallback tetiklerdi). -->
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.6.18/dist/hls.min.js" defer></script>
+     process'i paylaşır).
+     [fix: "defer denendi ama TVBox'ta yayın 'Bağlantı yeniden deneniyor'da
+     takılı kaldı, önceden açılıyordu"] KÖK NEDEN: defer script about:srcdoc
+     iframe'i içinde bazı (özellikle TVBox'ların kullandığı eski/zayıf)
+     WebView'larda DOMContentLoaded'dan kesin önce çalışacağı garanti
+     edilemiyor — CDN gecikmesi + zayıf CPU birleşince Hls nesnesi otomatik
+     launch()/playIdx(0) tetiklendiğinde hâlâ tanımsız kalabiliyor; kod da
+     bunu sessizce "gerçek network hatası" gibi yorumlayıp retry döngüsüne
+     giriyordu. Çözüm: mpegts.js'in zaten kullandığı ile AYNI desen —
+     script'i dinamik olarak enjekte edip bir Promise (window._hlsReady) ile
+     GERÇEKTEN yüklenip çalışana kadar bekletiyoruz; render-blocking değil
+     (dinamik <script> ekleme doğası gereği non-blocking) ama sıralama artık
+     garanti (aşağıdaki streamLoad/launch zinciri bu promise'i await ediyor). -->
 <script>
-document.addEventListener('DOMContentLoaded', function(){
+window._hlsReady=new Promise(function(resolve){
+  function tryLoadHls(urls,i){
+    if(i>=urls.length){resolve(false);return;}
+    var s=document.createElement('script');
+    s.onload=function(){window.HlsLoaded=true;resolve(true);};
+    s.onerror=function(){tryLoadHls(urls,i+1);};
+    s.src=urls[i];
+    document.head.appendChild(s);
+  }
   // [player güçlendirme] hls.light.min.js → hls.min.js (TAM sürüm) geçişi:
   // light build altyazı (WebVTT/IMSC) ve alternatif ses parçası (çoklu dil)
   // desteğini tamamen çıkarır — Türkçe IPTV yayınlarında bu iki özellik sık
@@ -96,17 +109,12 @@ document.addEventListener('DOMContentLoaded', function(){
   // getiriyor — IPTV sağlayıcılarının değişken/standart-dışı yayınlarına karşı
   // daha toleranslı. 1.7.x henüz çok yeni (birkaç günlük) olduğundan, kanıtlanmış
   // kararlılığı olan en güncel 1.6 patch sürümü tercih edildi.
-  // jsdelivr'e (ağ engeli/CDN kesintisi vb.) erişilemeyip yukarıdaki <script>
-  // hiç yüklenemezse, buradaki kontrol Hls tanımsız kaldığını görüp unpkg
-  // üzerinden aynı sürümü tekrar dener — tek CDN'e bağımlı kalınmaz.
-  if(typeof Hls==='undefined'){
-    var hlsFallbackScript=document.createElement('script');
-    hlsFallbackScript.src='https://unpkg.com/hls.js@1.6.18/dist/hls.min.js';
-    hlsFallbackScript.onload=function(){window.HlsLoaded=true;};
-    document.head.appendChild(hlsFallbackScript);
-  } else {
-    window.HlsLoaded=true;
-  }
+  // jsdelivr'e (ağ engeli/CDN kesintisi vb.) erişilemezse unpkg üzerinden
+  // aynı sürüm tekrar denenir — tek CDN'e bağımlı kalınmaz.
+  tryLoadHls([
+    'https://cdn.jsdelivr.net/npm/hls.js@1.6.18/dist/hls.min.js',
+    'https://unpkg.com/hls.js@1.6.18/dist/hls.min.js'
+  ],0);
 });
 </script>
 <!-- mpegts.js: HLS.js'in wrap hilesi çalışmayan sonsuz MPEG-TS akışları
@@ -141,12 +149,17 @@ window._mpegtsReady=new Promise(function(resolve){
      initGCast() içinde tanımlı). Script engellenir/yüklenemezse (ağ/adblock)
      cast butonu eski Remote Playback API'ye sessizce geri döner.
      [fix: "TV izle otomatik açılınca UI donuyor"] defer eklendi — bu script
-     de hls.min.js gibi render-blocking'di. defer ile DOMContentLoaded'a
+     de (hls.min.js gibi) render-blocking'di. defer ile DOMContentLoaded'a
      kadar çalışmaz; window.__onGCastApiAvailable callback'i dosyanın çok
      daha yukarısında (initGCast içinde) senkron olarak tanımlandığından,
      script nihayet çalıştığında callback zaten hazır olacak — sıra sorunu
      yok, aksine öncekinden daha güvenli (öncesinde blocking olduğundan
-     callback'in SDK'nın kendi asenkron çağrısına yetişmesi şansa bağlıydı). -->
+     callback'in SDK'nın kendi asenkron çağrısına yetişmesi şansa bağlıydı).
+     NOT: hls.min.js'in kendisi artık defer DEĞİL, dinamik yükleme +
+     window._hlsReady promise'ine geçti (bkz. dosya başı) — cast_sender.js
+     için bu gerekmedi çünkü Cast SDK'nın hazır olma anını hiçbir kod
+     senkron/otomatik olarak beklemiyor (kullanıcı cast butonuna basana
+     kadar kullanılmıyor), bu yüzden defer burada hâlâ güvenli ve yeterli. -->
 <script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1" defer></script>
 <script>
 if('serviceWorker' in navigator){
@@ -8517,6 +8530,14 @@ document.addEventListener('click',ev=>{
    yeni sekmede aç" seçeneği sunulur — bu, codec desteğinin tarayıcı
    seviyesinde bir kısıt olması nedeniyle JS ile aşılamayacak tek durum. */
 function loadVodStream(url){
+  // [fix: aynı Hls-hazır-değil yarış durumu — bkz. streamLoad'daki not]
+  if(typeof Hls==='undefined' && window._hlsReady && typeof window._hlsReady.then==='function'){
+    Promise.race([
+      window._hlsReady,
+      new Promise(resolve=>setTimeout(resolve,6000))
+    ]).then(()=>loadVodStream(url));
+    return;
+  }
   closeEmbedPlayer();
   if(isEmbedUrl(url)){
     resolveAndPlayEmbed(url);
@@ -9566,6 +9587,14 @@ async function resolveAndPlayEmbed(rawUrl){
    pipeline'ına (HLS.js veya doğrudan <video>) sokar — loadVodStream'in
    isEmbedUrl kontrolüne tekrar takılmasın diye ayrı bir giriş noktası. */
 function playResolvedEmbedUrl(url){
+  // [fix: aynı Hls-hazır-değil yarış durumu — bkz. streamLoad'daki not]
+  if(typeof Hls==='undefined' && window._hlsReady && typeof window._hlsReady.then==='function'){
+    Promise.race([
+      window._hlsReady,
+      new Promise(resolve=>setTimeout(resolve,6000))
+    ]).then(()=>playResolvedEmbedUrl(url));
+    return;
+  }
   if(hls){hls.destroy();hls=null;}
   if(window._mts){try{window._mts.destroy();}catch(e){}window._mts=null;}
   vid.pause(); vid.removeAttribute('src'); vid.load();
@@ -9814,6 +9843,24 @@ function wrapRawTsAsHlsPlaylist(tsUrl){
 }
 
 function streamLoad(rawUrl){
+  // [fix: "TVBox'ta yayın 'Bağlantı yeniden deneniyor'da takılı kaldı"]
+  // Hls global objesi window._hlsReady promise'i resolve olana kadar
+  // tanımsız olabilir (bkz. dosya başındaki dinamik yükleme notu) — bu,
+  // otomatik açılışta launch()->playIdx(0) zincirinin, script indirmesi
+  // henüz bitmeden burayı çağırdığı zayıf/yavaş bağlantılı TVBox'larda
+  // gerçekleşiyordu. Hls henüz yoksa GERÇEKTEN yüklenene kadar bekleyip
+  // (ya da en fazla 6sn sonra "olduğu gibi" devam edip, aşağıdaki
+  // isM3u8+typeof Hls kontrolünün kendi native-video fallback'ine
+  // düşmesine izin vererek) streamLoad'u BAŞTAN çağırıyoruz — fonksiyonun
+  // geri kalanına hiç dokunmadan, önceki (defer öncesi, her zaman hazır
+  // olan) davranışı yeniden garanti altına alıyor.
+  if(typeof Hls==='undefined' && window._hlsReady && typeof window._hlsReady.then==='function'){
+    Promise.race([
+      window._hlsReady,
+      new Promise(resolve=>setTimeout(resolve,6000))
+    ]).then(()=>streamLoad(rawUrl));
+    return;
+  }
   closeEmbedPlayer();
   if(isEmbedUrl(rawUrl)){
     resolveAndPlayEmbed(rawUrl);
