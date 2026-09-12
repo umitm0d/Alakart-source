@@ -18379,6 +18379,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let __appUpdateCheckInFlight = false;
     async function checkForAppUpdate() {
       if (window.__umitAppClosing) return;
+      // [fix: "uygulama çok fazla internet yiyor, açınca internet yavaşlıyor"]
+      // Sayfa arka plandayken (kullanıcı başka uygulamaya geçti/ekranı
+      // kapattı) bu kontrolü tamamen atlıyoruz. Önceden 15sn'de bir HER
+      // ZAMAN çalışıyordu — kullanıcı uygulamayı hiç bakmasa/arka planda
+      // unutsa bile arka planda sessizce ağ trafiği üretmeye devam
+      // ediyordu, en büyük gereksiz veri tüketimi kaynağı buydu.
+      if (document.hidden) {
+        dlog('[Update] Sayfa arka planda, checkForAppUpdate atlandı (veri tasarrufu).');
+        return;
+      }
       if (__appUpdateCheckInFlight) {
         dlog('[Update] checkForAppUpdate zaten çalışıyor, bu çağrı atlanıyor (çakışma önleniyor).');
         return;
@@ -18413,10 +18423,54 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
 
       // Build enjeksiyonu yapılmadıysa (APP_BUILD_VERSION hâlâ placeholder ise):
-      // sayfanın güncel HTML içeriğini yeniden çekip hash'ini önceki ölçümle
-      // kıyaslıyoruz. Sunucu başlıklarına bağımlı değil — dosya değiştiyse
-      // hash de kesin olarak değişir.
+      // sayfanın değişip değişmediğini anlamak için ÖNCE HAFİF bir HEAD
+      // isteğiyle (gövde indirilmeden sadece başlıklar) ETag/Last-Modified/
+      // Content-Length karşılaştırıyoruz. Sadece bu başlıklar "değişmiş"
+      // görünürse (ya da hiçbiri kullanılabilir değilse) tam sayfayı çekip
+      // hash'liyoruz.
       //
+      // [fix: "uygulama çok fazla internet yiyor"] BU DEĞİŞİKLİKTEN ÖNCE, bu
+      // fonksiyon her 15 saniyede bir bu ~3MB'lık sayfanın TAMAMINI GÖVDESİYLE
+      // BİRLİKTE yeniden indirip hash'liyordu — uygulama açık kaldığı sürece
+      // (arka planda dahi) saatte yaklaşık 700MB'a varan tamamen gereksiz veri
+      // tüketimine yol açıyordu. HEAD isteği gövde indirmediği için bayt
+      // cinsinden neredeyse bedava; normal şartlarda (sayfa değişmemişken)
+      // artık 15 saniyede bir indirilen veri birkaç yüz bayta (sadece
+      // başlıklar) düşüyor.
+      try {
+        const headRes = await fetch(window.location.pathname + '?_chk=' + Date.now(), { method: 'HEAD', cache: 'no-store' });
+        if (!headRes.ok) return;
+        const etag = headRes.headers.get('etag') || '';
+        const lastMod = headRes.headers.get('last-modified') || '';
+        const len = headRes.headers.get('content-length') || '';
+        const lightSignature = etag || (lastMod + '|' + len);
+        const hasUsableSignature = !!(etag || lastMod || len);
+        if (hasUsableSignature) {
+          if (appHtmlHash === null) { appHtmlHash = lightSignature; appHtmlHashPendingCandidate = null; return; } // ilk ölçüm
+          if (lightSignature === appHtmlHash) { appHtmlHashPendingCandidate = null; return; } // değişmemiş
+          // Başlıklar değişti gibi görünüyor — ama sunucu/CDN her istekte
+          // farklı bir ETag üretebilir (gürültü) diye, ART ARDA İKİ KEZ aynı
+          // yeni imzayı görmeden güncelleme duyurmuyoruz (önceki davranışla
+          // aynı güvenlik önlemi).
+          if (appHtmlHashPendingCandidate !== lightSignature) {
+            appHtmlHashPendingCandidate = lightSignature;
+            dlog('[Update] HEAD başlıklarında olası değişiklik, teyit için bir kontrol daha bekleniyor...');
+            return;
+          }
+          appHtmlHash = lightSignature;
+          appHtmlHashPendingCandidate = null;
+          announceAppUpdate(lightSignature.slice(0, 12));
+          return;
+        }
+        dlog('[Update] Sunucu ETag/Last-Modified/Content-Length vermiyor, tam sayfa hash kontrolüne düşülüyor.');
+      } catch (err) {
+        dlog('[Update] HEAD kontrolü başarısız, tam sayfa hash kontrolüne düşülüyor:', err.message);
+      }
+
+      // Yedek yol: sunucu kullanılabilir başlık vermiyorsa (bazı CDN'ler HEAD
+      // isteklerinde bu başlıkları döndürmeyebiliyor), eskisi gibi tam
+      // sayfayı çekip hash'liyoruz. Bu yol artık İSTİSNA — her 15 saniyede
+      // bir değil, sadece HEAD kontrolü belirsiz kaldığında çalışır.
       // ÖNEMLİ: Bu yöntem güvenilmezdir eğer sunucu/CDN aynı dosyayı her istekte
       // byte-byte özdeş döndürmüyorsa (ör. bir edge/CDN katmanı isteğe özgü bir
       // şey enjekte ediyorsa). Yanlışlıkla "değişti" denip sürekli reload
@@ -18458,8 +18512,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function startAppUpdateFallbackPolling() {
       if (appUpdateFallbackPollingStarted) return;
       appUpdateFallbackPollingStarted = true;
-      dlog('[Update] 15sn yedek polling başlatıldı');
-      appUpdateFallbackPollingIntervalId = setInterval(checkForAppUpdate, 15 * 1000);
+      // [fix: "internet çok tüketiliyor"] Firebase zaten canlı (WebSocket)
+      // dinlediği için bu sadece bir YEDEK yol; artık HEAD-only olduğu ve
+      // sayfa arka plandayken hiç çalışmadığı için 15sn yerine 45sn'de bir
+      // çalışması yeterli — ekstra bir tasarruf katmanı.
+      dlog('[Update] 45sn yedek polling (HEAD-only, sayfa görünürken) başlatıldı');
+      appUpdateFallbackPollingIntervalId = setInterval(checkForAppUpdate, 45 * 1000);
     }
     // Canlı yayın izlerken TVBox'ı yormamak için geçici durdurma/devam ettirme
     // (bkz. umitPauseBackgroundForLive / umitResumeBackgroundAfterLive).
@@ -22111,6 +22169,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ForTv/Live tarafından durdurup yeniden başlatabilsin diye adlı bir
     // fonksiyona çıkarıldı; interval ID'si window.__umitNotif30IntervalId'de.
     async function umitNotifPoll30Tick() {
+      // [fix: "internet çok tüketiliyor"] Sayfa arka plandayken bildirim
+      // sorgusu da atlanıyor — kullanıcı zaten bakmıyorken 30sn'de bir
+      // sunucuya gitmenin bir faydası yok.
+      if (document.hidden) return;
       fetchNotifications();
       // IndexedDB'ye kaydet ki diğer sekmeler de bilsin
       await dbSet('lastNotificationCheck', Date.now());
