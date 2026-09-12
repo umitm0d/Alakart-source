@@ -19440,8 +19440,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // TV login/açılış anında bu tercih işaretliyse uygulama doğrudan
         // yatay tam ekrana da geçmeye çalışır (bkz. tvTryEnterLandscapeFullscreen).
         if (umitmodGetStartWithTv() && typeof openTv === 'function') {
-          openTv();
-          if (typeof tvTryEnterLandscapeFullscreen === 'function') tvTryEnterLandscapeFullscreen();
+          // [fix: "Store açılırken TV İzle otomatik açılınca UI donuyor"]
+          // KÖK NEDEN: openTv() burada initializeApp()'in İÇİNDE, senkron
+          // olarak çağrılıyordu — tam da Store'un kendi arka plan işlerinin
+          // (initPushNotifications, kayan yazı, güncelleme polling, Firebase
+          // listener kurulumu) hâlâ kurulmakta olduğu an. openTv()->
+          // ensureTvLoaded() ise 700KB+'lık TV İzle HTML'ini atob+TextDecoder
+          // ile senkron decode edip iframe.srcdoc'a TEK SEFERDE yazıyor; bu
+          // atama anında tarayıcı iframe document'ini parse edip içindeki
+          // hls.js/cast_sender.js gibi harici script'leri indirip çalıştırıyor
+          // — hepsi Store'un ANA thread'inde (iframe ayrı thread değildir).
+          // Hemen ardından tvTryEnterLandscapeFullscreen()'in requestFullscreen()
+          // çağrısı da aynı senkron akışın parçasıydı. Sonuç: Store henüz
+          // kendi başlangıç yükünü bitirmemişken bu ağır iş üste binip birkaç
+          // saniyelik donma hissi yaratıyordu. Çözüm: bu çağrıyı, tarayıcının
+          // bir sonraki boşta anına (requestIdleCallback, yoksa kısa bir
+          // setTimeout ile) erteliyoruz — böylece initializeApp()'in geri
+          // kalanı (ve tarayıcının splash/ilk render işleri) event loop'a en
+          // az bir kez fırsat verdikten sonra TV İzle yükleniyor. Kullanıcı
+          // hâlâ Store'un kendi arayüzünü hiç görmeden doğrudan TV İzle'ye
+          // geçiyor (davranış aynı), sadece geçiş anında UI donmuyor.
+          const startTvDeferred = () => {
+            openTv();
+            if (typeof tvTryEnterLandscapeFullscreen === 'function') tvTryEnterLandscapeFullscreen();
+          };
+          if (typeof requestIdleCallback === 'function') {
+            requestIdleCallback(startTvDeferred, { timeout: 800 });
+          } else {
+            setTimeout(startTvDeferred, 50);
+          }
         } else {
           const lastTab = umitmodGetLastTab();
           if (lastTab === 'forum') openForum();
