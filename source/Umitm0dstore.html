@@ -18019,8 +18019,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // IndexedDB Yardımcı Fonksiyonlar
     // ========================================
     const DB_NAME = 'UmitModStore';
-    const DB_VERSION = 1;
+    // [v2: apk indirme resume] DB_VERSION 1->2: yeni 'apkChunks' object store'u
+    // ekleniyor (büyük APK parça Blob'larını saklamak için — 'settings' store'u
+    // küçük anahtar/değer ayarları için tasarlandı, indirilen binary parçaları
+    // oraya koymak yerine ayrı bir store kullanmak temiz kalıyor ve ileride
+    // 'settings' store'unu etkilemeden bağımsız temizlenebiliyor).
+    const DB_VERSION = 2;
     const STORE_NAME = 'settings';
+    const APK_CHUNK_STORE = 'apkChunks';
 
     // ==================== APP GÜNCELLEME KONTROLÜ ====================
     // __APP_BUILD_VERSION__ build sırasında GitHub Actions tarafından commit
@@ -18382,8 +18388,69 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (!db.objectStoreNames.contains(STORE_NAME)) {
             db.createObjectStore(STORE_NAME);
           }
+          if (!db.objectStoreNames.contains(APK_CHUNK_STORE)) {
+            db.createObjectStore(APK_CHUNK_STORE);
+          }
         };
       });
+    }
+
+    // ---- APK parça deposu (indirme resume için) ----
+    // 'settings' store'undan ayrı: burada değerler büyük Blob'lar olabilir
+    // (her biri tek bir Range parçası kadar, örn. 5-15MB), bu yüzden
+    // dbGet/dbSet'i büyütmek yerine kendi küçük yardımcı fonksiyonlarını
+    // kullanıyoruz — mantık aynı, sadece store adı parametrik.
+    function apkChunkSet(key, value) {
+      return new Promise(async (resolve) => {
+        try {
+          const db = await openDB();
+          const tx = db.transaction([APK_CHUNK_STORE], 'readwrite');
+          tx.objectStore(APK_CHUNK_STORE).put(value, key);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (e) { resolve(false); }
+      });
+    }
+    function apkChunkGet(key) {
+      return new Promise(async (resolve) => {
+        try {
+          const db = await openDB();
+          const tx = db.transaction([APK_CHUNK_STORE], 'readonly');
+          const req = tx.objectStore(APK_CHUNK_STORE).get(key);
+          req.onsuccess = () => resolve(req.result !== undefined ? req.result : null);
+          req.onerror = () => resolve(null);
+        } catch (e) { resolve(null); }
+      });
+    }
+    function apkChunkDeletePrefix(prefix) {
+      return new Promise(async (resolve) => {
+        try {
+          const db = await openDB();
+          const tx = db.transaction([APK_CHUNK_STORE], 'readwrite');
+          const store = tx.objectStore(APK_CHUNK_STORE);
+          const req = store.openCursor();
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return; // bitince tx.oncomplete devreye girer
+            if (typeof cursor.key === 'string' && cursor.key.startsWith(prefix)) {
+              cursor.delete();
+            }
+            cursor.continue();
+          };
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        } catch (e) { resolve(false); }
+      });
+    }
+
+    // URL'den kısa, kararlı bir resume anahtarı üretir (basit hash — kriptografik
+    // güç gerekmiyor, sadece aynı APK URL'si için aynı anahtarın çıkması yeterli).
+    function apkResumeKeyFromUrl(url) {
+      let h = 0;
+      for (let i = 0; i < url.length; i++) {
+        h = ((h << 5) - h + url.charCodeAt(i)) | 0;
+      }
+      return 'apk_' + Math.abs(h).toString(36);
     }
     
     // Veri kaydet
@@ -29977,6 +30044,152 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // ==================== HIZLI APK İNDİRME (paralel parça + resume) ====================
+    // [ekleme] İki bağımsız iyileştirme:
+    //  1) Parçalı paralel indirme: sunucu Range header destekliyorsa dosya
+    //     N parçaya bölünüp aynı anda indirilir — yüksek gecikmeli (mobil/TV)
+    //     ağlarda tek bağlantının bant genişliğini dolduramama sorununu azaltır.
+    //  2) Resume: her parçanın son tamamlanma noktası IndexedDB'ye yazılır;
+    //     indirme yarıda kesilirse (sayfa kapanır, ağ kopar) bir sonraki
+    //     denemede kaldığı parça offsetinden devam edilir, sıfırdan başlamaz.
+    // İkisi de sunucu Range desteklemiyorsa VEYA herhangi bir adımda hata
+    // olursa sessizce eski tek-bağlantı akışına (downloadSingleStream) düşer
+    // — yani bu blok tamamen çalışmasa bile mevcut indirme yöntemi bozulmaz.
+
+    const APK_PARALLEL_PART_COUNT = 5; // 4-6 arası önerilir; TV Box'ta soket/bellek baskısını sınırlı tutmak için 5
+    const APK_PARALLEL_MIN_BYTES = 3 * 1024 * 1024; // 3MB altı dosyalarda parçalamanın faydası yok, ek karmaşıklık gereksiz
+
+    // Sunucunun Range header'ını destekleyip desteklemediğini ve toplam boyutu
+    // öğrenir. HEAD isteği yerine 0 byte'lık bir Range GET tercih ediyoruz —
+    // bazı statik host'lar (GitHub Releases dahil) HEAD'e farklı/eksik header
+    // döndürebiliyor, Range GET daha güvenilir bir sinyal.
+    async function probeRangeSupport(url, signal) {
+      try {
+        const res = await fetch(url, { headers: { 'Range': 'bytes=0-0' }, signal });
+        const acceptsRanges = res.status === 206 || (res.headers.get('Accept-Ranges') || '').toLowerCase() === 'bytes';
+        let totalBytes = 0;
+        const contentRange = res.headers.get('Content-Range'); // örn: "bytes 0-0/48213933"
+        if (contentRange) {
+          const m = /\/(\d+)\s*$/.exec(contentRange);
+          if (m) totalBytes = parseInt(m[1], 10);
+        }
+        if (!totalBytes) {
+          const cl = res.headers.get('Content-Length');
+          // status 200 dönmüşse (Range yok sayıldıysa) Content-Length tüm dosyanın boyutudur
+          if (cl && res.status === 200) totalBytes = parseInt(cl, 10);
+        }
+        // Body'yi tüketmemiz gerekmiyor ama açık bırakmamak için iptal ediyoruz
+        try { res.body && res.body.cancel && res.body.cancel(); } catch (e) {}
+        return { supported: acceptsRanges && totalBytes > 0, totalBytes };
+      } catch (e) {
+        return { supported: false, totalBytes: 0 };
+      }
+    }
+
+    // Toplam boyutu N parçaya böler: [{index, start, end}]
+    function splitIntoRanges(totalBytes, partCount) {
+      const partSize = Math.ceil(totalBytes / partCount);
+      const ranges = [];
+      for (let i = 0; i < partCount; i++) {
+        const start = i * partSize;
+        if (start >= totalBytes) break;
+        const end = Math.min(start + partSize - 1, totalBytes - 1);
+        ranges.push({ index: i, start, end });
+      }
+      return ranges;
+    }
+
+    // Tek bir parçayı indirir; resumeKey verilmişse önce IndexedDB'de o parça
+    // için daha önce kaydedilmiş bir kısmi Blob olup olmadığına bakar ve varsa
+    // Range'i kaldığı yerden (start + zatenİnenBaytlar) devam ettirir.
+    // onProgress(deltaBytes) her chunk'ta çağrılır (toplam ilerleme çubuğu için).
+    async function downloadRangePart(url, part, resumeKey, signal, onProgress) {
+      const partStoreKey = resumeKey ? `${resumeKey}_p${part.index}` : null;
+      let savedBlob = null;
+      let savedBytes = 0;
+      if (partStoreKey) {
+        const saved = await apkChunkGet(partStoreKey);
+        if (saved && saved.blob instanceof Blob && typeof saved.bytes === 'number') {
+          savedBlob = saved.blob;
+          savedBytes = saved.bytes;
+        }
+      }
+      const rangeStart = part.start + savedBytes;
+      if (rangeStart > part.end) {
+        // Bu parça zaten tamamen inmiş (kayıtlı bayt sayısı parça boyutuna eşit/fazla).
+        // Bu bayt sayısı ilerleme çubuğuna downloadParallelWithResume'daki
+        // "alreadyReceived" toplu bildirimiyle zaten eklendi, burada tekrar sayılmaz.
+        return savedBlob;
+      }
+
+      const res = await fetch(url, {
+        headers: { 'Range': `bytes=${rangeStart}-${part.end}` },
+        signal
+      });
+      if (!(res.status === 206 || res.status === 200) || !res.body) {
+        throw new Error(`Parça ${part.index} için geçersiz yanıt (status ${res.status})`);
+      }
+      const reader = res.body.getReader();
+      const chunks = savedBlob ? [savedBlob] : [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        if (onProgress) onProgress(value.length);
+      }
+      const partBlob = new Blob(chunks);
+      // Parçayı IndexedDB'ye kaydet (resume için) — hata olursa indirmeyi bozma,
+      // sadece resume özelliği o parça için sessizce devre dışı kalır.
+      if (partStoreKey) {
+        const totalPartBytes = partBlob.size;
+        apkChunkSet(partStoreKey, { blob: partBlob, bytes: totalPartBytes }).catch(() => {});
+      }
+      return partBlob;
+    }
+
+    // Parçalı+paralel+resume'lu indirme. Başarısız olursa null döner (çağıran
+    // taraf bunu görüp eski tek-akış yöntemine düşer).
+    async function downloadParallelWithResume(url, totalBytes, signal, onProgress) {
+      const resumeKey = apkResumeKeyFromUrl(url);
+      const ranges = splitIntoRanges(totalBytes, APK_PARALLEL_PART_COUNT);
+
+      // Önceden kaydedilmiş parçalardan zaten inmiş bayt sayısını topla, ki
+      // ilerleme çubuğu %0'dan değil kaldığı yerden başlasın.
+      let alreadyReceived = 0;
+      for (const part of ranges) {
+        const saved = await apkChunkGet(`${resumeKey}_p${part.index}`);
+        if (saved && typeof saved.bytes === 'number') alreadyReceived += saved.bytes;
+      }
+      if (alreadyReceived > 0 && onProgress) onProgress(alreadyReceived);
+
+      const partBlobs = await Promise.all(
+        ranges.map(part => downloadRangePart(url, part, resumeKey, signal, (delta) => {
+          if (delta > 0 && onProgress) onProgress(delta);
+        }))
+      );
+      // İndeks sırasına göre birleştir (Promise.all zaten sırayı korur ama garanti olsun)
+      const fullBlob = new Blob(partBlobs, { type: 'application/vnd.android.package-archive' });
+      // Tamamlandı: bu URL için tüm resume parçalarını temizle
+      apkChunkDeletePrefix(resumeKey + '_p').catch(() => {});
+      return fullBlob;
+    }
+
+    // Eski (tek bağlantı, sıralı) indirme yöntemi — Range desteklenmiyorsa
+    // veya parçalı indirme herhangi bir sebeple başarısız olursa buna düşülür.
+    async function downloadSingleStream(url, signal, onProgress) {
+      const response = await fetch(url, { signal });
+      if (!response.ok || !response.body) throw new Error('Ağ yanıtı geçersiz');
+      const reader = response.body.getReader();
+      const chunks = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        if (onProgress) onProgress(value.length);
+      }
+      return new Blob(chunks, { type: 'application/vnd.android.package-archive' });
+    }
+
     // [güncellendi] Artık indirme "kör" bir şekilde native tarafa devredilmiyor.
     // Önce fetch + ReadableStream ile dosya GERÇEKTEN bu sayfada indiriliyor;
     // Content-Length varsa alınan/toplam byte oranından gerçek bir %0→%100
@@ -29988,6 +30201,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // sadece indirmeyi tamamladıktan sonra o ekranı tetikliyoruz. fetch
     // başarısız olursa (CORS, ağ hatası vb.) sessizce eski <a download> +
     // kurulum rehberi yöntemine düşülüyor.
+    //
+    // [güncellendi v2] İndirme artık şu sırayı deniyor:
+    //  1) Range desteği var mı diye küçük bir probe isteği (probeRangeSupport)
+    //  2) Destekleniyor ve dosya yeterince büyükse (APK_PARALLEL_MIN_BYTES):
+    //     downloadParallelWithResume — N parça paralel + kesintide resume
+    //  3) Herhangi bir sebeple (destek yok / hata) olmazsa: downloadSingleStream
+    //     — eski tek bağlantı yöntemi, davranış tamamen aynı kalır.
+    // Kullanıcı için görünen tek fark: ilerleme çubuğu artık büyük dosyalarda
+    // daha hızlı dolabilir ve bağlantı koparsa sonraki denemede kaldığı
+    // yerden devam edebilir; UI/kurulum akışının geri kalanı değişmedi.
     async function downloadAndInstallAPK(url, appName, appId, iconUrl) {
       downloadProgressCancelledByUser = false;
       const ua = (navigator.userAgent || '').toLowerCase();
@@ -30012,23 +30235,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       try {
         downloadProgressAbortController = new AbortController();
-        const response = await fetch(url, { signal: downloadProgressAbortController.signal });
-        if (!response.ok || !response.body) throw new Error('Ağ yanıtı geçersiz');
+        const signal = downloadProgressAbortController.signal;
 
-        const totalBytes = parseInt(response.headers.get('Content-Length') || '0', 10);
-        const reader = response.body.getReader();
-        const chunks = [];
         let receivedBytes = 0;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          chunks.push(value);
-          receivedBytes += value.length;
+        let totalBytes = 0;
+        const onProgress = (delta) => {
+          receivedBytes += delta;
           updateDownloadProgressModal(receivedBytes, totalBytes);
+        };
+
+        let blob = null;
+
+        // Önce Range desteğini ve toplam boyutu öğren (küçük, hızlı bir istek).
+        // Bu adım başarısız olursa (ağ hatası, CORS vb.) supported=false döner
+        // ve doğrudan eski tek-akış yöntemine geçilir — kullanıcı fark etmez.
+        const probe = await probeRangeSupport(url, signal);
+        totalBytes = probe.totalBytes;
+
+        if (probe.supported && probe.totalBytes >= APK_PARALLEL_MIN_BYTES) {
+          try {
+            blob = await downloadParallelWithResume(url, probe.totalBytes, signal, onProgress);
+          } catch (parallelErr) {
+            if (downloadProgressCancelledByUser) throw parallelErr; // kullanıcı iptal ettiyse yukarı fırlat, tek-akışa düşme
+            console.warn('Paralel indirme başarısız, tek bağlantıya düşülüyor:', parallelErr);
+            // Kısmi ilerleme göstergesini sıfırla ve eski yöntemle baştan indir
+            // (parça bazlı resume verisi IndexedDB'de kalır, bir sonraki
+            // paralel denemede yine kullanılabilir olur).
+            receivedBytes = 0;
+            blob = null;
+          }
         }
 
-        const blob = new Blob(chunks, { type: 'application/vnd.android.package-archive' });
+        if (!blob) {
+          blob = await downloadSingleStream(url, signal, onProgress);
+          // Tek-akış yoluyla da olsa dosya artık tam elimizde — bu URL için
+          // önceden paralel denemeden kalmış olabilecek yarım parça kayıtlarını
+          // temizle (artık geçersizler, gelecekte kafa karıştırmasınlar).
+          apkChunkDeletePrefix(apkResumeKeyFromUrl(url) + '_p').catch(() => {});
+        }
+
         document.getElementById('downloadProgressFill').style.width = '100%';
         document.getElementById('downloadProgressPct').textContent = '%100';
         document.getElementById('downloadProgressStatus').textContent = 'Kuruluma hazırlanıyor...';
