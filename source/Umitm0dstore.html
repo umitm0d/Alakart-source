@@ -19440,35 +19440,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // TV login/açılış anında bu tercih işaretliyse uygulama doğrudan
         // yatay tam ekrana da geçmeye çalışır (bkz. tvTryEnterLandscapeFullscreen).
         if (umitmodGetStartWithTv() && typeof openTv === 'function') {
-          // [fix: "Store açılırken TV İzle otomatik açılınca UI donuyor"]
-          // KÖK NEDEN: openTv() burada initializeApp()'in İÇİNDE, senkron
-          // olarak çağrılıyordu — tam da Store'un kendi arka plan işlerinin
-          // (initPushNotifications, kayan yazı, güncelleme polling, Firebase
-          // listener kurulumu) hâlâ kurulmakta olduğu an. openTv()->
-          // ensureTvLoaded() ise 700KB+'lık TV İzle HTML'ini atob+TextDecoder
-          // ile senkron decode edip iframe.srcdoc'a TEK SEFERDE yazıyor; bu
-          // atama anında tarayıcı iframe document'ini parse edip içindeki
-          // hls.js/cast_sender.js gibi harici script'leri indirip çalıştırıyor
-          // — hepsi Store'un ANA thread'inde (iframe ayrı thread değildir).
-          // Hemen ardından tvTryEnterLandscapeFullscreen()'in requestFullscreen()
-          // çağrısı da aynı senkron akışın parçasıydı. Sonuç: Store henüz
-          // kendi başlangıç yükünü bitirmemişken bu ağır iş üste binip birkaç
-          // saniyelik donma hissi yaratıyordu. Çözüm: bu çağrıyı, tarayıcının
-          // bir sonraki boşta anına (requestIdleCallback, yoksa kısa bir
-          // setTimeout ile) erteliyoruz — böylece initializeApp()'in geri
-          // kalanı (ve tarayıcının splash/ilk render işleri) event loop'a en
-          // az bir kez fırsat verdikten sonra TV İzle yükleniyor. Kullanıcı
-          // hâlâ Store'un kendi arayüzünü hiç görmeden doğrudan TV İzle'ye
-          // geçiyor (davranış aynı), sadece geçiş anında UI donmuyor.
-          const startTvDeferred = () => {
-            openTv();
-            if (typeof tvTryEnterLandscapeFullscreen === 'function') tvTryEnterLandscapeFullscreen();
-          };
-          if (typeof requestIdleCallback === 'function') {
-            requestIdleCallback(startTvDeferred, { timeout: 800 });
-          } else {
-            setTimeout(startTvDeferred, 50);
-          }
+          // [fix: "Store açılırken TV İzle otomatik açılınca UI donuyor" +
+          // "chrome gizlemesi geç kalıp header görünüyordu"] KÖK NEDEN
+          // (donma): openTv() eskiden initializeApp()'in İÇİNDE, senkron
+          // olarak çağrılıyordu — ensureTvLoaded()'ın 700KB+'lık srcdoc
+          // decode/ataması ve tvTryEnterLandscapeFullscreen()'in
+          // requestFullscreen() çağrısı, Store henüz kendi başlangıç yükünü
+          // (initPushNotifications, kayan yazı, Firebase listener kurulumu)
+          // bitirmemişken üste binip birkaç saniyelik donmaya yol açıyordu.
+          // KÖK NEDEN (header görünmesi): İlk düzeltmede openTv()'nin TÜMÜNÜ
+          // (chrome gizleme dahil) ertelemiştim — ama Store'un appContent'i
+          // (header'ı da içeren üst kapsayıcı) auth durumu netleşir
+          // netleşmez, yani initializeApp()'in ÇOK daha erken bir noktasında
+          // (renderAuthUI üzerinden) zaten görünür kılınıyor. Bu iki olay
+          // arasındaki sürede kullanıcı Store'u header'lı görüyordu. Çözüm:
+          // openTv(true) — chrome'u gizleyen/ekranı değiştiren HAFİF kısım
+          // artık HEMEN (senkron) çalışır, sadece gerçekten ağır olan
+          // ensureTvLoaded()+requestFullscreen kısmı openTv()'nin kendi
+          // içinde bir sonraki idle ana ertelenir (bkz. openTv tanımındaki
+          // startHeavyPart). tvTryEnterLandscapeFullscreen() de artık
+          // openTv() içinde (ağır kısımla birlikte, aynı sırada) çağrıldığı
+          // için burada AYRICA çağrılmıyor — iki kez çağrılmasını önler.
+          openTv(true);
         } else {
           const lastTab = umitmodGetLastTab();
           if (lastTab === 'forum') openForum();
@@ -56963,7 +56956,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } catch (e) {}
       }
       window.tvTryEnterLandscapeFullscreen = tvTryEnterLandscapeFullscreen;
-      function openTv() {
+      function openTv(deferHeavyPart) {
         const forumViewEl = document.getElementById('forumView');
         if (forumViewEl && forumViewEl.style.display !== 'none' && typeof closeForum === 'function') closeForum();
         const sohbetViewEl = document.getElementById('sohbetView');
@@ -57001,17 +56994,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         tvHideStoreChrome();
         document.getElementById('tvView').style.display = 'flex';
-        // [fix: "TV İzle başlat yaptigimda tam ekran modunda başlamıyor"]
-        // tvTryEnterLandscapeFullscreen() önceden SADECE "TV İzle ile Başla"
-        // (uygulama açılışında otomatik başlatma) akışında çağrılıyordu —
-        // kullanıcı normal şekilde TV İzle sekmesine/badge'ine TIKLADIĞINDA
-        // hiç tetiklenmiyordu, bu yüzden TV İzle her zaman Store'un normal
-        // (tam ekran olmayan) sayfa düzeni içinde açılıyordu. openTv() zaten
-        // gerçek bir kullanıcı jesti (tıklama/tuş) içinde çalıştığından
-        // (tarayıcıların requestFullscreen için şart koştuğu tam da budur)
-        // burada da çağırmak güvenli — reddedilirse (bazı tarayıcı/ortamlarda
-        // olabilir) fonksiyon zaten sessizce yutuyor, akışı bozmuyor.
-        if (typeof tvTryEnterLandscapeFullscreen === 'function') tvTryEnterLandscapeFullscreen();
         if (typeof umitmodSetActiveNav === 'function') umitmodSetActiveNav('tv');
         if (typeof umitmodSaveLastTab === 'function') umitmodSaveLastTab('tv');
         const teaserBtn = document.getElementById('umitTeaserBtn');
@@ -57024,21 +57006,59 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (notifBellElT) notifBellElT.style.display = 'none';
         const liveBallElT = document.getElementById('liveBallBtnTop');
         if (liveBallElT) liveBallElT.style.display = 'none';
-        const wasLoaded = tvLoaded;
-        ensureTvLoaded();
-        // İkinci ve sonraki açılışlarda 'load' tekrar tetiklenmediği için
-        // (bkz. openStudio'daki aynı desen) burada da focus veriyoruz.
-        if (wasLoaded) {
-          const tvIframeEl = document.getElementById('tvIframe');
-          if (tvIframeEl) tvIframeEl.focus();
+        // [fix: "otomatik TV İzle açılışında Store header'ı bir an/kalıcı
+        // olarak görünüyordu"] KÖK NEDEN: otomatik açılış senaryosunda (bkz.
+        // çağıran yerdeki not) UI donmasını önlemek için TÜM openTv() çağrısı
+        // (chrome gizleme DAHİL) bir sonraki idle ana erteleniyordu. Ama
+        // Store'un kendi appContent'i (header'ı da içeren üst kapsayıcı)
+        // auth durumu netleşir netleşmez (initializeApp()'in ÇOK erken bir
+        // noktasında, renderAuthUI üzerinden) zaten görünür kılınıyor —
+        // bu, benim geciktirdiğim chrome-gizleme çağrısından ÖNCE
+        // gerçekleştiğinde kullanıcı Store'u (header dahil) bir süre
+        // görüyordu. Çözüm: chrome'u gizleyen/ekranı değiştiren SENKRON
+        // (ağır olmayan) kısım artık HER ZAMAN hemen burada çalışır; sadece
+        // gerçekten ağır olan ensureTvLoaded() (700KB+ srcdoc decode/atama)
+        // ve tvTryEnterLandscapeFullscreen() (requestFullscreen), donmaya
+        // asıl sebep olan kısımlar, deferHeavyPart true ise ayrı bir idle
+        // callback'e bırakılır — böylece header hiçbir zaman görünür kalmaz,
+        // UI donması da hâlâ önlenmiş olur.
+        const startHeavyPart = () => {
+          if (typeof tvTryEnterLandscapeFullscreen === 'function') tvTryEnterLandscapeFullscreen();
+          const wasLoaded = tvLoaded;
+          ensureTvLoaded();
+          // İkinci ve sonraki açılışlarda 'load' tekrar tetiklenmediği için
+          // (bkz. openStudio'daki aynı desen) burada da focus veriyoruz.
+          if (wasLoaded) {
+            const tvIframeEl = document.getElementById('tvIframe');
+            if (tvIframeEl) tvIframeEl.focus();
+          }
+          // Sekme değişimi yüzünden otomatik durmuşsa (kullanıcı kendi durdurmadıysa)
+          // TV sekmesine geri dönüldüğünde kaldığı kanaldan otomatik devam ettir.
+          if (wasLoaded && tvAutoPaused && !tvManuallyStopped) {
+            tvPostToIframe('stream-resume');
+            tvAutoPaused = false;
+          }
+          tvUpdateStopBtn();
+        };
+        if (deferHeavyPart) {
+          if (typeof requestIdleCallback === 'function') {
+            requestIdleCallback(startHeavyPart, { timeout: 800 });
+          } else {
+            setTimeout(startHeavyPart, 50);
+          }
+        } else {
+          // [fix: "TV İzle başlat yaptigimda tam ekran modunda başlamıyor"]
+          // tvTryEnterLandscapeFullscreen() önceden SADECE "TV İzle ile Başla"
+          // (uygulama açılışında otomatik başlatma) akışında çağrılıyordu —
+          // kullanıcı normal şekilde TV İzle sekmesine/badge'ine TIKLADIĞINDA
+          // hiç tetiklenmiyordu, bu yüzden TV İzle her zaman Store'un normal
+          // (tam ekran olmayan) sayfa düzeni içinde açılıyordu. openTv() zaten
+          // gerçek bir kullanıcı jesti (tıklama/tuş) içinde çalıştığından
+          // (tarayıcıların requestFullscreen için şart koştuğu tam da budur)
+          // burada da çağırmak güvenli — reddedilirse (bazı tarayıcı/ortamlarda
+          // olabilir) fonksiyon zaten sessizce yutuyor, akışı bozmuyor.
+          startHeavyPart();
         }
-        // Sekme değişimi yüzünden otomatik durmuşsa (kullanıcı kendi durdurmadıysa)
-        // TV sekmesine geri dönüldüğünde kaldığı kanaldan otomatik devam ettir.
-        if (wasLoaded && tvAutoPaused && !tvManuallyStopped) {
-          tvPostToIframe('stream-resume');
-          tvAutoPaused = false;
-        }
-        tvUpdateStopBtn();
         // [fix: "sarma yapınca video başa dönüyor"] bkz. umitPauseBackgroundForTv
         // tanımındaki uzun açıklama — Store'un arka plan yükünü (güncelleme
         // polling'i, kayan yazı, TVBox'ta animasyon/backdrop-filter) TV İzle
