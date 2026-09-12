@@ -22384,12 +22384,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               // SON GÜVENLİK AĞI: activateVerifiedUser içindeki tüm adımlar artık kendi
               // timeout'larıyla korunuyor (bkz. fonksiyonun içindeki notlar), ama öngörülmemiş
               // bir üçüncü askıda-kalma noktası (ör. ileride eklenecek yeni bir await) yine
-              // "Kontrol ediliyor..." ekranını sonsuza kadar açık bırakabilir. Bu dıştaki 15sn'lik
+              // "Kontrol ediliyor..." ekranını sonsuza kadar açık bırakabilir. Bu dıştaki
               // mutlak üst sınır, fonksiyonun içi ne olursa olsun kullanıcının asla kalıcı donmuş
               // bir ekranda kalmamasını garanti eder: süre dolarsa "Kontrol ediliyor..." yerine
               // bağlantı sorunu + "Tekrar Dene" mesajı gösterilir.
+              // [fix: "TV loginde bağlantı kurulamadı"] activateVerifiedUser'ın kendi İÇİNDEKİ
+              // adımların gerçek worst-case toplamı hesaplanınca: userStatus okuması (en fazla
+              // 8sn) SIRAYLA bitmeden Promise.all bloğu (profil/joinedAt/bildirim 8sn, cihaz
+              // limiti Worker'ı 10sn — bunlar birbiriyle PARALEL ama userStatus'tan SONRA
+              // başlıyor) başlamıyordu — yani gerçek üst sınır 8 + 10 = 18sn'ye kadar
+              // çıkabiliyordu, buradaki dış sınır ise 15sn'ydi. Yavaş/zayıf TV Box ağında
+              // (özellikle codeLogin sonrası custom token ile taze bir soket kurulması gereken
+              // an) bu adımlar gerçekten 15-18sn bandına girebiliyor ve dış sınır, içerideki
+              // adımlar aslında başarıyla bitmek ÜZEREYKEN araya girip "Bağlantı kurulamadı"
+              // gösteriyordu — telefonda genelde daha hızlı ağ/CPU sayesinde 15sn'nin altında
+              // kalıp fark edilmiyordu. 20sn'ye çıkarıldı (18sn'lik gerçek üst sınıra işlem
+              // yükü için ~2sn pay bırakır); joinedAtPromise'daki ayrı bir zincirleme-timeout
+              // hatası da giderildi (bkz. activateVerifiedUser içindeki ilgili not).
               try {
-                await withTimeout(activateVerifiedUser(user), 15000, 'Giriş kontrolü zaman aşımı');
+                await withTimeout(activateVerifiedUser(user), 20000, 'Giriş kontrolü zaman aşımı');
               } catch (e) {
                 console.warn('activateVerifiedUser zaman aşımına uğradı:', e.message);
                 if (gateLoadingEarly) gateLoadingEarly.style.display = 'none';
@@ -22531,16 +22544,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // requestedAt'i, saveUserProfile'ın onu yazmasını beklemeden, zaten elimizdeki
       // 'existing' kayıttan (varsa) hemen okuyoruz — yeni kullanıcıda henüz yazılmamış
       // olacağı için o durumda profilePromise'ı bekleyip taze değeri okuyoruz.
-      const joinedAtPromise = (async () => {
+      // [fix: "TV loginde bağlantı kurulamadı"] Bu blok İKİ ayrı withTimeout'u
+      // ARDIŞIK (sequential) çağırıyordu — profilePromise için 8sn, sonra BAŞARILI
+      // olursa requestedAt okuması için ayrıca 6sn daha. Yani "her adımın kendi
+      // sınırı var" görünse de, worst-case toplam burada TEK BAŞINA 8+6=14sn'ye
+      // kadar çıkabiliyordu — bunu çağıran activateVerifiedUser'ın DIŞ 15sn'lik
+      // mutlak sınırına (bkz. authGate'teki withTimeout çağrısı) neredeyse hiç pay
+      // bırakmıyordu. Zayıf/yavaş TV Box CPU'sunda ve TV'nin kendi ağ yığınında
+      // (custom token ile girişten hemen sonra RTDB soketinin yeniden ısınması
+      // gereken an) bu birkaç yüz ms ekstra gecikme genelde tam bu sınırı aşıp
+      // "Bağlantı kurulamadı" ekranını tetikliyordu — telefonda ise aynı akış
+      // daha hızlı ağ/CPU sayesinde genelde 14sn'nin çok altında bitip fark
+      // edilmiyordu. Artık TÜM zincir TEK bir dış withTimeout ile 8sn'ye
+      // sabitlendi (iç ikili 8+6 zincirleme değil) — worst-case buradan artık
+      // en fazla 8sn, dış 15sn'lik sınıra bol pay bırakıyor.
+      const joinedAtPromise = withTimeout((async () => {
         if (existing && existing.requestedAt) return existing.requestedAt;
         try {
-          await withTimeout(profilePromise, 8000, 'profil kaydı zaman aşımı'); // yeni kullanıcıda requestedAt az önce buradan yazıldı
-          const joinedSnap = await withTimeout(firebaseDB.ref('users/' + user.uid + '/requestedAt').once('value'), 6000, 'requestedAt zaman aşımı');
+          await profilePromise; // yeni kullanıcıda requestedAt az önce buradan yazıldı
+          const joinedSnap = await firebaseDB.ref('users/' + user.uid + '/requestedAt').once('value');
           return joinedSnap.val() || 0;
         } catch (e) {
           return 0;
         }
-      })();
+      })(), 8000, 'joinedAt zaman aşımı').catch(() => 0);
       // Bildirim geçmişi birleştirme ve cihaz limiti kontrolü de profil kaydından
       // bağımsız — üçünü birlikte başlatıp hepsinin bitmesini paralel bekliyoruz.
       // FIX ("Kontrol ediliyor..." ekranında kalıcı takılma — devamı): mergeNotifStateFromFirebase
