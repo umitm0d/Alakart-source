@@ -4082,6 +4082,10 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px rgba(249
 
       <div id="pw">
         <video id="vid" autoplay playsinline webkit-playsinline></video>
+        <!-- [istek: "donarak yayın değiştirme olsun uydudaki gibi"] Kanal
+             değişiminde bir önceki karenin dondurulmuş görüntüsü — bkz.
+             chSwitchArmFreeze()/chSwitchClearFreeze(). Varsayılan gizli. -->
+        <canvas id="ch-freeze" style="position:absolute;inset:0;width:100%;height:100%;z-index:5;display:none;object-fit:inherit;"></canvas>
         <button class="pw-mini-hit" id="pwMiniHit" title="Tam ekrana dön / sürükleyerek taşı" aria-label="Tam ekrana dön"></button>
         <div class="pw-mini-chrome" id="pwMiniChrome">
           <div class="pw-mini-topbar">
@@ -4685,6 +4689,21 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px rgba(249
         </label>
       </div>
 
+      <!-- [istek: "kanal değişirken siyah ekran veya donarak yayın değiştirme
+           olsun uydudaki gibi ayarlardan seçim yapılabilsin"] Uydu alıcılarındaki
+           "kanal bilgi ekranı" davranışını taklit eden 3 seçenek. -->
+      <div class="as-sec">
+        <div class="as-sec-hd"><span class="as-sec-ico">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v10H4V6zm2 12h12v2H6v-2z"/></svg>
+        </span><span>Kanal Değiştirme Ekranı</span></div>
+        <div class="as-seg" id="as-chswitch-seg">
+          <button data-v="smart" onclick="asSetChSwitchMode('smart')">Akıllı (Önerilen)</button>
+          <button data-v="freeze" onclick="asSetChSwitchMode('freeze')">Donarak Geçiş</button>
+          <button data-v="fast" onclick="asSetChSwitchMode('fast')">Hızlı (Siyah Ekran Olabilir)</button>
+        </div>
+        <div class="as-hint" id="as-chswitch-hint"></div>
+      </div>
+
       <div class="as-sec">
         <div class="as-sec-hd"><span class="as-sec-ico">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1.5 15.5l-3-3 1.41-1.41L10.5 14.67l5.09-5.09L17 11l-6.5 6.5z"/></svg>
@@ -4873,6 +4892,19 @@ let appSettings={
   epgUrl:'',          // Özel XMLTV linki (opsiyonel)
   epgOffset:0,         // Saat Kayması (±saat)
   swipeChangeCh:true,  // Kaydırarak Kanal Değiştir (Canlı TV)
+  // [istek: "kanal değişirken siyah ekran veya donarak yayın değiştirme
+  // olsun uydudaki gibi ayarlardan seçim yapılabilsin"] Kanal geçiş ekranı
+  // davranışı — uydu alıcılarındaki "kanal bilgi ekranı" mantığı:
+  // 'smart'  → geçiş kartı, yeni yayın GERÇEKTEN oynamaya başlayana kadar
+  //            ekranda kalır (video hiç siyah/donuk görünmez, en fazla
+  //            SMART_CT_MAX_MS bekler, sonra yine de kapanır).
+  // 'freeze' → geçiş kartının ARKASINDA bir önceki kanalın son karesi
+  //            (canvas) dondurulup gösterilir; kart kalktığında ekran
+  //            hiç siyaha düşmez, sanki yayın "donmuş" gibi kalıp yeni
+  //            görüntüye yumuşak geçer (bazı uydu alıcılarının davranışı).
+  // 'fast'   → eski/klasik davranış: sabit süre sonra kapanır (en hızlı
+  //            his verir ama yeni yayın gecikirse kısa siyah ekran olabilir).
+  chSwitchMode:'smart', // 'smart' | 'freeze' | 'fast'
   netMode:'balanced',  // 'lowlatency' | 'balanced' | 'highbuffer'
   dnsProvider:'cloudflare', // 'cloudflare' | 'google' | 'quad9' | 'adguard'
   // [istek: görseldeki "Profil & İçerik Ayarları" bölümü]
@@ -4900,6 +4932,7 @@ function saveAppSettings(){
 function getCustomEpgUrl(){ return (appSettings.epgUrl||'').trim(); }
 function getEpgHourOffset(){ return Number(appSettings.epgOffset)||0; }
 function getSwipeChangeChEnabled(){ return appSettings.swipeChangeCh!==false; }
+function getChSwitchMode(){ return appSettings.chSwitchMode||'smart'; }
 function getNetMode(){ return appSettings.netMode||'balanced'; }
 function getDnsProvider(){ return appSettings.dnsProvider||'cloudflare'; }
 
@@ -5102,6 +5135,9 @@ function openAppSettings(){
   if(swipeToggle) swipeToggle.checked=getSwipeChangeChEnabled();
   asSyncSegUI('as-netmode-seg',getNetMode());
   asSyncSegUI('as-dns-seg',getDnsProvider());
+  asSyncSegUI('as-chswitch-seg',getChSwitchMode());
+  const chswitchHint=document.getElementById('as-chswitch-hint');
+  if(chswitchHint) chswitchHint.textContent=CHSWITCH_HINTS[getChSwitchMode()]||'';
   // [istek: görseldeki Profil & İçerik Ayarları toggle'ları]
   const hideAdultT=document.getElementById('as-hideadult-toggle');
   if(hideAdultT) hideAdultT.checked=getHideAdult();
@@ -5376,6 +5412,18 @@ function asSetDns(p){
   saveAppSettings();
   asSyncSegUI('as-dns-seg',p);
   toast('DNS sağlayıcısı kaydedildi: '+p,'ok');
+}
+const CHSWITCH_HINTS={
+  smart:'Yeni yayın gerçekten görüntü verene kadar kanal bilgi ekranı açık kalır — siyah ekran veya donuk kare görünmez.',
+  freeze:'Kart açıkken bir önceki kanalın son karesi arkada donuk kalır, yeni yayın gelince yumuşak geçiş yapılır.',
+  fast:'Kart sabit bir sürede kapanır — en hızlı his verir ama yayın gecikirse kısa süreli siyah ekran görülebilir.'
+};
+function asSetChSwitchMode(mode){
+  appSettings.chSwitchMode=mode;
+  saveAppSettings();
+  asSyncSegUI('as-chswitch-seg',mode);
+  const h=document.getElementById('as-chswitch-hint');
+  if(h) h.textContent=CHSWITCH_HINTS[mode]||'';
 }
 function asToggleCollapse(key){
   const sec=document.getElementById('as-collapse-'+key)?.closest('.as-collapse');
@@ -14679,9 +14727,30 @@ function toast(msg,type){
 const UMIT_SVG_URL='https://raw.githubusercontent.com/umitm0d/Alakart/main/Umitm0d.svg';
 (function(){const li=document.getElementById('ld-logo-img');if(li)li.src=UMIT_SVG_URL;const bi=document.getElementById('brand-logo-img');if(bi)bi.src=UMIT_SVG_URL;})();
 let ctTimer=null;
+let ctSmartPlayingHandler=null;
+/* [istek: "donarak yayın değiştirme olsun uydudaki gibi"] chSwitchMode==='freeze'
+   iken, yeni yayın yüklenmeden HEMEN ÖNCE eski karenin bir anlık görüntüsünü
+   #ch-freeze canvas'ına çizip gösteriyoruz. Video src değişip siyaha düştüğünde
+   ekranda hâlâ bu dondurulmuş kare görünür; yeni yayın oynamaya başlayınca
+   chSwitchClearFreeze() canvas'ı gizler ve gerçek görüntü ortaya çıkar. */
+function chSwitchArmFreeze(){
+  try{
+    const cv=document.getElementById('ch-freeze');
+    if(!cv||!vid||!vid.videoWidth)return;
+    cv.width=vid.videoWidth; cv.height=vid.videoHeight;
+    cv.getContext('2d').drawImage(vid,0,0,cv.width,cv.height);
+    cv.style.display='block';
+  }catch(e){/* CORS/codec vb. — sessizce vazgeç, freeze olmadan devam */}
+}
+function chSwitchClearFreeze(){
+  const cv=document.getElementById('ch-freeze');
+  if(cv) cv.style.display='none';
+}
 function showChTransition(ch){
   const overlay=document.getElementById('ch-transition');
   const inner=document.getElementById('ct-logo-inner');
+  const mode=getChSwitchMode();
+  if(mode==='freeze') chSwitchArmFreeze(); else chSwitchClearFreeze();
 
   if(ch.logo){
     inner.innerHTML=`<img src="${e(ch.logo)}" onerror="this.src='${UMIT_SVG_URL}'">`;
@@ -14718,16 +14787,35 @@ function showChTransition(ch){
   overlay.classList.remove('hide');
   overlay.classList.add('show');
   clearTimeout(ctTimer);
+  if(vid && ctSmartPlayingHandler){ vid.removeEventListener('playing',ctSmartPlayingHandler); ctSmartPlayingHandler=null; }
+  const closeOverlay=()=>{
+    overlay.classList.add('hide');
+    setTimeout(()=>{overlay.classList.remove('show','hide'); chSwitchClearFreeze();},300);
+  };
   // [istek: "Tam ekranda aşırı kasma... UI takıla takıla ilerliyor"]
   // TV cihazında kanal geçiş ekranı normal süresinin (2.8sn) yarısı kadar
   // kalır — kumandayla hızlı kanal gezinirken üst üste binen uzun
   // overlay'ler kasma hissini artırıyordu; kısaltmak hem gerçek CPU
   // yükünü hem de algılanan gecikmeyi azaltıyor.
   const ctDuration = document.documentElement.classList.contains('tv-device') ? 1400 : 2800;
-  ctTimer=setTimeout(()=>{
-    overlay.classList.add('hide');
-    setTimeout(()=>{overlay.classList.remove('show','hide');},300);
-  },ctDuration);
+  if(mode==='fast'){
+    // Eski/klasik davranış: sabit süre sonra kapan, video hazır olsun ya
+    // da olmasın (en hızlı his verir, ama yayın gecikirse kısa siyah ekran
+    // görülebilir — kullanıcı bunu bilerek seçmiş demektir).
+    ctTimer=setTimeout(closeOverlay,ctDuration);
+  } else {
+    // 'smart' ve 'freeze': kart, yeni yayın GERÇEKTEN oynamaya başlayana
+    // (video 'playing' event'i) kadar ekranda kalır — böylece altındaki
+    // video hiç siyah/donuk görünmez. Yayın anormal derecede gecikirse
+    // (kötü bağlantı vb.) sonsuza dek asılı kalmasın diye yine de bir üst
+    // sınır (ctDuration'ın ~2.5 katı, en az 4sn) var; o noktada kapanır.
+    const maxWait=Math.max(4000, ctDuration*2.5);
+    let done=false;
+    const finish=()=>{ if(done)return; done=true; clearTimeout(ctTimer); if(vid&&ctSmartPlayingHandler){vid.removeEventListener('playing',ctSmartPlayingHandler);ctSmartPlayingHandler=null;} closeOverlay(); };
+    ctSmartPlayingHandler=finish;
+    if(vid) vid.addEventListener('playing',ctSmartPlayingHandler,{once:true});
+    ctTimer=setTimeout(finish,maxWait);
+  }
 }
 
 function playIdx(idx){
