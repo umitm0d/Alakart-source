@@ -10616,20 +10616,43 @@ function vodFinalFallbackMpegts(url){
   });
   player.on(mpegts.Events.MEDIA_INFO,(mediaInfo)=>{
     if(mtsSettled)return; mtsSettled=true;
-    // [fix: "ses var görüntü yok" — bkz. canlı yayın playWithMpegts'teki
-    // aynı isimli kontrolün ayrıntılı gerekçesi] VOD/film tarafında da
-    // aynı HEVC/H.265 durumu oluşabiliyor: mpegts.js demux'ı başarılı
-    // sayıp burayı tetikler ama video decode edilemeyeceğinden sadece
-    // ses duyulur. Bu durumda "ok" göstermek yerine zaten var olan
-    // vodGiveUp (harici oynatıcı önerisi) akışına yönlendiriyoruz.
+    // [fix v2: "bizim playerda film açılmıyor ama eski sürümde (tv-izle-be)
+    // açılıyordu, aynı link (red23.eu/movie/hamza...mp4)"]
+    // Kök sebep: önceki sürüm SADECE codec İSMİNE bakıp ("hev1"/"hvc1"/
+    // "hevc"/"h265" geçiyorsa) video decode edilemeyecek DİYE VARSAYIP
+    // hiç denemeden vodGiveUp() çağırıyordu. Bu bir TAHMİNdi, kanıt değil:
+    // mediaInfo.videoCodec bazı sağlayıcılarda/mpegts.js sürümlerinde
+    // gerçek codec'i değil, konteynerin/akışın ETİKETLENDİĞİ codec'i
+    // yansıtabiliyor (yanlış/eksik işaretlenmiş dosyalar), VE birçok güncel
+    // Android cihaz/Chrome sürümü HEVC'yi donanımsal olarak zaten
+    // decode edebiliyor — codec ismi tek başına "decode edilemez" anlamına
+    // gelmiyordu. Bu yüzden AYNI dosya tv-izle-be.html'de (bu kontrol hiç
+    // olmadığından) sorunsuz açılırken, bizim sürümde codec ismi eşleşince
+    // hiç denenmeden pes ediliyordu.
+    // Çözüm: artık codec ismine göre ÖNCEDEN karar vermiyoruz — mpegts.js'e
+    // oynatmayı gerçekten deniyoruz ve kısa bir süre içinde GERÇEKTEN video
+    // karesi render edilip edilmediğini (vid.videoWidth/currentTime ilerlemesi
+    // ile) ölçüyoruz. Sadece video GERÇEKTEN hiç render olmuyorsa (ses akıyor,
+    // görüntü yoksa — gerçek "ses var görüntü yok" durumu) vodGiveUp'a
+    // düşüyoruz; aksi halde normal oynatmaya devam ediyoruz.
     const codecStr=((mediaInfo&&(mediaInfo.videoCodec||mediaInfo.mimeType))||'')+'';
-    if(/hev1|hvc1|hevc|h\.?265/i.test(codecStr) && mediaInfo && mediaInfo.hasVideo){
-      console.warn('HEVC/H.265 video tespit edildi (VOD), tarayıcı decode edemeyebilir:',codecStr);
-      if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;}
-      vodGiveUp(url);
-      return;
-    }
+    const looksHevc=/hev1|hvc1|hevc|h\.?265/i.test(codecStr);
     showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);
+    if(looksHevc && mediaInfo && mediaInfo.hasVideo){
+      console.warn('HEVC/H.265 etiketi görüldü (VOD), gerçek render kontrol ediliyor:',codecStr);
+      const checkToken=window._mts;
+      setTimeout(()=>{
+        if(window._mts!==checkToken)return; // bu arada oynatıcı değişmiş/kapanmış
+        // videoWidth hâlâ 0 ise ve video duraklamamışsa/hata vermemişse,
+        // ses akıyor ama görüntü hiç render edilmemiş demektir — GERÇEK kanıt.
+        if(vid.videoWidth===0 && !vid.paused && !vid.ended && vid.currentTime>0){
+          console.warn('Video karesi hiç render edilmedi (gerçek HEVC decode hatası), harici oynatıcıya yönlendiriliyor.');
+          try{player.destroy();}catch(e){}
+          if(window._mts===player)window._mts=null;
+          vodGiveUp(url);
+        }
+      },2500);
+    }
   });
   vid.oncanplay=()=>{showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);};
   player.attachMediaElement(vid);
@@ -11110,35 +11133,33 @@ function playWithMpegts(streamUrl, rawUrl){
     mpegtsFallbackChain();
   });
   player.on(mpegts.Events.MEDIA_INFO,(mediaInfo)=>{
-    // [fix: "canlı yayınlarda ses var görüntü yok"] Kök sebep: bazı Xtream
-    // sağlayıcıları (ör. bu proje bağlamında ip.gw25.net'in yönlendirdiği
-    // 45.155.90.126 clients_live.php ucu) canlı yayını HEVC/H.265 video +
-    // AAC ses olarak kodluyor. mpegts.js bu TS akışını sorunsuz demux
-    // edebiliyor (ses track'i MSE'ye başarıyla besleniyor, bu yüzden hiçbir
-    // ERROR event'i tetiklenmiyor) — ama Chrome/WebView'ın MSE video
-    // decoder'ı donanım/yazılım olarak HEVC'yi desteklemediğinde video
-    // karesi hiç render edilmiyor, sadece ses akıyor. Bu, JS/proxy
-    // tarafında düzeltilebilecek bir ağ/format sorunu DEĞİL — tarayıcının
-    // codec desteği meselesi, bu yüzden retry/proxy zincirinin hiçbiri
-    // (zaten hata da atmadıkları için) bunu çözemiyordu. videoCodec/
-    // mimeType alanında "hev1"/"hvc1"/"hevc"/"h265" geçtiğini tespit
-    // edince, "ok" durumunu göstermek yerine doğrudan harici oynatıcı
-    // (VLC/MX Player gerçek donanım HEVC decode'una sahip) önerisini
-    // gösteriyoruz — showExternalPlayerHint zaten var olan "Cihazda Aç"
-    // akışını (intent://) tetikliyor.
+    // [fix v2: "canlı yayınlarda ses var görüntü yok" — codec İSMİNE bakıp
+    // önceden pes etme yanlış pozitif üretiyordu, bkz. VOD tarafındaki
+    // vodFinalFallbackMpegts'teki aynı isimli düzeltmenin ayrıntılı
+    // gerekçesi] mediaInfo.videoCodec bazı akışlarda gerçek decode
+    // durumunu değil sadece etiketi yansıtır; birçok cihaz HEVC'yi
+    // donanımsal decode edebilir. Artık codec ismi sadece bir ŞÜPHE
+    // sinyali — kesin karar, oynatma birkaç saniye devam ettikten sonra
+    // GERÇEKTEN video karesi render edilip edilmediğine (vid.videoWidth)
+    // bakılarak veriliyor.
     const codecStr=((mediaInfo&&(mediaInfo.videoCodec||mediaInfo.mimeType))||'')+'';
     const isHevc=/hev1|hvc1|hevc|h\.?265/i.test(codecStr);
-    if(isHevc && mediaInfo && mediaInfo.hasVideo){
-      console.warn('HEVC/H.265 video tespit edildi, tarayıcı decode edemeyebilir:',codecStr);
-      showSpin(false);
-      setStatus('Bu cihaz bu görüntü formatını (HEVC) desteklemiyor','err');
-      toast('Bu yayının görüntü formatı (HEVC) bu cihazda desteklenmiyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
-      showExternalPlayerHint(rawUrl);
-      return;
-    }
     setStatus((channels[curIdx]?.name||''),'ok');
     showSpin(false);
     setFit(curFit);
+    if(isHevc && mediaInfo && mediaInfo.hasVideo){
+      console.warn('HEVC/H.265 etiketi görüldü (canlı), gerçek render kontrol ediliyor:',codecStr);
+      const checkToken=window._mts||player;
+      setTimeout(()=>{
+        if((window._mts||player)!==checkToken)return;
+        if(vid.videoWidth===0 && !vid.paused && !vid.ended && vid.currentTime>0){
+          console.warn('Video karesi hiç render edilmedi (gerçek HEVC decode hatası), harici oynatıcıya yönlendiriliyor.');
+          setStatus('Bu cihaz bu görüntü formatını (HEVC) desteklemiyor','err');
+          toast('Bu yayının görüntü formatı (HEVC) bu cihazda desteklenmiyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
+          showExternalPlayerHint(rawUrl);
+        }
+      },2500);
+    }
   });
   vid.onwaiting=()=>{showSpin(true);setStatus('Tamponlanıyor...','buf');};
   vid.onplaying=()=>{showSpin(false);setStatus((channels[curIdx]?.name||''),'ok');};
