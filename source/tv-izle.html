@@ -11188,7 +11188,36 @@ function wrapRawTsAsHlsPlaylist(tsUrl){
   return URL.createObjectURL(blob);
 }
 
+/* [fix: "Xtream Codes'ta özellikle kasma/donma"] Kök sebep: nextCh/prevCh/
+   jumpNum/liste tıklaması gibi TÜM kanal değiştirme yolları hiçbir
+   debounce olmadan doğrudan playIdx()→streamLoad() çağırıyordu. Kullanıcı
+   ok tuşuna (veya TV kumandasında kanal yukarı/aşağı tuşuna) art arda
+   hızlı bastığında, her basış ayrı bir streamLoad çağrısı üretiyor; her
+   çağrı bir önceki hls/mpegts instance'ını destroy() edip YENİ bir ağ
+   bağlantısı açmaya çalışıyordu — ama tarayıcının önceki bağlantıyı
+   GERÇEKTEN kapatması (TCP/HTTP düzeyinde) senkron değildir, bir sonraki
+   event loop turuna sarkabilir. M3U/genel HLS kaynaklarında bu zararsızdır
+   (sunucu eşzamanlı bağlantı sayısını sınırlamaz) ama Xtream Codes
+   panellerinin BÜYÜK ÇOĞUNLUĞU hesap başına 1-2 eşzamanlı bağlantı sınırı
+   uygular — art arda açılan bu "yarım kapanmış" bağlantılar sunucu
+   tarafında hâlâ aktif sayılıp yeni denemeler "zaten bağlı/reddedildi"
+   hatası alır, bu da HLS.js'in kendi retry zincirini (fragLoadingMaxRetry
+   vb.) tetikler ve kullanıcı "kasma/donma" olarak hisseder — tam olarak
+   M3U'da görülmeyip Xtream'de görülen bir sorun profiline uyuyor.
+   Çözüm: gerçek ağ bağlantısını açan kısmı kısa bir debounce'a alıyoruz —
+   kullanıcı hızlı geçiş yaparken sadece EN SON durduğu kanal için gerçek
+   bir stream açma denemesi yapılır, aradaki geçişler için hiç bağlantı
+   kurulmaz. UI (kanal adı/EPG/OSD) playIdx() içinde zaten anında
+   güncellendiğinden bu gecikme kullanıcıya "tepkisiz" hissettirmez —
+   sadece gereksiz ara bağlantıları eler. Tek kanal değişiminde (debounce
+   süresinden uzun beklerse) davranış öncekiyle birebir aynıdır, hiçbir
+   gecikme hissedilmez. */
+let _streamLoadDebounceTmr=null;
 function streamLoad(rawUrl){
+  clearTimeout(_streamLoadDebounceTmr);
+  _streamLoadDebounceTmr=setTimeout(()=>streamLoadImmediate(rawUrl),140);
+}
+function streamLoadImmediate(rawUrl){
   // [fix: "TVBox'ta yayın 'Bağlantı yeniden deneniyor'da takılı kaldı"]
   // Hls global objesi window._hlsReady promise'i resolve olana kadar
   // tanımsız olabilir (bkz. dosya başındaki dinamik yükleme notu) — bu,
@@ -11204,7 +11233,7 @@ function streamLoad(rawUrl){
     Promise.race([
       window._hlsReady,
       new Promise(resolve=>setTimeout(resolve,6000))
-    ]).then(()=>streamLoad(rawUrl));
+    ]).then(()=>streamLoadImmediate(rawUrl));
     return;
   }
   closeEmbedPlayer();
@@ -11218,6 +11247,7 @@ function streamLoad(rawUrl){
   vid.removeAttribute('src');
   vid.load();
   // [fix: "yayınlar sessiz başlıyor ve hiç sesi açılmıyor"] Bazı tarayıcı/
+
   // WebView sürümlerinde autoplay-mute politikası, kullanıcı etkileşimi
   // sonrası bile videoyu sessize alınmış halde bırakabiliyor ve bu durum
   // yeni bir kanal/stream yüklendiğinde de kalıcı oluyordu (vid.muted
