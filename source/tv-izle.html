@@ -1277,6 +1277,12 @@ button,[role="button"],.mmtab,.tbbtn{-webkit-user-select:none;user-select:none;-
   cursor:pointer;display:flex;flex-direction:column;gap:6px;
   border-radius:var(--r2);overflow:hidden;position:absolute;
   -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
+  /* [fix: "tam ekranda izgara/liste görünümü bozuk"] JS'in verdiği
+     inline width (grid modu) her zaman doğru ölçülmeyebiliyordu (bkz.
+     chMeasure fallback'i) — burada da CSS tarafında bir üst sınır
+     garantisi veriyoruz ki panel/konteyner genişliği ne olursa olsun
+     tek bir kart konteynerinden taşıp ekranı/paneli kaplayamasın. */
+  max-width:100%;box-sizing:border-box;
 }
 .chi img,.chi-logo img{-webkit-touch-callout:none;-webkit-user-drag:none;user-select:none;pointer-events:none;}
 .chi-logo{
@@ -7149,8 +7155,15 @@ function chFillPoolRow(d,ch,posIdx){
   d.id='ci'+ri;
   d.classList.toggle('grid',chViewEff()==='grid');
   d.classList.toggle('list',chViewEff()==='list');
-  if(chViewEff()==='grid') d.style.width=chVirtState.cardW+'px';
-  else d.style.width='';
+  if(chViewEff()==='grid'){
+    // [fix: "tam ekranda izgara görünümü bozuk"] cardW ölçümü geçersiz
+    // (NaN/çok küçük) gelirse karta 0/garip bir genişlik verip
+    // absolute konumlu kutunun içeriğine göre devasa büyümesine izin
+    // vermek yerine CSS'teki minmax alt sınırıyla aynı güvenli değere
+    // düşüyoruz.
+    const w=(isFinite(chVirtState.cardW)&&chVirtState.cardW>=40)?chVirtState.cardW:132;
+    d.style.width=w+'px';
+  } else d.style.width='';
   // [fix: "liste görünümü bozuk — klasör/kalem/favori butonları kanal
   // adının sağında görünsün"] .chi-actions HTML iskeletinde .chi-logo'nun
   // içinde doğuyor (grid görünümü bunu ister: logonun üzerinde, en altta).
@@ -7266,17 +7279,31 @@ function scheduleChVirtRender(){
    Liste modunda (chView==='list') her zaman tek sütun, kart genişliği
    konteynerin tam genişliği (padding düşülmüş) olur. */
 function chMeasure(wrap){
+  // [fix: "tam ekranda izgara/liste görünümü bozuk"] Panel henüz
+  // açılmamışken/genişliğine oturmamışken (display:none -> flex geçişi,
+  // fs-open henüz layout'a yansımamışken vb.) wrap.clientWidth 0 veya
+  // çok küçük bir değer dönebiliyordu. Bu durumda cardW <= 0 veya NaN
+  // çıkıyor, kartlara inline width verilirken (chFillPoolRow) bu geçersiz
+  // değer uygulanıyor ve absolute konumlu .chi kartı boyutsuz kalıp
+  // içeriğine göre (grid modunda devasa/garip, liste modunda taşan)
+  // büyüyordu — ekranı kaplayan/bozuk kart görünümünün kök nedeni buydu.
+  // Güvenli bir alt sınır fallback olarak kullanılıyor; gerçek genişlik
+  // oturur oturmaz renderCh()/openFsChlist'teki RAF yeniden ölçümü zaten
+  // doğru değerle üzerine yazacak.
   if(chViewEff()==='list'){
     const cs=getComputedStyle(wrap);
     const padL=parseFloat(cs.paddingLeft)||0, padR=parseFloat(cs.paddingRight)||0;
-    return {cols:1,cardW:wrap.clientWidth-padL-padR-16,gap:CH_ROW_GAP};
+    let cardW=wrap.clientWidth-padL-padR-16;
+    if(!isFinite(cardW)||cardW<40) cardW=260; // güvenli fallback genişlik
+    return {cols:1,cardW,gap:CH_ROW_GAP};
   }
   const cs=getComputedStyle(wrap);
-  const cols=cs.gridTemplateColumns.split(' ').filter(Boolean).length || 1;
+  let cols=cs.gridTemplateColumns.split(' ').filter(Boolean).length || 1;
   const gap=parseFloat(cs.columnGap)||CH_ROW_GAP;
   const padL=parseFloat(cs.paddingLeft)||0, padR=parseFloat(cs.paddingRight)||0;
   const totalW=wrap.clientWidth-padL-padR;
-  const cardW=(totalW-gap*(cols-1))/cols;
+  let cardW=(totalW-gap*(cols-1))/cols;
+  if(!isFinite(cardW)||cardW<40){ cols=1; cardW=132; } // güvenli fallback (CSS minmax alt sınırıyla aynı)
   return {cols,cardW,gap};
 }
 
@@ -12878,6 +12905,16 @@ document.addEventListener('touchend',(ev)=>{
       chVirtState.cols=0;
       if(typeof chVirtRenderNow==='function')chVirtRenderNow(true);
     });
+    // [fix: "tam ekranda izgara/liste görünümü bozuk"] Tek RAF bazı
+    // cihazlarda panelin 82vw/62vw genişliğine geçiş transition'ı
+    // (.25s) henüz oturmadan bir kare sonra ölçüm yapabiliyordu — bu da
+    // yine yanlış/eski bir cardW ile kartların yerleşmesine yol
+    // açıyordu. Transition süresinden az sonra ikinci bir zorunlu
+    // yeniden ölçüm ile kesin (nihai) genişlik garanti altına alınıyor.
+    setTimeout(()=>{
+      chVirtState.cols=0;
+      if(typeof chVirtRenderNow==='function')chVirtRenderNow(true);
+    },280);
   }
   function closeFsChlist(){
     document.getElementById('chpanel').classList.remove('fs-open');
