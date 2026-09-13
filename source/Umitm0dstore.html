@@ -56986,8 +56986,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'media-command', action: action }, '*');
         } catch (e) {}
       }
-      function tvEnableMediaSession() {
-        if (tvMediaSessionActive) return;
+      // [fix: "Fermata/Android Auto'da direksiyon tuşlarıyla kanal değişmiyor"]
+      // TV İzle iframe'i kanal değiştiğinde gerçek kanal adını buraya bildirir
+      // (bkz. tv-izle.html: updMediaSessionMeta) — üst sayfadaki metadata'yı
+      // her zaman sabit "ÜmitTV/TV İzle" bırakmak yerine güncel tutuyoruz.
+      // Metadata güncel kalması, bazı araç ünitelerinin/Android sürümlerinin
+      // oturumu "durgun" sayıp donanım tuşu yönlendirmesini başka bir
+      // uygulamaya kaydırmasını önlemeye yardımcı olur.
+      window.addEventListener('message', function (ev) {
+        const d = ev.data;
+        if (!d || d.source !== 'umittv-iframe' || d.type !== 'tv-media-meta') return;
+        if (!tvMediaSessionActive || !('mediaSession' in navigator)) return;
+        try {
+          navigator.mediaSession.metadata = new MediaMetadata({ title: d.title || 'ÜmitTV', artist: d.artist || 'TV İzle' });
+          navigator.mediaSession.playbackState = 'playing';
+        } catch (e) {}
+      });
+      function tvEnableMediaSession(forceReassert) {
+        // [fix: "Fermata/Android Auto ekranında direksiyon tuşlarıyla kanal
+        // değişmiyor (Spotify/YouTube'da aynı tuşlar çalışıyor)"] Kök sebep:
+        // tvMediaSessionActive true olduktan sonra bu fonksiyon erken return
+        // ediyordu — ama sekme Android Auto ekranına yansıtılıp arka plana
+        // düşüp geri geldiğinde (Chrome/WebView bazı sürümlerde) mevcut
+        // navigator.mediaSession handler'ları/playbackState'i native medya
+        // oturumu yığınından SESSİZCE düşürüyor; bayrak hâlâ true olduğundan
+        // burada bir daha asla yeniden kaydedilmiyordu. Diğer uygulamalarda
+        // (Spotify/YouTube) tuşların çalışması bunların kendi native medya
+        // servisini sürekli ayakta tutmasından; bizim durumumuzda tazeleme
+        // hiç yoktu. forceReassert=true ile bayrağı görmezden gelip
+        // setActionHandler + metadata + playbackState'i BASTAN kaydediyoruz
+        // (bkz. aşağıdaki visibilitychange dinleyicisi bunu tetikliyor).
+        if (tvMediaSessionActive && !forceReassert) return;
         if (!('mediaSession' in navigator)) return;
         tvMediaSessionActive = true;
         try {
@@ -57022,7 +57051,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       window.tvEnableMediaSession = tvEnableMediaSession;
       window.tvDisableMediaSession = tvDisableMediaSession;
-      // ---------- TV/TVBox durumu senkronizasyonu (Store -> TV İzle) ----------
+      // [fix: "Fermata/Android Auto ekranında direksiyon tuşlarıyla kanal
+      // değişmiyor"] TV İzle açıkken sekme görünürlüğü her "visible" olduğunda
+      // (Android Auto ekranına geçiş/geri dönüş, ekran kilidi açma, uygulamalar
+      // arası geçiş vb. hep bunu tetikler) MediaSession'ı zorla yeniden
+      // onaylıyoruz — yukarıdaki forceReassert sayesinde tvMediaSessionActive
+      // bayrağı buna engel olmuyor. TV İzle kapalıyken (tvMediaSessionActive
+      // false) bu dinleyici hiçbir şey yapmaz, başka bölümlerin medya
+      // tuşlarına yanlışlıkla el koymaz.
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && tvMediaSessionActive) {
+          tvEnableMediaSession(true);
+        }
+      });
       // Aynı sebep ve desen: bkz. M3U Studio'daki studioSendTvState. TV İzle
       // içindeki kanal listesi ok tuşlarıyla geziliyordu ama ayarlar/diğer
       // butonlar için genel d-pad grid navigasyonu yoktu; bu mesaj, iframe
