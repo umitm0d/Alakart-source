@@ -6235,6 +6235,22 @@ const EPG_MULTI_SOURCES = [
 // (genelde büyük) XMLTV dosyalarını yeniden indirmemek için. Sadece
 // sekme yenilendiğinde/uygulama yeniden açıldığında sıfırlanır.
 let _epgMultiCache=null, _epgMultiFetchingPromise=null;
+// [fix: "EPG Yükleniyor ekranında sonsuza kadar takılı kalıyor"]
+// AbortController tabanlı genel amaçlı zaman aşımlı fetch — normal
+// fetch() imzasıyla birebir uyumlu (aynı Response nesnesini döndürür/
+// aynı şekilde hata fırlatır), sadece EK olarak timeoutMs sonunda
+// isteği iptal edip bir hata fırlatmayı garanti eder.
+const EPG_FETCH_TIMEOUT_MS=12000;
+async function fetchWithTimeout(url,opts,timeoutMs){
+  const ms=timeoutMs||EPG_FETCH_TIMEOUT_MS;
+  const ctrl=new AbortController();
+  const timer=setTimeout(()=>ctrl.abort(),ms);
+  try{
+    return await fetch(url,Object.assign({},opts,{signal:ctrl.signal}));
+  }finally{
+    clearTimeout(timer);
+  }
+}
 async function fetchEPGSingleSource(src){
   // [fix: "Kablo TV EPG bilgisi gelmiyor"] Bu fonksiyon eskiden HER hatayı
   // (network hatası, HTTP 4xx/5xx, boş/çok kısa gövde, XML parse hatası)
@@ -6247,13 +6263,24 @@ async function fetchEPGSingleSource(src){
   // denemeleri tükenirse de toplu bir özet uyarısı basılıyor. Davranış
   // (başarısız kaynağın diğerlerini engellememesi) DEĞİŞMEDİ — sadece artık
   // görünür.
+  // [fix: "uygulama açılışında 'EPG Yükleniyor...' ekranında sonsuza kadar
+  // takılı kalıyor"] Kök sebep: aşağıdaki fetch() çağrılarının HİÇBİRİNDE
+  // zaman aşımı yoktu — mobil ağda bağlantı yarıda kesilirse/DNS
+  // takılırsa tarayıcı fetch()'i bazı durumlarda asla reddetmiyor, sadece
+  // sonsuza kadar bekliyor. launch()'taki "await fetchEPGMultiSource()"
+  // bu yüzden hiç dönmüyor, kullanıcı yükleme ekranında kilitli kalıyordu
+  // (try/catch işe yaramıyordu çünkü hata hiç fırlatılmıyordu, sadece hiç
+  // resolve/reject olmuyordu). Çözüm: her fetch'e AbortController ile
+  // sabit bir üst süre sınırı (EPG_FETCH_TIMEOUT_MS) veriyoruz — süre
+  // dolunca istek iptal edilip normal bir hata olarak ele alınıyor, bu
+  // kaynağın diğer URL/proxy denemelerine veya bir sonraki kaynağa geçiliyor.
   const failLog=[];
   for(const url of src.urls){
     try{
       const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
       const attempts = isDirect
-        ? [()=>fetch(url,{cache:'no-store'}), ()=>fetch(STREAM_PROXY+encodeURIComponent(url))]
-        : [()=>fetch(STREAM_PROXY+encodeURIComponent(url)), ()=>fetch(url,{cache:'no-store'})];
+        ? [()=>fetchWithTimeout(url,{cache:'no-store'}), ()=>fetchWithTimeout(STREAM_PROXY+encodeURIComponent(url))]
+        : [()=>fetchWithTimeout(STREAM_PROXY+encodeURIComponent(url)), ()=>fetchWithTimeout(url,{cache:'no-store'})];
       for(const fn of attempts){
         try{
           const r=await fn();
