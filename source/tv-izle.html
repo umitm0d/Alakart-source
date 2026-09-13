@@ -10504,8 +10504,21 @@ function vodFinalFallbackMpegts(url){
     if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;}
     vodGiveUp(url);
   });
-  player.on(mpegts.Events.MEDIA_INFO,()=>{
+  player.on(mpegts.Events.MEDIA_INFO,(mediaInfo)=>{
     if(mtsSettled)return; mtsSettled=true;
+    // [fix: "ses var görüntü yok" — bkz. canlı yayın playWithMpegts'teki
+    // aynı isimli kontrolün ayrıntılı gerekçesi] VOD/film tarafında da
+    // aynı HEVC/H.265 durumu oluşabiliyor: mpegts.js demux'ı başarılı
+    // sayıp burayı tetikler ama video decode edilemeyeceğinden sadece
+    // ses duyulur. Bu durumda "ok" göstermek yerine zaten var olan
+    // vodGiveUp (harici oynatıcı önerisi) akışına yönlendiriyoruz.
+    const codecStr=((mediaInfo&&(mediaInfo.videoCodec||mediaInfo.mimeType))||'')+'';
+    if(/hev1|hvc1|hevc|h\.?265/i.test(codecStr) && mediaInfo && mediaInfo.hasVideo){
+      console.warn('HEVC/H.265 video tespit edildi (VOD), tarayıcı decode edemeyebilir:',codecStr);
+      if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;}
+      vodGiveUp(url);
+      return;
+    }
     showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);
   });
   vid.oncanplay=()=>{showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);};
@@ -10986,7 +10999,33 @@ function playWithMpegts(streamUrl, rawUrl){
     }
     mpegtsFallbackChain();
   });
-  player.on(mpegts.Events.MEDIA_INFO,()=>{
+  player.on(mpegts.Events.MEDIA_INFO,(mediaInfo)=>{
+    // [fix: "canlı yayınlarda ses var görüntü yok"] Kök sebep: bazı Xtream
+    // sağlayıcıları (ör. bu proje bağlamında ip.gw25.net'in yönlendirdiği
+    // 45.155.90.126 clients_live.php ucu) canlı yayını HEVC/H.265 video +
+    // AAC ses olarak kodluyor. mpegts.js bu TS akışını sorunsuz demux
+    // edebiliyor (ses track'i MSE'ye başarıyla besleniyor, bu yüzden hiçbir
+    // ERROR event'i tetiklenmiyor) — ama Chrome/WebView'ın MSE video
+    // decoder'ı donanım/yazılım olarak HEVC'yi desteklemediğinde video
+    // karesi hiç render edilmiyor, sadece ses akıyor. Bu, JS/proxy
+    // tarafında düzeltilebilecek bir ağ/format sorunu DEĞİL — tarayıcının
+    // codec desteği meselesi, bu yüzden retry/proxy zincirinin hiçbiri
+    // (zaten hata da atmadıkları için) bunu çözemiyordu. videoCodec/
+    // mimeType alanında "hev1"/"hvc1"/"hevc"/"h265" geçtiğini tespit
+    // edince, "ok" durumunu göstermek yerine doğrudan harici oynatıcı
+    // (VLC/MX Player gerçek donanım HEVC decode'una sahip) önerisini
+    // gösteriyoruz — showExternalPlayerHint zaten var olan "Cihazda Aç"
+    // akışını (intent://) tetikliyor.
+    const codecStr=((mediaInfo&&(mediaInfo.videoCodec||mediaInfo.mimeType))||'')+'';
+    const isHevc=/hev1|hvc1|hevc|h\.?265/i.test(codecStr);
+    if(isHevc && mediaInfo && mediaInfo.hasVideo){
+      console.warn('HEVC/H.265 video tespit edildi, tarayıcı decode edemeyebilir:',codecStr);
+      showSpin(false);
+      setStatus('Bu cihaz bu görüntü formatını (HEVC) desteklemiyor','err');
+      toast('Bu yayının görüntü formatı (HEVC) bu cihazda desteklenmiyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
+      showExternalPlayerHint(rawUrl);
+      return;
+    }
     setStatus((channels[curIdx]?.name||''),'ok');
     showSpin(false);
     setFit(curFit);
