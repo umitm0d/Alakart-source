@@ -3157,23 +3157,29 @@ select:focus-visible, textarea:focus-visible,
    kısaltıp basitleştiriyoruz — TV kumandasında zaten anlık tepki
    beklenir, uzun/gösterişli animasyon kasmayı daha da belli eder. */
 html.tv-device .ov-btn,
-html.tv-device #rec-btn{
+html.tv-device #rec-btn,
+html.perf-lite .ov-btn,
+html.perf-lite #rec-btn{
   backdrop-filter:none!important;
   background:rgba(10,8,0,.72)!important;
 }
-html.tv-device #ch-transition{
+html.tv-device #ch-transition,
+html.perf-lite #ch-transition{
   backdrop-filter:none!important;
   background:rgba(6,4,0,.94)!important;
 }
-html.tv-device .gest-hint{
+html.tv-device .gest-hint,
+html.perf-lite .gest-hint{
   backdrop-filter:none!important;
   background:rgba(10,8,0,.8)!important;
 }
 /* Kontrol çubuğu geçişi: opacity transition'ı zaten ucuz (compositor-only)
    ama emin olmak için TV modunda süresini kısaltıp video ile aynı katmanda
    gereksiz sürekli repaint tetiklemesini engelliyoruz. */
-html.tv-device #ov{transition:opacity .12s linear;}
-html.tv-device .ov-btn{transition:background-color .12s linear,border-color .12s linear;}
+html.tv-device #ov,
+html.perf-lite #ov{transition:opacity .12s linear;}
+html.tv-device .ov-btn,
+html.perf-lite .ov-btn{transition:background-color .12s linear,border-color .12s linear;}
 /* Kanal kartlarındaki/rozetlerindeki küçük blur'lar (liste kaydırırken
    sürekli render edilir) TV modunda kapatılıyor — liste kaydırma da
    pürüzsüzleşir. */
@@ -3181,8 +3187,46 @@ html.tv-device .vcard-catbtn,
 html.tv-device .chi-n,
 html.tv-device .ltag,
 html.tv-device .chi-act-btn,
-html.tv-device .ct-card{
+html.tv-device .ct-card,
+html.perf-lite .vcard-catbtn,
+html.perf-lite .chi-n,
+html.perf-lite .ltag,
+html.perf-lite .chi-act-btn,
+html.perf-lite .ct-card{
   backdrop-filter:none!important;
+}
+/* ══════════════════════════════════════════════════════════════
+   PERF-LITE — OTOMATİK DÜŞÜK PERFORMANS MODU (tüm cihazlar)
+   [fix: "Uygulamada aşırı kasma donma oldu, sürekli her an"]
+   Kök sebep: yukarıdaki TV kutusu optimizasyonu sadece User-Agent'ında
+   "android tv/smarttv/tvbox" vb. AÇIK ifade geçen cihazlarda devreye
+   giriyordu. Gerçekte çoğu jenerik/Çin üretimi TVBox (bu uygulamanın da
+   AppCreator24 WebView APK'sı olarak paketlendiği cihazlar dahil) ve
+   TÜM TELEFONLAR sıradan bir Android WebView User-Agent'ı gönderir —
+   yani bu geniş kitle hiçbir zaman tv-device olarak işaretlenmiyor ve
+   30+ backdrop-filter:blur() ile sürekli/infinite CSS animasyonlarının
+   TAM AĞIRLIĞIYLA çalışmaya devam ediyordu. Video oynarken bu blur'lar
+   ALTINDAKİ HER KAREDE yeniden hesaplanır (GPU compositing'i pahalılaştırır)
+   — orta/zayıf CPU'lu telefonlarda ve WebView tabanlı TVBox'larda bu,
+   "sürekli, her an" hissedilen genel kasmanın doğrudan sebebidir.
+   Çözüm: cihaz türü TAHMİN ETMEK yerine gerçek zamanlı kare süresini
+   ölçüyoruz (bkz. dosya sonundaki umitTvPerfMonitor) — birkaç saniye
+   boyunca ortalama FPS düşük çıkarsa cihaz gerçekten zorlanıyor demektir,
+   UA'sı ne olursa olsun. O noktada aşağıdaki (ve yukarıdaki tv-device ile
+   paylaşılan) hafif kuralları otomatik uyguluyoruz. Zaten güçlü olan
+   cihazlarda FPS hiç düşmeyeceğinden bu kod pratikte hiç tetiklenmez. */
+html.perf-lite .brand-badge,
+html.perf-lite .icbtn.lg,
+html.perf-lite .sbd.buf,
+html.perf-lite #rec-btn.recording .rec-dot,
+html.perf-lite #rec-status-bar .rec-dot,
+html.perf-lite .pl-sel-play,
+html.perf-lite .pw-mini-live-dot,
+html.perf-lite .ct-logo-ring,
+html.perf-lite .disc-hero-skel,
+html.perf-lite .vs-lock-hint,
+html.perf-lite #voiceCmdBtn.voice-listening{
+  animation:none!important;
 }
 /* [fix: "TVBox kumandada kalem/klasör/EPG/favori butonları görünmüyor/
    odaklanılamıyor"] Bu 4 buton artık tabindex="0" ile odaklanılabilir
@@ -10384,10 +10428,19 @@ function dismissResume(){
   vid.play().catch(()=>{});
 }
 
-/* Oynatma sırasında periyodik olarak ilerlemeyi kaydeder (VOD/bölüm için). */
+/* Oynatma sırasında periyodik olarak ilerlemeyi kaydeder (VOD/bölüm için).
+   [fix: küçük optimizasyon] timeupdate saniyede birkaç kez tetiklenebildiğinden
+   (currentTime ondalıklı), eski "%5===0" kontrolü aynı 5sn diliminde (ör.
+   10.1/10.3/10.6sn) BİRDEN FAZLA kez saveProgress+localStorage yazımı
+   yapabiliyordu. Son yazılan saniyeyi tutup tekrarını engelliyoruz —
+   gereksiz senkron localStorage.setItem çağrılarını (ve bunun tetiklediği
+   yukarıdaki dirty-flag/postMessage zincirini) azaltır. */
+let _lastProgSaveSec=-1;
 vid.addEventListener('timeupdate',()=>{
   if(!curPlayItem) return;
-  if(Math.floor(vid.currentTime)%5!==0) return; // her ~5 sn'de bir yaz, sürekli yazma
+  const sec=Math.floor(vid.currentTime);
+  if(sec%5!==0 || sec===_lastProgSaveSec) return; // her ~5 sn'de bir, ve sadece bir kez yaz
+  _lastProgSaveSec=sec;
   saveProgress(curPlayItem.kind,curPlayItem.id,vid.currentTime,vodDuration(),{name:curPlayItem.name,poster:curPlayItem.poster,seriesId:curPlayItem.seriesId,seriesName:curPlayItem.seriesName,seriesPoster:curPlayItem.seriesPoster});
 });
 vid.addEventListener('pause',()=>{
@@ -14043,6 +14096,31 @@ window.addEventListener('message',function(ev){
    window.parent===window olduğundan bu fonksiyon hiçbir şey göndermez —
    tarayıcının kendi localStorage'ı zaten kalıcı olduğundan buna gerek yok. */
 const UMITTV_PERSIST_PREFIX='umittv_';
+/* [fix: "aşırı kasma donma, sürekli/her an"] Kök sebep: bu fonksiyon HER
+   2 SANİYEDE BİR tüm localStorage'ı (localStorage.length kadar
+   key()+getItem() çağrısı) baştan taruyor, sonra JSON.stringify ile
+   önceki sonuçla karşılaştırıyordu — favoriler, kanal ilerlemesi,
+   kullanıcı kategorileri, EPG offset'i gibi anahtarlar biriktikçe bu
+   tarama+stringify işi büyüyor ve ana thread'i düzenli aralıklarla
+   (video oynarken de) bloke ediyordu; bu da "sürekli, her an" hissedilen
+   genel kasmaya katkı sağlıyordu. localStorage her sayfada TEK
+   thread'de senkron çalıştığından bu iş kesinlikle ana thread'i durdurur.
+   Çözüm: tam taramayı HER 2 SANİYEDE bir değil, sadece GERÇEKTEN bir
+   umittv_ anahtarı DEĞİŞTİĞİNDE yapıyoruz. localStorage.setItem'ı bu
+   prefix için sarmalayıp her yazımda ucuz bir "kirli" bayrağı set
+   ediyoruz (tek bir boolean, maliyeti sıfıra yakın); interval artık
+   sadece bu bayrağa bakıyor ve bayrak temizse (yazı olmadıysa, ki
+   çoğu zaman böyledir) hiçbir tarama/stringify çalışmadan hemen çıkıyor. */
+let _umitTvPersistDirty=false;
+(function hookPersistWrites(){
+  try{
+    const origSetItem=localStorage.setItem.bind(localStorage);
+    localStorage.setItem=function(k,v){
+      if(k && k.indexOf(UMITTV_PERSIST_PREFIX)===0) _umitTvPersistDirty=true;
+      return origSetItem(k,v);
+    };
+  }catch(e){}
+})();
 function umitTvCollectPersistKeys(){
   const out={};
   try{
@@ -14055,13 +14133,11 @@ function umitTvCollectPersistKeys(){
   }catch(e){}
   return out;
 }
-let _umitTvLastSyncSnapshot='';
 function umitTvSyncStorageToStore(force){
   if(!(window.parent && window.parent!==window))return; // standalone: gerek yok
+  if(!force && !_umitTvPersistDirty)return; // hiçbir umittv_ anahtarı değişmedi → tarama gereksiz
+  _umitTvPersistDirty=false;
   const snap=umitTvCollectPersistKeys();
-  const serialized=JSON.stringify(snap);
-  if(!force && serialized===_umitTvLastSyncSnapshot)return; // değişiklik yoksa mesaj trafiği açma
-  _umitTvLastSyncSnapshot=serialized;
   try{
     window.parent.postMessage({source:'umitmod-tv',type:'storage-sync',data:snap},'*');
   }catch(e){}
@@ -14070,6 +14146,7 @@ function umitTvSyncStorageToStore(force){
 // (bkz. saveProgress), her yazımda ayrı mesaj göndermek yerine kısa
 // aralıklarla (2sn) "kirli mi?" diye kontrol edip öyleyse gönderiyoruz —
 // hem debounce hem de sekme arka plandayken bile veri kaybını önlüyor.
+// (Artık "kirli mi" kontrolü tam taramayla değil, yukarıdaki ucuz bayrakla yapılıyor.)
 setInterval(()=>umitTvSyncStorageToStore(false),2000);
 // Sekme kapanırken/gizlenirken (kullanıcı Store'da başka bir yere geçti,
 // tarayıcıyı kapattı vb.) elde kalan en güncel değişikliği kaçırmamak
@@ -15122,6 +15199,63 @@ function updDiscoverTabVisibility(){
       updVodSettingsBtnVisibility();
     };
   }
+})();
+
+/* ══════════════════════════════════════════════════════════════
+   OTOMATİK PERF-LITE — GERÇEK ZAMANLI FPS İZLEYİCİ
+   [fix: "Uygulamada aşırı kasma donma oldu" — sürekli/her an, hem
+   TVBox hem telefonda]
+   Kök sebep: yukarıdaki "TV BOX PERFORMANS MODU" bloğu backdrop-filter
+   ve sürekli CSS animasyonlarının GPU maliyetini biliyordu ve TV
+   kutularında kapatıyordu — ama bunu SADECE navigator.userAgent'ında
+   "android tv/smarttv/tvbox" vb. geçen cihazlarda tetikliyordu. Bu
+   uygulamanın dağıtıldığı gerçek kutu (AppCreator24 WebView APK'sı
+   olarak paketlenen jenerik TVBox'lar) ve TÜM telefonlar bu UA
+   ifadelerini içermez — yani asıl kasılan geniş kitle hiç bu modu
+   görmüyordu. Cihaz TAHMİN ETMEK yerine, sayfa hep açıkken kısa
+   aralıklarla gerçek kare süresini ölçüp (requestAnimationFrame'in
+   iki çağrısı arası geçen süre) ortalama FPS'i hesaplıyoruz. Birkaç
+   saniye boyunca ortalama FPS belirgin şekilde düşük çıkarsa cihaz
+   fiilen zorlanıyor demektir — bu noktada perf-lite class'ını
+   uygulayıp yukarıdaki (tv-device ile paylaşılan) hafif kuralları
+   devreye sokuyoruz. Cihaz güçlüyse FPS hiç düşmez, kod hiç
+   tetiklenmez, hiçbir görsel fark oluşmaz. Zaten tv-device ise
+   (blur'lar zaten kapalı) ölçümü boşuna sürdürmeye gerek yok.
+   Bir kez perf-lite'a geçildiğinde geri dönmüyoruz — kanal/kalite
+   değişimi gibi geçici FPS düşüşlerinde modun açılıp kapanıp
+   "titremesi" (flip-flop) kullanıcıya daha rahatsız edici gelir;
+   performans modu düz/basit halde kalmak zaten hedeflenen sonuç. */
+(function umitTvPerfMonitor(){
+  if(document.documentElement.classList.contains('tv-device')) return; // zaten optimize
+  if(typeof requestAnimationFrame!=='function') return;
+  const SAMPLE_MS=4000;      // bu süre boyunca kare süreleri toplanır
+  const LOW_FPS_THRESHOLD=32; // ortalama bunun altına düşerse "zorlanıyor" say
+  const MAX_ROUNDS=3;         // en fazla bu kadar örnekleme turu (sonsuz döngü olmasın)
+  let round=0, lastTs=null, frames=0, dropped=0;
+  function frame(ts){
+    if(document.hidden){ lastTs=null; requestAnimationFrame(frame); return; } // arka plandayken ölçme, dönüşte yanlış "uzun kare" sayılmasın diye referansı sıfırla
+    if(lastTs!=null){
+      const dt=ts-lastTs;
+      frames++;
+      if(dt>50) dropped++; // ~20fps altına düşen tekil kareler (uzun frame)
+    }
+    lastTs=ts;
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  function evaluate(){
+    round++;
+    const elapsedFrames=frames;
+    frames=0;
+    const avgFps=elapsedFrames>0 ? Math.round(elapsedFrames*1000/SAMPLE_MS) : 60;
+    if(avgFps<LOW_FPS_THRESHOLD || dropped>elapsedFrames*0.25){
+      document.documentElement.classList.add('perf-lite');
+      return; // hedefe ulaşıldı, izlemeyi bırak
+    }
+    dropped=0;
+    if(round<MAX_ROUNDS) setTimeout(evaluate,SAMPLE_MS);
+  }
+  setTimeout(evaluate,SAMPLE_MS);
 })();
 
 // Standalone fallback: parent yoksa (bağımsız açılışsa) kendi oto/manuel temasını yönet
