@@ -56883,7 +56883,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return html;
         }
       }
-      function ensureTvLoaded() {
+      // [yeni özellik: bkz. tvSyncStorageToCloud'daki uzun not] Giriş yapmış
+      // kullanıcı için, TV İzle iframe'i yüklenmeden HEMEN ÖNCE Firebase'deki
+      // "users/{uid}/tvStorage" kaydını çekip bu cihazın localStorage'ına
+      // yazar — böylece başka bir cihazda eklenen listeler/veriler bu
+      // cihazda TV İzle ilk açıldığı anda zaten mevcut olur. Misafir
+      // kullanıcıda (currentUser yok) hiçbir şey yapmadan hemen döner,
+      // önceki (sadece-yerel) davranış korunur. Ağ hatası/zaman aşımı
+      // durumunda da sessizce yerel veriyle devam edilir — kullanıcı hiç
+      // beklemede kalmasın diye 2.5sn üst sınır konuldu.
+      async function tvPullCloudStorageIfLoggedIn() {
+        if (typeof currentUser === 'undefined' || !currentUser || !currentUser.uid) return;
+        if (typeof firebaseDB === 'undefined' || !firebaseDB) return;
+        try {
+          const snap = await Promise.race([
+            firebaseDB.ref('users/' + currentUser.uid + '/tvStorage').once('value'),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2500))
+          ]);
+          const val = snap.val();
+          if (!val || typeof val !== 'object') return;
+          for (const k in val) {
+            if (Object.prototype.hasOwnProperty.call(val, k) && k.indexOf(TV_STORAGE_PREFIX) === 0) {
+              localStorage.setItem(k, val[k]);
+            }
+          }
+        } catch (e) { /* bulut okunamadı, mevcut yerel veriyle devam */ }
+      }
+      async function ensureTvLoaded() {
         if (tvLoaded) return;
         tvLoaded = true;
         tvIframeReady = false;
@@ -56891,6 +56917,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const overlay = document.getElementById('tvLoadingOverlay');
         const srcEl = document.getElementById('tvSourceB64');
         if (!iframe || !srcEl) return;
+        await tvPullCloudStorageIfLoggedIn();
         try {
           let html = b64ToUtf8Tv(srcEl.textContent.trim());
           html = tvInjectStorageSnapshot(html);
@@ -56977,8 +57004,94 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               }
             }
           } catch (e) {}
+          // [yeni özellik: "Umitmodstore'da eklediğim TV İzle listesini
+          // farklı cihazlarda da görebileyim — senkronizasyon şeklinde"]
+          // Kök durum: yukarıdaki blok umittv_* verisini SADECE bu
+          // tarayıcının/cihazın localStorage'ına yazıyordu — bu veri
+          // cihaza özel kaldığından, aynı hesapla başka bir cihazda (ör.
+          // telefon+bilgisayar) TV İzle açıldığında eklenen listeler karşı
+          // tarafta hiç görünmüyordu. Çözüm: SADECE giriş yapmış kullanıcı
+          // için (currentUser.uid varsa) aynı veriyi Firebase'e
+          // ("users/{uid}/tvStorage" altına) da yazıyoruz — bkz.
+          // tvSyncStorageToCloud tanımı. Giriş yapılmamışsa (misafir/local
+          // kullanım) hiçbir bulut çağrısı yapılmaz, davranış öncekiyle
+          // birebir aynı kalır.
+          if (typeof tvSyncStorageToCloud === 'function') tvSyncStorageToCloud(d.data);
         }
       });
+      // [yeni özellik, bkz. yukarıdaki storage-sync handler'ındaki uzun not]
+      // TV İzle'den gelen umittv_* anlık görüntüsünü, giriş yapmış
+      // kullanıcının Firebase kaydına yazar. "umittv_pls" (kullanıcının
+      // eklediği M3U/Xtream listeleri) için özel bir BİRLEŞTİRME uygulanır:
+      // iki cihazda farklı zamanlarda eklenmiş farklı listeler kaybolmadan
+      // toplanır (bkz. tvMergePlaylists) — çünkü bu, kullanıcının kasıtlı
+      // olarak eklediği, kaybetmeyi hiç istemeyeceği veridir. Diğer tüm
+      // umittv_* anahtarları (favoriler, kaldığın yer, son izlenen kanal
+      // gibi anlık/kişisel durum verileri) basitçe "son yazan kazanır"
+      // ile Firebase'e yazılır — bunlar için birleştirme mantığı hem
+      // gereksiz karmaşıklık hem de anlamsızdır (ör. "kaldığın yer"in
+      // iki cihazdaki değerini birleştirmenin bir anlamı yok).
+      let _tvCloudSyncTimer = null;
+      function tvSyncStorageToCloud(data) {
+        if (typeof currentUser === 'undefined' || !currentUser || !currentUser.uid) return;
+        if (typeof firebaseDB === 'undefined' || !firebaseDB) return;
+        // Kısa aralıklarla art arda gelen storage-sync mesajlarının (TV
+        // İzle periyodik olarak gönderir) her birinde ayrı bir Firebase
+        // yazma isteği açmamak için 1.2sn debounce uyguluyoruz — sadece
+        // son (en güncel) anlık görüntü buluta yazılır.
+        clearTimeout(_tvCloudSyncTimer);
+        const uid = currentUser.uid;
+        const snapshot = Object.assign({}, data);
+        _tvCloudSyncTimer = setTimeout(async () => {
+          try {
+            const plsKey = 'umittv_pls';
+            if (Object.prototype.hasOwnProperty.call(snapshot, plsKey)) {
+              const merged = await tvMergePlaylists(uid, snapshot[plsKey]);
+              if (merged !== null) {
+                snapshot[plsKey] = merged;
+                // Birleştirilmiş sonucu bu cihazın kendi localStorage'ına
+                // da yazıyoruz ki TV İzle bir dahaki açılışında (bu
+                // cihazda da) karşı cihazda eklenen listeleri görsün.
+                try { localStorage.setItem(plsKey, merged); } catch (e) {}
+              }
+            }
+            await firebaseDB.ref('users/' + uid + '/tvStorage').update(snapshot);
+          } catch (e) { console.error('TV İzle bulut senkronizasyon hatası:', e); }
+        }, 1200);
+      }
+      // [bkz. tvSyncStorageToCloud'daki not] "umittv_pls" JSON dizisini
+      // (bu cihazdan gelen YENİ veri) Firebase'deki GÜNCEL kayıtla
+      // birleştirir. Eşleştirme anahtarı: xtream listeleri için
+      // "url|username|password" üçlüsü, düz M3U listeleri için sadece
+      // "url" — aynı liste iki cihazda da eklenmişse tekilleştirilir,
+      // FARKLI listeler ise ikisi de sonuçta yer alır. Dönen değer zaten
+      // JSON string'dir (localStorage'a doğrudan yazılabilir); Firebase'e
+      // ulaşılamazsa veya format beklenmedikse null döner ve çağıran taraf
+      // bu durumda mevcut (birleştirilmemiş) veriyi kullanır.
+      function tvPlaylistIdentity(p) {
+        if (!p || typeof p !== 'object') return null;
+        if (p.xtream && typeof p.xtream === 'object') {
+          return 'x|' + (p.xtream.url || '') + '|' + (p.xtream.user || p.xtream.username || '') + '|' + (p.xtream.pass || p.xtream.password || '');
+        }
+        return 'm|' + (p.url || '');
+      }
+      async function tvMergePlaylists(uid, localPlsJson) {
+        let localArr;
+        try { localArr = JSON.parse(localPlsJson); if (!Array.isArray(localArr)) return null; } catch (e) { return null; }
+        let remoteArr = [];
+        try {
+          const snap = await firebaseDB.ref('users/' + uid + '/tvStorage/umittv_pls').once('value');
+          const remoteRaw = snap.val();
+          if (remoteRaw) { const parsed = JSON.parse(remoteRaw); if (Array.isArray(parsed)) remoteArr = parsed; }
+        } catch (e) { /* uzak veri okunamadıysa sadece yereli kullan */ }
+        const byId = new Map();
+        // Önce uzaktakileri koy, sonra yerelinkiler ÜZERİNE yazsın —
+        // böylece bu cihazda YENİ eklenen/güncellenen bir liste varsa o
+        // kazanır, ama uzaktaki (bu cihazda hiç olmayan) listeler de kaybolmadan kalır.
+        remoteArr.forEach(p => { const id = tvPlaylistIdentity(p); if (id) byId.set(id, p); });
+        localArr.forEach(p => { const id = tvPlaylistIdentity(p); if (id) byId.set(id, p); });
+        return JSON.stringify(Array.from(byId.values()));
+      }
       function tvHideStoreChrome() {
         // [fix] header artık burada da gizleniyor — bkz. #tvView'in üstündeki
         // yorum. Header gizlenince #tvView (artık height:100vh flex-column)
@@ -57026,8 +57139,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const el = document.documentElement;
           const fsReq = el.requestFullscreen ? el.requestFullscreen()
             : (el.webkitRequestFullscreen ? el.webkitRequestFullscreen() : null);
-          if (fsReq && typeof fsReq.catch === 'function') fsReq.catch(() => {});
-        } catch (e) {}
+          if (fsReq && typeof fsReq.catch === 'function') {
+            // [fix: "gerçek tam ekran izni reddedilse bile TV İzle'nin
+            // kendi liste/jest düzeltmeleri devrede olsun"] requestFullscreen()
+            // reddedilirse (bazı ortam/tarayıcılarda olabilir) fullscreenchange
+            // event'i HİÇ tetiklenmeyeceğinden iframe'e normal yoldan asla
+            // haber gitmeyecekti. Reddedilme anında da tvNotifyIframeFullscreenState
+            // benzeri bir bildirimi elle gönderiyoruz — ama gerçek
+            // document.fullscreenElement hâlâ boş olacağından doğrudan
+            // tvNotifyIframeFullscreenState() çağırmak yine "isFs:false"
+            // üretirdi; bunun yerine iframe'e AYRI ve AÇIK bir "yine de
+            // tam-ekran-gibi-davran" sinyali gönderiyoruz.
+            fsReq.catch(() => tvForceIframeFsFallback());
+          }
+        } catch (e) { tvForceIframeFsFallback(); }
         try {
           if (screen.orientation && typeof screen.orientation.lock === 'function') {
             screen.orientation.lock('landscape').catch(() => {});
@@ -57035,6 +57160,51 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } catch (e) {}
       }
       window.tvTryEnterLandscapeFullscreen = tvTryEnterLandscapeFullscreen;
+      // [yeni özellik: "Tam ekranda kanal listesinde isimler tam gözükmüyor"
+      // ile birlikte ortaya çıkan kopukluk] Kök sebep: TV İzle'nin kendi
+      // içindeki chViewEff()/isFs() gibi kontroller document.fullscreenElement'e
+      // bakıyor — ama gerçek requestFullscreen() çağrısı BURADA, Store'un ÜST
+      // sayfasında (document.documentElement üzerinde) yapılıyor, iframe'in
+      // KENDİ document'ında değil. Tarayıcı standardına göre fullscreen üst
+      // sayfada aktifken, alt çerçevenin (iframe) kendi document.fullscreenElement'i
+      // hiçbir zaman set OLMUYOR — bu yüzden iframe içindeki tüm ":fullscreen"/
+      // "document.fullscreenElement" kontrolleri (chViewEff dahil) TV İzle
+      // Store içinde iframe olarak çalışırken asla doğru sonuç vermiyordu.
+      // Çözüm: Store'un ÜST sayfasındaki gerçek fullscreenchange olayını
+      // dinleyip, güncel durumu (open/kapalı) TV İzle iframe'ine postMessage
+      // ile ayrıca bildiriyoruz — iframe da bunu görünce KENDİ <html>'ine
+      // "fs-fallback" class'ını ekleyip (bkz. tv-izle.html: applyFsFallback),
+      // Store gerçekten tam ekranda olsun ya da olmasın (fallback CSS'i zaten
+      // görsel olarak aynı sonucu üretiyor) TÜM ":fullscreen"/isFs() kontrolleri
+      // doğru çalışsın. Bu dinleyici hem otomatik açılışta (tvTryEnterLandscapeFullscreen)
+      // hem kullanıcı elle "Tam Ekran" butonuna bastığında (TV İzle kendi içinde
+      // Store'un requestFullscreen'ini TETİKLEYEN bir buton kullanıyorsa) devreye girer.
+      function tvNotifyIframeFullscreenState() {
+        const iframe = document.getElementById('tvIframe');
+        if (!iframe || !iframe.contentWindow) return;
+        const isFs = !!document.fullscreenElement;
+        try {
+          iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'store-fullscreen-state', isFs: isFs }, '*');
+        } catch (e) {}
+      }
+      window.tvNotifyIframeFullscreenState = tvNotifyIframeFullscreenState;
+      document.addEventListener('fullscreenchange', tvNotifyIframeFullscreenState);
+      document.addEventListener('webkitfullscreenchange', tvNotifyIframeFullscreenState);
+      // [bkz. tvTryEnterLandscapeFullscreen'deki not] Gerçek Fullscreen API
+      // tamamen reddedildiğinde/hata verdiğinde de iframe'e "tam ekran gibi
+      // davran" bildirimi gönderir — document.fullscreenElement'e bakmadan,
+      // doğrudan isFs:true olarak. Store'un kendi header/toolbar gizleme
+      // mantığı zaten deferHeavyPart'a bağlı olduğundan bundan etkilenmez;
+      // bu sadece iframe İÇİNDEKİ (chViewEff, isVoiceCornerVertical vb.)
+      // kontrolleri etkiler.
+      function tvForceIframeFsFallback() {
+        const iframe = document.getElementById('tvIframe');
+        if (!iframe || !iframe.contentWindow) return;
+        try {
+          iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'store-fullscreen-state', isFs: true }, '*');
+        } catch (e) {}
+      }
+      window.tvForceIframeFsFallback = tvForceIframeFsFallback;
       function openTv(deferHeavyPart) {
         const forumViewEl = document.getElementById('forumView');
         if (forumViewEl && forumViewEl.style.display !== 'none' && typeof closeForum === 'function') closeForum();
