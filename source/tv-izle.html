@@ -1,4 +1,4 @@
-  <!DOCTYPE html>
+ <!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
@@ -1291,6 +1291,21 @@ button,[role="button"],.mmtab,.tbbtn{-webkit-user-select:none;user-select:none;-
   display:flex;align-items:center;justify-content:center;overflow:hidden;
   transition:border-color .15s,transform .15s;
 }
+/* [fix: "tam ekranda ızgara görünümü bozuk (TVBox/eski WebView)"]
+   aspect-ratio CSS özelliği bazı eski/gömülü WebView'larda (ör. bu
+   uygulamanın paketlendiği AppCreator24 tabanlı TVBox WebView'ları)
+   desteklenmiyor veya sessizce yok sayılıyor. Bu durumda .chi-logo
+   karesel değil, içeriğine (veya 0'a) göre boyutlanıyor — ama JS
+   tarafında chVirtRenderNow() satır yüksekliğini HER ZAMAN "kart
+   karesel" varsayarak (rowH=cardW+CH_TITLE_AREA_H) hesapladığından,
+   gerçek DOM yüksekliği bu hesaptan sapıyor ve kartlar üst üste
+   biniyor/anormal büyük görünüyordu. Burada JS tarafındaki cardW
+   hesabına göre satır içi (inline) sabit bir piksel yüksekliği de
+   ekleniyor (bkz. chFillPoolRow) — aspect-ratio desteklenen
+   tarayıcılarda bu inline height zaten aynı sonucu verir (no-op),
+   desteklenmeyenlerde ise tek güvenilir kaynak olur.
+*/
+.chi.grid .chi-logo{box-sizing:border-box;}
 .chi:hover .chi-logo{border-color:var(--bord2);transform:translateY(-2px);}
 .chi.on .chi-logo{border-color:var(--acc);box-shadow:0 0 0 1px var(--acc);}
 .chi-logo img{width:100%;height:100%;object-fit:contain;padding:10px;}
@@ -7156,14 +7171,20 @@ function chFillPoolRow(d,ch,posIdx){
   d.classList.toggle('grid',chViewEff()==='grid');
   d.classList.toggle('list',chViewEff()==='list');
   if(chViewEff()==='grid'){
-    // [fix: "tam ekranda izgara görünümü bozuk"] cardW ölçümü geçersiz
-    // (NaN/çok küçük) gelirse karta 0/garip bir genişlik verip
-    // absolute konumlu kutunun içeriğine göre devasa büyümesine izin
-    // vermek yerine CSS'teki minmax alt sınırıyla aynı güvenli değere
-    // düşüyoruz.
+    // [fix: "tam ekranda izgara görünümü bozuk (TVBox/eski WebView)"]
+    // cardW ölçümü geçersiz gelirse güvenli fallback + .chi-logo'ya
+    // aspect-ratio'nun desteklenmediği WebView'lar için kesin inline
+    // height (=width, karesel) veriyoruz — JS'in rowH hesabıyla (cardW
+    // + CH_TITLE_AREA_H) DOM'daki gerçek yükseklik artık her zaman
+    // birebir örtüşüyor, aspect-ratio desteklenip desteklenmediğinden
+    // bağımsız olarak.
     const w=(isFinite(chVirtState.cardW)&&chVirtState.cardW>=40)?chVirtState.cardW:132;
     d.style.width=w+'px';
-  } else d.style.width='';
+    if(els.logoWrap) els.logoWrap.style.height=Math.round(w)+'px';
+  } else {
+    d.style.width='';
+    if(els.logoWrap) els.logoWrap.style.height='';
+  }
   // [fix: "liste görünümü bozuk — klasör/kalem/favori butonları kanal
   // adının sağında görünsün"] .chi-actions HTML iskeletinde .chi-logo'nun
   // içinde doğuyor (grid görünümü bunu ister: logonun üzerinde, en altta).
@@ -14139,6 +14160,25 @@ function hideControls(){
    class'ıyla üretiyoruz. */
 function applyFsFallback(on){
   document.documentElement.classList.toggle('fs-fallback',on);
+  // [fix: "Store içinden tam ekrana geçince ızgara/liste görünümü bozuk
+  // kalıyor"] Kök sebep: kanal listesi panel kullanıcı tarafından AÇIK
+  // DEĞİLKEN (fs-open eklenmemişken) tam ekrana geçiliyorsa, ölçüm
+  // zorunlu yeniden tetiklemesi sadece openFsChlist() içinde yapılıyordu
+  // — yani panel görünür değilken alınan (yanlış/eski) chVirtState.cols
+  // ve cardW değerleri panel daha sonra açıldığında bile GEÇERLİ
+  // SANILIYORDU (chVirtRenderNow sadece forceMeasure||!cols iken ölçer).
+  // Store içinde gerçek Fullscreen API hiç tetiklenmediğinden (yukarıdaki
+  // uzun not) bu fonksiyon (applyFsFallback) tam ekran durumunun TEK
+  // güvenilir bildirim noktası — burada da (openFsChlist ile aynı desende)
+  // zorunlu yeniden ölçüm tetikleyip, panel şu an açık olsun ya da
+  // olmasın, tam ekrana giriş/çıkışın HER ZAMAN doğru genişlikle
+  // sonuçlanmasını garanti ediyoruz.
+  const remeasure=()=>{
+    chVirtState.cols=0;
+    if(typeof chVirtRenderNow==='function')chVirtRenderNow(true);
+  };
+  requestAnimationFrame(remeasure);
+  setTimeout(remeasure,280);
 }
 function doFullscreen(){
   const el=document.getElementById('app');
@@ -14169,6 +14209,25 @@ function doFullscreen(){
     }catch(e){}
   }
 }
+/* [fix: "Store içinden tam ekrana geçince ızgara/liste görünümü bozuk
+   kalıyor" — GERÇEK Fullscreen API yolu] Yukarıdaki applyFsFallback
+   sadece CSS-fallback yoluna (Store postMessage, eski WebView'lar)
+   giren durumları kapsıyordu. requestFullscreen() GERÇEKTEN başarılı
+   olduğunda (usedRealApi=true, promise resolve/reddetmeden) applyFsFallback
+   hiç çağrılmıyordu — bu durumda kanal listesi genişliği yine hiç zorunlu
+   yeniden ölçülmüyordu. Standart 'fullscreenchange' event'i tarayıcının
+   gerçek Fullscreen API'sinin TEK güvenilir/evrensel bildirim noktası
+   olduğundan, tam ekran durumu nasıl değişirse değişsin (API başarılı,
+   API'siz standalone, vs.) kartların doğru genişlikle yeniden çizilmesini
+   buradan tek noktadan garanti ediyoruz.*/
+document.addEventListener('fullscreenchange',function(){
+  const remeasure=()=>{
+    chVirtState.cols=0;
+    if(typeof chVirtRenderNow==='function')chVirtRenderNow(true);
+  };
+  requestAnimationFrame(remeasure);
+  setTimeout(remeasure,280);
+});
 
 /* ══ EKRAN YANSITMA (CAST) ══
    İKİ KATMANLI: önce Google Cast Web Sender SDK (chrome.cast/cast.framework)
