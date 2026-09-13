@@ -515,7 +515,17 @@ if('caches' in window){
 *{-webkit-tap-highlight-color:transparent;-webkit-tap-highlight-color:rgba(0,0,0,0);}
 button,[role="button"],a,input,textarea,select{-webkit-tap-highlight-color:transparent;outline:none;}
 button:focus,[role="button"]:focus,a:focus{outline:none;}
-html{height:100%;overflow:hidden;}
+/* [fix: "Kanal listesi scroll olmuyor dokunmatik"] viewport meta'daki
+   user-scalable=no artık çoğu tarayıcıda (Chrome/Brave, erişilebilirlik
+   nedeniyle) yok sayılıyor — kullanıcı sayfayı pinch-zoom ile
+   büyütebiliyor. Zoomlanmış bir sayfada tek parmak sürükleme, tarayıcı
+   tarafından "zoomlanmış görünümü kaydır" olarak ele alınabiliyor ve bu
+   da altındaki #chlist gibi iç overflow:auto konteynerlerin kendi
+   dokunmatik kaydırmasını hiç tetiklemeden yutabiliyor. touch-action
+   burada HTML seviyesinde pan hareketine izin verip zoom jestini
+   (pinch/double-tap) engelleyerek bunun önüne geçiyor.
+*/
+html{height:100%;overflow:hidden;touch-action:pan-x pan-y;}
 body{
   height:100%; width:100%; overflow:hidden;
   background:var(--bg0); color:var(--text);
@@ -893,7 +903,7 @@ button,[role="button"],.mmtab,.tbbtn{-webkit-user-select:none;user-select:none;-
 }
 #chlist{
   flex:1;overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--bord) transparent;
-  position:relative;
+  position:relative;touch-action:pan-y;-webkit-overflow-scrolling:touch;
   display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));
   gap:10px;padding:12px;
 }
@@ -12264,7 +12274,19 @@ document.addEventListener('touchend',(ev)=>{
   let tx=0,ty=0,sx=0,sy=0,touching=false,moved=false,startedInCorner=false,startedInCornerR=false,startedInCenter=false;
   const W=()=>pw.offsetWidth, H=()=>pw.offsetHeight;
   const CORNER=90; // sol üst köşe algılama alanı (px)
-  const CORNER_R=90; // sağ üst köşe algılama alanı (px) — sesli komut jesti
+  const CORNER_R=90; // sağ kenar algılama genişliği (px) — sesli komut jesti
+  // [istek: "tam ekranda sağ sürtmelerde sesli komut özelliği ekleyelim,
+  // ses açma kapama ile çakışmasın"] Eskiden bu bölge sadece sağ ÜST
+  // köşedeki dar bir kare (90x90) idi — bulması zordu. Artık sağ KENARIN
+  // TAMAMI (üstten alta, tüm yükseklik boyunca) sesli komut adayı sayılıyor.
+  // Ses ayarıyla (aynı kenarda dikey sürtme) çakışmaması için köşe/kenar
+  // ayrımı artık BAŞLANGIÇ NOKTASINA değil, aşağıdaki touchmove/touchend
+  // içindeki SÜRTME YÖNÜNE göre çözülüyor: bu kenarda başlayıp parmak
+  // belirgin şekilde DİKEY hareket ederse (CORNER_R_VGUARD eşiğini
+  // aşarsa) artık ses ayarı olarak işlenir; kısa veya yatay bir sürtme
+  // ise sesli komutu tetikler.
+  const CORNER_R_VGUARD=18; // bu eşiğin üstünde dikey hareket = artık ses ayarı sayılır
+  const isVoiceCornerVertical=(adx,ady)=>ady>adx*1.2 && ady>CORNER_R_VGUARD;
   const CENTER_L=0.32, CENTER_R=0.68; // orta şerit (kanal değiştirme) — ekran genişliğinin oranı
 
   function showHint(id,show){document.getElementById(id).classList.toggle('show',show);}
@@ -12414,11 +12436,13 @@ document.addEventListener('touchend',(ev)=>{
     ty=sy=ev.touches[0].clientY;
     touching=true;moved=false;
     startedInCorner=isFs()&&sx<CORNER&&sy<CORNER;
-    // [istek: "Tam ekranda sağ sürtmelerde sesli komut açılmıyor onuda ekle"]
-    // Sağ üst köşe, kanal listesi jestiyle (sağa yatay sürtme, tüm sağ yarıda
-    // geçerli) çakışmasın diye ayrı ve dar bir bölge: sadece köşeye YAKIN
-    // başlayan dokunuşlar sesli komut adayı sayılır.
-    startedInCornerR=isFs()&&sx>W()-CORNER_R&&sy<CORNER_R;
+    // [istek: "tam ekranda sağ sürtmelerde sesli komut, ses açma kapama ile
+    // çakışmasın"] Artık sadece üst köşe değil, sağ kenarın TAMAMI (sy
+    // sınırı yok) sesli komut adayı — "kanal listesi" (sağa yatay, dx>0)
+    // ve "ses ayarı" (dikey) jestleriyle çakışma, aşağıdaki touchmove/
+    // touchend'de sürtme YÖNÜNE bakılarak (bkz. isVoiceCornerVertical)
+    // çözülüyor.
+    startedInCornerR=isFs()&&sx>W()-CORNER_R;
     startedInCenter=sx>=W()*CENTER_L&&sx<=W()*CENTER_R;
     seeking=false;
     if(isVodPlaying()){seekPreviewTime=vid.currentTime;seekBaseTime=vid.currentTime;}
@@ -12472,8 +12496,10 @@ document.addEventListener('touchend',(ev)=>{
         // sol üst köşede sürtme = ses göstergesi (bırakınca toggle olur)
         showHint('gh-mute',true);
         muteHintUpdate();
-      } else if(startedInCornerR){
-        // sağ üst köşede sürtme = sesli komut ipucu (bırakınca açılır)
+      } else if(startedInCornerR && !isVoiceCornerVertical(adx,ady)){
+        // sağ kenarda kısa/yatay sürtme = sesli komut ipucu (bırakınca açılır).
+        // Dikey ağırlıklı hareket ise buraya hiç girmez, aşağıdaki genel
+        // kenar mantığına (ses ayarı) düşer.
         showHint('gh-center',true);
         document.getElementById('gh-cen-ico').innerHTML='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 003-3V5a3 3 0 00-6 0v6a3 3 0 003 3zm5-3a5 5 0 01-10 0H5a7 7 0 006 6.92V21h2v-3.08A7 7 0 0019 11h-2z"/></svg>';
         document.getElementById('gh-cen-lbl').textContent='Sesli Komut';
@@ -12539,7 +12565,7 @@ document.addEventListener('touchend',(ev)=>{
       hideAll();
       if(startedInCorner&&adx<CORNER&&ady<CORNER){
         toggleMute();
-      } else if(startedInCornerR&&adx<CORNER_R&&ady<CORNER_R){
+      } else if(startedInCornerR && !isVoiceCornerVertical(adx,ady)){
         toggleVoiceCommand();
       } else if(adx>ady*1.4 && adx>40 && dx>0 && mediaMode==='live'){
         openFsChlist();
