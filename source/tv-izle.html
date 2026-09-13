@@ -12201,32 +12201,59 @@ function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
    vodCommitSeek), çünkü VOD'da "sıradaki kanal" kavramı yok; oynat/
    duraklat her iki modda da aynı (togglePlay). Tarayıcı Media Session'ı
    desteklemiyorsa (eski WebView) tüm blok sessizce hiçbir şey yapmaz. */
+// [fix: "Store'un içine iframe olarak gömülüyken araç/direksiyon medya
+// tuşlarıyla kanal değiştirilemiyor"] Kök sebep: navigator.mediaSession.
+// setActionHandler() BURADA (TV İzle'nin kendi about:srcdoc iframe
+// document'ında) kayıtlıydı — ama işletim sistemi/tarayıcı medya
+// tuşlarını (Bluetooth "sonraki/önceki parça" vb.) SADECE üst düzey
+// (top-level) sayfaya iletir, iç içe/srcdoc iframe'lere değil. Bu yüzden
+// bu handler'lar bir Store'suz (standalone) açılışta çalışırken, Store
+// içine gömülü kullanımda (yani normal kullanım senaryosunda) hiç
+// tetiklenmiyordu. Çözüm: gerçek navigator.mediaSession kaydı artık
+// Store'un ÜST sayfasında yapılıyor (bkz. Umitm0dstore.html:
+// setupTvMediaSessionInStore) — Store, tuş event'ini yakalayınca bu
+// iframe'e {source:'umitmod-store', type:'media-command', action:'...'}
+// postMessage'ı gönderiyor, biz de burada onu işleyip nextCh()/prevCh()/
+// play()/pause() çağırıyoruz. setupMediaSession() BURADA hâlâ tutuluyor
+// (Store dışında, standalone/TV kutusu doğrudan açılışlarda MediaSession
+// bu sayfanın kendi document'ında zaten üst seviye olduğundan sorunsuz
+// çalışır) — iki yol da aynı ortak fonksiyonlara (nextCh/prevCh/vid.play)
+// çıktığından çakışma yaratmaz, sadece HANGİ ortamda olduğumuza göre
+// ikisinden biri gerçekten devreye girer.
+window.addEventListener('message',function(ev){
+  const d=ev.data;
+  if(!d||d.source!=='umitmod-store'||d.type!=='media-command')return;
+  const action=d.action;
+  if(action==='play'){ vid.play().catch(()=>{}); }
+  else if(action==='pause'){ vid.pause(); }
+  else if(action==='nexttrack'){
+    if(mediaMode!=='live'){ vodCommitSeek(Math.min(vodDuration()||Infinity,vid.currentTime+10)); }
+    else nextCh();
+  }
+  else if(action==='previoustrack'){
+    if(mediaMode!=='live'){ vodCommitSeek(Math.max(0,vid.currentTime-10)); }
+    else prevCh();
+  }
+  else if(action==='seekforward'){
+    if(mediaMode!=='live') vodCommitSeek(Math.min(vodDuration()||Infinity,vid.currentTime+10));
+  }
+  else if(action==='seekbackward'){
+    if(mediaMode!=='live') vodCommitSeek(Math.max(0,vid.currentTime-10));
+  }
+});
 function setupMediaSession(){
-  // [GEÇİCİ TEŞHİS: "araçtaki medya tuşlarıyla kanal değiştirilemiyor"]
-  // MediaSession API bazı tarayıcı/ortamlarda (özellikle about:srcdoc gibi
-  // cross-origin sayılan iframe'lerde) hiç desteklenmeyebilir veya
-  // setActionHandler sessizce yok sayılabilir — bunu tahmin etmek yerine
-  // konsola gerçek durumu yazdırıyoruz.
-  console.log('%c[MEDIASESSION-DEBUG]','background:#0af;color:#000;font-weight:bold;padding:2px 6px;',{
-    mediaSessionExists: ('mediaSession' in navigator),
-    isTopFrame: (window.top === window.self),
-    origin: (function(){ try{ return location.origin; }catch(e){ return 'ERROR:'+e.message; } })()
-  });
   if(!('mediaSession' in navigator))return;
   try{
-    navigator.mediaSession.setActionHandler('play',()=>{ console.log('[MEDIASESSION-DEBUG] play tetiklendi'); vid.play().catch(()=>{}); });
-    navigator.mediaSession.setActionHandler('pause',()=>{ console.log('[MEDIASESSION-DEBUG] pause tetiklendi'); vid.pause(); });
+    navigator.mediaSession.setActionHandler('play',()=>{ vid.play().catch(()=>{}); });
+    navigator.mediaSession.setActionHandler('pause',()=>{ vid.pause(); });
     navigator.mediaSession.setActionHandler('nexttrack',()=>{
-      console.log('[MEDIASESSION-DEBUG] nexttrack tetiklendi, mediaMode=',mediaMode);
       if(mediaMode!=='live'){ vodCommitSeek(Math.min(vodDuration()||Infinity,vid.currentTime+10)); return; }
       nextCh();
     });
     navigator.mediaSession.setActionHandler('previoustrack',()=>{
-      console.log('[MEDIASESSION-DEBUG] previoustrack tetiklendi, mediaMode=',mediaMode);
       if(mediaMode!=='live'){ vodCommitSeek(Math.max(0,vid.currentTime-10)); return; }
       prevCh();
     });
-    console.log('%c[MEDIASESSION-DEBUG]','background:#0af;color:#000;font-weight:bold;padding:2px 6px;','setActionHandler çağrıları BAŞARILI (hata fırlatmadı)');
     // Bazı araç üniteleri/kulaklıklar ileri-geri sarma (seekforward/
     // seekbackward) action'larını da gönderebiliyor — VOD'da bunları da
     // aynı 10sn sarma davranışına bağlıyoruz (canlı yayında sarma zaten
@@ -12240,7 +12267,7 @@ function setupMediaSession(){
       if(mediaMode==='live')return;
       vodCommitSeek(Math.max(0,vid.currentTime-10));
     });
-  }catch(e){ console.error('%c[MEDIASESSION-DEBUG] setActionHandler HATA VERDİ:','background:#f00;color:#fff;font-weight:bold;padding:2px 6px;',e); }
+  }catch(e){ /* setActionHandler bilinmeyen bir action için atarsa (bazı eski tarayıcılar) sessizce yut */ }
 }
 // vid.play()/vid.pause() çağrıları mediaSession.playbackState'i KENDİLİĞİNDEN
 // güncellemez — araç ekranındaki oynat/duraklat ikonunun gerçek durumla
