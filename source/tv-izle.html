@@ -4564,7 +4564,7 @@ function isChannelChildAllowed(c){
    kaynağı olsun diye sadece id/ad/swatch rengi tutuluyor.
 ══════════════════════════════════════════════════════════════ */
 const THEME_DEFS=[
-  {id:'mert',    name:'Mert',    swatch:'#22d3ee'},
+  {id:'mert',    name:'Ümit',    swatch:'#22d3ee'},
   {id:'netflix', name:'Netflix', swatch:'#e50914'},
   {id:'spotify', name:'Spotify', swatch:'#1db954'},
   {id:'ocean',   name:'Ocean',   swatch:'#2563eb'},
@@ -10708,16 +10708,31 @@ function playWithMpegts(streamUrl, rawUrl){
       try{player.destroy();}catch(e){}
       window._mts=null;
     }
+    // [fix: "0/1 kişi" eşzamanlı bağlantı limitli Xtream hesaplarında
+    // fallback zinciri kilitleniyordu] player.destroy() mpegts.js'in
+    // kendi kaynaklarını temizler ama altındaki <video> elementi ve
+    // onun MediaSource nesnesi bazı WebView/Chromium sürümlerinde
+    // hemen serbest kalmıyor — bu da sağlayıcı tarafında önceki TCP
+    // bağlantısının "hâlâ açık" sayılıp yeni proxy denemesinin "1/1
+    // kişi zaten bağlı" diye reddedilmesine yol açabiliyordu. Bir
+    // sonraki adıma geçmeden ÖNCE video elementini tam olarak
+    // sıfırlayıp (src kaldır + load()) tarayıcının altyapı bağlantısını
+    // gerçekten kapatmasına bir tık (50ms) pay veriyoruz.
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
     const proxyUrl=STREAM_PROXY+encodeURIComponent(rawUrl);
-    if(!streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
-      setStatus('Proxy üzerinden bağlanıyor...','buf');
-      playWithMpegts(proxyUrl, rawUrl);
-    }else if(!streamUrl.includes(STREAM_PROXY2)){
-      setStatus('Yedek bağlantı deneniyor...','buf');
-      playWithMpegts(STREAM_PROXY2+encodeURIComponent(rawUrl), rawUrl);
-    }else{
-      _hlsFallbackForTs(rawUrl, rawUrl);
-    }
+    setTimeout(()=>{
+      if(!streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
+        setStatus('Proxy üzerinden bağlanıyor...','buf');
+        playWithMpegts(proxyUrl, rawUrl);
+      }else if(!streamUrl.includes(STREAM_PROXY2)){
+        setStatus('Yedek bağlantı deneniyor...','buf');
+        playWithMpegts(STREAM_PROXY2+encodeURIComponent(rawUrl), rawUrl);
+      }else{
+        _hlsFallbackForTs(rawUrl, rawUrl);
+      }
+    },50);
   };
 
   player.on(mpegts.Events.ERROR,(errType,errDetail)=>{
@@ -10770,16 +10785,23 @@ function playWithMpegts(streamUrl, rawUrl){
    bile indirilmeye başlamaz. Shaka kendi bağımsız MSE besleme/parse
    mantığına sahip olduğundan, hls.js'in takıldığı bazı standart-dışı
    manifestlerde farklı bir şansı temsil eder. finalRawUrl her zaman
-   PROXY'SİZ orijinal URL olmalı — Shaka kendi network katmanını
-   kullanır, önceki adımların proxy zincirinden bağımsız olarak hem
-   direkt hem proxy'li denemeyi kendi içinde tekrar dener.
+   PROXY'SİZ orijinal URL olmalı.
+   [fix: "0/1 kişi" limitli hesaplarda gereksiz tekrar denemeler]
+   Önceden Shaka, direkt+proxy1+proxy2'nin ÜÇÜNÜ de yeniden deniyordu —
+   ama bu üçü zaten hls.js ve mpegts.js tarafından tükenmiş durumda.
+   Sorun kaynağın kendisindeyse (sağlayıcı çökmüş/limit dolu/hesap
+   süresi bitmiş) bu tekrar, gerçek bir kurtarma şansı vermeden sadece
+   sağlayıcıya ekstra bağlantı denemesi olarak gidiyor — eşzamanlı
+   bağlantı limitli hesaplarda (ör. "1/1 kişi" Xtream planları) bu,
+   önceki başarısız denemenin bağlantısı tam kapanmadan yenisini
+   açmaya çalışıp sağlayıcı tarafında "zaten bağlı" reddine yol
+   açabiliyordu. Artık Shaka SADECE proxy1'i (en genel/güvenilir yol)
+   bir kez dener — farklı bir parser/MSE besleme mantığı olduğu için
+   yine de gerçek bir ikinci şans sunar, ama zinciri gereksiz yere
+   uzatıp bağlantı sayısını şişirmez.
 ══════════════════════════════════════════════════════════════ */
 function runShakaFallback(finalRawUrl){
-  const candidates=[];
-  const directOk=DIRECT_DOMAINS.some(d=>finalRawUrl.includes(d)) && !DIRECT_EXCEPTIONS.some(d=>finalRawUrl.includes(d));
-  if(!finalRawUrl.startsWith('http:')) candidates.push(finalRawUrl);
-  candidates.push(STREAM_PROXY+encodeURIComponent(finalRawUrl));
-  if(!directOk) candidates.push(STREAM_PROXY2+encodeURIComponent(finalRawUrl));
+  const candidates=[STREAM_PROXY+encodeURIComponent(finalRawUrl)];
 
   setStatus('Alternatif motor deneniyor...','buf');
   (window._loadShaka?window._loadShaka():Promise.resolve(false));
