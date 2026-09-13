@@ -1493,19 +1493,34 @@ body.modal-open #main.pw-mini .pw-mini-hit{pointer-events:none;}
    OLMAYAN, uygulamanın kendi <button>/<div> kontrolleri) .video-js
    sarmalayıcısının dışında/yanında durduğu için bundan etkilenmez. */
 .video-js{background:transparent!important;}
-.video-js > *{
+/* [fix v3: "olmadı, xtreamcodes linkte oluyor" — v2'deki ">" (SADECE
+   doğrudan çocuk) seçici yetersiz kaldı. Bazı Video.js sürümlerinde
+   .vjs-control-bar gibi bileşenler .video-js'in doğrudan çocuğu değil,
+   arada bir .vjs-live-control/.vjs-menu-content gibi ara sarmalayıcı
+   katmanın İÇİNDE (torun/torunun torunu) yer alabiliyor — ">" bu iç
+   içe durumları yakalamıyordu. Şimdi TÜM torunları (" " - descendant
+   seçici) hedefliyoruz ve gerçek video/track dışındaki HER ŞEYİ
+   gizliyoruz; ayrıca bu kuralı dosyanın en sonunda (bkz. dosya sonu)
+   TEKRAR, en yüksek CSS önceliğiyle tekrarlıyoruz ki daha sonra
+   yüklenen hiçbir kütüphane (video.js sürüm CSS'i, tema dosyası vb.)
+   bunun üzerine yazamasın. */
+.video-js *{
   display:none!important;
   position:absolute!important;
   width:1px!important;height:1px!important;
   overflow:hidden!important;
   clip:rect(0,0,0,0)!important;
+  pointer-events:none!important;
 }
-.video-js > .vjs-tech{
+.video-js video.vjs-tech,
+.video-js .vjs-tech{
   display:block!important;
   position:absolute!important;
   top:0!important;left:0!important;
   width:100%!important;height:100%!important;
   clip:auto!important;
+  overflow:visible!important;
+  pointer-events:auto!important;
 }
 #vid[data-fit="contain"]{
   object-fit:contain;
@@ -11261,6 +11276,7 @@ function runVideojsFallback(finalRawUrl){
       return;
     }
     if(window._vjsPlayer){try{window._vjsPlayer.dispose();}catch(e){}window._vjsPlayer=null;}
+    if(window._vjsChromeObserver){try{window._vjsChromeObserver.disconnect();}catch(e){}window._vjsChromeObserver=null;}
     // videojs.dispose() vid elementini DOM'dan koparabildiğinden, VHS'in
     // kendi <video>'muzu değil bir kopyasını yönetmesini önlemek için
     // vid'in id'sini/DOM konumunu koruyarak videojs(vid,...) çağırıyoruz —
@@ -11276,11 +11292,49 @@ function runVideojsFallback(finalRawUrl){
         html5:{vhs:{overrideNative:true}}
       });
       window._vjsPlayer=player;
+      /* [fix v3 — JS güvenlik ağı: "xtreamcodes linkte oluyor, olmadı"]
+         CSS ile .video-js ağacını gizlemek, Video.js'in DOM yapısını
+         (hangi eleman .video-js'in kaçıncı seviye torunu, hangi class
+         isimleriyle geldiği) doğru tahmin etmeye bağımlıydı — bu
+         belirli Xtream/output=ts akışında hâlâ sızıntı olduysa, CSS
+         seçicilerinin gerçek DOM ile birebir örtüşmediği anlamına
+         gelir (ör. player.el() üzerinde beklenmeyen bir sarmalayıcı,
+         ya da Video.js'in bu sürümünün ek bir üst div eklemesi).
+         Tahmin etmek yerine JS'te player.el() (Video.js'in oluşturduğu
+         KÖK eleman, tam olarak ne olursa olsun) üzerinden DOĞRUDAN
+         geziyoruz: içindeki #vid'in kendisi HARİÇ her şeyi (hangi class/
+         derinlikte olursa olsun) inline style ile zorla gizliyoruz.
+         Bu, CSS seçici tahminine hiç ihtiyaç bırakmaz. */
+      try{
+        const vjsRoot=player.el();
+        function nukeVjsChrome(root){
+          if(!root)return;
+          Array.prototype.forEach.call(root.children,function(child){
+            if(child===vid || child.tagName==='VIDEO'){return;}
+            child.style.setProperty('display','none','important');
+            child.style.setProperty('position','absolute','important');
+            child.style.setProperty('width','1px','important');
+            child.style.setProperty('height','1px','important');
+            child.style.setProperty('overflow','hidden','important');
+            child.style.setProperty('clip','rect(0,0,0,0)','important');
+            child.style.setProperty('pointer-events','none','important');
+          });
+        }
+        nukeVjsChrome(vjsRoot);
+        // Video.js bazı bileşenleri (hata ekranı, poster, loading spinner)
+        // async/olay-tetiklemeli olarak SONRADAN da ekleyebiliyor —
+        // MutationObserver ile bundan sonra eklenen her yeni kardeşi de
+        // aynı şekilde susturuyoruz (oynatıcı canlı kaldığı sürece aktif).
+        const vjsObserver=new MutationObserver(function(){nukeVjsChrome(vjsRoot);});
+        if(vjsRoot)vjsObserver.observe(vjsRoot,{childList:true,subtree:false});
+        window._vjsChromeObserver=vjsObserver;
+      }catch(e){console.error('vjs chrome gizleme hatası:',e);}
       player.on('error',()=>{
         console.error('Video.js hata:',player.error());
         if(vjsDone)return; vjsDone=true;
         try{player.dispose();}catch(e){}
         window._vjsPlayer=null;
+        if(window._vjsChromeObserver){try{window._vjsChromeObserver.disconnect();}catch(e){}window._vjsChromeObserver=null;}
         runClapprFallback(finalRawUrl);
       });
       player.on(['canplay','loadedmetadata'],()=>{
