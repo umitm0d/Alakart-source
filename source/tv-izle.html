@@ -7343,7 +7343,18 @@ function epgUpco(id,name){
   const now=Date.now()-getEpgHourOffset()*3600000;
   return epgData[rid].filter(p=>p.stop&&+p.stop>now).slice(0,12);
 }
-function fmt(d){return d?d.toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'}):''}
+/* [performans/donma-fix] toLocaleTimeString('tr-TR',...) her çağrıda tam
+   bir Intl.DateTimeFormat çalıştırır — bu, Haftalık TV Rehberi'nde her
+   program hücresi için 2 kez (başlangıç+bitiş), yüzlerce kanal × onlarca
+   program için çağrılınca zayıf CPU'lu TVBox cihazlarında saniyelerce
+   ana thread'i bloke ediyordu (asıl donma kaynağı buydu). Sonuç zaten
+   sabit "SS:DD" formatı olduğundan Intl'e hiç gerek yok — basit
+   getHours()/getMinutes() ile aynı sonucu ~50-100x daha hızlı üretiriz. */
+function fmt(d){
+  if(!d) return '';
+  const h=d.getHours(), m=d.getMinutes();
+  return (h<10?'0':'')+h+':'+(m<10?'0':'')+m;
+}
 
 /* ══ HAFTALIK TV REHBERİ — açılır/kapanır accordion kartı ══
    [istek: "Ui de kasma donma oldu düzelt bide temalar gibi açılır
@@ -7459,10 +7470,27 @@ function weOnAccordionToggle(){
    güncelleniyor — grid'e hiç dokunulmuyor. weCellsByKey her tam
    weRenderGrid() çağrısında (gün değişimi/arama) sıfırdan dolduruluyor. */
 let weCellsByKey=new Map();
+/* [performans/donma-fix] weRenderGrid ÖNCEDEN tüm kanalları TEK senkron
+   for-döngüsünde işleyip, her .we-prog hücresi için innerHTML + fmt()
+   (eski Intl versiyonu) çalıştırıyordu. Yüzlerce kanal × onlarca program
+   olunca bu tek görev, zayıf CPU'lu TVBox cihazlarında ana thread'i
+   saniyelerce bloke ediyor, uygulama "donmuş" gibi görünüyordu (dokunma/
+   geri tuşu tepki vermiyor). fmt() artık hızlı (bkz. yukarısı) ama kanal
+   sayısı çok yüksek olduğunda yine de binlerce DOM node'u tek seferde
+   senkron oluşturmak maliyetli kalıyor. Çözüm: kanalları küçük gruplar
+   (CHUNK) halinde, her grup arasında requestAnimationFrame ile tarayıcıya
+   "nefes payı" bırakarak işliyoruz — toplam iş aynı ama artık tek bir
+   uzun/bloke edici görev değil, tarayıcının arada girdi/paint yapabildiği
+   birçok kısa görev. weRenderToken, üst üste hızlı çağrılarda (gün
+   sekmesine art arda basma, arama kutusuna hızlı yazma) eski/yarım kalmış
+   bir render'ın grid'e yazmaya devam etmesini engeller. */
+let weRenderToken=0;
+const WE_RENDER_CHUNK=24;
 
 function weRenderGrid(){
   const grid=document.getElementById('we-grid');
   if(!channels || !channels.length) return;
+  const myToken=++weRenderToken;
   const q=(document.getElementById('we-search')?.value||'').trim().toLocaleLowerCase('tr-TR');
   const off=getEpgHourOffset()*3600000;
   const [sy,sm,sd]=weSelectedDate.split('-').map(Number);
@@ -7470,62 +7498,73 @@ function weRenderGrid(){
   const dayEnd=dayStart+86400000;
   const now=Date.now();
 
+  grid.innerHTML='';
   const frag=document.createDocumentFragment();
   let shown=0;
   weCellsByKey=new Map();
 
-  for(let chIdx=0;chIdx<channels.length;chIdx++){
-    const ch=channels[chIdx];
-    const rid=resolveEpgId(ch.tvg_id, ch.name);
-    const all=(rid && epgData[rid])?epgData[rid]:null;
-    let progs=all?all.filter(p=>p.start && p.stop && +p.stop>dayStart && +p.start<dayEnd):[];
+  let chIdx=0;
+  function processChunk(){
+    if(myToken!==weRenderToken) return; // yeni bir render başladı, bu eskisini bırak
+    const end=Math.min(chIdx+WE_RENDER_CHUNK, channels.length);
+    for(;chIdx<end;chIdx++){
+      const ch=channels[chIdx];
+      const rid=resolveEpgId(ch.tvg_id, ch.name);
+      const all=(rid && epgData[rid])?epgData[rid]:null;
+      let progs=all?all.filter(p=>p.start && p.stop && +p.stop>dayStart && +p.start<dayEnd):[];
 
-    if(q){
-      const chMatch=(ch.name||'').toLocaleLowerCase('tr-TR').includes(q);
-      if(!chMatch){
-        progs=progs.filter(p=>(p.title||'').toLocaleLowerCase('tr-TR').includes(q));
-        if(!progs.length) continue;
+      if(q){
+        const chMatch=(ch.name||'').toLocaleLowerCase('tr-TR').includes(q);
+        if(!chMatch){
+          progs=progs.filter(p=>(p.title||'').toLocaleLowerCase('tr-TR').includes(q));
+          if(!progs.length) continue;
+        }
       }
+      shown++;
+
+      const row=document.createElement('div'); row.className='we-row';
+      const chcell=document.createElement('div'); chcell.className='we-chcell';
+      chcell.innerHTML=`<img class="we-chlogo" src="${e(ch.logo||'')}" onerror="this.style.visibility='hidden'" loading="lazy"><div class="we-chname">${e(ch.name||'')}</div>`;
+      chcell.onclick=(function(idx){ return ()=>{ playIdx(idx); closeAppSettings(); }; })(chIdx);
+      row.appendChild(chcell);
+
+      const progsWrap=document.createElement('div'); progsWrap.className='we-progs';
+      if(!progs.length){
+        const empty=document.createElement('div');
+        empty.className='we-prog'; empty.style.cursor='default'; empty.style.color='var(--text2)';
+        empty.style.fontSize='.68rem'; empty.textContent='Yayın bilgisi yok';
+        progsWrap.appendChild(empty);
+      }else{
+        progs.sort((a,b)=>+a.start-+b.start);
+        for(let i=0;i<progs.length;i++){
+          const p=progs[i];
+          const isNow=+p.start<=now-off && +p.stop>now-off;
+          const rk=weRemKey(rid||ch.name,p);
+          const hasRem=!!(weReminders && weReminders[rk]);
+          const cell=document.createElement('div');
+          cell.className='we-prog'+(isNow?' now':'')+(hasRem?' reminded':'');
+          cell.innerHTML=`<div class="we-ptime">${isNow?'<span class="we-pnow-bdg">CANLI</span> ':''}${fmt(p.start)}-${fmt(p.stop)}</div><div class="we-ptitle">${e(p.title||'İsimsiz Program')}</div>`;
+          cell.onclick=(function(ch,rid,p,isNow){ return ()=>weOpenModal(ch,rid,p,isNow); })(ch,rid,p,isNow);
+          weCellsByKey.set(rk,cell);
+          progsWrap.appendChild(cell);
+        }
+      }
+      row.appendChild(progsWrap);
+      frag.appendChild(row);
     }
-    shown++;
 
-    const row=document.createElement('div'); row.className='we-row';
-    const chcell=document.createElement('div'); chcell.className='we-chcell';
-    chcell.innerHTML=`<img class="we-chlogo" src="${e(ch.logo||'')}" onerror="this.style.visibility='hidden'" loading="lazy"><div class="we-chname">${e(ch.name||'')}</div>`;
-    chcell.onclick=()=>{ playIdx(chIdx); closeAppSettings(); };
-    row.appendChild(chcell);
-
-    const progsWrap=document.createElement('div'); progsWrap.className='we-progs';
-    if(!progs.length){
-      const empty=document.createElement('div');
-      empty.className='we-prog'; empty.style.cursor='default'; empty.style.color='var(--text2)';
-      empty.style.fontSize='.68rem'; empty.textContent='Yayın bilgisi yok';
-      progsWrap.appendChild(empty);
+    if(chIdx<channels.length){
+      requestAnimationFrame(processChunk);
     }else{
-      progs.sort((a,b)=>+a.start-+b.start);
-      for(let i=0;i<progs.length;i++){
-        const p=progs[i];
-        const isNow=+p.start<=now-off && +p.stop>now-off;
-        const rk=weRemKey(rid||ch.name,p);
-        const hasRem=!!(weReminders && weReminders[rk]);
-        const cell=document.createElement('div');
-        cell.className='we-prog'+(isNow?' now':'')+(hasRem?' reminded':'');
-        cell.innerHTML=`<div class="we-ptime">${isNow?'<span class="we-pnow-bdg">CANLI</span> ':''}${fmt(p.start)}-${fmt(p.stop)}</div><div class="we-ptitle">${e(p.title||'İsimsiz Program')}</div>`;
-        cell.onclick=(function(ch,rid,p,isNow){ return ()=>weOpenModal(ch,rid,p,isNow); })(ch,rid,p,isNow);
-        weCellsByKey.set(rk,cell);
-        progsWrap.appendChild(cell);
+      if(myToken!==weRenderToken) return;
+      if(!shown){
+        grid.innerHTML='<div class="we-empty">Aramayla eşleşen kanal/program bulunamadı.</div>';
+      }else{
+        grid.appendChild(frag);
       }
     }
-    row.appendChild(progsWrap);
-    frag.appendChild(row);
   }
-
-  grid.innerHTML='';
-  if(!shown){
-    grid.innerHTML='<div class="we-empty">Aramayla eşleşen kanal/program bulunamadı.</div>';
-  }else{
-    grid.appendChild(frag);
-  }
+  processChunk();
 }
 
 function weOpenModal(ch, rid, prog, isNow){
