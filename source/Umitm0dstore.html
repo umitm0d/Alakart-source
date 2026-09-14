@@ -23999,6 +23999,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     async function signOutUser() {
       if (!firebaseAuth) return;
+      // [fix: "oturumu kapatınca login ekranında olmasına rağmen hâlâ TV sesi
+      // geliyordu"] Kök neden: bu fonksiyon presence ve Firebase auth'u
+      // temizliyordu ama canlı yayın izleme ekranı (liveIsWatchOpen), HLS
+      // player'ı (liveHlsInstance) ve bekleme ekranı tik sesini (stopLiveWaitSound)
+      // HİÇ durdurmuyordu. authGate tekrar görününce ekran login'e dönüyor
+      // gibi görünse de video/audio elementleri DOM'da hâlâ mevcut ve
+      // çalmaya devam ediyordu — sanki oturum gerçekten kapanmamış gibi.
+      // signOut() çağrılmadan ÖNCE oynatıcıyı tamamen kapatıyoruz ki hem
+      // ses/görüntü kesinlikle dursun hem de kapatma işlemleri (presence
+      // temizliği, sohbet dinleyicisi vb.) hâlâ geçerli auth ile çalışsın.
+      try {
+        if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') {
+          liveCloseWatch();
+        }
+      } catch (e) { console.error('Yayın kapatılamadı:', e); }
+      // liveCloseWatch zaten liveDestroyPlayer() çağırıyor, ama izleme ekranı
+      // hiç açılmamışken (örn. sadece bekleme/geri sayım ekranındayken ya da
+      // arka planda mini oynatıcı aktifken) liveIsWatchOpen false olabilir ve
+      // HLS instance yine de ayakta kalabilir — o yüzden burada ayrıca ve
+      // koşulsuz olarak player'ı yok ediyoruz.
+      try {
+        if (typeof liveDestroyPlayer === 'function') liveDestroyPlayer();
+      } catch (e) { console.error('Player yok edilemedi:', e); }
+      try {
+        if (typeof stopLiveWaitSound === 'function') stopLiveWaitSound();
+      } catch (e) {}
       // Auth token geçersiz olmadan ÖNCE presence kaydını temizle; aksi halde
       // signOut() sonrası gönderilen remove() isteği güvenlik kurallarına takılıp
       // reddedilebilir ve kullanıcı "online" görünmeye devam eder.
@@ -29487,9 +29513,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const form = document.getElementById('authGateCodeForm');
       const note = document.getElementById('authGateCarQuickLoginNote');
       if (!form) return;
-      const showing = form.style.display === 'flex';
-      form.style.display = showing ? 'none' : 'flex';
-      if (note) note.style.display = showing ? 'none' : 'block';
+      // [fix: "QR çıkmıyor"] #authGateCodeForm, telefon/PC'de
+      // "html:not(.tv-device):not(.embedded-auth-only) #authGateCodeForm { display:none !important; }"
+      // kuralıyla ZORLA gizleniyor — inline style.display='flex' bunu asla
+      // yenemez (!important). Formu gerçekten görünür kılmak için TV
+      // olmasak bile embedded-auth-only sınıfını eklememiz gerekiyor;
+      // bu sınıf zaten Google/Mail butonlarını gizleyip QR/PIN formunu
+      // normal dikey akışta gösterecek CSS kurallarına sahip (bkz. yukarıdaki
+      // html.embedded-auth-only:not(.tv-device) kuralları).
+      const showing = document.documentElement.classList.contains('embedded-auth-only');
+      if (showing) {
+        document.documentElement.classList.remove('embedded-auth-only');
+        form.style.display = 'none';
+        if (note) note.style.display = 'none';
+      } else {
+        document.documentElement.classList.add('embedded-auth-only');
+        form.style.display = 'flex';
+        if (note) note.style.display = 'block';
+      }
       const gateError = document.getElementById('authGateError');
       if (gateError) gateError.style.display = 'none';
       if (!showing) {
