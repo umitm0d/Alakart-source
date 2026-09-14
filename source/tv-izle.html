@@ -974,6 +974,18 @@ button,[role="button"],.mmtab,.tbbtn{-webkit-user-select:none;user-select:none;-
 #chlist::-webkit-scrollbar{width:2px;}
 #chlist::-webkit-scrollbar-thumb{background:var(--bord);}
 
+/* [istek: "Kanal listesindeki izgara listeyi düzelt. Tam ekran modunda
+   Kusursuz gösteriyor onun gibi yap"] Yukarıdaki 132-176px alt/üst sınır
+   dar dikey ekranlarda (normal, fullscreen OLMAYAN görünüm) tek sütuna
+   sıkışıp o sütunu 176px'e kadar genişletiyor, kare kart olduğundan dev
+   ve az sayıda görünen kartlar üretiyordu — fullscreen'deki 2-sütunlu
+   96px düzeltmesiyle aynı sorunun normal moddaki hâli. Fullscreen'de
+   zaten çalışan çözümü (bkz. @media(orientation:portrait) :fullscreen
+   kuralları) burada da normal moda uyguluyoruz. */
+@media(orientation:portrait){
+  #chlist{grid-template-columns:repeat(auto-fill,minmax(96px,1fr));}
+}
+
 /* ══ KANAL LİSTESİ ↔ EPG "KART ÇEVİRME" (FLIP) ══
    [fix: "epgyi koyunca UI'de aşırı donma yaptı"] İlk sürümde
    #chFlipInner'a KALICI OLARAK transform-style:preserve-3d + #chFlipWrap'e
@@ -14766,21 +14778,49 @@ function showChTransition(ch){
   document.getElementById('ct-ch-name').textContent=ch.name;
   document.getElementById('ct-ch-time').textContent=new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});
 
-  // [istek: "Çözünürlük ve ses bilgileride olsun 1920x1080p streo gibi"]
-  // Video henüz yeni kaynağı yüklemediyse boyutlar eskiyi gösterir; ilk
-  // anda gizleyip 'playing' anında gerçek değerlerle dolduruyoruz.
+  // [istek: "Bannerdaki çözünürlük gerçeği göstermiyor 1280x720p olan
+  // yayında 1080p gösteriyor"] Kök neden: video elemanının videoWidth/
+  // videoHeight değeri kanal değiştiğinde bir süre ÖNCEKİ kanaldan kalma
+  // değeri taşıyor (yeni kaynak henüz karar/decode etmedi) ve banner bazen
+  // bu ilk yanlış değerle kalıcı kalıyordu. Artık asıl kaynak olarak
+  // hls.js'in MANİFESTTEN gelen gerçek seviye çözünürlüğü kullanılıyor
+  // (hls.levels[currentLevel].width/height) — bu, video decode etmeden
+  // hazır olur ve kanal değişince LEVEL_SWITCHED ile hemen güncellenir.
+  // hls.js yoksa (native HLS/Plyr fallback) videoWidth/videoHeight'e
+  // düşülüyor ama o zaman da eski değer riskine karşı 'playing' event'i
+  // beklenip öyle dolduruluyor (loadedmetadata bazı akışlarda hâlâ eski
+  // boyutu rapor edebiliyor).
   const techEl=document.getElementById('ct-tech');
   const resEl=document.getElementById('ct-tech-res');
   const audEl=document.getElementById('ct-tech-aud');
+  const readRes=()=>{
+    if(hls && hls.levels && hls.levels[hls.currentLevel] && hls.levels[hls.currentLevel].height){
+      const L=hls.levels[hls.currentLevel];
+      return {w:L.width,h:L.height};
+    }
+    if(vid && vid.videoWidth) return {w:vid.videoWidth,h:vid.videoHeight};
+    return null;
+  };
   const fillTech=()=>{
-    if(!vid||!vid.videoWidth){ techEl.style.display='none'; return; }
-    resEl.textContent=vid.videoWidth+'×'+vid.videoHeight+'p';
+    const r=readRes();
+    if(!r){ techEl.style.display='none'; return; }
+    resEl.textContent=r.w+'×'+r.h+'p';
     const audLabel=vsAudioChannelLabel();
     if(audLabel){ audEl.textContent=audLabel; techEl.style.display='flex'; }
     else { techEl.style.display='none'; }
   };
   fillTech();
-  if(vid){ vid.removeEventListener('loadedmetadata',fillTech); vid.addEventListener('loadedmetadata',fillTech,{once:true}); }
+  if(vid){
+    vid.removeEventListener('playing',fillTech);
+    vid.addEventListener('playing',fillTech,{once:true});
+  }
+  if(hls){
+    try{ hls.off(Hls.Events.LEVEL_SWITCHED,fillTech); }catch(e){}
+    try{
+      if(typeof hls.once==='function') hls.once(Hls.Events.LEVEL_SWITCHED,fillTech);
+      else hls.on(Hls.Events.LEVEL_SWITCHED,fillTech);
+    }catch(e){}
+  }
 
   const nowProg=epgNow(ch.tvg_id,ch.name);
   const epgEl=document.getElementById('ct-epg');
