@@ -1,4 +1,4 @@
-  <!DOCTYPE html>
+   <!DOCTYPE html>
 <!--
   ==================================================================
   İÇİNDEKİLER / GEZİNME HARİTASI
@@ -23089,6 +23089,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function initAuth() {
       try {
         firebaseAuth = firebase.auth();
+        // [teşhis: "uygulama 5sn'den uzun sürede açılıyor" şikayeti] Bu
+        // fonksiyonun çağrıldığı an ile onAuthStateChanged'ın gerçekten
+        // tetiklendiği an arasındaki süreyi ölçüyoruz — Firebase Auth SDK
+        // sayfa açılışında önce IndexedDB'deki kayıtlı oturumu okur, bu adım
+        // bazı ortamlarda (kısıtlı IndexedDB'li TV WebView'leri, yavaş
+        // depolama) saniyeler sürebilir. Eşiği aşarsa debugLogs'a düşer ki
+        // admin panelinden GERÇEK darboğazın auth-restore mı yoksa
+        // watchUserStatus'un ilk RTDB okuması mı olduğu görülebilsin —
+        // ölçmeden zaman aşımı sürelerini rastgele kısaltmak, gerçek ağ/
+        // Firebase gecikmesi varsa kullanıcıyı erken "bağlantı kurulamadı"
+        // ekranına düşürüp mevcut sorunu daha kötü hale getirebilirdi.
+        window.__umitAuthInitAt = Date.now();
         // TV'de "her açılışta tekrar QR/kod ile giriş sorma, cihazı hatırla" isteği
         // için Firebase Auth oturumunun kalıcı depoda (IndexedDB/localStorage) tutulmasını
         // AÇIKÇA istiyoruz. Web SDK varsayılan olarak zaten LOCAL persistence kullanır,
@@ -23103,6 +23115,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         handleGoogleRedirectResult();
         firebaseAuth.onAuthStateChanged(async user => {
           currentUser = user;
+          // [teşhis, bkz. yukarıdaki not] auth-restore süresi.
+          try {
+            const authRestoreMs = Date.now() - (window.__umitAuthInitAt || Date.now());
+            if (authRestoreMs > 3000 && typeof pushDebugLog === 'function') {
+              pushDebugLog('warn', '[perf] Auth restore ' + authRestoreMs + 'ms sürdü (onAuthStateChanged ilk tetiklenme)');
+            }
+            window.__umitUserStatusWaitStart = Date.now();
+          } catch (e) {}
           if (authReadyResolve) { authReadyResolve(); authReadyResolve = null; }
           // Canlı yayın "Yönet" dişlisi ve yüzen top butonları currentUser'a
           // (admin/broadcaster olup olmama) bağlı olduğu için, auth durumu
@@ -23674,7 +23694,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       userStatusRef = firebaseDB.ref('users/' + user.uid);
       userStatusFirstSnapPromise = new Promise(resolve => { userStatusFirstSnapResolve = resolve; });
       userStatusRef.on('value', snap => {
-        if (userStatusFirstSnapResolve) { userStatusFirstSnapResolve(snap.val()); userStatusFirstSnapResolve = null; }
+        if (userStatusFirstSnapResolve) {
+          // [teşhis, bkz. initAuth'taki üstteki not] auth-restore bitiminden
+          // (window.__umitUserStatusWaitStart) bu ilk RTDB snapshot'ının
+          // gelişine kadar geçen süre — content'in gerçekten ne zaman
+          // açılabildiğini (renderAuthUI bu callback içinden senkron
+          // çağrılıyor) gösteren asıl ölçüm budur.
+          try {
+            const waitMs = Date.now() - (window.__umitUserStatusWaitStart || Date.now());
+            if (waitMs > 2000 && typeof pushDebugLog === 'function') {
+              pushDebugLog('warn', '[perf] users/{uid} ilk RTDB okuması ' + waitMs + 'ms sürdü');
+            }
+          } catch (e) {}
+          userStatusFirstSnapResolve(snap.val()); userStatusFirstSnapResolve = null;
+        }
         // FIX: Admin bir kullanıcıyı "Sil" ile users/{uid} kaydını kaldırdığında,
         // o kullanıcının cihazında oturum AÇIK kalmışsa (signOut yapılmadıysa) bu
         // dinleyici snap.val() = null alır ve val = {} olarak devam ederdi — yani
