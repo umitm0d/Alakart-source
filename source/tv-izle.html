@@ -6731,8 +6731,41 @@ async function fetchEPGMultiSource(){
   return _epgMultiFetchingPromise;
 }
 
-async function launch(){
+/* [istek: "fetch edilmeyince siyah ekran yerine kayıtlı listelere
+   gitsin"] Önceki davranış: liste (m3u/xtream) hiç yüklenemezse sadece
+   bir hata toast'ı gösterilip fonksiyon return ediyordu — #app henüz
+   hiç gösterilmediği (showApp() çağrılmadığı) için kullanıcı siyah/boş
+   bir yükleme ekranında kalakalıyordu. Artık aktif liste başarısız
+   olursa, DAHA ÖNCE bu çağrı zincirinde denenmemiş bir sonraki kayıtlı
+   listeye otomatik geçilip launch() o liste için tekrar deneniyor —
+   _triedPlIdxs ile hangi listelerin bu turda zaten denendiği takip
+   edilerek (tüm listeler tek tek denenip) sonsuz döngü engelleniyor.
+   Denenecek başka liste kalmazsa (hepsi başarısız ya da hiç liste yok)
+   en sonunda tek bir toplu hata mesajı gösterilir. */
+/* [istek: "fetch edilmeyince siyah ekran yerine kayıtlı listelere
+   gitsin"] launch() içindeki fetch/xtream hata yollarının ortak çıkışı.
+   Henüz bu turda denenmemiş başka bir kayıtlı liste varsa (tried Set'i
+   dışında kalan ilk liste, geçerli/silinmemiş olmalı) sessizce ona
+   geçip launch()'u tried Set'iyle birlikte tekrar çağırıyoruz —
+   kullanıcıya sadece "X listesi açılamadı, Y listesine geçiliyor" bilgi
+   toast'ı gösteriliyor, uygulama yüklenmemiş/boş kalmıyor. Denenecek
+   başka liste kalmadıysa (tüm listeler bu turda başarısız oldu ya da
+   sadece 1 liste vardı) klasik hata davranışına dönülüyor. */
+function launchFallbackOrFail(failedPl, err, tried){
+  const nextIdx = pls.findIndex((p,i)=>!tried.has(i));
+  if(nextIdx!==-1){
+    toast((failedPl.name||'Liste')+' açılamadı, '+(pls[nextIdx].name||'diğer liste')+' deneniyor...','warn');
+    actPl=nextIdx; savePls();
+    return launch(tried);
+  }
+  hideLoad();
+  toast(err && err.message ? err.message : 'Liste yüklenemedi','err');
+}
+
+async function launch(_triedPlIdxs){
   if(actPl===null||!pls[actPl])return;
+  const tried = _triedPlIdxs || new Set();
+  tried.add(actPl);
   const pl=pls[actPl];
   // [istek: "hızlı kayıtlı liste geçişlerde geçiş yapılan listenin adı
   // yazsın"] Yükleme ekranı artık liste adını baştan gösteriyor (sadece
@@ -6751,7 +6784,7 @@ async function launch(){
       pl.loaded=true;
       setLd(70);
       setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPGMultiSource();}catch(x){}
-    }catch(x){hideLoad();toast(x.message,'err');return;}
+    }catch(x){ return launchFallbackOrFail(pl,x,tried); }
   }else{
     try{
       setLd(20);
@@ -6761,7 +6794,7 @@ async function launch(){
       pl.loaded=true;
       const split=splitEmbedVodFromChannels(pl.channels);
       pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
-    }catch(x){hideLoad();toast(x.message,'err');return;}
+    }catch(x){ return launchFallbackOrFail(pl,x,tried); }
   }
   setLd(90);
   channels=pl.channels; epgData=pl.epgData||{};
@@ -7040,12 +7073,44 @@ async function updSrcConnBadge(pl){
    düşürüyordu. Liste indirme eski, çalışan 2 adımlı haline döndürüldü
    (video/stream oynatma tarafındaki ayrı STREAM_PROXY2 zinciri etkilenmedi,
    bu değişiklik sadece M3U liste indirmeyi ilgilendiriyor). */
+/* [istek: "Kısalinkleri fetch edemiyorum düzelt"] Kök sebep: kısa link
+   servisleri (tinyurl.com/bit.ly/is.gd/cutt.ly/t.ly/shorturl.at vb.)
+   DIRECT_DOMAINS'te olduğundan önce TARAYICIDA doğrudan fetch()
+   deneniyordu — ama redirect zincirinin sonundaki gerçek sunucu çoğu
+   zaman CORS header'ı döndürmüyor, tarayıcı bunu "Failed to fetch"
+   olarak fırlatıyor. Bunun ardından denenen TEK proxy (STREAM_PROXY) da
+   kısa linkin çok adımlı redirect zincirini her zaman doğru takip
+   edemiyordu (worker'a göre değişir). Artık kısa link olduğu tespit
+   edilen URL'ler için ayrı ve daha kapsamlı bir deneme sırası
+   uygulanıyor: doğrudan → STREAM_PROXY → STREAM_PROXY2 → son çare
+   XTREAM_RESOLVE_PROXY (bu worker redirect zincirini SUNUCU tarafında,
+   redirect:'follow' ile çözüp içeriği kendi CORS-izinli origin'inden
+   döndürüyor — embed çözümlemede zaten aynı prensiple kısa link/token'lı
+   redirect'ler için en güvenilir yöntem olduğu görülmüştü, bkz.
+   playResolvedEmbedUrl civarındaki XTREAM_RESOLVE_PROXY kullanımı). */
+const SHORT_LINK_DOMAINS=['tinyurl.com','bit.ly','is.gd','cutt.ly','t.ly','rebrand.ly','shorturl.at','rb.gy','tiny.cc','shorte.st','v.gd','clck.ru'];
+function isShortLink(url){ return SHORT_LINK_DOMAINS.some(d=>url.includes(d)); }
+
 async function fetchM3U(url){
   const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
   const proxyUrl = STREAM_PROXY+encodeURIComponent(url);
-  const attempts = isDirect
-    ? [{label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})}, {label:'proxy üzerinden', fn:()=>fetch(proxyUrl)}]
-    : [{label:'proxy üzerinden', fn:()=>fetch(proxyUrl)}, {label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})}];
+  const proxyUrl2 = STREAM_PROXY2+encodeURIComponent(url);
+  const resolveUrl = XTREAM_RESOLVE_PROXY+encodeURIComponent(url);
+
+  let attempts;
+  if(isShortLink(url)){
+    // Kısa link: doğrudan → proxy1 → proxy2 → sunucu-taraflı resolve (en geniş zincir)
+    attempts=[
+      {label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})},
+      {label:'proxy üzerinden', fn:()=>fetch(proxyUrl)},
+      {label:'2. proxy üzerinden', fn:()=>fetch(proxyUrl2)},
+      {label:'yönlendirme çözücü üzerinden', fn:()=>fetch(resolveUrl,{cache:'no-store'})}
+    ];
+  }else if(isDirect){
+    attempts=[{label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})}, {label:'proxy üzerinden', fn:()=>fetch(proxyUrl)}];
+  }else{
+    attempts=[{label:'proxy üzerinden', fn:()=>fetch(proxyUrl)}, {label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})}];
+  }
 
   let lastErr=null;
   for(const a of attempts){
