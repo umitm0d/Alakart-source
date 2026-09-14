@@ -6610,6 +6610,24 @@ async function fetchWithTimeout(url,opts,timeoutMs){
     clearTimeout(timer);
   }
 }
+/* [fix: "kısa linkleri (tinyurl.com/umit54 gibi) parse edemiyor"] Kök
+   sebep: fetchM3U() içinde kısa link servisleri (tinyurl.com/bit.ly/...)
+   için doğrudan→proxy1→proxy2→sunucu-taraflı resolve şeklinde 4 adımlı
+   geniş bir deneme zinciri VARDI (bkz. isShortLink/SHORT_LINK_DOMAINS
+   yukarıda), ama bu EPG/XMLTV indirme yolu (fetchEPGSingleSource) o
+   kontrolü hiç kullanmıyordu — sadece "isDirect ? [doğrudan,proxy] :
+   [proxy,doğrudan]" şeklinde 2 denemelik sabit bir sıra uyguluyordu ve
+   isShortLink() hiç çağrılmıyordu. Kullanıcı Ayarlar > "Özel XMLTV
+   Linki" alanına bir kısa link girdiğinde (ör. tinyurl.com/umit54),
+   redirect zincirinin sonundaki gerçek XMLTV sunucusu çoğu zaman CORS
+   header'ı döndürmediğinden doğrudan deneme "Failed to fetch" ile
+   patlıyor, ardından denenen tek proxy (STREAM_PROXY) de kısa linkin
+   redirect zincirini her zaman doğru takip edemiyordu — sonuç: kısa
+   linkli EPG hiç yüklenmiyordu. Artık kısa link tespit edilirse
+   fetchM3U ile AYNI 4 adımlı zincir (doğrudan → proxy1 → proxy2 →
+   XTREAM_RESOLVE_PROXY'nin sunucu-taraflı redirect çözümü) kullanılıyor;
+   XTREAM_RESOLVE_PROXY adımı da timeout korumalı hale getirildi (önceden
+   sadece bu fonksiyondaki diğer denemeler fetchWithTimeout kullanıyordu). */
 async function fetchEPGSingleSource(src){
   // [fix: "Kablo TV EPG bilgisi gelmiyor"] Bu fonksiyon eskiden HER hatayı
   // (network hatası, HTTP 4xx/5xx, boş/çok kısa gövde, XML parse hatası)
@@ -6637,7 +6655,14 @@ async function fetchEPGSingleSource(src){
   for(const url of src.urls){
     try{
       const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
-      const attempts = isDirect
+      const attempts = isShortLink(url)
+        ? [
+            ()=>fetchWithTimeout(url,{cache:'no-store'}),
+            ()=>fetchWithTimeout(STREAM_PROXY+encodeURIComponent(url)),
+            ()=>fetchWithTimeout(STREAM_PROXY2+encodeURIComponent(url)),
+            ()=>fetchWithTimeout(XTREAM_RESOLVE_PROXY+encodeURIComponent(url))
+          ]
+        : isDirect
         ? [()=>fetchWithTimeout(url,{cache:'no-store'}), ()=>fetchWithTimeout(STREAM_PROXY+encodeURIComponent(url))]
         : [()=>fetchWithTimeout(STREAM_PROXY+encodeURIComponent(url)), ()=>fetchWithTimeout(url,{cache:'no-store'})];
       for(const fn of attempts){
@@ -7088,6 +7113,32 @@ async function updSrcConnBadge(pl){
    döndürüyor — embed çözümlemede zaten aynı prensiple kısa link/token'lı
    redirect'ler için en güvenilir yöntem olduğu görülmüştü, bkz.
    playResolvedEmbedUrl civarındaki XTREAM_RESOLVE_PROXY kullanımı). */
+/* [fix: "tinyurl.com/umit54 gibi kısa linkler HÂLÂ parse edilemiyor"]
+   Yukarıdaki 4 adımlık zincir (doğrudan→proxy1→proxy2→resolve) teoride
+   geniş görünse de STREAM_PROXY/STREAM_PROXY2/XTREAM_RESOLVE_PROXY'nin
+   ÜÇÜ DE aslında video/stream (m3u8/ts) proxy'lemek için yazılmış
+   worker'lar — XTREAM_RESOLVE_PROXY özellikle segment linklerini yeniden
+   yazıyor (bkz. yukarıdaki tanım). Bir kısa link büyük/düz-metin bir M3U
+   playlist dosyasına (binlerce satır, çoğunlukla MB boyutunda) yönlendirdiğinde
+   bu stream-odaklı worker'lar içeriği ya boyut/mime-type varsayımları
+   yüzünden reddediyor ya da bozarak dönüyor olabilir — 4 denemenin de
+   aynı kısa link için tekrar tekrar başarısız olmasının sebebi muhtemelen
+   budur. Son çare olarak genel amaçlı, herhangi bir metin/JSON içeriğini
+   OLDUĞU GİBİ geçiren bir CORS proxy'si (api.allorigins.win — kod
+   tabanında zaten TMDB_PROXIES'te aynı amaçla kullanılıyor, bkz. aşağıda)
+   zincire ekleniyor. Ayrıca HİÇBİR denemede zaman aşımı yoktu (EPG
+   tarafında "sonsuza kadar yükleniyor" sorununa yol açan aynı kök sebep,
+   bkz. fetchWithTimeout yorumu) — artık her adım fetchWithTimeout
+   kullanıyor, tek bir takılan istek yüzünden liste yükleme ekranında
+   sonsuza dek kilitli kalınmıyor. */
+/* [fix: "büyük M3U listeleri proxy üzerinden zaman aşımına uğruyor"]
+   fetchWithTimeout varsayılan süresi (EPG_FETCH_TIMEOUT_MS=12sn) XMLTV
+   EPG dosyaları için ayarlanmıştı; M3U liste dosyaları (özellikle proxy
+   üzerinden geçerken) çok daha büyük olabildiğinden burada ayrı, daha
+   uzun bir süre kullanıyoruz — tek bir yavaş adım artık ne sonsuza kadar
+   asılı kalıyor (timeout var) ne de gereksiz erken kesiliyor. */
+const M3U_FETCH_TIMEOUT_MS=25000;
+const GENERIC_TEXT_PROXY='https://api.allorigins.win/raw?url=';
 const SHORT_LINK_DOMAINS=['tinyurl.com','bit.ly','is.gd','cutt.ly','t.ly','rebrand.ly','shorturl.at','rb.gy','tiny.cc','shorte.st','v.gd','clck.ru'];
 function isShortLink(url){ return SHORT_LINK_DOMAINS.some(d=>url.includes(d)); }
 
@@ -7096,20 +7147,25 @@ async function fetchM3U(url){
   const proxyUrl = STREAM_PROXY+encodeURIComponent(url);
   const proxyUrl2 = STREAM_PROXY2+encodeURIComponent(url);
   const resolveUrl = XTREAM_RESOLVE_PROXY+encodeURIComponent(url);
+  const genericProxyUrl = GENERIC_TEXT_PROXY+encodeURIComponent(url);
+  const ft=(u,opts)=>fetchWithTimeout(u,opts,M3U_FETCH_TIMEOUT_MS);
 
   let attempts;
   if(isShortLink(url)){
-    // Kısa link: doğrudan → proxy1 → proxy2 → sunucu-taraflı resolve (en geniş zincir)
+    // Kısa link: doğrudan → proxy1 → proxy2 → sunucu-taraflı resolve →
+    // genel metin proxy'si (en geniş zincir; sonuncusu M3U gibi büyük
+    // düz-metin içerikler için en güvenilir çünkü stream-odaklı değil).
     attempts=[
-      {label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})},
-      {label:'proxy üzerinden', fn:()=>fetch(proxyUrl)},
-      {label:'2. proxy üzerinden', fn:()=>fetch(proxyUrl2)},
-      {label:'yönlendirme çözücü üzerinden', fn:()=>fetch(resolveUrl,{cache:'no-store'})}
+      {label:'doğrudan', fn:()=>ft(url,{cache:'no-store'})},
+      {label:'proxy üzerinden', fn:()=>ft(proxyUrl)},
+      {label:'2. proxy üzerinden', fn:()=>ft(proxyUrl2)},
+      {label:'yönlendirme çözücü üzerinden', fn:()=>ft(resolveUrl,{cache:'no-store'})},
+      {label:'genel proxy üzerinden', fn:()=>ft(genericProxyUrl,{cache:'no-store'})}
     ];
   }else if(isDirect){
-    attempts=[{label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})}, {label:'proxy üzerinden', fn:()=>fetch(proxyUrl)}];
+    attempts=[{label:'doğrudan', fn:()=>ft(url,{cache:'no-store'})}, {label:'proxy üzerinden', fn:()=>ft(proxyUrl)}];
   }else{
-    attempts=[{label:'proxy üzerinden', fn:()=>fetch(proxyUrl)}, {label:'doğrudan', fn:()=>fetch(url,{cache:'no-store'})}];
+    attempts=[{label:'proxy üzerinden', fn:()=>ft(proxyUrl)}, {label:'doğrudan', fn:()=>ft(url,{cache:'no-store'})}];
   }
 
   let lastErr=null;
