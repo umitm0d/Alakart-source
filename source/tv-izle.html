@@ -6684,12 +6684,12 @@ async function fetchEPGSingleSource(src){
   for(const url of src.urls){
     try{
       const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
-      // [fix: "kısa link XMLTV/EPG de fetch edilemiyor"] fetchM3U'daki
-      // aynı düzeltme burada da uygulandı: stream-odaklı own worker'lardan
-      // ÖNCE, düz metin/XML için daha uygun olan iki genel proxy deneniyor
-      // (GENERIC_TEXT_PROXY/2 — bkz. fetchM3U üstündeki tanım ve yorumlar).
+      // [istek: "burda çalışıyor, bunun gibi yap"] Kısa linkler için önce
+      // kanıtlanmış genel proxy (turk.sadecenjoy), sonra doğrudan — bkz.
+      // fetchM3U üstündeki aynı gerekçe.
       const attempts = isShortLink(url)
         ? [
+            ...(GENERIC_TEXT_PROXY_OWN ? [()=>fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(url),{cache:'no-store'})] : []),
             ()=>fetchWithTimeout(url,{cache:'no-store'}),
             ()=>fetchWithTimeout(GENERIC_TEXT_PROXY+encodeURIComponent(url),{cache:'no-store'}),
             ()=>fetchWithTimeout(GENERIC_TEXT_PROXY2+encodeURIComponent(url),{cache:'no-store'}),
@@ -7173,6 +7173,20 @@ async function updSrcConnBadge(pl){
    uzun bir süre kullanıyoruz — tek bir yavaş adım artık ne sonsuza kadar
    asılı kalıyor (timeout var) ne de gereksiz erken kesiliyor. */
 const M3U_FETCH_TIMEOUT_MS=25000;
+/* [fix: "corsproxy.io / codetabs de çalışmıyor"] Üçüncü parti ücretsiz
+   CORS proxy'leri (allorigins, codetabs, corsproxy.io) sürekli politika
+   değiştiriyor — rate-limit, ülke engeli, "sadece localhost" gibi
+   kısıtlamalar getirip zinciri sessizce kırabiliyorlar; bunlara bel
+   bağlamak kalıcı bir çözüm değil. Asıl güvenilir yöntem: STREAM_PROXY/
+   STREAM_PROXY2/XTREAM_RESOLVE_PROXY gibi KENDİ Cloudflare Worker'ınız —
+   bu üçü zaten çalışıyor. Aynı prensiple, genel amaçlı (herhangi bir
+   URL'i sunucu tarafında çekip CORS header'ıyla dönen) bir worker daha
+   deploy edip adresini aşağıya yapıştırın (bkz. genel-proxy-worker.js —
+   deploy adımları dosyanın başında yazıyor). Deploy edip adresi
+   girdiğinizde bu, zincirdeki EN GÜVENİLİR adım olur ve üçüncü parti
+   proxy'ler sadece o da (ihtimal dışı) çökerse devreye giren son çare
+   olarak kalır. */
+const GENERIC_TEXT_PROXY_OWN = 'https://turk.sadecenjoy.workers.dev/proxy?url='; // [istek: "burda çalışıyor, bunun gibi yap"] umidotivi9-1-1.html'de M3U/kısa-link/logo/config gibi her türlü içerik için başarıyla kullanılan, kanıtlanmış genel proxy worker'ı.
 const GENERIC_TEXT_PROXY='https://api.allorigins.win/raw?url=';
 /* [fix: "tinyurl.com/umit54 hâlâ parse edilmiyor"] allorigins.win tek
    başına bir SPOF (tek arıza noktası) olabilir — ücretsiz/paylaşımlı bir
@@ -7196,31 +7210,36 @@ const GENERIC_TEXT_PROXY='https://api.allorigins.win/raw?url=';
    zincirimizde tek seferlik denemeler için yeterli). */
 const GENERIC_TEXT_PROXY2='https://api.codetabs.com/v1/proxy?quest=';
 const SHORT_LINK_DOMAINS=['tinyurl.com','bit.ly','is.gd','cutt.ly','t.ly','rebrand.ly','shorturl.at','rb.gy','tiny.cc','shorte.st','v.gd','clck.ru'];
-function isShortLink(url){ return SHORT_LINK_DOMAINS.some(d=>url.includes(d)); }
+// [istek: "burda çalışıyor, bunun gibi yap"] umidotivi9-1-1.html'deki daha
+// geniş kısa-link regex'i buraya taşındı — mth.tc, t.co, goo.gl, ow.ly,
+// short.io, adf.ly, linktr.ee, lnkd.in, buff.ly ve genel ".tc/.cc/.ly"
+// uzantılı servisleri de yakalıyor (eski liste bunları kaçırıyordu).
+const SHORT_LINK_RE=/^https?:\/\/(?:mth\.tc|bit\.ly|tinyurl\.com|t\.co|goo\.gl|ow\.ly|short\.io|rb\.gy|is\.gd|v\.gd|cutt\.ly|tiny\.cc|clck\.ru|shorte\.st|adf\.ly|linktr\.ee|lnkd\.in|buff\.ly|ht\.ly|cli\.re|tr\.im|su\.pr|x\.co|mcaf\.ee|po\.st|go2l\.ink|ref\.so|[a-z0-9-]+\.tc|[a-z0-9-]+\.cc|[a-z0-9-]+\.ly)\//i;
+function isShortLink(url){ return SHORT_LINK_RE.test(url) || SHORT_LINK_DOMAINS.some(d=>url.includes(d)); }
 
 async function fetchM3U(url){
   const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
   const proxyUrl = STREAM_PROXY+encodeURIComponent(url);
   const proxyUrl2 = STREAM_PROXY2+encodeURIComponent(url);
   const resolveUrl = XTREAM_RESOLVE_PROXY+encodeURIComponent(url);
+  const ownProxyUrl = GENERIC_TEXT_PROXY_OWN ? GENERIC_TEXT_PROXY_OWN+encodeURIComponent(url) : null;
   const genericProxyUrl = GENERIC_TEXT_PROXY+encodeURIComponent(url);
   const genericProxyUrl2 = GENERIC_TEXT_PROXY2+encodeURIComponent(url);
   const ft=(u,opts)=>fetchWithTimeout(u,opts,M3U_FETCH_TIMEOUT_MS);
 
   let attempts;
   if(isShortLink(url)){
-    // [fix: "kısa link listeleri hâlâ fetch edilemiyor" — sıralama düzeltmesi]
-    // STREAM_PROXY/STREAM_PROXY2/XTREAM_RESOLVE_PROXY video/stream
-    // proxy'lemek için yazılmış worker'lar; M3U gibi büyük düz-metin
-    // playlist dosyalarını reddedebiliyor/bozabiliyorlar (bkz. yukarıdaki
-    // yorumlar). Buna rağmen eskiden bu 3 worker genel proxy'lerden ÖNCE
-    // deneniyordu — yani doğru yöntem denenene kadar 3 ayrı zaman aşımı
-    // (~M3U_FETCH_TIMEOUT_MS×3) boşuna bekleniyordu. Artık sıra: doğrudan
-    // → genel metin proxy'si 1 (allorigins) → genel metin proxy'si 2
-    // (codetabs) — düz metin/playlist içerik için en uygun ve en hızlı
-    // başarılı olan adımlar önce denenir; kendi stream worker'larımız ve
-    // sunucu-taraflı resolve son çare olarak zincirde kalır.
+    // [istek: "burda çalışıyor, bunun gibi yap"] umidotivi9-1-1.html'de
+    // kanıtlanmış sıra: kısa linkler için ÖNCE genel proxy (turk.sadecenjoy
+    // — kısa linkin redirect zincirini sunucu tarafında takip ediyor, CORS
+    // hiç devreye girmiyor), o başarısız olursa doğrudan denenir. Eskiden
+    // burada tam tersi sıra vardı (önce doğrudan) — çalışan sistemdeki
+    // mantık bu şekilde: kısa link + tarayıcı CORS ikilisi doğrudan
+    // denemenin genelde baştan kaybettiği bir kombinasyon olduğundan proxy
+    // öne alındı. STREAM_PROXY/STREAM_PROXY2/XTREAM_RESOLVE_PROXY ve diğer
+    // genel proxy'ler (allorigins/codetabs) hâlâ son çare olarak zincirde.
     attempts=[
+      ...(ownProxyUrl ? [{label:'kendi genel proxy üzerinden', fn:()=>ft(ownProxyUrl,{cache:'no-store'})}] : []),
       {label:'doğrudan', fn:()=>ft(url,{cache:'no-store'})},
       {label:'genel proxy üzerinden', fn:()=>ft(genericProxyUrl,{cache:'no-store'})},
       {label:'2. genel proxy üzerinden', fn:()=>ft(genericProxyUrl2,{cache:'no-store'})},
