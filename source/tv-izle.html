@@ -6723,7 +6723,7 @@ async function fetchEPGMultiSource(){
       merged[ch].sort((a,b)=>(a.start?+a.start:0)-(b.start?+b.start:0));
     }
     epgNames=mergedNames;
-    epgNameIndex=null; // yeni EPG verisiyle bir sonraki resolveEpgId çağrısında yeniden kurulacak
+    epgNameIndex=null; // yeni EPG verisiyle bir sonraki resolveEpgId çağrısında hem sıkı hem gevşek indeks (epgNameIndexLoose) buildEpgNameIndex() ile yeniden kurulacak
     _epgMultiCache=merged;
     _epgMultiFetchingPromise=null;
     return merged;
@@ -7140,18 +7140,48 @@ function xd(s){if(!s)return null;const m=s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(
    isimlerdir, ör. "TRT1", "trt1.tr") normalize edilmiş bir isim indeksi
    kurup kanal adına göre arıyoruz. */
 let epgNameIndex=null; // normalize edilmiş isim -> gerçek epgData anahtarı
+let epgNameIndexLoose=null; // gevşek normalize isim -> gerçek epgData anahtarı (bkz. normEpgNameLoose)
 /* Kanal adındaki kalite/kaynak süslemelerini ("4K", "TR:", "HD", ".b",
    "FHD", parantez içleri vb.) ve noktalama/boşlukları atıp sade, büyük
    harf bir karşılaştırma anahtarı üretir — "4K TR: TRT 1 HD .b" ve
    "TRT 1" ve "TRT1.tr" bu haliyle aynı "TRT1" anahtarına iner. */
+/* [istek: "Beinsports1 kategorisindeki bütün kanallar Beinsports1
+   epgsini göstersin"] Kök sebep: "BEIN SPORTS 1 FEED", "BEIN 1 FEED",
+   "BEIN SPORTS 8K FEED" gibi varyasyonlardaki "FEED" (ve "1"/"2" hariç
+   benzer kaynak/besleme etiketleri) kelimesi kalite etiketleri
+   (4K/8K/FHD/HD) gibi TEMİZLENMİYORDU — bu yüzden "BEIN SPORTS 1" ile
+   "BEIN SPORTS 1 FEED" farklı normalize anahtara düşüp AYRI kanallar
+   gibi eşleşiyordu (biri EPG buluyor, diğeri bulamıyordu). "FEED" ve
+   benzer kaynak-sağlayıcı eklerini de kalite etiketleriyle aynı satırda
+   siliyoruz — böylece aynı yayının 4K/8K/FHD/FEED/HD gibi TÜM
+   varyasyonları tek bir normalize isme (ör. "BEİNSPORTS1") inip otomatik
+   olarak aynı EPG kaydını paylaşıyor; bu davranış tüm kanallar için
+   genel bir kural, sadece BEIN'e özel değil. */
 function normEpgName(s){
   if(!s) return '';
   let n=String(s);
   n=n.replace(/\.[a-z]{1,3}$/i,''); // sondaki ".tr", ".b", ".hd" gibi kaynak/ülke uzantısı (tek harfli sunucu etiketleri dahil)
   n=n.toLocaleUpperCase('tr-TR');
-  n=n.replace(/\b(4K|8K|FHD|UHD|HD\+?|SD|TR|TÜRKÇE|LIVE|CANLI)\b/g,' ');
+  n=n.replace(/\b(4K|8K|FHD|UHD|HD\+?|SD|TR|TÜRKÇE|LIVE|CANLI|FEED|BACKUP|YEDEK|ALT|B|C|D|720P|1080P|1080I|480P)\b/g,' ');
   n=n.replace(/[().:|_\-–—]/g,' ');
   n=n.replace(/[^A-ZÇĞİıÖŞÜ0-9]/g,'');
+  return n;
+}
+/* [istek: "Beinsports1 kategorisindeki bütün kanallar Beinsports1
+   epgsini göstersin"] "BEIN 1 FEED" (→BEIN1) ile "BEIN SPORTS 1 FEED"
+   (→BEINSPORTS1) gibi, aynı yayını farklı sözcük sırası/eksik kelimeyle
+   ("SPORTS" bazen var bazen yok) adlandıran varyasyonlar normEpgName
+   sonrası hâlâ FARKLI anahtara düşebiliyor — biri diğerinin öneki
+   olmadığından mevcut prefix-eşleşme de bunları yakalayamıyor. Bu daha
+   "gevşek" ikinci normalize adımı, marka/kategori kelimelerini
+   (SPORTS/SPOR/TV/CHANNEL/KANAL vb.) TAMAMEN atıp sadece harf+rakam
+   çekirdeğini bırakır — "BEIN 1" ve "BEIN SPORTS 1" ikisi de "BEIN1"e
+   iner. Sadece tam ve prefix eşleşme SONUÇSUZ kalırsa devreye giriyor
+   (ör. "TRT1" ile "TRT1HABER" gibi FARKLI kanalları yanlışlıkla
+   birleştirmeyi önlemek için önce daha sıkı kurallar deneniyor). */
+function normEpgNameLoose(s){
+  let n=normEpgName(s);
+  n=n.replace(/(SPORTS?|SPOR|TV|CHANNEL|KANAL|HABER|NEWS)/g,'');
   return n;
 }
 // [performans] resolveEpgId'nin kısmi (prefix) eşleşme taraması O(indeks
@@ -7164,11 +7194,14 @@ function normEpgName(s){
 let _resolveEpgIdCache=null;
 function buildEpgNameIndex(){
   const idx={};
+  const idxLoose={};
   // Öncelik 1: XMLTV'nin kendi <display-name>'leri (varsa) — en güvenilir.
   for(const id in epgNames){
     for(const dn of epgNames[id]){
       const key=normEpgName(dn);
       if(key && !(key in idx)) idx[key]=id;
+      const lkey=normEpgNameLoose(dn);
+      if(lkey && !(lkey in idxLoose)) idxLoose[lkey]=id;
     }
   }
   // Öncelik 2: epgData'nın anahtarları (tvg-id'ler) — bazı kaynaklarda
@@ -7177,8 +7210,11 @@ function buildEpgNameIndex(){
   for(const id in epgData){
     const key=normEpgName(id);
     if(key && !(key in idx)) idx[key]=id;
+    const lkey=normEpgNameLoose(id);
+    if(lkey && !(lkey in idxLoose)) idxLoose[lkey]=id;
   }
   epgNameIndex=idx;
+  epgNameIndexLoose=idxLoose;
   _resolveEpgIdCache={};
 }
 /* tvg-id ile doğrudan eşleşme yoksa kanal adına göre epgData anahtarı
@@ -7207,6 +7243,16 @@ function resolveEpgId(id,name){
       }
       result=best;
     }
+  }
+  // [istek: "Beinsports1 kategorisindeki bütün kanallar Beinsports1
+  // epgsini göstersin"] Sıkı (tam+prefix) eşleşme hiçbir şey bulamadıysa,
+  // son çare olarak gevşek anahtarla (SPORTS/KANAL/TV gibi kategori
+  // kelimeleri atılmış hâliyle) dene — "BEIN 1 FEED" ile
+  // "BEIN SPORTS 1 FEED" gibi sadece marka+numarası ortak olan
+  // varyasyonlar burada birleşir.
+  if(!result){
+    const lkey=normEpgNameLoose(name);
+    if(lkey && epgNameIndexLoose && epgNameIndexLoose[lkey]) result=epgNameIndexLoose[lkey];
   }
   if(_resolveEpgIdCache) _resolveEpgIdCache[cacheKey]=result;
   return result;
@@ -7337,6 +7383,18 @@ function weOnAccordionToggle(){
   if(sec && sec.classList.contains('open')) weGuideInit();
 }
 
+/* [performans] Önceki sürümde weToggleReminder() ve weCheckReminders()
+   her seferinde weRenderGrid()'i TAM olarak yeniden çağırıyordu — yani
+   "Hatırlat"a her basışta yüzlerce kanal için resolveEpgId + filtre +
+   sort + tüm DOM düğümlerinin sıfırdan yaratılması tekrar çalışıyordu.
+   Kullanıcının modal kapanır kapanmaz hissettiği asıl kasma buydu.
+   Çözüm: render sırasında oluşturulan her .we-prog hücresini kendi
+   hatırlatıcı anahtarıyla (rk) birlikte weCellsByKey'e kaydediyoruz;
+   hatırlatıcı eklenip/kaldırıldığında SADECE o hücrenin class'ı
+   güncelleniyor — grid'e hiç dokunulmuyor. weCellsByKey her tam
+   weRenderGrid() çağrısında (gün değişimi/arama) sıfırdan dolduruluyor. */
+let weCellsByKey=new Map();
+
 function weRenderGrid(){
   const grid=document.getElementById('we-grid');
   if(!channels || !channels.length) return;
@@ -7349,6 +7407,7 @@ function weRenderGrid(){
 
   const frag=document.createDocumentFragment();
   let shown=0;
+  weCellsByKey=new Map();
 
   for(let chIdx=0;chIdx<channels.length;chIdx++){
     const ch=channels[chIdx];
@@ -7388,6 +7447,7 @@ function weRenderGrid(){
         cell.className='we-prog'+(isNow?' now':'')+(hasRem?' reminded':'');
         cell.innerHTML=`<div class="we-ptime">${isNow?'<span class="we-pnow-bdg">CANLI</span> ':''}${fmt(p.start)}-${fmt(p.stop)}</div><div class="we-ptitle">${e(p.title||'İsimsiz Program')}</div>`;
         cell.onclick=(function(ch,rid,p,isNow){ return ()=>weOpenModal(ch,rid,p,isNow); })(ch,rid,p,isNow);
+        weCellsByKey.set(rk,cell);
         progsWrap.appendChild(cell);
       }
     }
@@ -7423,11 +7483,17 @@ function weRefreshModalRemindBtn(){
   document.getElementById('we-modal-remind-btn').classList.toggle('set',has);
   document.getElementById('we-modal-remind-txt').textContent=has?'Hatırlatma Kuruldu':'Hatırlat';
 }
+/* [performans/düzeltme] Artık weRenderGrid() TEKRAR çağrılmıyor — sadece
+   ilgili tek .we-prog hücresine (varsa, weCellsByKey üzerinden O(1))
+   .reminded class'ı ekleniyor/kaldırılıyor. Grid görünürken de
+   görünmezken de (panel kapalıyken hücre DOM'da yoksa Map'te de yoktur,
+   sorun çıkarmaz) çalışır. */
 function weToggleReminder(){
   if(!weModalCtx) return;
   weLoadReminders();
   const rk=weRemKey(weModalCtx.chId, weModalCtx.prog);
-  if(weReminders[rk]){
+  const willAdd=!weReminders[rk];
+  if(!willAdd){
     delete weReminders[rk];
     toast('Hatırlatıcı kaldırıldı','info');
   }else{
@@ -7437,7 +7503,8 @@ function weToggleReminder(){
   weSaveReminders();
   weRefreshModalRemindBtn();
   weUpdateReminderCount();
-  weRenderGrid();
+  const cell=weCellsByKey.get(rk);
+  if(cell) cell.classList.toggle('reminded', willAdd);
 }
 function weUpdateReminderCount(){
   weLoadReminders();
@@ -7454,6 +7521,9 @@ function weShowReminderList(){
   const lines=keys.map(k=>{ const r=weReminders[k]; return `• ${r.chName} — ${fmt(new Date(r.start))} ${r.title}`; }).join('\n');
   alert('Hatırlatıcılar:\n\n'+lines);
 }
+/* [performans] Burada da weRenderGrid() çağrısı kaldırıldı — bir program
+   başladığında/hatırlatıcı süresi dolduğunda artık sadece Map'teki ilgili
+   hücrenin .reminded class'ı kaldırılıyor (varsa), tüm grid'e dokunulmuyor. */
 function weCheckReminders(){
   if(!weReminders) return;
   const off=getEpgHourOffset()*3600000;
@@ -7464,20 +7534,19 @@ function weCheckReminders(){
     if(r.start && now>=r.start && now<r.stop+120000){
       weShowReminderToast(r);
       delete weReminders[rk]; changed=true;
+      const cell=weCellsByKey.get(rk); if(cell) cell.classList.remove('reminded');
     }else if(r.stop && now>=r.stop+120000){
       delete weReminders[rk]; changed=true;
+      const cell=weCellsByKey.get(rk); if(cell) cell.classList.remove('reminded');
     }
   }
-  if(changed){
-    weSaveReminders(); weUpdateReminderCount();
-    const sec=document.getElementById('as-collapse-wrap-weguide');
-    if(sec && sec.classList.contains('open')) weRenderGrid();
-  }
+  if(changed){ weSaveReminders(); weUpdateReminderCount(); }
 }
 function weShowReminderToast(r){
   const old=document.querySelector('.we-remind-toast'); if(old) old.remove();
   const t=document.createElement('div'); t.className='we-remind-toast';
   t.innerHTML=`<div class="we-remind-toast-ico"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 002 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4a1.5 1.5 0 00-3 0v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg></div>
+
     <div class="we-remind-toast-txt"><b>${e(r.title)}</b>${e(r.chName)} şimdi başlıyor</div>
     <button class="we-remind-toast-x" onclick="this.parentElement.remove()">✕</button>`;
   document.body.appendChild(t);
