@@ -6684,9 +6684,15 @@ async function fetchEPGSingleSource(src){
   for(const url of src.urls){
     try{
       const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
+      // [fix: "kısa link XMLTV/EPG de fetch edilemiyor"] fetchM3U'daki
+      // aynı düzeltme burada da uygulandı: stream-odaklı own worker'lardan
+      // ÖNCE, düz metin/XML için daha uygun olan iki genel proxy deneniyor
+      // (GENERIC_TEXT_PROXY/2 — bkz. fetchM3U üstündeki tanım ve yorumlar).
       const attempts = isShortLink(url)
         ? [
             ()=>fetchWithTimeout(url,{cache:'no-store'}),
+            ()=>fetchWithTimeout(GENERIC_TEXT_PROXY+encodeURIComponent(url),{cache:'no-store'}),
+            ()=>fetchWithTimeout(GENERIC_TEXT_PROXY2+encodeURIComponent(url),{cache:'no-store'}),
             ()=>fetchWithTimeout(STREAM_PROXY+encodeURIComponent(url)),
             ()=>fetchWithTimeout(STREAM_PROXY2+encodeURIComponent(url)),
             ()=>fetchWithTimeout(XTREAM_RESOLVE_PROXY+encodeURIComponent(url))
@@ -7175,9 +7181,20 @@ const GENERIC_TEXT_PROXY='https://api.allorigins.win/raw?url=';
    adım (doğrudan/proxy1/proxy2/resolve) stream-odaklı worker'lar olduğu
    için düz metin M3U'da hâlâ başarısız kalabiliyordu; artık tek bir genel
    proxy'ye bel bağlamak yerine İKİNCİ bağımsız bir genel CORS proxy'si
-   (corsproxy.io) de son çare olarak zincire ekleniyor — ikisi aynı anda
-   düşme ihtimali çok daha düşük.*/
-const GENERIC_TEXT_PROXY2='https://corsproxy.io/?url=';
+   de son çare olarak zincire ekleniyor — ikisi aynı anda düşme ihtimali
+   çok daha düşük. */
+/* [fix: "kısa linkler hâlâ parse edilmiyor" — kök sebep bulundu]
+   İkinci genel proxy olarak buraya önceden corsproxy.io konmuştu, ama bu
+   servis ücretsiz kullanımını SADECE localhost/geliştirme ortamıyla
+   sınırladı — gerçek bir domain/dosyadan (yani bu uygulamanın çalıştığı
+   HER production ortamı: TVBox, App24/AppCreator24 WebView, gerçek site)
+   yapılan istekleri artık reddediyor. Yani bu proxy zaten HİÇBİR ZAMAN
+   çalışmıyordu ve kısa link zinciri sessizce son adıma kadar düşüp
+   başarısız oluyordu. api.codetabs.com/v1/proxy ile değiştirildi (aynı
+   "?quest=<url>" deseniyle çalışan, origin kısıtlaması olmayan, ücretsiz
+   genel amaçlı bir CORS proxy — 5 istek/sn limiti var ama bizim
+   zincirimizde tek seferlik denemeler için yeterli). */
+const GENERIC_TEXT_PROXY2='https://api.codetabs.com/v1/proxy?quest=';
 const SHORT_LINK_DOMAINS=['tinyurl.com','bit.ly','is.gd','cutt.ly','t.ly','rebrand.ly','shorturl.at','rb.gy','tiny.cc','shorte.st','v.gd','clck.ru'];
 function isShortLink(url){ return SHORT_LINK_DOMAINS.some(d=>url.includes(d)); }
 
@@ -7192,18 +7209,24 @@ async function fetchM3U(url){
 
   let attempts;
   if(isShortLink(url)){
-    // Kısa link: doğrudan → proxy1 → proxy2 → sunucu-taraflı resolve →
-    // genel metin proxy'si 1 → genel metin proxy'si 2 (en geniş zincir;
-    // son ikisi M3U gibi büyük düz-metin içerikler için en güvenilir
-    // çünkü stream-odaklı değil, iki BAĞIMSIZ servis olduğundan biri
-    // rate-limit/kapalıyken diğeri genelde çalışır).
+    // [fix: "kısa link listeleri hâlâ fetch edilemiyor" — sıralama düzeltmesi]
+    // STREAM_PROXY/STREAM_PROXY2/XTREAM_RESOLVE_PROXY video/stream
+    // proxy'lemek için yazılmış worker'lar; M3U gibi büyük düz-metin
+    // playlist dosyalarını reddedebiliyor/bozabiliyorlar (bkz. yukarıdaki
+    // yorumlar). Buna rağmen eskiden bu 3 worker genel proxy'lerden ÖNCE
+    // deneniyordu — yani doğru yöntem denenene kadar 3 ayrı zaman aşımı
+    // (~M3U_FETCH_TIMEOUT_MS×3) boşuna bekleniyordu. Artık sıra: doğrudan
+    // → genel metin proxy'si 1 (allorigins) → genel metin proxy'si 2
+    // (codetabs) — düz metin/playlist içerik için en uygun ve en hızlı
+    // başarılı olan adımlar önce denenir; kendi stream worker'larımız ve
+    // sunucu-taraflı resolve son çare olarak zincirde kalır.
     attempts=[
       {label:'doğrudan', fn:()=>ft(url,{cache:'no-store'})},
+      {label:'genel proxy üzerinden', fn:()=>ft(genericProxyUrl,{cache:'no-store'})},
+      {label:'2. genel proxy üzerinden', fn:()=>ft(genericProxyUrl2,{cache:'no-store'})},
       {label:'proxy üzerinden', fn:()=>ft(proxyUrl)},
       {label:'2. proxy üzerinden', fn:()=>ft(proxyUrl2)},
-      {label:'yönlendirme çözücü üzerinden', fn:()=>ft(resolveUrl,{cache:'no-store'})},
-      {label:'genel proxy üzerinden', fn:()=>ft(genericProxyUrl,{cache:'no-store'})},
-      {label:'2. genel proxy üzerinden', fn:()=>ft(genericProxyUrl2,{cache:'no-store'})}
+      {label:'yönlendirme çözücü üzerinden', fn:()=>ft(resolveUrl,{cache:'no-store'})}
     ];
   }else if(isDirect){
     attempts=[{label:'doğrudan', fn:()=>ft(url,{cache:'no-store'})}, {label:'proxy üzerinden', fn:()=>ft(proxyUrl)}];
@@ -7243,6 +7266,7 @@ async function fetchM3U(url){
 }
 
 function parseM3U(txt){
+  if(txt.charCodeAt(0)===0xFEFF) txt=txt.slice(1); // BOM'lu M3U'larda ilk #EXTINF eşleşmesin diye
   const lines=txt.split('\n'),out=[];let m={},n=1;
   for(const raw of lines){
     const l=raw.trim();
