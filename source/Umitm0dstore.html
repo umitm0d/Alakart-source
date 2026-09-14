@@ -24043,6 +24043,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // ses/görüntü kesinlikle dursun hem de kapatma işlemleri (presence
       // temizliği, sohbet dinleyicisi vb.) hâlâ geçerli auth ile çalışsın.
       try {
+        if (typeof tvStopWatchingCloudPls === 'function') tvStopWatchingCloudPls();
+      } catch (e) {}
+      try {
         if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') {
           liveCloseWatch();
         }
@@ -57059,6 +57062,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               tvPendingLaunch = null;
               tvSendLoadAndLaunch(p);
             }
+            // [yeni özellik: "telefondan m3u eklenince TV ekranı açıkken bile
+            // anlık görünsün"] iframe mesaj almaya hazır olur olmaz bulut
+            // listesi dinleyicisini başlatıyoruz — daha erken başlatılırsa
+            // (iframe henüz load olmadan) gelen ilk postMessage kaybolabilirdi.
+            tvWatchCloudPlsLive();
           }, { once: true });
           iframe.srcdoc = html;
         } catch (e) {
@@ -57309,6 +57317,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return 'x|' + (p.xtream.url || '') + '|' + (p.xtream.user || p.xtream.username || '') + '|' + (p.xtream.pass || p.xtream.password || '');
         }
         return 'm|' + (p.url || '');
+      }
+      // [yeni özellik: "telefondan m3u eklenince TV ekranı açıkken bile
+      // anlık görünsün"] Önceden buluttaki tvStorage/umittv_pls kaydı
+      // SADECE TV İzle her yeniden açıldığında (ensureTvLoaded →
+      // tvPullCloudStorageIfLoggedIn) bir kereliğine okunuyordu — TV
+      // ekranı açık kalırken başka bir cihazdan eklenen liste, kullanıcı
+      // TV İzle'yi kapatıp tekrar açana kadar hiç görünmüyordu. Bu iki
+      // fonksiyon, TV İzle iframe'i açıkken bu yola CANLI bir RTDB
+      // dinleyicisi ekliyor: değişiklik geldiğinde iframe'e postMessage
+      // ile haber veriyor (bkz. tv-izle dosyasındaki 'cloud-pls-update'
+      // handler'ı). Giriş yapılmamışsa hiçbir şey yapmaz; TV İzle
+      // kapatılınca (closeTv) dinleyici mutlaka kapatılır — aksi halde
+      // kullanıcı çıkış yapıp başka bir hesapla girse bile eski uid'in
+      // referansı sızıp yanlış hesabın verisini dinlemeye devam edebilirdi.
+      let tvCloudPlsRef = null;
+      function tvWatchCloudPlsLive() {
+        tvStopWatchingCloudPls(); // olası eski dinleyiciyi (varsa) önce kapat
+        if (typeof currentUser === 'undefined' || !currentUser || !currentUser.uid) return;
+        if (typeof firebaseDB === 'undefined' || !firebaseDB) return;
+        tvCloudPlsRef = firebaseDB.ref('users/' + currentUser.uid + '/tvStorage/umittv_pls');
+        tvCloudPlsRef.on('value', snap => {
+          const val = snap.val();
+          if (typeof val !== 'string') return;
+          const iframe = document.getElementById('tvIframe');
+          if (!iframe || !tvIframeReady || !iframe.contentWindow) return;
+          try {
+            iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'cloud-pls-update', data: val }, '*');
+          } catch (e) {}
+        });
+      }
+      function tvStopWatchingCloudPls() {
+        if (tvCloudPlsRef) { try { tvCloudPlsRef.off(); } catch (e) {} tvCloudPlsRef = null; }
       }
       async function tvMergePlaylists(uid, localPlsJson) {
         let localArr;
@@ -57667,6 +57707,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const liveBallElC = document.getElementById('liveBallBtnTop');
         if (liveBallElC) liveBallElC.style.display = '';
         if (fullyStop) {
+          // [bkz. tvWatchCloudPlsLive'daki not] iframe tamamen yok edilmeden
+          // önce bulut dinleyicisini kapatıyoruz — aksi halde RTDB
+          // dinleyicisi arka planda açık kalıp artık var olmayan bir
+          // iframe'e postMessage göndermeye çalışır (zararsız ama gereksiz)
+          // ve kullanıcı çıkış yapıp başka hesapla girerse eski uid'i
+          // dinlemeye devam edebilirdi.
+          tvStopWatchingCloudPls();
           // Tam kapatma: postMessage'a GÜVENMEDEN iframe'i hemen sıfırlıyoruz.
           // Bu, içindeki her şeyi (video/audio element'leri, HLS.js worker'ları,
           // fetch/XHR istekleri) tarayıcının kendisinin anında sonlandırmasını
