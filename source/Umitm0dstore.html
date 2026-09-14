@@ -34443,18 +34443,54 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // 15sn'lik ağ isteği) bu paylaşımlı process üzerinde segment
     // yüklemesiyle CPU/ağ rekabetine giriyor ve sarma sırasında
     // vodCommitSeek'in yeniden-deneme penceresini (~2.4sn) kaçırmasına yol
-    // açıyor. openTv()/closeTv() bu iki fonksiyonu çağırır. Canlı Yayın'ın
-    // TVBox'a özel izleyici/sohbet dinleyici teardown'ı burada KASITLI
-    // olarak tekrarlanmadı — TV İzle'nin bunlarla bir ilgisi yok, gereksiz
-    // yere Canlı Yayın akışını bozmasın diye sadece ortak/genel yükü
-    // (güncelleme polling'i + kayan yazı + TVBox'ta animasyon/backdrop-
-    // filter donması) hedefliyoruz.
+    // açıyor. openTv()/closeTv() bu iki fonksiyonu çağırır.
+    // [fix: "TVBox'ta özellikle TV İzle ile Başla (otomatik açılış)
+    // kullanıldığında uygulama aşırı donuyor"] Kök sebep: yukarıdaki
+    // paylaşımlı-process rekabeti sadece "güncelleme polling'i + kayan
+    // yazı + animasyon/backdrop-filter" için hedeflenmişti; ama Store
+    // girişte (kullanıcı oturumu varsa) kalıcı olarak açık kalan
+    // presence ("kimler çevrimiçi") dinleyicisi HER online kullanıcı
+    // değişiminde (TV İzle'nin kendi ekranıyla hiç ilgisi olmayan,
+    // Forum/Sohbet çevrimiçi barları için) renderForumOnlineBar/
+    // renderSohbetOnlineBar/renderForumTopicReaders çalıştırıyordu — bu
+    // DOM taramaları TVBox'ın zayıf CPU'sunda, video decode ile aynı
+    // paylaşımlı process üzerinde ekstra rekabet yaratıp donmayı
+    // ağırlaştırıyordu. Hero banner'ın 4.2sn'lik otomatik kaydırma
+    // interval'ı da aynı şekilde (TV İzle'nin altında zaten görünmez
+    // olsa da) sürekli DOM güncellemesi yapmaya devam ediyordu.
+    // Çözüm: SADECE gerçek TV kutularında (isTvDevice — normal telefon/
+    // PC kullanımında bu ekstra durdurma gereksiz olduğundan hiç
+    // uygulanmıyor, presence/hero banner orada olduğu gibi çalışmaya
+    // devam eder) TV İzle açıkken bu ikisini de geçici olarak durduruyoruz.
+    // Firebase presence KAYDININ kendisi (kullanıcının "online" durumu)
+    // buradan etkilenmiyor — sadece "değişiklik geldiğinde DOM'u yeniden
+    // çiz" dinleyicisi durduruluyor; closeTv() çağrıldığında aynen geri
+    // kurulup en güncel veriyi tek seferde çeker (bkz. resume).
+    // Canlı Yayın'ın (umitPauseBackgroundForLive) TVBox'a özel izleyici/
+    // sohbet dinleyici teardown'ı burada KASITLI olarak tekrarlanmadı —
+    // TV İzle'nin bunlarla bir ilgisi yok, gereksiz yere Canlı Yayın
+    // akışını bozmasın diye sadece ortak/genel yükü hedefliyoruz.
     function umitPauseBackgroundForTv() {
       try { stopAppUpdateFallbackPolling(); } catch (e) {}
       try { umitPauseNotifPollers(); } catch (e) {}
       document.getElementById('marqueeBar')?.classList.add('marquee-paused');
-      if (document.documentElement.classList.contains('tv-device')) {
+      const isTvDevice = document.documentElement.classList.contains('tv-device');
+      if (isTvDevice) {
         document.body.classList.add('tv-izle-watching');
+        // Hero banner'ın otomatik kaydırma interval'ı: TV İzle açıkken
+        // görünmez olsa da arka planda DOM güncellemeye devam ediyordu.
+        try {
+          if (typeof heroBannerStopAuto === 'function') heroBannerStopAuto();
+        } catch (e) {}
+        // Presence dinleyicisi: değişiklik geldikçe forum/sohbet
+        // çevrimiçi barlarını render ediyordu — TV İzle ekranında bu
+        // barlar zaten görünmediğinden tamamen gereksiz bir yük.
+        try {
+          if (typeof allPresenceRef !== 'undefined' && allPresenceRef) {
+            allPresenceRef.off();
+            allPresenceRef = null;
+          }
+        } catch (e) {}
       }
     }
     function umitResumeBackgroundAfterTv() {
@@ -34462,6 +34498,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try { umitResumeNotifPollers(); } catch (e) {}
       document.getElementById('marqueeBar')?.classList.remove('marquee-paused');
       document.body.classList.remove('tv-izle-watching');
+      // Hero banner'ı normal akışına geri döndür (görünürse otomatik
+      // devam etsin) — heroBannerStartAuto zaten kendi iç kontrolleriyle
+      // (ör. slayt yoksa) güvenli, gereksiz interval açmaz.
+      try {
+        if (typeof heroBannerStartAuto === 'function') heroBannerStartAuto();
+      } catch (e) {}
+      // Presence dinleyicisini aynen yeniden kuruyoruz (startPresence()
+      // içindeki KURULUMLA birebir aynı, tek fark burada zaten
+      // presence/{uid} kaydı ve .info/connected aboneliği açık olduğundan
+      // sadece "presence" düğümünü tekrar dinlemeye başlıyoruz).
+      try {
+        if (typeof firebaseDB !== 'undefined' && typeof allPresenceRef !== 'undefined' && !allPresenceRef && typeof currentUser !== 'undefined' && currentUser) {
+          allPresenceRef = firebaseDB.ref('presence');
+          allPresenceRef.on('value', snap => {
+            onlineUsersCache = snap.val() || {};
+            if (typeof renderForumOnlineBar === 'function') renderForumOnlineBar();
+            if (typeof renderSohbetOnlineBar === 'function') renderSohbetOnlineBar();
+            if (typeof renderForumTopicReaders === 'function') renderForumTopicReaders();
+            if (typeof sohbetUpdatePulseState === 'function') sohbetUpdatePulseState();
+          });
+        }
+      } catch (e) {}
     }
 
     // ---- Chat paneli: izleme ekranı HANGİ YOLDAN açılırsa açılsın kapalı başlasın ----
