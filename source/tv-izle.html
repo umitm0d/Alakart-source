@@ -7168,6 +7168,16 @@ async function updSrcConnBadge(pl){
    asılı kalıyor (timeout var) ne de gereksiz erken kesiliyor. */
 const M3U_FETCH_TIMEOUT_MS=25000;
 const GENERIC_TEXT_PROXY='https://api.allorigins.win/raw?url=';
+/* [fix: "tinyurl.com/umit54 hâlâ parse edilmiyor"] allorigins.win tek
+   başına bir SPOF (tek arıza noktası) olabilir — ücretsiz/paylaşımlı bir
+   servis olduğundan zaman zaman rate-limit'e takılıyor ya da geçici
+   olarak kapalı kalabiliyor. Kısa link zincirinde ondan önce denenen 4
+   adım (doğrudan/proxy1/proxy2/resolve) stream-odaklı worker'lar olduğu
+   için düz metin M3U'da hâlâ başarısız kalabiliyordu; artık tek bir genel
+   proxy'ye bel bağlamak yerine İKİNCİ bağımsız bir genel CORS proxy'si
+   (corsproxy.io) de son çare olarak zincire ekleniyor — ikisi aynı anda
+   düşme ihtimali çok daha düşük.*/
+const GENERIC_TEXT_PROXY2='https://corsproxy.io/?url=';
 const SHORT_LINK_DOMAINS=['tinyurl.com','bit.ly','is.gd','cutt.ly','t.ly','rebrand.ly','shorturl.at','rb.gy','tiny.cc','shorte.st','v.gd','clck.ru'];
 function isShortLink(url){ return SHORT_LINK_DOMAINS.some(d=>url.includes(d)); }
 
@@ -7177,19 +7187,23 @@ async function fetchM3U(url){
   const proxyUrl2 = STREAM_PROXY2+encodeURIComponent(url);
   const resolveUrl = XTREAM_RESOLVE_PROXY+encodeURIComponent(url);
   const genericProxyUrl = GENERIC_TEXT_PROXY+encodeURIComponent(url);
+  const genericProxyUrl2 = GENERIC_TEXT_PROXY2+encodeURIComponent(url);
   const ft=(u,opts)=>fetchWithTimeout(u,opts,M3U_FETCH_TIMEOUT_MS);
 
   let attempts;
   if(isShortLink(url)){
     // Kısa link: doğrudan → proxy1 → proxy2 → sunucu-taraflı resolve →
-    // genel metin proxy'si (en geniş zincir; sonuncusu M3U gibi büyük
-    // düz-metin içerikler için en güvenilir çünkü stream-odaklı değil).
+    // genel metin proxy'si 1 → genel metin proxy'si 2 (en geniş zincir;
+    // son ikisi M3U gibi büyük düz-metin içerikler için en güvenilir
+    // çünkü stream-odaklı değil, iki BAĞIMSIZ servis olduğundan biri
+    // rate-limit/kapalıyken diğeri genelde çalışır).
     attempts=[
       {label:'doğrudan', fn:()=>ft(url,{cache:'no-store'})},
       {label:'proxy üzerinden', fn:()=>ft(proxyUrl)},
       {label:'2. proxy üzerinden', fn:()=>ft(proxyUrl2)},
       {label:'yönlendirme çözücü üzerinden', fn:()=>ft(resolveUrl,{cache:'no-store'})},
-      {label:'genel proxy üzerinden', fn:()=>ft(genericProxyUrl,{cache:'no-store'})}
+      {label:'genel proxy üzerinden', fn:()=>ft(genericProxyUrl,{cache:'no-store'})},
+      {label:'2. genel proxy üzerinden', fn:()=>ft(genericProxyUrl2,{cache:'no-store'})}
     ];
   }else if(isDirect){
     attempts=[{label:'doğrudan', fn:()=>ft(url,{cache:'no-store'})}, {label:'proxy üzerinden', fn:()=>ft(proxyUrl)}];
@@ -7198,21 +7212,33 @@ async function fetchM3U(url){
   }
 
   let lastErr=null;
+  const failLog=[];
   for(const a of attempts){
     try{
       setLdMsg('Liste '+a.label+' yükleniyor...');
       const r = await a.fn();
-      if(!r.ok) throw new Error('HTTP '+r.status);
+      if(!r.ok){ const err=new Error('HTTP '+r.status); failLog.push(a.label+' -> HTTP '+r.status); throw err; }
       const text = await r.text();
+      if(!text || text.length<10){ const err=new Error('Boş/çok kısa yanıt'); failLog.push(a.label+' -> boş/çok kısa yanıt ('+(text?text.length:0)+' byte)'); throw err; }
       const chs = parseM3U(text);
-      if(!chs.length) throw new Error('Kanal bulunamadı (boş/geçersiz M3U)');
+      if(!chs.length){ const err=new Error('Kanal bulunamadı (boş/geçersiz M3U)'); failLog.push(a.label+' -> yanıt geldi ama M3U formatında kanal içermiyor ('+text.length+' byte, ilk 80 karakter: "'+text.slice(0,80).replace(/\n/g,'\\n')+'")'); throw err; }
+      if(failLog.length) console.warn('[M3U] '+failLog.length+' önceki denemede sorun oldu, şu adımdan başarıyla alındı:',a.label,failLog);
       console.log('Liste yüklendi ('+a.label+')');
       return chs;
     }catch(err){
       lastErr=err;
+      if(!failLog.length || failLog[failLog.length-1].indexOf(a.label)!==0) failLog.push(a.label+' -> '+(err&&err.message?err.message:err));
       console.warn('Liste '+a.label+' başarısız:', err.message);
     }
   }
+  // [fix: "hala parse edilmiyor" — teşhis] Tüm denemeler tükendiğinde
+  // artık tek bir belirsiz "Liste yüklenemedi" mesajı yerine, HANGİ
+  // adımın HANGİ sebeple düştüğünü (HTTP kodu / boş yanıt / M3U formatı
+  // değil / network hatası) konsola tam liste olarak basıyoruz — kısa
+  // linkin gerçekten neden başarısız olduğunu (link geçersiz mi, hedef
+  // sunucu mu erişilemez, yoksa tüm proxy'ler mi aynı anda düştü) bir
+  // sonraki seferde konsol çıktısından ayırt edebilmek için.
+  console.error('[M3U] TÜM denemeler başarısız oldu — detaylar:', failLog);
   throw new Error('Liste yüklenemedi: '+(lastErr?lastErr.message:'bilinmeyen hata'));
 }
 
