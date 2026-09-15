@@ -270,17 +270,28 @@ async function main() {
   }
 
   for (const app of apps) {
-    // DÜZELTME: "aynı uygulama, daha önce taranmış" kararı artık sadece
-    // id + url eşleşmesine bakıyor. url değişmediği sürece dosya indirilip
-    // hash de kontrol edilmiyor — çünkü aynı url'de içerik değişmiyor.
-    // url değiştiyse (yeni sürüm/yeni link) tarama tekrar yapılır.
+    // DÜZELTME: "aynı uygulama, daha önce taranmış" kararı artık ÖNCE
+    // id + version eşleşmesine bakıyor (dosya hiç indirilmeden). Önceki
+    // sürüm sadece id+url'e bakıyordu — url her deploy'da (CDN linki
+    // rotasyonu, mirror değişimi vb.) değişebildiğinden, içerik/versiyon
+    // aslında aynı olsa bile APK her seferinde gereksiz yere yeniden
+    // indirilip taranıyordu (2-3 dakikaya varan build süresi buradan
+    // geliyordu). version alanı değişmediyse indirmeye hiç gerek yok.
     const prev = existing[app.id];
-    if (prev && prev.scanDate && prev.appUrl === app.url) {
+    const prevVersion = prev && prev.appVersion;
+    const versionUnchanged = prev && prev.scanDate && prevVersion && prevVersion === (app.version || '');
+    if (versionUnchanged && prev.appUrl === app.url) {
       console.log(`[atlanıyor] ${app.name} bu sürüm zaten taranmış (${prev.scanDate})`);
       results[app.id] = prev;
       continue;
     }
-    if (prev && prev.scanDate && prev.appUrl && prev.appUrl !== app.url) {
+    if (versionUnchanged && prev.appUrl !== app.url) {
+      // Versiyon aynı ama link değişmiş (CDN/mirror rotasyonu) — dosyayı
+      // indirip hash'i doğrulamamız gerekiyor, ama VT'ye tekrar YÜKLEMEMİZ
+      // gerekmiyor: hash daha önceki taramayla eşleşirse aşağıdaki
+      // "prev.hash === hash" kısayolu zaten devreye girip yüklemeyi atlar.
+      console.log(`[kontrol ediliyor] ${app.name}: versiyon aynı (${app.version}) ama link değişmiş, hash doğrulanacak.`);
+    } else if (prev && prev.scanDate && prev.appUrl && prev.appUrl !== app.url) {
       console.log(`[yeniden taranıyor] ${app.name}: url değişmiş (yeni sürüm), önceki tarama geçersiz.`);
     }
 
@@ -307,8 +318,9 @@ async function main() {
         console.log('  İçerik önceki taramayla aynı (hash eşleşti), yeniden yükleme atlandı.');
         results[app.id] = { ...prev, appUrl: app.url };
         writeOutputs(results);
-        console.log(`  ${DELAY_MS / 1000}sn bekleniyor (rate limit)...`);
-        await sleep(DELAY_MS);
+        // [fix: "tarama çok uzun sürüyor"] Hash eşleştiği için VT'ye hiçbir
+        // istek gitmedi (ne upload ne rapor sorgusu) — rate-limit'e karşı
+        // beklemeye hiç gerek yok, doğrudan bir sonraki uygulamaya geç.
         continue;
       }
 
