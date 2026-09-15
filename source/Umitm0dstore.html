@@ -23410,11 +23410,39 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // "HESABIN ENGELLENDİ" ekranını görecek (kendi sesli anonsu ayrıca çalar,
       // bkz. renderAuthUI), bu yüzden burada normal hoşgeldin sesi çakışıp/önce
       // çalmasın diye baştan atlanıyor.
+      // [istek: "Kontrol ediliyor... bitmeden hoşgeldin sesi geliyor, içeriye
+      // girince hoşgeldin desin"] Bu çağrı önceden burada, activateVerifiedUser
+      // kendi await'lerini bitirir bitirmez tetikleniyordu — ama #authGate'i
+      // gerçekten kapatıp #appContent'i gösteren asıl kapı (renderAuthUI'nin
+      // approved dalı, watchUserStatus callback'i üzerinden) BAĞIMSIZ bir
+      // zamanlamayla çalışıyor: kendi ağ round-trip'i (taze banned/kicked
+      // doğrulaması) ve (TV/araç hızlı giriş değilse) 1.1sn'lik geçiş ekranı
+      // süresi var. Bu iki yol yarıştığından, banner/ses çoğu zaman #authGate
+      // hâlâ "Kontrol ediliyor..." veya "Onaylandın!" yazarken çalıyordu.
+      // Çözüm: burada göstermek yerine, #appContent'in style.display'i GERÇEKTEN
+      // '' (görünür) olana kadar bekleyip AZ SONRA (kapı kapanışının bir kare
+      // sonrası) tetikliyoruz — böylece ses/banner her zaman kullanıcı gerçekten
+      // içeri girdikten sonra gelir.
       if (!(existing && existing.banned === true)) {
-        showWelcomeBanner(
-          (existing && existing.name) || user.displayName || '',
-          (existing && existing.photoURL) || user.photoURL || ''
-        );
+        const welcomeNameArg = (existing && existing.name) || user.displayName || '';
+        const welcomePhotoArg = (existing && existing.photoURL) || user.photoURL || '';
+        (function waitForContentThenWelcome(triesLeft) {
+          const contentEl = document.getElementById('appContent');
+          const gateEl = document.getElementById('authGate');
+          const reallyIn = contentEl && contentEl.style.display !== 'none' &&
+                            (!gateEl || gateEl.style.display === 'none' || gateEl.classList.contains('authGateClosed'));
+          if (reallyIn) {
+            showWelcomeBanner(welcomeNameArg, welcomePhotoArg);
+          } else if (triesLeft > 0) {
+            // [güvenlik ağı] Beklenmedik bir akışta (ör. ileride eklenecek yeni
+            // bir onay dalı) content hiç açılmazsa bu döngü sonsuza kadar
+            // beklemesin diye üst sınır: 15sn (150 x 100ms) sonra pes edip son
+            // durumla göstermeyi dener; content hâlâ kapalıysa bu kez sessizce
+            // hiç göstermez (kullanıcı zaten girmemiş demektir — banned/kicked
+            // gibi bir ekranda kalmış olabilir).
+            setTimeout(() => waitForContentThenWelcome(triesLeft - 1), 100);
+          }
+        })(150);
       }
       // watchUserStatus artık fonksiyonun EN BAŞINDA çağrılıyor (bkz. yukarıdaki not) —
       // burada tekrar çağırmıyoruz.
@@ -29590,13 +29618,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // bu sınıf zaten Google/Mail butonlarını gizleyip QR/PIN formunu
       // normal dikey akışta gösterecek CSS kurallarına sahip (bkz. yukarıdaki
       // html.embedded-auth-only:not(.tv-device) kuralları).
+      // [istek: "Araçta Hızlı Giriş ekranı da TV login'i gibi görünsün"]
+      // embedded-auth-only her zaman ":not(.tv-device)" olarak SADE (PC/telefon
+      // dikey akış) kalacak şekilde tasarlanmıştı; artık bu ekranda da gerçek
+      // TV login'in (büyük ortalı kart, QR ortada, 10-foot UI) aynısını
+      // istediğinden, embedded-auth-only ile BİRLİKTE tv-device sınıfını da
+      // ekliyoruz — yüzlerce ayrı ":not(.tv-device)" kuralını tek tek
+      // kopyalamak yerine, zaten var olan tüm html.tv-device CSS'i burada da
+      // otomatik devreye giriyor. Cihaz gerçekten TV değilse bunun tek etkisi
+      // bu auth ekranının görünümüdür; tv-device'a bağlı diğer davranışlar
+      // (TV izle panel yerleşimi, kumanda odak stilleri vb.) sadece kullanıcı
+      // bu "Araçta Hızlı Giriş" akışını seçtiği sürece devrede kalır ve
+      // aşağıdaki "kapat" dalında ikisi birlikte kaldırılır.
       const showing = document.documentElement.classList.contains('embedded-auth-only');
       if (showing) {
         document.documentElement.classList.remove('embedded-auth-only');
+        document.documentElement.classList.remove('tv-device');
         form.style.display = 'none';
         if (note) note.style.display = 'none';
       } else {
         document.documentElement.classList.add('embedded-auth-only');
+        document.documentElement.classList.add('tv-device');
         form.style.display = 'flex';
         if (note) note.style.display = 'block';
       }
