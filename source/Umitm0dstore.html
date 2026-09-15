@@ -19461,6 +19461,36 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Her ihtimale karşı: bir şey takılırsa splash sonsuza dek ekranda kalmasın
     setTimeout(hideAppSplashScreen, 6000);
 
+    // [fix: "onay ekranı (authGate) gözükürken TV İzle'den yayın sesi geliyor"]
+    // authGate'in (login/onay ekranı) gerçekten kapandığını — yani QR/kod girişi
+    // sonrası "Onaylandın, hoşgeldin..." geçiş ekranının bile bittiğini — garanti
+    // eden promise. gate.style.display 'none' olduğunda veya .authGateClosed
+    // class'ı eklendiğinde (bkz. renderAuthUI/finishApprovingQr) resolve olur.
+    // Zaten kapalıysa (banned/kicked/onay bekliyor gibi TV İzle'nin hiç
+    // tetiklenmeyeceği durumlar ya da authGate hiç render edilmediyse) anında
+    // resolve olur — sadece "onaylıyor..." geçiş ekranı sürerken gerçekten bekler.
+    // Üst sınır 3sn: bir şey ters giderse (gate hiç kapanmazsa) TV İzle sonsuza
+    // dek beklemede kalmasın.
+    function waitForAuthGateReallyClosed() {
+      const gate = document.getElementById('authGate');
+      if (!gate) return Promise.resolve();
+      const isClosed = () => gate.style.display === 'none' || gate.classList.contains('authGateClosed');
+      if (isClosed()) return Promise.resolve();
+      return new Promise(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          observer.disconnect();
+          clearTimeout(safetyTimeoutId);
+          resolve();
+        };
+        const observer = new MutationObserver(() => { if (isClosed()) finish(); });
+        observer.observe(gate, { attributes: true, attributeFilter: ['style', 'class'] });
+        const safetyTimeoutId = setTimeout(finish, 3000);
+      });
+    }
+
     document.addEventListener('DOMContentLoaded', async () => {
       // Performans kontrolü artık İLK yapılıyor (initializeApp'ten önce):
       // TV cihazında low-perf sınıfı, kartlar/liste render edilmeden önce
@@ -19648,7 +19678,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // splash DOM'dan tamamen kaldırılana kadar openTv hiç tetiklenmez.
           // initializeApp()'in geri kalanı bu beklemeden etkilenmesin diye
           // await'siz (fire-and-forget) çağrılıyor.
-          splashGonePromise.then(() => openTv(true));
+          // [fix: "onay ekranı (authGate) gözükürken TV İzle'den yayın sesi
+          // geliyor"] KÖK NEDEN: splashGonePromise SADECE #appSplashScreen'in
+          // kapandığını garanti ediyordu — ama QR/kod ile girişte renderAuthUI
+          // içindeki "Onaylandın, hoşgeldin..." geçiş ekranı (authGate,
+          // gate.dataset.approving) authFirstRenderResolve() (splash'i açan
+          // Promise) çözüldükten SONRA, ayrı bir setTimeout (finishApprovingQr,
+          // ~1.1sn) ile kapanıyor. Yani splash kalkıp openTv(true) tetiklenirken
+          // authGate hâlâ ekranda "onaylıyor/hoşgeldin" yazısıyla görünür
+          // durumdaydı — TV İzle'nin video/ses'i (ensureTvLoaded/autoplay) bu
+          // görünür onay ekranının ARKASINDA sessizce başlamış oluyordu. Çözüm:
+          // openTv(true) çağrısını, splash'in yanı sıra authGate'in de
+          // GERÇEKTEN kapandığını (authGateClosed class'ı ya da display:none)
+          // bekleyen ek bir promise'e bağlıyoruz; authGate hiç açılmadıysa
+          // (banned/kicked/onay bekliyor gibi TV İzle'nin zaten tetiklenmeyeceği
+          // durumlar hariç) bu promise pratikte anında çözülür, geciken sadece
+          // QR/kod onay geçişi senaryosudur.
+          Promise.all([splashGonePromise, waitForAuthGateReallyClosed()]).then(() => openTv(true));
         } else {
           const lastTab = umitmodGetLastTab();
           if (lastTab === 'forum') openForum();
