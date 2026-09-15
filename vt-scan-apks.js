@@ -325,6 +325,7 @@ async function main() {
       }
 
       let report = await checkExistingReport(hash);
+      let didUpload = false;
       if (report) {
         console.log('  VT\'de mevcut rapor bulundu, yükleme atlandı.');
         report.permalink = `https://www.virustotal.com/gui/file/${hash}`;
@@ -332,6 +333,7 @@ async function main() {
         console.log('  VT\'de kayıt yok, yükleniyor ve taranıyor...');
         report = await uploadAndScan(buffer, `${app.name}.apk`);
         report.permalink = `https://www.virustotal.com/gui/file/${hash}`;
+        didUpload = true;
       }
 
       results[app.id] = {
@@ -346,14 +348,23 @@ async function main() {
 
       writeOutputs(results);
       console.log(`  ✅ Sonuç: ${results[app.id].verdict} (${report.malicious}/${report.total} motor işaretledi)`);
+
+      // [fix: "tarama çok uzun sürüyor, hash aynıysa/rapor zaten varsa bile
+      // bekletiyor"] Ücretsiz VT anahtarının dakikada-4-istek limiti sadece
+      // GERÇEK bir dosya yükleme+analiz isteği (uploadAndScan) için anlamlı —
+      // checkExistingReport tek başlı hafif bir GET sorgusu ve dakikalık
+      // limite göre çok daha yüksek bir kotaya (günde 500) tabi. Rapor VT'de
+      // zaten hazır bulunduğunda (didUpload=false) 16sn'lik bekleme atlanıp
+      // doğrudan bir sonraki uygulamaya geçilir.
+      if (didUpload) {
+        console.log(`  ${DELAY_MS / 1000}sn bekleniyor (rate limit)...`);
+        await sleep(DELAY_MS);
+      }
     } catch (err) {
       console.error(`  ❌ Hata (${app.name}): ${err.message}`);
       results[app.id] = { error: err.message, scanDate: new Date().toISOString(), appUrl: app.url };
       writeOutputs(results);
     }
-
-    console.log(`  ${DELAY_MS / 1000}sn bekleniyor (rate limit)...`);
-    await sleep(DELAY_MS);
   }
 
   console.log(`\nTamamlandı. Sonuçlar ${OUTPUT_FILE} dosyasına yazıldı.`);
