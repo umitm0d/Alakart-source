@@ -19313,15 +19313,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ayarlandı.
     const APP_SPLASH_MIN_MS = 300;
     const appSplashStartTs = Date.now();
+    // [fix: "TV İzle ile Başla açıkken login/splash ekranı tam kaybolmadan TV İzle
+    // başlıyor"] KÖK NEDEN: initializeApp() splash'i beklemeden (appInitPromise
+    // olarak) paralel başlatılıyor (bkz. aşağıdaki DOMContentLoaded bloğundaki not)
+    // — içindeki 12 IndexedDB init'i (Promise.all) splash'in kapanma zamanlamasından
+    // (authFirstRenderPromise + splash'in kendi 0.6sn fade-out transition'ı) bağımsız,
+    // hatta genelde ondan ÖNCE bitiyor. "TV İzle ile Başla" açıkken bu erken bitiş
+    // anında openTv(true) hemen çağrılıyordu — splash hâlâ (opak ya da fade-out
+    // transition'ı sürerken) ekrandayken TV İzle'nin chrome-gizleme/tam ekran geçişi
+    // altında başlamış oluyordu. Artık openTv(true) çağrısı doğrudan initializeApp()
+    // içinde değil, splash'in GERÇEKTEN tamamen kalktığı (hideAppSplashScreen'in
+    // DOM'dan splash.remove() yaptığı) andan sonra tetiklenen bu promise'e bağlı —
+    // splash hâlâ görünürken veya fade-out'unu sürdürürken TV İzle asla başlamaz.
+    let resolveSplashGone;
+    const splashGonePromise = new Promise(res => { resolveSplashGone = res; });
     function hideAppSplashScreen() {
       const splash = document.getElementById('appSplashScreen');
-      if (!splash || splash.dataset.hidden === '1') return;
+      if (!splash || splash.dataset.hidden === '1') { resolveSplashGone(); return; }
       splash.dataset.hidden = '1';
       const elapsed = Date.now() - appSplashStartTs;
       const wait = Math.max(0, APP_SPLASH_MIN_MS - elapsed);
       setTimeout(() => {
         splash.classList.add('splash-hidden');
         splash.remove();
+        resolveSplashGone();
       }, wait);
     }
     // Her ihtimale karşı: bir şey takılırsa splash sonsuza dek ekranda kalmasın
@@ -19508,7 +19523,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // startHeavyPart). tvTryEnterLandscapeFullscreen() de artık
           // openTv() içinde (ağır kısımla birlikte, aynı sırada) çağrıldığı
           // için burada AYRICA çağrılmıyor — iki kez çağrılmasını önler.
-          openTv(true);
+          // [fix: "login/splash ekranı tam kaybolmadan TV İzle başlıyor"]
+          // Bu çağrı artık ANINDA değil, splashGonePromise (bkz. yukarıdaki
+          // hideAppSplashScreen tanımı) çözülene kadar bekletiliyor — yani
+          // splash DOM'dan tamamen kaldırılana kadar openTv hiç tetiklenmez.
+          // initializeApp()'in geri kalanı bu beklemeden etkilenmesin diye
+          // await'siz (fire-and-forget) çağrılıyor.
+          splashGonePromise.then(() => openTv(true));
         } else {
           const lastTab = umitmodGetLastTab();
           if (lastTab === 'forum') openForum();
