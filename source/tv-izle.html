@@ -13231,14 +13231,31 @@ function streamLoadImmediate(rawUrl){
       // sunucuya yetecek pay bırakırken, tamamen yanıtsız bir sunucuda
       // "hiç açılmıyor" hissini önceki 12sn yerine ~8sn'de fallback'e
       // devrediyor.
-      fragLoadingMaxRetry:4,
-      fragLoadingRetryDelay:150,
-      manifestLoadingMaxRetry:2,
-      manifestLoadingRetryDelay:150,
-      manifestLoadingTimeOut:4000,
-      levelLoadingMaxRetry:2,
-      levelLoadingRetryDelay:150,
-      levelLoadingTimeOut:4000,
+      // [istek: "Kanal geçişleri 6 ile 10 saniye arasında oluyor bunu anlık
+      // hemen olarak yapalım" — bilinçli hızlandırma. Kaynak yavaş/erişilemez
+      // olduğunda toplam gecikme şu adımların TOPLAMI: manifest timeout ×
+      // deneme sayısı + her denemeler arası retry gecikmesi + (fatal sonrası)
+      // NETWORK_ERROR için ayrıca 400/800ms'lik 2 ekstra "aynı kaynağı tekrar
+      // dene" turu + daha SONRA başlayan proxy fallback'in KENDİ manifest
+      // timeout'u. Eski değerlerle (4000ms × 2 deneme + 150ms aralık) tek
+      // başına ~8sn'ye çıkabiliyordu, üstüne NETWORK_ERROR retry'ları
+      // (400+800=1200ms) ve proxy'nin kendi 4sn'si eklenince 6-10sn bandına
+      // rahatça giriyordu. Timeout'ları ve deneme sayılarını kısaltıyoruz —
+      // gerçekten çalışan bir kaynak zaten birkaç yüz ms'de manifest döner,
+      // bu değerler sadece YAVAŞ/YANIT VERMEYEN kaynaklarda ne kadar
+      // beklendiğini etkiler; fallback'e daha çabuk düşülmesi kanal
+      // değişimini hızlandırır, riski ise gerçekten yavaş ama çalışan nadir
+      // bir kaynağın gereksiz yere fallback'e düşmesidir (proxy zinciri zaten
+      // aynı içeriği getirdiğinden kullanıcı için sonuç aynı, sadece bir adım
+      // daha atlanmış olur). */
+      fragLoadingMaxRetry:2,
+      fragLoadingRetryDelay:100,
+      manifestLoadingMaxRetry:1,
+      manifestLoadingRetryDelay:100,
+      manifestLoadingTimeOut:2200,
+      levelLoadingMaxRetry:1,
+      levelLoadingRetryDelay:100,
+      levelLoadingTimeOut:2200,
       startLevel:-1,
       // [player güçlendirme] ABR (kalite tahmin) ince ayarı: varsayılan
       // hızlı-tepki katsayıları IPTV sağlayıcılarında sık görülen kısa
@@ -13308,12 +13325,16 @@ function streamLoadImmediate(rawUrl){
       }else{
         const tsWrapUrl=wrapRawTsAsHlsPlaylist(streamUrl);
         if(hls){hls.destroy();hls=null;}
+        // [istek: "Kanal geçişleri anlık hemon olsun"] Bu ikinci (TS-wrap)
+        // HLS instance'ının manifestLoadingTimeOut'u eskiden 6000ms idi —
+        // ana instance'la aynı mantıkla kısaltıldı (bkz. yukarıdaki ana
+        // startHls config'indeki uzun not).
         hls=new Hls({enableWorker:true,lowLatencyMode:false,liveSyncDurationCount:3,
           liveMaxLatencyDurationCount:Infinity,backBufferLength:0,maxBufferLength:12,
           maxMaxBufferLength:24,capLevelToPlayerSize:true,startFragPrefetch:true,
-          fragLoadingMaxRetry:2,fragLoadingRetryDelay:300,
-          manifestLoadingMaxRetry:1,manifestLoadingRetryDelay:300,
-          manifestLoadingTimeOut:6000,levelLoadingMaxRetry:1,startLevel:-1});
+          fragLoadingMaxRetry:2,fragLoadingRetryDelay:150,
+          manifestLoadingMaxRetry:1,manifestLoadingRetryDelay:150,
+          manifestLoadingTimeOut:2500,levelLoadingMaxRetry:1,startLevel:-1});
         hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();vid.play().catch(()=>{});setFit(curFit);setStatus((channels[curIdx]?.name||''),'ok');armLiveHealthyReset();});
         hls.on(Hls.Events.ERROR,(_,d2)=>{
           if(!d2.fatal)return;
@@ -13356,9 +13377,16 @@ function streamLoadImmediate(rawUrl){
       // yüzden bu türde retry döngüsüne hiç girmiyoruz.
       if(d.type===Hls.ErrorTypes.NETWORK_ERROR && !isFormatMismatch){
         networkErrorCount++;
-        if(networkErrorCount<=2){
+        // [istek: "Kanal geçişleri anlık hemen olsun"] Bu retry turu (aynı
+        // kaynağı biraz bekleyip yeniden deneme) eskiden 2 tur × 400/800ms
+        // idi — kaynak gerçekten erişilemezse, fallback'e düşmeden önce
+        // fazladan ~1.2sn harcanıyordu. 1 tur ve daha kısa gecikmeye
+        // indirildi; kaynak gerçekten anlık bir kesinti yaşıyorsa yine de
+        // bir şans veriliyor, kalıcı olarak erişilemezse çok daha hızlı
+        // fallback zincirine (proxy/mpegts/Shaka) geçiliyor.
+        if(networkErrorCount<=1){
           setStatus('Bağlantı yeniden deneniyor...','buf');
-          setTimeout(()=>{ try{ if(hls) hls.startLoad(); }catch(e){} },400*networkErrorCount);
+          setTimeout(()=>{ try{ if(hls) hls.startLoad(); }catch(e){} },200);
           return;
         }
       }
