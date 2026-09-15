@@ -163,6 +163,13 @@ self.addEventListener('activate', event => {
   event.waitUntil(
     Promise.all([
       self.clients.claim(),
+      // [fix] PAGE_CACHE artık her navigasyonda zaten en güncel sürümle
+      // üzerine yazıldığı için (bkz. aşağıdaki network-first stratejisi),
+      // her yeni SW aktivasyonunda PAGE_CACHE'i TAMAMEN silmek artık güvenli
+      // ve tercih edilir — böylece eski bir deploy'dan kalma HTML kopyası
+      // hiçbir zaman uzun süre saklanmış olmaz. STATIC_CACHE (CDN varlıkları)
+      // ve APP_VERSIONS_CACHE (bildirim sürüm takibi) korunuyor.
+      caches.delete(PAGE_CACHE),
       // Bilinen (güncel) cache adları dışında kalan HER ŞEYİ sil — bir önceki
       // SW sürümünden kalan bayat cache'ler (ör. eski PAGE_CACHE/STATIC_CACHE
       // isimleri değiştirildiğinde) hem disk alanı hem de kullanıcının hiç
@@ -380,21 +387,25 @@ self.addEventListener('message', event => {
 // sessizce devre dışı kalır, siteyi bozmaz, sadece hızlanma olmaz.
 const STATIC_HOSTS = ['cdnjs.cloudflare.com', 'fonts.googleapis.com', 'fonts.gstatic.com'];
 
-// ÖNEMLİ — PWA açılış hızı: Bu SW'nin fetch handler'ı önceden SADECE yukarıdaki
-// 3 CDN host'unu cache'liyordu; uygulamanın KENDİ ana HTML dosyasını (1.6MB+,
-// obfuscate edilmiş tek dosya) hiç önbelleğe almıyordu. Sonucu: PWA her açılışta
-// bu koca dosyayı sıfırdan ağdan indiriyordu — zayıf mobil bağlantıda "PWA'yı
-// açtığımda 45 saniye splash ekranında kalıyor" şikâyetinin asıl kaynağı buydu.
-// Aşağıdaki blok, sayfa navigasyonlarını (adres çubuğuna yazma, PWA ikonuna
-// dokunma, ana ekrandan açma) "stale-while-revalidate" stratejisiyle karşılıyor:
-//   1) Cache'te bir kopya varsa ANINDA onu döndürüyoruz (kullanıcı beklemez),
-//   2) Aynı anda arka planda ağdan taze kopyayı çekip cache'i güncelliyoruz,
-//      böylece BİR SONRAKİ açılış her zaman en güncel sürümü gösterir.
-//   3) Cache boşsa (ilk hiç açılış) normal şekilde ağı bekler ve sonucu cache'ler.
-// Sabit bir dosya adı (ör. "index.html") varsaymıyoruz — o an gerçekten talep
-// edilen URL'i (event.request.url) anahtar olarak kullanıyoruz, bu yüzden deploy
-// script'i dosyayı nasıl adlandırırsa adlandırsın (index.html, UmitStoreForum.html
-// vb.) doğru çalışır.
+// [fix] KÖK NEDEN — "değişiklikler PWA'da hiç görünmüyor / hep bir sürüm
+// geriden geliyor": Aşağıdaki blok önceden "stale-while-revalidate"
+// stratejisi kullanıyordu — yani cache'te bir HTML kopyası varsa HER ZAMAN
+// önce ONU gösteriyordu, ağdan gelen taze kopya sadece arka planda cache'e
+// yazılıp bir SONRAKİ açılışta devreye giriyordu. Bu, kullanıcının her yeni
+// deploy'dan sonra "hâlâ eski görünüyor" demesinin tam kaynağıydı: sonsuz bir
+// tur-geriden-gelme (her açılışta bir önceki deploy gösteriliyordu).
+// ÇÖZÜM: navigasyon istekleri artık NETWORK-FIRST. Ağ hızlıysa (normal durum)
+// kullanıcı HER ZAMAN o anki en güncel HTML'i alır — ekstra gecikme yoktur,
+// zaten indirilmesi gereken dosya indiriliyordur. Ağ gerçekten yoksa/çok
+// yavaşsa (kısa bir timeout sonrası) cache'teki en son bilinen kopyaya
+// düşülür, böylece çevrimdışı kullanım hâlâ çalışır. Alınan her taze yanıt
+// yine cache'e yazılır ki bir sonraki çevrimdışı açılış da güncel kalsın.
+function fetchWithTimeout(request, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timeout')), ms);
+    fetch(request).then(res => { clearTimeout(timer); resolve(res); }, err => { clearTimeout(timer); reject(err); });
+  });
+}
 
 self.addEventListener('fetch', event => {
   try {
@@ -413,7 +424,7 @@ self.addEventListener('fetch', event => {
       return;
     }
 
-    // 1) Sayfa navigasyonları (HTML doküman istekleri) — stale-while-revalidate.
+    // 1) Sayfa navigasyonları (HTML doküman istekleri) — network-first.
     // event.request.mode 'navigate' olur adres çubuğu/PWA açılışı gibi gerçek
     // sayfa geçişlerinde; <script>/<img> gibi alt-kaynak isteklerinde olmaz,
     // bu yüzden bu blok sadece "sayfayı aç" anını hedefler.
@@ -421,23 +432,21 @@ self.addEventListener('fetch', event => {
       || (event.request.method === 'GET' && event.request.headers.get('accept') && event.request.headers.get('accept').includes('text/html'));
     if (event.request.method === 'GET' && isNavigation && url.origin === self.location.origin) {
       event.respondWith(
-        caches.open(PAGE_CACHE).then(async cache => {
-          const cached = await cache.match(event.request);
-          const networkFetch = fetch(event.request).then(response => {
-            if (response && response.ok) cache.put(event.request, response.clone());
-            return response;
-          }).catch(() => null);
-          if (cached) {
-            // Cache'ten anında dön, ağ isteğini arka planda tamamlanmaya bırak
-            // (yanıtı beklemiyoruz — event.waitUntil ile SW kapanmadan bitmesini
-            // garantiliyoruz).
-            event.waitUntil(networkFetch);
-            return cached;
+        (async () => {
+          const cache = await caches.open(PAGE_CACHE);
+          try {
+            // 4 saniye içinde ağdan yanıt gelmezse cache'e düş — yavaş bağlantıda
+            // sonsuza kadar beklemeyi önler, ama normal koşulda her zaman ağdaki
+            // en güncel dosya kullanılır.
+            const fresh = await fetchWithTimeout(event.request, 4000);
+            if (fresh && fresh.ok) cache.put(event.request, fresh.clone());
+            return fresh;
+          } catch (e) {
+            const cached = await cache.match(event.request);
+            if (cached) return cached;
+            return new Response('Çevrimdışısınız ve önbellek boş.', { status: 503 });
           }
-          // Hiç cache yoksa (gerçek ilk açılış) ağı beklemek zorundayız.
-          const fresh = await networkFetch;
-          return fresh || new Response('Çevrimdışısınız ve önbellek boş.', { status: 503 });
-        }).catch(() => fetch(event.request))
+        })()
       );
       return;
     }
