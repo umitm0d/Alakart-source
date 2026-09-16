@@ -6376,6 +6376,24 @@ function getProgress(kind,id){return watchProgress[progKey(kind,id)]||null;}
 // STREAM_PROXY2 olarak fallback'te tutuluyor.
 const STREAM_PROXY  = 'https://ank.umitm0d1.workers.dev/?stream=';
 const STREAM_PROXY2 = 'https://proxy1.umittv.workers.dev/?stream=';
+// [istek: "tv izleyi de ayarla"] STREAM_PROXY (ank.umitm0d1.workers.dev)
+// artık ?ref=/?ua= parametrelerini destekliyor — M3U'daki
+// #EXTVLCOPT:http-referrer=/http-user-agent= etiketiyle gelen (ör.
+// load.prectv63.lol → Referer: https://twitter.com/, UA: googleusercontent)
+// kanallarda, worker'ın "hedefin kendi origin'ini taklit et" varsayılanı
+// yetersiz kalıyordu — sağlayıcı SABİT üçüncü taraf bir Referer/UA
+// istiyor. Bu yardımcı fonksiyon, kanal nesnesinde httpReferrer/
+// httpUserAgent varsa bunları STREAM_PROXY URL'sine otomatik ekler;
+// yoksa (worker'ın eski/varsayılan davranışına düşsün diye) normal
+// STREAM_PROXY+encodeURIComponent(url) ile birebir aynı sonucu üretir —
+// hiçbir mevcut linki etkilemez. STREAM_PROXY2 (eski/fallback worker)
+// bu parametreleri desteklemediğinden ona dokunulmuyor.
+function buildStreamProxyUrl(rawUrl, ch){
+  let u = STREAM_PROXY + encodeURIComponent(rawUrl);
+  if(ch && ch.httpReferrer) u += '&ref=' + encodeURIComponent(ch.httpReferrer);
+  if(ch && ch.httpUserAgent) u += '&ua=' + encodeURIComponent(ch.httpUserAgent);
+  return u;
+}
 // [fix: "ip.gw25.net gibi Xtream linkleri redirect zincirini takip
 // edemiyor"] Bazı Xtream/IPTV panelleri /USER/PASS/STREAM_ID linkine
 // istek atıldığında 302 ile başka bir domaindeki (token'lı) gerçek
@@ -8015,6 +8033,19 @@ function parseM3U(txt){
       m.logo=(l.match(/tvg-logo="([^"]*)"/)||l.match(/tvg-logo='([^']*)'/)||[])[1]||'';
       m.tvg_id=(l.match(/tvg-id="([^"]*)"/)||l.match(/tvg-id='([^']*)'/)||[])[1]||'';
       m.num=parseInt((l.match(/tvg-chno="([^"]*)"/)||l.match(/tvg-chno='([^']*)'/)||[])[1]||n);
+    // [istek: "otomatik olarak açsa olmuyor mu domain eklemeden, farklı
+    // listedeki Referer/UA korumasına karşı"] #EXTVLCOPT satırları M3U/VLC
+    // standardının bir parçası ve sağlayıcı "bu yayın için Referer/UA
+    // şart" diye AÇIKÇA bildiriyor demek — domaini elle listeye eklemeyi
+    // beklemeden bu bilgiyi kanal nesnesine kaydediyoruz. Böylece
+    // REFERER_PROTECTED_DOMAINS'e hiç girmeyen (farklı/yeni) sağlayıcılar
+    // da otomatik olarak Referer-korumalı sayılıp proxy zincirine düşer
+    // (bkz. streamLoadImmediate/loadVodStream'deki needsStreamProxy
+    // kontrolü — artık domain listesine EK olarak bu alanlara da bakıyor).
+    }else if(l.toUpperCase().startsWith('#EXTVLCOPT:HTTP-REFERRER=')||l.toUpperCase().startsWith('#EXTVLCOPT:HTTP-REFERER=')){
+      m.httpReferrer=l.split('=').slice(1).join('=').trim();
+    }else if(l.toUpperCase().startsWith('#EXTVLCOPT:HTTP-USER-AGENT=')){
+      m.httpUserAgent=l.split('=').slice(1).join('=').trim();
     }else if(l&&!l.startsWith('#')){
       out.push({...m,url:l.trim(),num:m.num||n});
       n++;m={};
@@ -13896,9 +13927,14 @@ function streamLoadImmediate(rawUrl){
   const isRawOtherContainer=/\.(mkv|avi|flv|webm|mov|wmv|m4v)($|\?)/i.test(rawUrl);
   const isRawFile=isRawTs||isRawMp4||isRawOtherContainer;
   if(isRawFile){
+    // [istek: "tv izleyi de ayarla"] rectv-alt.m3u gibi listelerdeki .mp4
+    // linkler tam olarak BU dala düşüyor (isRawMp4=true) — bu yüzden
+    // curCh/httpReferrer erişimini normal needsStreamProxy hesabından
+    // (aşağıda, m3u8 dalında) önce, burada da ayrıca alıyoruz.
+    const curChRaw = (typeof channels!=='undefined' && typeof curIdx==='number') ? channels[curIdx] : null;
     setStatus('Bağlanıyor...','buf');
     const directTsUrl = (rawUrl.startsWith('http:')||isRawMp4)
-      ? STREAM_PROXY+encodeURIComponent(rawUrl)  // mixed content veya redirect korumalı .mp4 → proxy zorunlu
+      ? buildStreamProxyUrl(rawUrl,curChRaw)  // mixed content veya redirect korumalı .mp4 → proxy zorunlu
       : rawUrl;
     vid.src=directTsUrl;
     vid.load();
@@ -13924,7 +13960,7 @@ function streamLoadImmediate(rawUrl){
       if(tsStage===0){
         tsStage=1;
         setStatus('Proxy üzerinden bağlanıyor...','buf');
-        vid.src=STREAM_PROXY+encodeURIComponent(rawUrl);
+        vid.src=buildStreamProxyUrl(rawUrl,curChRaw);
         vid.load();
         vid.play().catch(()=>{});
       }else if(tsStage===1){
@@ -13942,7 +13978,18 @@ function streamLoadImmediate(rawUrl){
   }
 
   const needsDirect = DIRECT_DOMAINS.some(d=>rawUrl.includes(d)) && !DIRECT_EXCEPTIONS.some(d=>rawUrl.includes(d));
-  const needsStreamProxy = !needsDirect && REFERER_PROTECTED_DOMAINS.some(d=>rawUrl.includes(d));
+  // [istek: "otomatik olarak açsa olmuyor mu domain eklemeden, farklı
+  // listedeki Referer/UA korumasına karşı"] M3U'da #EXTVLCOPT:http-referrer=
+  // / http-user-agent= ile GELEN kanallar sağlayıcı tarafından zaten
+  // "Referer/UA şart" diye işaretlenmiş demektir — domaini elle
+  // REFERER_PROTECTED_DOMAINS'e eklemeyi beklemeden bunları da proxy
+  // zincirine düşürüyoruz. curIdx her zaman bu çağrıdan hemen önce
+  // senkron set edildiği için channels[curIdx] güvenilir (bkz. önceki
+  // analiz: tryNextAltUrl/tek-yayın-aç durumlarının hepsinde curIdx
+  // doğru kanalı gösteriyor).
+  const curCh = (typeof channels!=='undefined' && typeof curIdx==='number') ? channels[curIdx] : null;
+  const hasVlcOptReferer = !!(curCh && (curCh.httpReferrer||curCh.httpUserAgent));
+  const needsStreamProxy = !needsDirect && (REFERER_PROTECTED_DOMAINS.some(d=>rawUrl.includes(d)) || hasVlcOptReferer);
   const isHighResDirect = !needsDirect && HIGH_RES_DIRECT_DOMAINS.some(d=>rawUrl.includes(d));
   // [fix: "ip.gw25.net gibi Xtream linkleri redirect zincirini takip
   // edemiyor"] bkz. loadVodStream'deki aynı isimli sabit/yorum —
@@ -14214,10 +14261,10 @@ function streamLoadImmediate(rawUrl){
         startHls(STREAM_PROXY2+encodeURIComponent(rawUrl));
       }else if(rawUrl.startsWith('http:')&&!streamUrl.includes('proxy')){
         setStatus('Proxy üzerinden bağlanıyor...','buf');
-        startHls(STREAM_PROXY+encodeURIComponent(rawUrl));
+        startHls(buildStreamProxyUrl(rawUrl,curCh));
       }else if(!streamUrl.includes(STREAM_PROXY)&&!needsDirect){
         setStatus('Proxy üzerinden bağlanıyor...','buf');
-        startHls(STREAM_PROXY+encodeURIComponent(rawUrl));
+        startHls(buildStreamProxyUrl(rawUrl,curCh));
       }else if(!tsWrapTried){
         // [fix: uzantısız TS yayınları] URL .ts ile bitmese bile sunucu
         // binary TS dönüyorsa — mpegts.js ile dene, o da başarısız olursa blob wrap.
@@ -14241,11 +14288,11 @@ function streamLoadImmediate(rawUrl){
   if(needsXtreamResolve){
     startHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl));  // Xtream redirect-zinciri → sunucu taraflı çözüm
   }else if(needsStreamProxy){
-    startHls(STREAM_PROXY+encodeURIComponent(rawUrl));      // Referer korumalı → direkt proxy
+    startHls(buildStreamProxyUrl(rawUrl,curCh));      // Referer korumalı → direkt proxy (ch.httpReferrer/httpUserAgent varsa &ref=/&ua= ile)
   }else if(needsDirect||isHighResDirect){
     startHls(rawUrl);                                        // Kendi proxy'si var / CORS izinli CDN → direkt
   }else if(rawUrl.startsWith('http:')){
-    startHls(STREAM_PROXY+encodeURIComponent(rawUrl));       // Mixed content → proxy zorunlu
+    startHls(buildStreamProxyUrl(rawUrl,curCh));       // Mixed content → proxy zorunlu
   }else{
     startHls(rawUrl);                                        // Normal HLS → önce direkt dene (.ts dahil)
   }
