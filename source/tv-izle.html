@@ -13764,6 +13764,12 @@ function playWithMpegts(streamUrl, rawUrl, opts){
    uzatıp bağlantı sayısını şişirmez.
 ══════════════════════════════════════════════════════════════ */
 function runShakaFallback(finalRawUrl,opts){
+  // [teşhis: "vid DOM'dan kopuyor, Plyr'a kadar hiçbir motor hata
+  // basmıyor"] Bu zincirin (Shaka→dash.js→Video.js→Clappr) hangi adımında
+  // vid'in DOM'dan koptuğunu görebilmek için her motora girişte kısa bir
+  // durum logu bırakılıyor; sorun tekrarlarsa hangi adımdan sonra
+  // "isConnected:false" göründüğü kök nedeni netleştirir.
+  vodDebugLog('runShakaFallback girişte vid.isConnected='+vid.isConnected+' parentNode='+(vid.parentNode?vid.parentNode.id||vid.parentNode.tagName:'null'));
   // [fix: "zincir proxy bilgisini kaybediyor"] hls.js aşamasında zaten
   // hesaplanmış needsDirect/needsXtreamResolve bilgisi (opts) artık
   // taşınıyor. "0/1 kişi" limitli hesap riski büyümesin diye hâlâ SADECE
@@ -13860,6 +13866,7 @@ function tryShakaCandidates(candidates,i,finalRawUrl,opts){
    protokolde bile zinciri kilitlemez.
 ══════════════════════════════════════════════════════════════ */
 function runDashFallback(finalRawUrl,opts){
+  vodDebugLog('runDashFallback girişte vid.isConnected='+vid.isConnected+' parentNode='+(vid.parentNode?vid.parentNode.id||vid.parentNode.tagName:'null'));
   setStatus('Alternatif motor deneniyor...','buf');
   (window._loadDashjs?window._loadDashjs():Promise.resolve(false));
   (window._dashjsReady||Promise.resolve(false)).then(ok=>{
@@ -13900,6 +13907,7 @@ function runDashFallback(finalRawUrl,opts){
    bağımsız) koduyla çözüp AYNI <video id="vid"> elementine bağlanıyor.
 ══════════════════════════════════════════════════════════════ */
 function runVideojsFallback(finalRawUrl,opts){
+  vodDebugLog('runVideojsFallback girişte vid.isConnected='+vid.isConnected+' parentNode='+(vid.parentNode?vid.parentNode.id||vid.parentNode.tagName:'null'));
   // [fix: "zincir proxy bilgisini kaybediyor"] finalRawUrl HER ZAMAN
   // orijinal/ham URL olarak korunuyor (Clappr/Plyr/native son çareye
   // de aynı şekilde aktarılıyor) — bu yüzden burada finalRawUrl'in
@@ -14020,6 +14028,7 @@ function runVideojsFallback(finalRawUrl,opts){
    fayda sağlar.
 ══════════════════════════════════════════════════════════════ */
 function runClapprFallback(finalRawUrl,opts){
+  vodDebugLog('runClapprFallback girişte vid.isConnected='+vid.isConnected+' parentNode='+(vid.parentNode?vid.parentNode.id||vid.parentNode.tagName:'null'));
   // [fix: "zincir proxy bilgisini kaybediyor"] finalRawUrl her zaman ham
   // URL olarak kalır (Plyr/native son çareye öyle aktarılır); Clappr'a
   // (ve onun başarı durumunda devreye giren ikinci hls.js denemesine)
@@ -14119,6 +14128,7 @@ function runClapprFallback(finalRawUrl,opts){
    farklı sıralama native demux'ın "tutunmasını" sağlayabiliyor.
 ══════════════════════════════════════════════════════════════ */
 function runPlyrFallback(finalRawUrl,opts){
+  vodDebugLog('runPlyrFallback girişte vid.isConnected='+vid.isConnected+' parentNode='+(vid.parentNode?vid.parentNode.id||vid.parentNode.tagName:'null'));
   // [fix: "sonunda oynatıcı UI'ı açılıyor ama görüntü yok / sürekli
   // tamponlanıyor"] Eskiden burada SADECE opts.isDash kontrol edilip
   // aksi halde HER ZAMAN 'application/x-mpegURL' mime'ı dayatılıyordu.
@@ -14147,6 +14157,25 @@ function runPlyrFallback(finalRawUrl,opts){
     if(window._plyrInstance){try{window._plyrInstance.destroy();}catch(e){}window._plyrInstance=null;}
     let plyrDone=false;
     try{
+      // [fix: "Plyr kurulum hatası: Cannot read properties of null
+      // (reading 'appendChild')"] Bu hata Plyr'ın kendi iç kodunda,
+      // <video>'yu bir wrapper'a sarmalarken vid.parentNode üzerinde
+      // appendChild çağırmasından geliyor — yani bu noktada vid.parentNode
+      // NULL, demek ki vid buraya gelene kadar (Shaka/dash.js aşamalarının
+      // biri tarafından, ya da bir önceki dispose/remove akışıyla) DOM'dan
+      // tamamen koparılmış. Kök nedeni (hangi motorun kopardığını) DOM
+      // mutasyonlarını tek tek izlemeden kesin tespit etmek yerine, burada
+      // bir GÜVENLİK AĞI kuruyoruz: Plyr'a hiç girmeden önce vid'in gerçek
+      // DOM'da (#pw içinde) olduğunu doğruluyoruz; değilse önce onu #pw'nin
+      // içine geri koyup öyle devam ediyoruz — Plyr'ın appendChild'ı artık
+      // null değil gerçek bir parentNode üzerinde çalışır.
+      if(!vid.isConnected || !vid.parentNode){
+        vodDebugLog('vid DOM\'dan kopmuş tespit edildi — Plyr\'dan önce #pw içine geri ekleniyor','warn');
+        const pwEl=document.getElementById('pw');
+        if(pwEl){
+          if(!pwEl.contains(vid)) pwEl.insertBefore(vid,pwEl.firstChild);
+        }
+      }
       vid.pause();
       vid.removeAttribute('src');
       vid.load();
@@ -14205,6 +14234,15 @@ function runNativeHlsLastResort(finalRawUrl,opts){
   // native oynatma denenir; aksi halde (m3u8/ts/uzantısız) eskisi gibi
   // HLS desteği kontrol edilir.
   const o=opts||{};
+  // [fix: aynı DOM-kopma güvenlik ağı burada da] Plyr aşaması vid'i DOM'a
+  // geri koymuş olsa bile, buraya farklı bir yoldan (Plyr hiç yüklenmediği
+  // için erken return ile) gelinebiliyor — o yol vid'e hiç dokunmadığından
+  // ayrıca burada da kontrol ediyoruz.
+  if(!vid.isConnected || !vid.parentNode){
+    vodDebugLog('vid DOM\'dan kopmuş tespit edildi — native son çareden önce #pw içine geri ekleniyor','warn');
+    const pwEl=document.getElementById('pw');
+    if(pwEl && !pwEl.contains(vid)) pwEl.insertBefore(vid,pwEl.firstChild);
+  }
   const isRawContainer=/\.(mp4|mkv|avi|flv|webm|mov|wmv|m4v)($|\?)/i.test(finalRawUrl);
   if(!isRawContainer){
     const nativeMime = 'application/vnd.apple.mpegurl';
