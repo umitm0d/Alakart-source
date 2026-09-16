@@ -12273,7 +12273,7 @@ function loadVodStream(url){
           startVodHls(buildStreamProxyUrl(url,null,STREAM_PROXY3));
         }else{
           vodDebugLog('tüm HLS adımları tükendi → vodFinalFallback','error');
-          vodFinalFallback(url);
+          vodFinalFallback(url,{needsDirect,needsXtreamResolve});
         }
       });
       hls.attachMedia(vid); hls.loadSource(streamUrl);
@@ -12294,7 +12294,7 @@ function loadVodStream(url){
     // STREAM_PROXY3 (amk) artık ilk denenen adım — ama DIRECT_DOMAINS'teki
     // (IP'ye kilitli/proxy reddeden) sağlayıcılar için hâlâ önce doğrudan
     // bağlantı denenir; proxy zinciri ancak o başarısız olursa devreye girer.
-    vodPlayDirectWithFallback(url,needsDirect?url:buildStreamProxyUrl(url,null,STREAM_PROXY3),0);
+    vodPlayDirectWithFallback(url,needsDirect?url:buildStreamProxyUrl(url,null,STREAM_PROXY3),0,false,{needsDirect,needsXtreamResolve});
   }
 }
 
@@ -12312,7 +12312,7 @@ function loadVodStream(url){
    onerror ile aynı şekilde bir sonraki adıma geçiliyor. */
 const VOD_DIRECT_WATCHDOG_MS=9000;
 const VOD_DIRECT_RETRY_WATCHDOG_MS=5000; // retry denemesi zaten bir kez başarısız oldu, daha kısa beklensin
-function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
+function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
   if(step===0 && !retried) vodFormatErrorStreak=0;
   showSpin(true);
   setStatus(step===0?'Bağlanıyor...':'Yedek bağlantı deneniyor...','buf');
@@ -12352,7 +12352,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
     // asıl çözümü (mpegts.js'in kendi demux'u) daha erken devreye sokuyor.
     if(vodFormatErrorStreak>=2){
       vodDebugLog('2 farklı adımda üst üste format hatası (code:'+errCode+') — proxy değiştirmenin faydası yok, mpegts.js demux motoruna atlanıyor','warn');
-      vodFinalFallback(originalUrl);
+      vodFinalFallback(originalUrl,vodOpts);
       return;
     }
     // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] VLC/ExoPlayer
@@ -12366,21 +12366,21 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
     // SRC_NOT_SUPPORTED) aynı URL'yi tekrar denemek anlamsız, direkt bir
     // sonraki proxy adımına geçilir.
     if(!retried && !skipRetry){
-      setTimeout(()=>vodPlayDirectWithFallback(originalUrl,triedUrl,step,true),400);
+      setTimeout(()=>vodPlayDirectWithFallback(originalUrl,triedUrl,step,true,vodOpts),400);
       return;
     }
     if(step===0 && !triedUrl.includes(STREAM_PROXY)){
       vodDebugLog('fallback → proxy1 (adım 1) deneniyor','warn');
-      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY+encodeURIComponent(originalUrl),1);
+      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY+encodeURIComponent(originalUrl),1,false,vodOpts);
     }else if(step<=1 && !triedUrl.includes(STREAM_PROXY2)){
       vodDebugLog('fallback → proxy2 (adım 2) deneniyor','warn');
-      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY2+encodeURIComponent(originalUrl),2);
+      vodPlayDirectWithFallback(originalUrl,STREAM_PROXY2+encodeURIComponent(originalUrl),2,false,vodOpts);
     }else if(step<=2 && !triedUrl.includes(STREAM_PROXY3)){
       vodDebugLog('fallback → proxy3/amk (adım 3) deneniyor','warn');
-      vodPlayDirectWithFallback(originalUrl,buildStreamProxyUrl(originalUrl,null,STREAM_PROXY3),3);
+      vodPlayDirectWithFallback(originalUrl,buildStreamProxyUrl(originalUrl,null,STREAM_PROXY3),3,false,vodOpts);
     }else{
       vodDebugLog('tüm doğrudan/proxy adımları tükendi → vodFinalFallback','error');
-      vodFinalFallback(originalUrl);
+      vodFinalFallback(originalUrl,vodOpts);
     }
   };
   // [fix: "yedek bağlantıya geçince açılmıyor, hemen es geçiyor"] Önceki
@@ -12440,11 +12440,11 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
         vodFormatErrorStreak++;
         if(vodFormatErrorStreak>=2){
           vodDebugLog('recoverMidPlayback: 2. üst üste format hatası (code:'+rc+') — mpegts.js demux motoruna atlanıyor','warn');
-          vodFinalFallback(originalUrl);
+          vodFinalFallback(originalUrl,vodOpts);
           return;
         }
       }
-      vodPlayDirectWithFallback(originalUrl,triedUrl,step,true);
+      vodPlayDirectWithFallback(originalUrl,triedUrl,step,true,vodOpts);
     };
     vid.play().catch(()=>{});
   };
@@ -12991,7 +12991,7 @@ function onExtplayVisibility(){
    AYNI URL'yi kendi demux/remux motorlarıyla MSE üzerinden denemesidir.
    Üç native denemenin (doğrudan+proxy1+proxy2) hepsi tükendikten SONRA,
    pes etmeden önceki son iki adım olarak burada devreye giriyor. */
-function vodFinalFallback(url){
+function vodFinalFallback(url,vodOpts){
   vodDebugLog('▶ vodFinalFallback çağrıldı, url='+url,'warn');
   if(typeof Hls!=='undefined' && Hls.isSupported()){
     vodDebugLog('adım son-çare: hls.js (fbHls) ile deneniyor');
@@ -13005,7 +13005,7 @@ function vodFinalFallback(url){
     const toMpegts=()=>{
       if(fbSettled)return; fbSettled=true;
       if(hls===fbHls){try{fbHls.destroy();}catch(e){}hls=null;}
-      vodFinalFallbackMpegts(url);
+      vodFinalFallbackMpegts(url,vodOpts);
     };
     fbHls.on(Hls.Events.MANIFEST_PARSED,()=>{
       if(fbSettled)return; fbSettled=true;
@@ -13026,14 +13026,14 @@ function vodFinalFallback(url){
     try{ fbHls.attachMedia(vid); fbHls.loadSource(url); }catch(e){ toMpegts(); }
     return;
   }
-  vodFinalFallbackMpegts(url);
+  vodFinalFallbackMpegts(url,vodOpts);
 }
-function vodFinalFallbackMpegts(url){
+function vodFinalFallbackMpegts(url,vodOpts){
   vodDebugLog('adım son-çare: mpegts.js ile deneniyor, url='+url,'warn');
   if(typeof mpegts==='undefined'){
     (window._mpegtsReady||Promise.resolve(false)).then(ok=>{
-      if(ok && typeof mpegts!=='undefined') vodFinalFallbackMpegts(url);
-      else { vodDebugLog('mpegts.js hiç yüklenemedi → vodGiveUp','error'); vodGiveUp(url); }
+      if(ok && typeof mpegts!=='undefined') vodFinalFallbackMpegts(url,vodOpts);
+      else { vodDebugLog('mpegts.js hiç yüklenemedi — Shaka/dash.js/Video.js/Clappr zincirine devrediliyor','warn'); runShakaFallback(url,Object.assign({isLive:false},vodOpts||{})); }
     });
     return;
   }
@@ -13044,14 +13044,25 @@ function vodFinalFallbackMpegts(url){
   try{
     player=mpegts.createPlayer({type:'mpegts',url:url,isLive:false,cors:true,withCredentials:false},
       {enableWorker:true,enableStashBuffer:true,lazyLoad:false});
-  }catch(e){ vodGiveUp(url); return; }
+  }catch(e){ vodDebugLog('mpegts.createPlayer hata fırlattı — Shaka/dash.js/Video.js/Clappr zincirine devrediliyor','warn'); runShakaFallback(url,Object.assign({isLive:false},vodOpts||{})); return; }
   window._mts=player;
   let mtsSettled=false;
   player.on(mpegts.Events.ERROR,(errType,errDetail,errInfo)=>{
     if(mtsSettled)return; mtsSettled=true;
     vodDebugLog('mpegts.js ERROR: type='+errType+' detail='+errDetail+' info='+JSON.stringify(errInfo||{}),'error');
     if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;}
-    vodGiveUp(url);
+    // [istek: ".ts uzantıları, m3u8, .mkv, .avi hepsini çalıştırsın"]
+    // Önceden mpegts.js de başarısız olunca doğrudan vodGiveUp'a (harici
+    // oynatıcı önerisi) düşülüyordu — .mkv/.avi/.ts gibi native <video>'nun
+    // VE mpegts.js'in demux edemediği (ör. bazı HEVC/VC-1/farklı konteyner
+    // profilleri) dosyalar için tarayıcıda hâlâ denenmemiş motorlar
+    // (Shaka Player, dash.js, Video.js, Clappr) vardı — bunlar canlı TV
+    // tarafında (playWithMpegts→_hlsFallbackForTs→runShakaFallback zinciri)
+    // zaten mevcuttu ama VOD'un native-video/mkv/avi yoluna hiç
+    // bağlanmamıştı. Artık mpegts.js de pes ederse pes etmeden önce aynı
+    // geniş motor zincirine (VOD, isLive:false ile) devrediliyor.
+    vodDebugLog('mpegts.js de başarısız — Shaka/dash.js/Video.js/Clappr zincirine devrediliyor','warn');
+    runShakaFallback(url,Object.assign({isLive:false},vodOpts||{}));
   });
   player.on(mpegts.Events.MEDIA_INFO,(mediaInfo)=>{
     if(mtsSettled)return; mtsSettled=true;
@@ -13085,10 +13096,11 @@ function vodFinalFallbackMpegts(url){
         // videoWidth hâlâ 0 ise ve video duraklamamışsa/hata vermemişse,
         // ses akıyor ama görüntü hiç render edilmemiş demektir — GERÇEK kanıt.
         if(vid.videoWidth===0 && !vid.paused && !vid.ended && vid.currentTime>0){
-          console.warn('Video karesi hiç render edilmedi (gerçek HEVC decode hatası), harici oynatıcıya yönlendiriliyor.');
+          console.warn('Video karesi hiç render edilmedi (gerçek HEVC decode hatası), Shaka/dash.js/Video.js/Clappr zincirine devrediliyor.');
+          vodDebugLog('gerçek HEVC decode hatası (görüntü render edilmedi) — Shaka/dash.js/Video.js/Clappr zincirine devrediliyor','warn');
           try{player.destroy();}catch(e){}
           if(window._mts===player)window._mts=null;
-          vodGiveUp(url);
+          runShakaFallback(url,Object.assign({isLive:false},vodOpts||{}));
         }
       },2500);
     }
@@ -13097,7 +13109,7 @@ function vodFinalFallbackMpegts(url){
   player.attachMediaElement(vid);
   player.load();
   player.play().catch(()=>{});
-  setTimeout(()=>{ if(!mtsSettled){ mtsSettled=true; vodDebugLog('mpegts.js zaman aşımı (7sn) → vodGiveUp','error'); if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;} vodGiveUp(url); } },7000);
+  setTimeout(()=>{ if(!mtsSettled){ mtsSettled=true; vodDebugLog('mpegts.js zaman aşımı (7sn) — Shaka/dash.js/Video.js/Clappr zincirine devrediliyor','warn'); if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;} runShakaFallback(url,Object.assign({isLive:false},vodOpts||{})); } },7000);
 }
 function vodGiveUp(url){
   vodDebugLog('✖ vodGiveUp — tüm zincir tükendi, harici oynatıcı öneriliyor: '+url,'error');
