@@ -5612,6 +5612,7 @@ let dpadLastKey=null, dpadLastTime=0;
 // için kullanılır (bkz. resolveEpgId, EPG bölümü).
 let epgNames={};
 let vodDirectAttemptToken=0; // vodPlayDirectWithFallback watchdog'unun eski denemeleri geçersiz kılması için
+let vodFormatErrorStreak=0; // [fix: bkz. advance() içindeki "2 farklı adımda üst üste format hatası" notu] art arda kaç adımda MEDIA_ERR_DECODE/SRC_NOT_SUPPORTED alındığını sayar, her yeni vodPlayDirectWithFallback zincirinin (adım 0) başında sıfırlanır.
 let favs=new Set(), curFit='contain';
 
 /* ══════════════════════════════════════════════════════════════
@@ -12312,6 +12313,7 @@ function loadVodStream(url){
 const VOD_DIRECT_WATCHDOG_MS=9000;
 const VOD_DIRECT_RETRY_WATCHDOG_MS=5000; // retry denemesi zaten bir kez başarısız oldu, daha kısa beklensin
 function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
+  if(step===0 && !retried) vodFormatErrorStreak=0;
   showSpin(true);
   setStatus(step===0?'Bağlanıyor...':'Yedek bağlantı deneniyor...','buf');
   vodDebugLog('adım '+step+(retried?' (retry)':'')+': doğrudan/proxy video deneniyor → '+triedUrl,'info');
@@ -12323,6 +12325,24 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
     clearTimeout(watchdog);
     console.error('VOD oynatma hatası (adım '+step+', '+reason+', uzantı:'+((originalUrl.match(/\.([a-z0-9]{2,4})(\?|$)/i)||[])[1]||'?')+'):',vid.error,triedUrl);
     vodDebugLog('HATA adım '+step+': reason='+reason+' mediaError.code='+(vid.error&&vid.error.code)+' url='+triedUrl,'error');
+    const errCode=vid.error&&vid.error.code;
+    if(errCode===3||errCode===4) vodFormatErrorStreak++; else vodFormatErrorStreak=0;
+    // [fix: "adım 1 ve adım 2'de iki farklı proxy zaten format hatası (code:4)
+    // veriyordu, ama zincir yine de proxy3'ü deneyip zaman kaybediyordu"]
+    // MEDIA_ERR_DECODE/SRC_NOT_SUPPORTED proxy DEĞİŞTİRMEKLE çözülmez —
+    // sorun kaynağın konteyner/codec'i native <video> ile hiç uyumlu
+    // değilse (örn. .mp4 uzantılı ama içi TS/HEVC), hangi proxy'den
+    // gelirse gelsin aynı hatayı verir. İki farklı adımda ÜST ÜSTE
+    // format hatası alındığında (yani kaynak gerçekten decode
+    // edilemiyor, tek bir proxy'nin tuhaflığı değil) kalan proxy
+    // denemelerini atlayıp doğrudan vodFinalFallback'teki (hls.js/
+    // mpegts.js demux) motoruna geçiyoruz — bu hem daha hızlı hem de
+    // asıl çözümü (mpegts.js'in kendi demux'u) daha erken devreye sokuyor.
+    if(vodFormatErrorStreak>=2){
+      vodDebugLog('2 farklı adımda üst üste format hatası (code:'+errCode+') — proxy değiştirmek fayda etmez, mpegts.js demux\'una atlanıyor','warn');
+      vodFinalFallback(originalUrl);
+      return;
+    }
     // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] VLC/ExoPlayer
     // gibi oynatıcılar geçici bir ağ kesintisinde bağlantıyı hemen terk
     // etmez, kısa bir gecikmeyle aynı kaynağı tekrar dener. Burada da her
