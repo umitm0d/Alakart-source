@@ -13694,6 +13694,21 @@ function tryShakaCandidates(candidates,i,finalRawUrl,opts){
   if(window._shakaPlayer){try{window._shakaPlayer.destroy();}catch(e){}window._shakaPlayer=null;}
   const player=new shaka.Player();
   window._shakaPlayer=player;
+  // [fix: "Video.js/Shaka sonsuz döngü"] error event ve .catch() aynı
+  // hatada ikisi birden tetiklenebiliyordu (Shaka'da bilinen davranış:
+  // load() reddi + error event birlikte gelir), bu da i+1'i iki kez
+  // ilerletip aynı anda iki ayrı zincir/kurulum başlatıyordu. Artık bu
+  // attempt için TEK SEFER ilerleme garantisi var.
+  let settled=false;
+  const advanceOnce=(tag,err)=>{
+    if(settled) return;
+    settled=true;
+    console.error(tag,err);
+    try{player.removeEventListener('error',onShakaError);}catch(e){}
+    if(window._shakaPlayer===player){try{player.destroy();}catch(e){}window._shakaPlayer=null;}
+    tryShakaCandidates(candidates,i+1,finalRawUrl,opts);
+  };
+  function onShakaError(ev){ advanceOnce('Shaka hata:',ev.detail); }
   player.attach(vid).then(()=>{
     player.configure({
       streaming:{
@@ -13705,20 +13720,17 @@ function tryShakaCandidates(candidates,i,finalRawUrl,opts){
         retryParameters:{maxAttempts:2,baseDelay:300,timeout:6000}
       }
     });
-    player.addEventListener('error',(ev)=>{
-      console.error('Shaka hata:',ev.detail);
-      tryShakaCandidates(candidates,i+1,finalRawUrl,opts);
-    });
+    player.addEventListener('error',onShakaError);
     setStatus('Bağlanıyor...','buf');
     return player.load(candidates[i]);
   }).then(()=>{
+    if(settled) return; // load() başarılı ama bu arada error event zaten ilerletmişse dokunma
     vid.play().catch(()=>{});
     setFit(curFit);
     setStatus((channels[curIdx]?.name||''),'ok');
     showSpin(false);
   }).catch((err)=>{
-    console.error('Shaka yükleme hatası:',err);
-    tryShakaCandidates(candidates,i+1,finalRawUrl,opts);
+    advanceOnce('Shaka yükleme hatası:',err);
   });
 }
 
