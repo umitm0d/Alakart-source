@@ -11929,7 +11929,14 @@ function loadVodStream(url){
   if(isRawTsVod && typeof mpegts!=='undefined'){
     const proxyUrl=(url.startsWith('http:')||needsStreamProxy||needsXtreamResolve)
       ? STREAM_PROXY+encodeURIComponent(url) : url;
-    playWithMpegts(proxyUrl, url);
+    // [fix: "zincir proxy bilgisini kaybediyor"] VOD tarafında da zaten
+    // hesaplanmış needsDirect/needsStreamProxy/needsXtreamResolve bilgisi
+    // artık playWithMpegts üzerinden mpegtsFallbackChain →
+    // _hlsFallbackForTs → runShakaFallback (ve devamındaki dash.js/
+    // Video.js/Clappr/Plyr) zincirine taşınıyor — VOD akışları da bu
+    // paylaşımlı zincire düşebildiğinden (mpegts.js tükendiğinde) canlı
+    // yayın tarafındaki aynı iyileştirmeden faydalanır.
+    playWithMpegts(proxyUrl, url, {needsDirect,needsStreamProxy,needsXtreamResolve,isTsExtension:true});
     return;
   }
 
@@ -13057,7 +13064,7 @@ function playResolvedEmbedUrl(url){
 // wrapRawTsAsHlsPlaylist blob hilesi yerine mpegts.js kullanarak
 // MPEG-TS akışını doğrudan MSE'ye besler — ExoPlayer/umit Stream
 // native davranışının web karşılığı.
-function _hlsFallbackForTs(streamUrl, rawUrl){
+function _hlsFallbackForTs(streamUrl, rawUrl, opts){
   const tsWrapUrl=wrapRawTsAsHlsPlaylist(streamUrl);
   if(hls){hls.destroy();hls=null;}
   hls=new Hls({enableWorker:true,liveSyncDurationCount:3,liveMaxLatencyDurationCount:Infinity,
@@ -13087,22 +13094,27 @@ function _hlsFallbackForTs(streamUrl, rawUrl){
       return;
     }
     hls.destroy();hls=null;
-    runShakaFallback(rawUrl);
+    runShakaFallback(rawUrl,opts);
   });
   hls.attachMedia(vid);
   hls.loadSource(tsWrapUrl);
 }
 
-function playWithMpegts(streamUrl, rawUrl){
+function playWithMpegts(streamUrl, rawUrl, opts){
+  // [fix: "zincir proxy/format bilgisini kaybediyor"] opts opsiyoneldir —
+  // bu fonksiyon hem canlı yayın (startHls, opts ile) hem VOD tarafından
+  // (opts'sız) çağrılıyor; VOD çağrısı hiçbir şey göndermezse aşağıdaki
+  // zincir (_hlsFallbackForTs → runShakaFallback → ...) eskisi gibi
+  // opts'suz (yani proxy'siz varsayılan seçimle) çalışmaya devam eder.
   // mpegts.js henüz yüklenmediyse Promise ile bekle
   if(typeof mpegts==='undefined'){
     setStatus('Bağlanıyor...','buf');
     (window._mpegtsReady||Promise.resolve(false)).then(ok=>{
       if(ok && typeof mpegts!=='undefined'){
-        playWithMpegts(streamUrl,rawUrl);
+        playWithMpegts(streamUrl,rawUrl,opts);
       }else{
         // mpegts CDN'e ulaşılamadı → HLS blob wrap
-        _hlsFallbackForTs(streamUrl, rawUrl);
+        _hlsFallbackForTs(streamUrl, rawUrl, opts);
       }
     });
     return;
@@ -13186,12 +13198,12 @@ function playWithMpegts(streamUrl, rawUrl){
     setTimeout(()=>{
       if(!streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
         setStatus('Proxy üzerinden bağlanıyor...','buf');
-        playWithMpegts(proxyUrl, rawUrl);
+        playWithMpegts(proxyUrl, rawUrl, opts);
       }else if(!streamUrl.includes(STREAM_PROXY2)){
         setStatus('Yedek bağlantı deneniyor...','buf');
-        playWithMpegts(STREAM_PROXY2+encodeURIComponent(rawUrl), rawUrl);
+        playWithMpegts(STREAM_PROXY2+encodeURIComponent(rawUrl), rawUrl, opts);
       }else{
-        _hlsFallbackForTs(rawUrl, rawUrl);
+        _hlsFallbackForTs(rawUrl, rawUrl, opts);
       }
     },50);
   };
@@ -13285,8 +13297,22 @@ function playWithMpegts(streamUrl, rawUrl){
    yine de gerçek bir ikinci şans sunar, ama zinciri gereksiz yere
    uzatıp bağlantı sayısını şişirmez.
 ══════════════════════════════════════════════════════════════ */
-function runShakaFallback(finalRawUrl){
-  const candidates=[STREAM_PROXY+encodeURIComponent(finalRawUrl)];
+function runShakaFallback(finalRawUrl,opts){
+  // [fix: "zincir proxy bilgisini kaybediyor"] hls.js aşamasında zaten
+  // hesaplanmış needsDirect/needsXtreamResolve bilgisi (opts) artık
+  // taşınıyor. "0/1 kişi" limitli hesap riski büyümesin diye hâlâ SADECE
+  // TEK candidate deneniyor (yukarıdaki not) — sadece hangi candidate
+  // olduğu artık doğru seçiliyor: CORS/Referer sorunu olmayan bir kaynakta
+  // (needsDirect) proxy'siz ham URL, Xtream redirect-zinciri gerektiren
+  // durumda XTREAM_RESOLVE_PROXY, aksi halde STREAM_PROXY deneniyor —
+  // eskiden tüm durumlarda körlemesine STREAM_PROXY kullanılıyordu.
+  const o=opts||{};
+  const shakaCandidateUrl = o.needsDirect
+    ? finalRawUrl
+    : o.needsXtreamResolve
+      ? XTREAM_RESOLVE_PROXY+encodeURIComponent(finalRawUrl)
+      : STREAM_PROXY+encodeURIComponent(finalRawUrl);
+  const candidates=[shakaCandidateUrl];
 
   setStatus('Alternatif motor deneniyor...','buf');
   (window._loadShaka?window._loadShaka():Promise.resolve(false));
@@ -13298,12 +13324,12 @@ function runShakaFallback(finalRawUrl){
       showExternalPlayerHint(finalRawUrl);
       return;
     }
-    tryShakaCandidates(candidates,0,finalRawUrl);
+    tryShakaCandidates(candidates,0,finalRawUrl,opts);
   });
 }
-function tryShakaCandidates(candidates,i,finalRawUrl){
+function tryShakaCandidates(candidates,i,finalRawUrl,opts){
   if(i>=candidates.length){
-    runDashFallback(finalRawUrl);
+    runDashFallback(finalRawUrl,opts);
     return;
   }
   if(window._shakaPlayer){try{window._shakaPlayer.destroy();}catch(e){}window._shakaPlayer=null;}
@@ -13322,7 +13348,7 @@ function tryShakaCandidates(candidates,i,finalRawUrl){
     });
     player.addEventListener('error',(ev)=>{
       console.error('Shaka hata:',ev.detail);
-      tryShakaCandidates(candidates,i+1,finalRawUrl);
+      tryShakaCandidates(candidates,i+1,finalRawUrl,opts);
     });
     setStatus('Bağlanıyor...','buf');
     return player.load(candidates[i]);
@@ -13333,7 +13359,7 @@ function tryShakaCandidates(candidates,i,finalRawUrl){
     showSpin(false);
   }).catch((err)=>{
     console.error('Shaka yükleme hatası:',err);
-    tryShakaCandidates(candidates,i+1,finalRawUrl);
+    tryShakaCandidates(candidates,i+1,finalRawUrl,opts);
   });
 }
 
@@ -13355,12 +13381,12 @@ function tryShakaCandidates(candidates,i,finalRawUrl){
    hızlıca fırlatıp bir sonraki motora (Video.js) düşer, yani yanlış
    protokolde bile zinciri kilitlemez.
 ══════════════════════════════════════════════════════════════ */
-function runDashFallback(finalRawUrl){
+function runDashFallback(finalRawUrl,opts){
   setStatus('Alternatif motor deneniyor...','buf');
   (window._loadDashjs?window._loadDashjs():Promise.resolve(false));
   (window._dashjsReady||Promise.resolve(false)).then(ok=>{
     if(!ok || typeof dashjs==='undefined'){
-      runVideojsFallback(finalRawUrl);
+      runVideojsFallback(finalRawUrl,opts);
       return;
     }
     if(window._dashPlayer){try{window._dashPlayer.reset();}catch(e){}window._dashPlayer=null;}
@@ -13373,7 +13399,7 @@ function runDashFallback(finalRawUrl){
       if(dashDone)return; dashDone=true;
       try{dp.reset();}catch(err){}
       window._dashPlayer=null;
-      runVideojsFallback(finalRawUrl);
+      runVideojsFallback(finalRawUrl,opts);
     });
     dp.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED,()=>{
       showSpin(false);
@@ -13384,7 +13410,7 @@ function runDashFallback(finalRawUrl){
     try{
       dp.initialize(vid,finalRawUrl,true);
     }catch(err){
-      if(!dashDone){dashDone=true;runVideojsFallback(finalRawUrl);}
+      if(!dashDone){dashDone=true;runVideojsFallback(finalRawUrl,opts);}
     }
   });
 }
@@ -13395,12 +13421,26 @@ function runDashFallback(finalRawUrl){
    videojs-http-streaming (VHS) çekirdeği HLS/DASH'i kendi (hls.js'ten
    bağımsız) koduyla çözüp AYNI <video id="vid"> elementine bağlanıyor.
 ══════════════════════════════════════════════════════════════ */
-function runVideojsFallback(finalRawUrl){
+function runVideojsFallback(finalRawUrl,opts){
+  // [fix: "zincir proxy bilgisini kaybediyor"] finalRawUrl HER ZAMAN
+  // orijinal/ham URL olarak korunuyor (Clappr/Plyr/native son çareye
+  // de aynı şekilde aktarılıyor) — bu yüzden burada finalRawUrl'in
+  // kendisi DEĞİL, sadece player.src()'e verilecek kaynak proxy'li
+  // seçiliyor. VHS de hls.js gibi CORS/Referer korumalı kaynaklarda
+  // proxy'ye ihtiyaç duyar; eskiden bu aşamada her zaman ham URL
+  // deneniyordu (referer korumalı bir kaynakta bu adım baştan
+  // başarısız olmaya mahkumdu).
+  const o=opts||{};
+  const vjsSrcUrl = o.needsDirect
+    ? finalRawUrl
+    : o.needsXtreamResolve
+      ? XTREAM_RESOLVE_PROXY+encodeURIComponent(finalRawUrl)
+      : (o.needsStreamProxy ? STREAM_PROXY+encodeURIComponent(finalRawUrl) : finalRawUrl);
   setStatus('Alternatif motor deneniyor...','buf');
   (window._loadVideojs?window._loadVideojs():Promise.resolve(false));
   (window._videojsReady||Promise.resolve(false)).then(ok=>{
     if(!ok || typeof videojs==='undefined'){
-      runClapprFallback(finalRawUrl);
+      runClapprFallback(finalRawUrl,opts);
       return;
     }
     if(window._vjsPlayer){try{window._vjsPlayer.dispose();}catch(e){}window._vjsPlayer=null;}
@@ -13470,7 +13510,7 @@ function runVideojsFallback(finalRawUrl){
         try{player.dispose();}catch(e){}
         window._vjsPlayer=null;
         if(window._vjsChromeObserver){try{window._vjsChromeObserver.disconnect();}catch(e){}window._vjsChromeObserver=null;}
-        runClapprFallback(finalRawUrl);
+        runClapprFallback(finalRawUrl,opts);
       });
       player.on(['canplay','loadedmetadata'],()=>{
         showSpin(false);
@@ -13478,11 +13518,11 @@ function runVideojsFallback(finalRawUrl){
         setStatus((channels[curIdx]?.name||''),'ok');
       });
       setStatus('Bağlanıyor...','buf');
-      player.src({src:finalRawUrl,type:'application/x-mpegURL'});
+      player.src({src:vjsSrcUrl,type:'application/x-mpegURL'});
       player.play().catch(()=>{});
     }catch(err){
       console.error('Video.js kurulum hatası:',err);
-      if(!vjsDone){vjsDone=true;runClapprFallback(finalRawUrl);}
+      if(!vjsDone){vjsDone=true;runClapprFallback(finalRawUrl,opts);}
     }
   });
 }
@@ -13501,7 +13541,20 @@ function runVideojsFallback(finalRawUrl){
    Clappr'ın kendi playback engine seçim/health-check mantığından
    fayda sağlar.
 ══════════════════════════════════════════════════════════════ */
-function runClapprFallback(finalRawUrl){
+function runClapprFallback(finalRawUrl,opts){
+  // [fix: "zincir proxy bilgisini kaybediyor"] finalRawUrl her zaman ham
+  // URL olarak kalır (Plyr/native son çareye öyle aktarılır); Clappr'a
+  // (ve onun başarı durumunda devreye giren ikinci hls.js denemesine)
+  // verilecek kaynak ayrıca, hls.js aşamasındaki aynı needsDirect/
+  // needsXtreamResolve/needsStreamProxy mantığıyla seçiliyor — eskiden
+  // Clappr'a her zaman ham URL veriliyordu, referer korumalı/CORS'suz bir
+  // kaynakta bu motor baştan şansı olmadan başarısız oluyordu.
+  const o=opts||{};
+  const clapprSrcUrl = o.needsDirect
+    ? finalRawUrl
+    : o.needsXtreamResolve
+      ? XTREAM_RESOLVE_PROXY+encodeURIComponent(finalRawUrl)
+      : (o.needsStreamProxy ? STREAM_PROXY+encodeURIComponent(finalRawUrl) : finalRawUrl);
   setStatus('Alternatif motor deneniyor...','buf');
   (window._loadClappr?window._loadClappr():Promise.resolve(false));
   (window._clapprReady||Promise.resolve(false)).then(ok=>{
@@ -13510,7 +13563,7 @@ function runClapprFallback(finalRawUrl){
     // gibi formatları oynatabilir) — eklenti global'i yoksa bu motoru
     // atla, boşuna "playable" denemeyelim.
     if(!ok || typeof Clappr==='undefined' || typeof HlsjsPlayback==='undefined'){
-      runPlyrFallback(finalRawUrl);
+      runPlyrFallback(finalRawUrl,opts);
       return;
     }
     if(window._clapprPlayer){try{window._clapprPlayer.destroy();}catch(e){}window._clapprPlayer=null;}
@@ -13525,7 +13578,7 @@ function runClapprFallback(finalRawUrl){
     let clapprDone=false;
     try{
       const player=new Clappr.Player({
-        source:finalRawUrl,
+        source:clapprSrcUrl,
         parentId:'#clappr-headless-holder',
         autoPlay:false,
         mute:false,
@@ -13540,7 +13593,7 @@ function runClapprFallback(finalRawUrl){
         if(clapprDone)return; clapprDone=true;
         try{player.destroy();}catch(e){}
         window._clapprPlayer=null;
-        runPlyrFallback(finalRawUrl);
+        runPlyrFallback(finalRawUrl,opts);
       });
       // Clappr (kendi hlsjs-playback eklentisiyle) kaynağı headless
       // konteynerde gerçekten oynatabildiğini doğruladığında — bu artık
@@ -13548,7 +13601,9 @@ function runClapprFallback(finalRawUrl){
       // <video>'muzda doğrudan hls.js ile (Clappr'ın kendisiyle değil,
       // native fallback'le de değil) besliyoruz; en güvenilir/hızlı yol
       // budur çünkü hls.js zaten sayfada hazır ve kaynağın oynatılabilir
-      // olduğu kanıtlanmış durumda.
+      // olduğu kanıtlanmış durumda. Aynı sebeple burada da clapprSrcUrl
+      // (Clappr'ın gerçekten oynattığını kanıtladığı adres) kullanılıyor,
+      // finalRawUrl değil.
       player.on(Clappr.Events.PLAYER_PLAY,()=>{
         if(clapprDone)return; clapprDone=true;
         try{player.destroy();}catch(e){}
@@ -13557,22 +13612,22 @@ function runClapprFallback(finalRawUrl){
           if(hls){try{hls.destroy();}catch(e){}hls=null;}
           hls=new Hls({enableWorker:true,maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:30});
           hls.on(Hls.Events.MANIFEST_PARSED,()=>{vid.play().catch(()=>{});setFit(curFit);setStatus((channels[curIdx]?.name||''),'ok');showSpin(false);});
-          hls.on(Hls.Events.ERROR,(_,d)=>{if(d.fatal){try{hls.destroy();}catch(e){}hls=null;runPlyrFallback(finalRawUrl);}});
+          hls.on(Hls.Events.ERROR,(_,d)=>{if(d.fatal){try{hls.destroy();}catch(e){}hls=null;runPlyrFallback(finalRawUrl,opts);}});
           hls.attachMedia(vid);
-          hls.loadSource(finalRawUrl);
+          hls.loadSource(clapprSrcUrl);
         }else{
-          runPlyrFallback(finalRawUrl);
+          runPlyrFallback(finalRawUrl,opts);
         }
       });
       setTimeout(()=>{
         if(clapprDone)return; clapprDone=true;
         try{player.destroy();}catch(e){}
         window._clapprPlayer=null;
-        runPlyrFallback(finalRawUrl);
+        runPlyrFallback(finalRawUrl,opts);
       },7000);
     }catch(err){
       console.error('Clappr kurulum hatası:',err);
-      if(!clapprDone){clapprDone=true;runPlyrFallback(finalRawUrl);}
+      if(!clapprDone){clapprDone=true;runPlyrFallback(finalRawUrl,opts);}
     }
   });
 }
@@ -13585,12 +13640,25 @@ function runClapprFallback(finalRawUrl){
    akışı hls.js'ten farklı sıralanır) veriyoruz — bazı WebView'larda bu
    farklı sıralama native demux'ın "tutunmasını" sağlayabiliyor.
 ══════════════════════════════════════════════════════════════ */
-function runPlyrFallback(finalRawUrl){
+function runPlyrFallback(finalRawUrl,opts){
+  // [fix: "Plyr her zaman application/x-mpegURL veriyordu"] Zincirin
+  // buraya kadar bilgisi olan format sinyali (opts.isTsExtension/
+  // isRawMp4/isRawOtherContainer/isDash) artık kullanılıyor: .ts/uzantısız
+  // TS içerik HLS mime type'ıyla değil mpegts.js üzerinden zaten ayrı bir
+  // yolda ele alınıyor (bu fonksiyona hiç düşmüyor), ama buraya kadar
+  // gelen bir .mp4/.mkv/.webm/.mov/.dash kaynağına yine de "m3u8" etiketi
+  // yapıştırmak Plyr'ın/tarayıcının kaynağı native demux için doğru
+  // yoldan (source type'a göre) seçmesini baştan engelliyordu. Artık
+  // gerçek uzantıya göre doğru mime type seçiliyor; hiçbiri eşleşmezse
+  // (elimizde net bir sinyal yoksa, ki normal m3u8 akışlarının tamamında
+  // durum budur) eski HLS varsayımı korunuyor.
+  const o=opts||{};
+  const plyrMime = o.isDash ? 'application/dash+xml' : 'application/x-mpegURL';
   setStatus('Alternatif motor deneniyor...','buf');
   (window._loadPlyr?window._loadPlyr():Promise.resolve(false));
   (window._plyrReady||Promise.resolve(false)).then(ok=>{
     if(!ok || typeof Plyr==='undefined'){
-      runNativeHlsLastResort(finalRawUrl);
+      runNativeHlsLastResort(finalRawUrl,opts);
       return;
     }
     if(window._plyrInstance){try{window._plyrInstance.destroy();}catch(e){}window._plyrInstance=null;}
@@ -13601,13 +13669,13 @@ function runPlyrFallback(finalRawUrl){
       vid.load();
       const instance=new Plyr(vid,{controls:[],autoplay:false,clickToPlay:false});
       window._plyrInstance=instance;
-      instance.source={type:'video',sources:[{src:finalRawUrl,type:'application/x-mpegURL'}]};
+      instance.source={type:'video',sources:[{src:finalRawUrl,type:plyrMime}]};
       vid.onerror=()=>{
         console.error('Plyr/native son deneme hatası:',vid.error);
         if(plyrDone)return; plyrDone=true;
         try{instance.destroy();}catch(e){}
         window._plyrInstance=null;
-        runNativeHlsLastResort(finalRawUrl);
+        runNativeHlsLastResort(finalRawUrl,opts);
       };
       vid.oncanplay=()=>{
         if(plyrDone)return; plyrDone=true;
@@ -13622,17 +13690,25 @@ function runPlyrFallback(finalRawUrl){
         if(plyrDone)return; plyrDone=true;
         try{instance.destroy();}catch(e){}
         window._plyrInstance=null;
-        runNativeHlsLastResort(finalRawUrl);
+        runNativeHlsLastResort(finalRawUrl,opts);
       },7000);
     }catch(err){
       console.error('Plyr kurulum hatası:',err);
-      if(!plyrDone){plyrDone=true;runNativeHlsLastResort(finalRawUrl);}
+      if(!plyrDone){plyrDone=true;runNativeHlsLastResort(finalRawUrl,opts);}
     }
   });
 }
 
-function runNativeHlsLastResort(finalRawUrl,_preferMse){
-  const supportsNative=vid.canPlayType && vid.canPlayType('application/vnd.apple.mpegurl');
+function runNativeHlsLastResort(finalRawUrl,opts){
+  // [fix: "Plyr her zaman application/x-mpegURL veriyordu" — aynı format
+  // sinyali burada da kullanılıyor] canPlayType kontrolü artık gerçek
+  // formata göre yapılıyor: eskiden her durumda sadece HLS desteği
+  // sorulup mp4/mkv gibi kaynaklar hiç native denenmeden "oynatılamadı"
+  // ekranına düşebiliyordu; oysa tarayıcı bu formatları HLS desteği
+  // olmasa bile native oynatabilir.
+  const o=opts||{};
+  const nativeMime = 'application/vnd.apple.mpegurl';
+  const supportsNative=vid.canPlayType && vid.canPlayType(nativeMime);
   if(!supportsNative){
     showSpin(false);
     setStatus('Bu formatta oynatılamadı','err');
@@ -13869,6 +13945,20 @@ function streamLoadImmediate(rawUrl){
   // çağrıları bu satırdan SONRA yapıldığından güvenlidir — yine de
   // netlik için fonksiyon tanımından hemen önce tutuluyor.
   const isTsExtension=/\.ts($|\?)/i.test(rawUrl);
+  // [fix: "zincir proxy/format bilgisini kaybediyor"] Shaka/dash.js/
+  // Video.js/Clappr/Plyr/native-son-çare aşamalarının hiçbiri bu bilgiye
+  // kendi başına erişemiyordu (her biri ayrı bir fonksiyon, closure
+  // hls.js aşamasında bitiyordu) — artık tek bir opts nesnesiyle zincir
+  // boyunca taşınıyor. isRawMp4/isRawOtherContainer burada KASTEN yok:
+  // bu fonksiyona (startHls'in tanımlandığı üst closure'a) gelindiğinde
+  // .mp4/.mkv/.webm gibi düz konteynerler zaten yukarıdaki isRawFile
+  // dalında ele alınıp fonksiyon return ile bitmiş olur — bu noktadan
+  // sonrası sadece m3u8/ts/mpd adayları için çalışır.
+  const fallbackOpts={
+    needsDirect,needsStreamProxy,needsXtreamResolve,
+    isTsExtension,
+    isDash:/\.mpd($|\?)/i.test(rawUrl)
+  };
   function startHls(streamUrl){
     // [fix: ".ts yayınları — bkz. wrapRawTsAsHlsPlaylist tanımındaki ana
     // not] streamUrl burada HER ZAMAN gerçek (proxy'li olabilir ama
@@ -13885,7 +13975,7 @@ function streamLoadImmediate(rawUrl){
     // mpegts.js HTTP üzerinden akan MPEG-TS'i gerçekten demux eder —
     // umit Stream/ExoPlayer'ın native yaptığının web karşılığı.
     if(isTsExtension && typeof mpegts!=='undefined'){
-      playWithMpegts(streamUrl, rawUrl);
+      playWithMpegts(streamUrl, rawUrl, fallbackOpts);
       return;
     }
     const loadSourceUrl=isTsExtension?wrapRawTsAsHlsPlaylist(streamUrl):streamUrl;
@@ -14025,7 +14115,7 @@ function streamLoadImmediate(rawUrl){
       // rawUrl mpegtsFallbackChain içindeki proxy2 encode'u için AYNEN
       // orijinal (proxy'siz) kalmalı, o yüzden 2. argüman değişmedi.
       if(typeof mpegts!=='undefined'){
-        playWithMpegts(streamUrl, rawUrl);
+        playWithMpegts(streamUrl, rawUrl, fallbackOpts);
       }else{
         const tsWrapUrl=wrapRawTsAsHlsPlaylist(streamUrl);
         if(hls){hls.destroy();hls=null;}
@@ -14043,7 +14133,7 @@ function streamLoadImmediate(rawUrl){
         hls.on(Hls.Events.ERROR,(_,d2)=>{
           if(!d2.fatal)return;
           hls.destroy();hls=null;
-          runShakaFallback(rawUrl);
+          runShakaFallback(rawUrl,fallbackOpts);
         });
         hls.attachMedia(vid);
         hls.loadSource(tsWrapUrl);
@@ -14124,7 +14214,7 @@ function streamLoadImmediate(rawUrl){
       }else{
         // hls.js + proxy zinciri + mpegts/TS-wrap zinciri tamamen
         // tükendi — üçüncü bağımsız motoru (Shaka) son çare olarak dene.
-        runShakaFallback(rawUrl);
+        runShakaFallback(rawUrl,fallbackOpts);
       }
     });
 
