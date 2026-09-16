@@ -14119,19 +14119,24 @@ function runClapprFallback(finalRawUrl,opts){
    farklı sıralama native demux'ın "tutunmasını" sağlayabiliyor.
 ══════════════════════════════════════════════════════════════ */
 function runPlyrFallback(finalRawUrl,opts){
-  // [fix: "Plyr her zaman application/x-mpegURL veriyordu"] Zincirin
-  // buraya kadar bilgisi olan format sinyali (opts.isTsExtension/
-  // isRawMp4/isRawOtherContainer/isDash) artık kullanılıyor: .ts/uzantısız
-  // TS içerik HLS mime type'ıyla değil mpegts.js üzerinden zaten ayrı bir
-  // yolda ele alınıyor (bu fonksiyona hiç düşmüyor), ama buraya kadar
-  // gelen bir .mp4/.mkv/.webm/.mov/.dash kaynağına yine de "m3u8" etiketi
-  // yapıştırmak Plyr'ın/tarayıcının kaynağı native demux için doğru
-  // yoldan (source type'a göre) seçmesini baştan engelliyordu. Artık
-  // gerçek uzantıya göre doğru mime type seçiliyor; hiçbiri eşleşmezse
-  // (elimizde net bir sinyal yoksa, ki normal m3u8 akışlarının tamamında
-  // durum budur) eski HLS varsayımı korunuyor.
+  // [fix: "sonunda oynatıcı UI'ı açılıyor ama görüntü yok / sürekli
+  // tamponlanıyor"] Eskiden burada SADECE opts.isDash kontrol edilip
+  // aksi halde HER ZAMAN 'application/x-mpegURL' mime'ı dayatılıyordu.
+  // Bu yorumda "isRawMp4/isRawOtherContainer kullanılıyor" yazsa da opts
+  // içinde bu alanlar hiç set edilmiyordu — yani zincirin buraya kadar
+  // gelen bir .mp4/.mkv/.avi/.webm/.mov kaynağına da m3u8 etiketi
+  // yapıştırılıyordu. Sonuç: tarayıcı/Plyr audio track'i demux edip
+  // "oynatılıyor" gibi görünüyor (süre ilerliyor, oynat/duraklat çalışıyor)
+  // ama video track'i yanlış demux yolundan geçtiği için hiç render
+  // olmuyor — ekran siyah kalıyor. Artık finalRawUrl'in GERÇEK uzantısına
+  // bakılıyor; sadece gerçekten .mpd ise dash, gerçekten .m3u8/uzantısız
+  // ise HLS, mp4/mkv/avi/webm/mov gibi düz konteynerler ise mime hiç
+  // zorlanmıyor (tarayıcının kendi içerik-türü algılamasına bırakılıyor).
   const o=opts||{};
-  const plyrMime = o.isDash ? 'application/dash+xml' : 'application/x-mpegURL';
+  const isRawContainer=/\.(mp4|mkv|avi|flv|webm|mov|wmv|m4v)($|\?)/i.test(finalRawUrl);
+  const plyrMime = o.isDash ? 'application/dash+xml'
+    : isRawContainer ? undefined
+    : 'application/x-mpegURL';
   setStatus('Alternatif motor deneniyor...','buf');
   (window._loadPlyr?window._loadPlyr():Promise.resolve(false));
   (window._plyrReady||Promise.resolve(false)).then(ok=>{
@@ -14147,7 +14152,8 @@ function runPlyrFallback(finalRawUrl,opts){
       vid.load();
       const instance=new Plyr(vid,{controls:[],autoplay:false,clickToPlay:false});
       window._plyrInstance=instance;
-      instance.source={type:'video',sources:[{src:finalRawUrl,type:plyrMime}]};
+      const plyrSource=plyrMime ? {src:finalRawUrl,type:plyrMime} : {src:finalRawUrl};
+      instance.source={type:'video',sources:[plyrSource]};
       vid.onerror=()=>{
         console.error('Plyr/native son deneme hatası:',vid.error);
         if(plyrDone)return; plyrDone=true;
@@ -14178,21 +14184,29 @@ function runPlyrFallback(finalRawUrl,opts){
 }
 
 function runNativeHlsLastResort(finalRawUrl,opts){
-  // [fix: "Plyr her zaman application/x-mpegURL veriyordu" — aynı format
-  // sinyali burada da kullanılıyor] canPlayType kontrolü artık gerçek
-  // formata göre yapılıyor: eskiden her durumda sadece HLS desteği
-  // sorulup mp4/mkv gibi kaynaklar hiç native denenmeden "oynatılamadı"
-  // ekranına düşebiliyordu; oysa tarayıcı bu formatları HLS desteği
-  // olmasa bile native oynatabilir.
+  // [fix: "sonunda oynatıcı UI'ı açılıyor ama görüntü yok / sürekli
+  // tamponlanıyor"] Eskiden burada SADECE HLS desteği (canPlayType ile
+  // 'application/vnd.apple.mpegurl') soruluyordu — .mp4/.mkv gibi düz
+  // konteynerler tarayıcı tarafında native olarak mükemmel oynatılabilir
+  // olsa bile bu kontrolden geçmeleri gerekmiyordu (ve geçtiler çünkü
+  // kontrol atlanmıyor, src direkt atanıyordu — ama vid üzerinde hâlâ
+  // önceki Plyr/HLS aşamasından kalma mimeType/track state'i olabiliyordu).
+  // Artık gerçek uzantıya göre: mp4/mkv/avi/webm/mov ise HLS mime kontrolü
+  // hiç yapılmadan (bu kontrol bu formatlar için zaten anlamsız) doğrudan
+  // native oynatma denenir; aksi halde (m3u8/ts/uzantısız) eskisi gibi
+  // HLS desteği kontrol edilir.
   const o=opts||{};
-  const nativeMime = 'application/vnd.apple.mpegurl';
-  const supportsNative=vid.canPlayType && vid.canPlayType(nativeMime);
-  if(!supportsNative){
-    showSpin(false);
-    setStatus('Bu formatta oynatılamadı','err');
-    toast('Tarayıcı bu yayını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
-    showExternalPlayerHint(finalRawUrl);
-    return;
+  const isRawContainer=/\.(mp4|mkv|avi|flv|webm|mov|wmv|m4v)($|\?)/i.test(finalRawUrl);
+  if(!isRawContainer){
+    const nativeMime = 'application/vnd.apple.mpegurl';
+    const supportsNative=vid.canPlayType && vid.canPlayType(nativeMime);
+    if(!supportsNative){
+      showSpin(false);
+      setStatus('Bu formatta oynatılamadı','err');
+      toast('Tarayıcı bu yayını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
+      showExternalPlayerHint(finalRawUrl);
+      return;
+    }
   }
   setStatus('Bağlanıyor...','buf');
   vid.src=finalRawUrl;
