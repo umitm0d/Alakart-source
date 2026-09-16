@@ -15457,6 +15457,7 @@ setInterval(progReminderTick,20000);
    sürüklenebilir "seekbar" olur, video oynadıkça otomatik güncellenir. */
 function updProg(){
   if(mediaMode!=='live')return; // VOD/dizide vid.ontimeupdate devralır
+  if(document.getElementById('progbar') && document.getElementById('progbar').classList.contains('seekable')) return; // DVR modu aktifken bu fonksiyon çubuğun üzerine yazmasın
   const bar=document.getElementById('progbar');
   bar.classList.remove('seekable');
   document.getElementById('progfill').classList.remove('seekable');
@@ -18699,61 +18700,38 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
    (çoğu "sade" canlı TS/M3U kaynağı) çubuk hiç görünmez — sayfanın
    geri kalanına ve player zincirine dokunmuyoruz. */
 (function(){
-  let dvrBar=null, dvrFill=null, dvrLiveBtn=null, dvrTimeLbl=null;
-  let dvrMinStart=0, dvrMaxEnd=0, dvrTrackingSeek=false, dvrHideTmr=null;
-  const DVR_MIN_WINDOW_SEC=20; // bu kadar geriye gidilebilir alan yoksa çubuğu gösterme
+  /* Ayrı bir kutu açmak yerine uygulamanın KENDİ mevcut ilerleme
+     çubuğunu (#progbar/#progfill/#progs/#proge — normalde canlı modda
+     EPG programının yüzdesini gösteren çubuk) devralıyoruz. Böylece
+     ekranda ikinci bir çubuk belirip mevcut buton sıralarıyla
+     (.ov-acts-row / .ctrl-row) üst üste binmiyor. DVR penceresi
+     bulunduğunda #progbar 'seekable' hale gelir (CSS bunu zaten
+     destekliyor, bkz. updProg'daki classList.remove('seekable') —
+     demek ki 'seekable' class'ı tıklanabilir/sürüklenebilir bir görünüm
+     için tasarlanmış), dolmadığında/yoksa dokunmadan mevcut EPG-yüzdesi
+     davranışına geri bırakıyoruz. */
+  let dvrActive=false, dvrMinStart=0, dvrMaxEnd=0, dvrTrackingSeek=false;
+  const DVR_MIN_WINDOW_SEC=20;
 
-  function buildDvrUI(){
-    if(dvrBar) return;
-    const pw=document.getElementById('pw');
-    if(!pw) return;
-    dvrBar=document.createElement('div');
-    dvrBar.id='umitDvrBar';
-    dvrBar.style.cssText='position:absolute;left:12px;right:12px;bottom:64px;z-index:58;display:none;align-items:center;gap:8px;background:rgba(0,0,0,.55);backdrop-filter:blur(6px);border-radius:10px;padding:6px 10px;';
+  function onProgBarPointer(e){
+    if(!dvrActive) return;
+    const bar=document.getElementById('progbar');
+    if(!bar) return;
+    const r=bar.getBoundingClientRect();
+    const ratio=Math.min(1,Math.max(0,(e.clientX-r.left)/r.width));
+    const span=dvrMaxEnd-dvrMinStart;
+    if(span<=0) return;
+    try{ vid.currentTime=dvrMinStart+ratio*span; }catch(err){}
+    updDvrUI();
+  }
 
-    dvrTimeLbl=document.createElement('span');
-    dvrTimeLbl.style.cssText='color:#fff;font-size:11px;min-width:40px;text-align:center;font-variant-numeric:tabular-nums;opacity:.85;';
-    dvrTimeLbl.textContent='-0:00';
-
-    const track=document.createElement('div');
-    track.style.cssText='position:relative;flex:1;height:5px;border-radius:3px;background:rgba(255,255,255,.25);cursor:pointer;';
-    dvrFill=document.createElement('div');
-    dvrFill.style.cssText='position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:#e11d48;width:100%;';
-    track.appendChild(dvrFill);
-
-    function seekFromClientX(clientX){
-      const r=track.getBoundingClientRect();
-      const ratio=Math.min(1,Math.max(0,(clientX-r.left)/r.width));
-      const span=dvrMaxEnd-dvrMinStart;
-      if(span<=0) return;
-      const target=dvrMinStart+ratio*span;
-      try{ vid.currentTime=target; }catch(e){}
-      updDvrUIFromCurrentTime();
-    }
-    track.addEventListener('pointerdown',function(e){
-      dvrTrackingSeek=true;
-      seekFromClientX(e.clientX);
-      track.setPointerCapture(e.pointerId);
-    });
-    track.addEventListener('pointermove',function(e){ if(dvrTrackingSeek) seekFromClientX(e.clientX); });
-    track.addEventListener('pointerup',function(){ dvrTrackingSeek=false; });
-
-    dvrLiveBtn=document.createElement('button');
-    dvrLiveBtn.type='button';
-    dvrLiveBtn.textContent='CANLI';
-    dvrLiveBtn.style.cssText='border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700;letter-spacing:.03em;background:#e11d48;color:#fff;cursor:pointer;flex-shrink:0;';
-    dvrLiveBtn.addEventListener('click',function(){
-      try{
-        if(hls && hls.liveSyncPosition!=null) vid.currentTime=hls.liveSyncPosition;
-        else vid.currentTime=vid.duration||dvrMaxEnd;
-      }catch(e){}
-      updDvrUIFromCurrentTime();
-    });
-
-    dvrBar.appendChild(dvrTimeLbl);
-    dvrBar.appendChild(track);
-    dvrBar.appendChild(dvrLiveBtn);
-    pw.appendChild(dvrBar);
+  function hookProgBarOnce(){
+    const hit=document.getElementById('progbarhit');
+    if(!hit || hit.__dvrHooked) return;
+    hit.__dvrHooked=true;
+    hit.addEventListener('pointerdown',function(e){ dvrTrackingSeek=true; onProgBarPointer(e); });
+    hit.addEventListener('pointermove',function(e){ if(dvrTrackingSeek) onProgBarPointer(e); });
+    window.addEventListener('pointerup',function(){ dvrTrackingSeek=false; });
   }
 
   function fmtNeg(sec){
@@ -18762,52 +18740,66 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     return '-'+m+':'+(s<10?'0':'')+s;
   }
 
-  function updDvrUIFromCurrentTime(){
-    if(!dvrBar||dvrBar.style.display==='none') return;
+  function updDvrUI(){
+    if(!dvrActive) return;
     const span=dvrMaxEnd-dvrMinStart;
     if(span<=0) return;
+    const fill=document.getElementById('progfill');
+    const progs=document.getElementById('progs');
+    const proge=document.getElementById('proge');
+    if(!fill) return;
     const cur=vid.currentTime||dvrMaxEnd;
     const ratio=Math.min(1,Math.max(0,(cur-dvrMinStart)/span));
-    dvrFill.style.width=(ratio*100).toFixed(1)+'%';
+    fill.style.width=(ratio*100).toFixed(1)+'%';
     const behind=Math.max(0,dvrMaxEnd-cur);
-    dvrTimeLbl.textContent=behind<3?'CANLI':fmtNeg(behind);
-    const atLiveEdge=behind<3;
-    dvrLiveBtn.style.opacity=atLiveEdge?'1':'.55';
-    dvrLiveBtn.style.background=atLiveEdge?'#e11d48':'rgba(255,255,255,.2)';
+    if(progs) progs.textContent=behind<3?'CANLI':fmtNeg(behind);
+    if(proge) proge.textContent='CANLI ⏵';
+  }
+
+  function enterDvrMode(){
+    if(dvrActive) return;
+    dvrActive=true;
+    const bar=document.getElementById('progbar');
+    const fill=document.getElementById('progfill');
+    if(bar) bar.classList.add('seekable');
+    if(fill) fill.classList.add('seekable');
+    hookProgBarOnce();
+    updDvrUI();
+  }
+  function exitDvrMode(){
+    if(!dvrActive) return;
+    dvrActive=false;
+    const bar=document.getElementById('progbar');
+    const fill=document.getElementById('progfill');
+    if(bar) bar.classList.remove('seekable');
+    if(fill) fill.classList.remove('seekable');
+    const progs=document.getElementById('progs');
+    const proge=document.getElementById('proge');
+    if(progs) progs.textContent='';
+    if(proge) proge.textContent='';
+    // Kontrolü mevcut updProg() fonksiyonuna geri bırakıyoruz — o zaten
+    // her tick'te canlı moddaysa EPG yüzdesini kendi hesaplayıp basıyor.
   }
 
   function evaluateDvrWindow(){
     try{
-      if(!hls || !hls.levels || hls.currentLevel==null) { hideDvrBar(); return; }
+      if(typeof mediaMode!=='undefined' && mediaMode!=='live'){ exitDvrMode(); return; }
+      if(!hls || !hls.levels || hls.currentLevel==null){ exitDvrMode(); return; }
       const lvl=hls.levels[hls.currentLevel>=0?hls.currentLevel:0];
       const details=lvl && lvl.details;
-      if(!details || !details.live || !details.fragments || !details.fragments.length){ hideDvrBar(); return; }
+      if(!details || !details.live || !details.fragments || !details.fragments.length){ exitDvrMode(); return; }
       const frags=details.fragments;
       const start=frags[0].start;
       const end=frags[frags.length-1].start+frags[frags.length-1].duration;
-      if((end-start)<DVR_MIN_WINDOW_SEC){ hideDvrBar(); return; }
+      if((end-start)<DVR_MIN_WINDOW_SEC){ exitDvrMode(); return; }
       dvrMinStart=start; dvrMaxEnd=end;
-      showDvrBar();
-      updDvrUIFromCurrentTime();
-    }catch(e){ hideDvrBar(); }
+      enterDvrMode();
+      updDvrUI();
+    }catch(e){ exitDvrMode(); }
   }
 
-  function showDvrBar(){
-    buildDvrUI();
-    if(!dvrBar) return;
-    dvrBar.style.display='flex';
-    clearTimeout(dvrHideTmr);
-    dvrHideTmr=setTimeout(function(){ if(dvrBar) dvrBar.style.opacity='0.25'; },4000);
-    dvrBar.addEventListener('pointerenter',function(){ dvrBar.style.opacity='1'; });
-  }
-  function hideDvrBar(){ if(dvrBar) dvrBar.style.display='none'; }
-
-  // hls.js hazır olduğunda ve her yeni video kaynağı yüklendiğinde
-  // (HLS.Events üzerinden) DVR penceresini yeniden değerlendiriyoruz.
-  // Bu, mevcut streamLoad/playIdx zincirine hiç müdahale etmeden,
-  // sadece "dışarıdan izleyerek" çalışır.
   function hookHlsEvents(){
-    if(typeof Hls==='undefined') { setTimeout(hookHlsEvents,800); return; }
+    if(typeof Hls==='undefined'){ setTimeout(hookHlsEvents,800); return; }
     setInterval(function(){
       if(hls && hls.levels && hls.levels.length){
         if(!hls.__dvrHooked){
@@ -18816,12 +18808,12 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
           hls.on(Hls.Events.LEVEL_LOADED,evaluateDvrWindow);
         }
       } else {
-        hideDvrBar();
+        exitDvrMode();
       }
     },1000);
     if(vid){
-      vid.addEventListener('timeupdate',function(){ if(!dvrTrackingSeek) updDvrUIFromCurrentTime(); });
-      vid.addEventListener('emptied',hideDvrBar);
+      vid.addEventListener('timeupdate',function(){ if(!dvrTrackingSeek) updDvrUI(); });
+      vid.addEventListener('emptied',exitDvrMode);
     }
   }
   hookHlsEvents();
