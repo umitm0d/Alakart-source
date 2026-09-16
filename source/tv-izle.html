@@ -12323,6 +12323,18 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
     if(settled || myAttempt!==vodDirectAttemptToken) return;
     settled=true;
     clearTimeout(watchdog);
+    // [fix: "adım 0 stalled → retry planlandıktan hemen sonra aynı vid
+    // üzerinde ikinci bir stalled/error event'i eski handler'ları tekrar
+    // tetikliyordu"] settled=true olduktan sonra bile vid.onerror/
+    // onstalled/onabort hâlâ bu closure'a bağlıydı; bir sonraki
+    // vodPlayDirectWithFallback çağrısı vid.onerror'ı henüz ÜZERİNE
+    // YAZMADAN (setTimeout ile 400ms gecikmeli olabiliyor) aynı akışta
+    // ikinci bir olay gelirse "settled" kontrolü onu recoverMidPlayback'e
+    // (oynatma SIRASINDA kesinti) yanlışlıkla yönlendiriyordu — video hiç
+    // oynamaya başlamamışken bu mantıksızdı ve vodFormatErrorStreak
+    // sayacını da atlıyordu. Artık ilerlemeye karar verir vermez bu
+    // adımın event handler'ları hemen no-op'a çevriliyor.
+    vid.onerror=null;vid.onstalled=null;vid.onabort=null;vid.oncanplay=null;
     console.error('VOD oynatma hatası (adım '+step+', '+reason+', uzantı:'+((originalUrl.match(/\.([a-z0-9]{2,4})(\?|$)/i)||[])[1]||'?')+'):',vid.error,triedUrl);
     vodDebugLog('HATA adım '+step+': reason='+reason+' mediaError.code='+(vid.error&&vid.error.code)+' url='+triedUrl,'error');
     const errCode=vid.error&&vid.error.code;
@@ -12415,6 +12427,23 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
     // ulaşılamaz), normal proxy fallback zincirinden bir sonraki adıma geç.
     vid.onerror=()=>{
       if(resumeToken!==vodDirectAttemptToken)return;
+      // [fix: "streak sayacı adım 1/adım 2'ye geçmeden önce hiç
+      // tetiklenmiyordu"] recoverMidPlayback kendi ayrı bir retry yoluydu
+      // ve advance()'e hiç uğramadığından format hatası (code 3/4) burada
+      // oluşsa bile vodFormatErrorStreak'e hiç yansımıyordu — zincir buradan
+      // sonra normal proxy1→proxy2 adımlarına aynen devam edip aynı format
+      // hatasını tekrar tekrar alıyordu. Artık bu yoldaki format hatası da
+      // sayaca dahil ediliyor; eşik dolarsa yine doğrudan vodFinalFallback'e
+      // atlanıyor, dolmadıysa normal proxy zincirine (retry=true ile) devam.
+      const rc=vid.error&&vid.error.code;
+      if(rc===3||rc===4){
+        vodFormatErrorStreak++;
+        if(vodFormatErrorStreak>=2){
+          vodDebugLog('recoverMidPlayback: 2. üst üste format hatası (code:'+rc+') — mpegts.js demux\'una atlanıyor','warn');
+          vodFinalFallback(originalUrl);
+          return;
+        }
+      }
       vodPlayDirectWithFallback(originalUrl,triedUrl,step,true);
     };
     vid.play().catch(()=>{});
