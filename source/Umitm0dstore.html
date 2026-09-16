@@ -3309,7 +3309,91 @@
       color: var(--text-secondary);
       line-height: 1.4;
     }
-    
+
+    /* Kullanıcı çevrimiçi oldu toast'ı (sadece mobil) — ekranın üst ortasında
+       profil resmi + isim ile beliren, birkaç saniye sonra kendiliğinden
+       kapanan küçük animasyonlu bildirim. */
+    #userOnlineToast {
+      position: fixed;
+      top: 14px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-60px) scale(0.9);
+      z-index: 5500;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      background: var(--card);
+      border: 1px solid rgba(0,255,136,0.35);
+      border-radius: 999px;
+      padding: 6px 14px 6px 6px;
+      max-width: calc(100vw - 32px);
+      box-sizing: border-box;
+      box-shadow: 0 8px 28px rgba(0,0,0,0.35), 0 0 0 1px rgba(0,255,136,0.08);
+      backdrop-filter: blur(16px);
+      opacity: 0;
+      pointer-events: none;
+      transition: transform 0.4s cubic-bezier(0.34, 1.56, 0.64, 1), opacity 0.3s ease;
+    }
+    #userOnlineToast.show {
+      display: flex;
+      opacity: 1;
+      transform: translateX(-50%) translateY(0) scale(1);
+    }
+    #userOnlineToast .uot-avatar-wrap {
+      position: relative;
+      width: 30px;
+      height: 30px;
+      flex-shrink: 0;
+    }
+    #userOnlineToast .uot-avatar-wrap img,
+    #userOnlineToast .uot-avatar-wrap i {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      object-fit: cover;
+      display: block;
+      font-size: 30px;
+      color: var(--text-secondary);
+    }
+    #userOnlineToast .uot-dot {
+      position: absolute;
+      right: -1px;
+      bottom: -1px;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #00ff88;
+      border: 2px solid var(--card);
+      box-shadow: 0 0 6px #00ff88;
+      animation: uotDotPulse 1.4s ease-in-out infinite;
+    }
+    @keyframes uotDotPulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.25); opacity: 0.7; }
+    }
+    #userOnlineToast .uot-text {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.25;
+      max-width: 60vw;
+    }
+    #userOnlineToast .uot-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    #userOnlineToast .uot-sub {
+      font-size: 10.5px;
+      color: #00ff88;
+      font-weight: 600;
+    }
+    @media (min-width: 769px) {
+      #userOnlineToast { display: none !important; }
+    }
+
     @media (max-width: 768px) {
       .notification-bell {
         width: 50px;
@@ -16005,6 +16089,19 @@ body.low-perf .alarm-text {
         <div class="notification-toast-title" id="notificationToastTitle">Yeni Bildirim!</div>
         <div class="notification-toast-desc" id="notificationToastDesc">Yeni uygulamalar eklendi.</div>
       </div>
+    </div>
+  </div>
+
+  <!-- Kullanıcı çevrimiçi oldu toast'ı (sadece mobil) -->
+  <div id="userOnlineToast">
+    <div class="uot-avatar-wrap">
+      <img id="userOnlineToastAvatarImg" src="" alt="" style="display:none;">
+      <i class="fas fa-user-circle" id="userOnlineToastAvatarIcon"></i>
+      <span class="uot-dot"></span>
+    </div>
+    <div class="uot-text">
+      <span class="uot-name" id="userOnlineToastName"></span>
+      <span class="uot-sub">çevrimiçi oldu</span>
     </div>
   </div>
 
@@ -35038,7 +35135,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (typeof firebaseDB !== 'undefined' && typeof allPresenceRef !== 'undefined' && !allPresenceRef && typeof currentUser !== 'undefined' && currentUser) {
           allPresenceRef = firebaseDB.ref('presence');
           allPresenceRef.on('value', snap => {
-            onlineUsersCache = snap.val() || {};
+            const newCache = snap.val() || {};
+            if (typeof detectNewlyOnlineUsers === 'function') detectNewlyOnlineUsers(onlineUsersCache, newCache);
+            onlineUsersCache = newCache;
             if (typeof renderForumOnlineBar === 'function') renderForumOnlineBar();
             if (typeof renderSohbetOnlineBar === 'function') renderSohbetOnlineBar();
             if (typeof renderForumTopicReaders === 'function') renderForumTopicReaders();
@@ -53410,13 +53509,72 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!allPresenceRef) {
         allPresenceRef = firebaseDB.ref('presence');
         allPresenceRef.on('value', snap => {
-          onlineUsersCache = snap.val() || {};
+          const newCache = snap.val() || {};
+          detectNewlyOnlineUsers(onlineUsersCache, newCache);
+          onlineUsersCache = newCache;
           renderForumOnlineBar();
           renderSohbetOnlineBar();
           renderForumTopicReaders();
           if (typeof sohbetUpdatePulseState === 'function') sohbetUpdatePulseState();
         });
       }
+    }
+
+    // ---------- "Kullanıcı çevrimiçi oldu" toast'ı (sadece mobil) ----------
+    // presence anlık görüntüsü her güncellendiğinde önceki durumla kıyaslanır;
+    // öncesinde presence'ta olmayıp şimdi beliren uid'ler için, üst üste
+    // birikmeyecek şekilde kuyruğa alınarak sırayla küçük bir toast gösterilir.
+    let userOnlineToastQueue = [];
+    let userOnlineToastShowing = false;
+    let userOnlineToastFirstSnapshot = true;
+    function detectNewlyOnlineUsers(oldCache, newCache) {
+      // İlk snapshot (sayfa yeni yüklendiğinde zaten çevrimiçi olan herkes)
+      // için toast göstermiyoruz — yalnızca BUNDAN SONRA çevrimiçi olanlar için.
+      if (userOnlineToastFirstSnapshot) { userOnlineToastFirstSnapshot = false; return; }
+      if (window.innerWidth > 768) return;
+      try {
+        Object.keys(newCache || {}).forEach(uid => {
+          if (!oldCache || !oldCache[uid]) {
+            const u = newCache[uid];
+            if (u && u.online) {
+              userOnlineToastQueue.push({ uid, name: u.name || 'Kullanıcı', photoURL: u.photoURL || '' });
+            }
+          }
+        });
+        processUserOnlineToastQueue();
+      } catch (e) {}
+    }
+    function processUserOnlineToastQueue() {
+      if (userOnlineToastShowing || !userOnlineToastQueue.length) return;
+      const u = userOnlineToastQueue.shift();
+      showUserOnlineToast(u);
+    }
+    function showUserOnlineToast(u) {
+      const el = document.getElementById('userOnlineToast');
+      if (!el) return;
+      userOnlineToastShowing = true;
+      const nameEl = document.getElementById('userOnlineToastName');
+      const imgEl = document.getElementById('userOnlineToastAvatarImg');
+      const iconEl = document.getElementById('userOnlineToastAvatarIcon');
+      nameEl.textContent = (u.name || 'Kullanıcı').slice(0, 40);
+      const photo = safePhotoUrl(u.photoURL);
+      if (photo) {
+        imgEl.src = photo;
+        imgEl.style.display = 'block';
+        iconEl.style.display = 'none';
+      } else {
+        imgEl.style.display = 'none';
+        iconEl.style.display = 'block';
+      }
+      el.classList.add('show');
+      clearTimeout(showUserOnlineToast._hideTimer);
+      showUserOnlineToast._hideTimer = setTimeout(() => {
+        el.classList.remove('show');
+        setTimeout(() => {
+          userOnlineToastShowing = false;
+          processUserOnlineToastQueue();
+        }, 400);
+      }, 2600);
     }
     async function stopPresence() {
       if (presenceRef) {
@@ -53426,6 +53584,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       if (allPresenceRef) { allPresenceRef.off(); allPresenceRef = null; }
       onlineUsersCache = {};
+      userOnlineToastFirstSnapshot = true;
+      userOnlineToastQueue = [];
       renderForumOnlineBar();
       renderSohbetOnlineBar();
       renderForumTopicReaders();
