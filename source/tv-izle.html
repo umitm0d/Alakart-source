@@ -6975,7 +6975,7 @@ async function ghListRepoM3u(){
     });
     ghFoundFiles=files.map(function(f){
       const parts=f.path.split('/');
-      return {path:f.path, name:parts[parts.length-1]};
+      return {path:f.path, name:parts[parts.length-1], sha:f.sha||null};
     });
     ghLastRepo={user:user, repo:repo, branch:branch};
 
@@ -7019,7 +7019,7 @@ function ghAddSelected(){
     if(!f)return;
     const rawUrl='https://raw.githubusercontent.com/'+user+'/'+repo+'/'+branch+'/'+f.path.split('/').map(encodeURIComponent).join('/');
     const nm=f.name.replace(/\.(m3u8?|txt)$/i,'')+' ('+repo+')';
-    pls.push({name:nm, url:rawUrl, epg:'', channels:[], epgData:{}, loaded:false, github:{user:user,repo:repo,branch:branch,path:f.path}});
+    pls.push({name:nm, url:rawUrl, epg:'', channels:[], epgData:{}, loaded:false, github:{user:user,repo:repo,branch:branch,path:f.path,sha:f.sha||null,checkedAt:Date.now()}});
     added++;
   });
   if(!added){toast('Eklenecek liste bulunamadı','warn');return;}
@@ -18457,6 +18457,230 @@ function updDiscoverTabVisibility(){
     </div>
   </div>
 </div>
+
+<script>
+/* ═══════════════════════════════════════════════════════════════
+   EK MODÜL — [istek: "GitHub taramasını cron'lu otomatik güncellemeye
+   çevirmek", "Listeler arası kanal eşleştirme (aynı kanal birden fazla
+   listede varsa tek kart altında birleştirip otomatik yedek link)",
+   "Widget/PiP modu iyileştirmesi ya da Chromecast/AirPlay desteği"]
+   Bu blok, mevcut 18binfazla satırlık koda dokunmadan (ayrı bir
+   <script> olarak) üç özelliği ekler. Klasik <script> etiketlerinde
+   üst seviye let/const bildirimleri sayfa genelinde paylaşılan tek bir
+   script-scope'a yazıldığından (module DEĞİL), buradan pls/channels/
+   actPl/curIdx gibi mevcut global değişkenlere ve savePls/renderCh/
+   streamLoad/toast/normEpgName gibi mevcut fonksiyonlara doğrudan
+   erişilebiliyor.
+   ═══════════════════════════════════════════════════════════════ */
+
+/* ---------- 1) GITHUB OTOMATİK GÜNCELLEME (dosya SHA kontrolü) ----------
+   Akış: her açılışta (sayfa yüklendikten 4sn sonra) ve sekme 24 saatten
+   uzun açık kalırsa periyodik olarak, github:{user,repo,branch,path,sha}
+   bilgisi taşıyan her kayıtlı liste için GitHub "contents" API'sinden
+   dosyanın GÜNCEL sha'sı istenir (tek dosya, tek istek — repo ağacının
+   tamamını tekrar taramaya gerek yok). sha kayıtlıdan farklıysa liste
+   raw URL'den yeniden çekilip (fetchM3U) pl.channels güncellenir.
+   localStorage'daki GH_UPDATE_LS_KEY zaman damgası sayesinde aynı gün
+   içinde arka arkaya açılışlarda gereksiz API çağrısı yapılmaz (GitHub'ın
+   kimliksiz istek limiti saatte 60'tır). */
+const GH_UPDATE_CHECK_INTERVAL_MS=24*60*60*1000;
+const GH_UPDATE_LS_KEY='ghLastAutoCheckTs';
+
+async function ghFetchFileSha(gh){
+  const url='https://api.github.com/repos/'+encodeURIComponent(gh.user)+'/'+encodeURIComponent(gh.repo)+'/contents/'+gh.path.split('/').map(encodeURIComponent).join('/')+'?ref='+encodeURIComponent(gh.branch);
+  const r=await fetch(url,{headers:{'Accept':'application/vnd.github+json'}});
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  const j=await r.json();
+  return j.sha||null;
+}
+
+async function ghCheckOneForUpdate(pl){
+  if(!pl||!pl.github) return false;
+  try{
+    const newSha=await ghFetchFileSha(pl.github);
+    if(!newSha) return false;
+    if(pl.github.sha && newSha===pl.github.sha){ pl.github.checkedAt=Date.now(); return false; }
+    const freshChannels=await fetchM3U(pl.url);
+    pl.channels=freshChannels;
+    pl.loaded=true;
+    pl.github.sha=newSha;
+    pl.github.checkedAt=Date.now();
+    return true;
+  }catch(err){
+    console.warn('[GH otomatik güncelleme] '+(pl.name||'')+' kontrol edilemedi:',err&&err.message?err.message:err);
+    return false;
+  }
+}
+
+async function ghCheckAllForUpdates(force){
+  const last=parseInt(localStorage.getItem(GH_UPDATE_LS_KEY)||'0',10);
+  if(!force && Date.now()-last<GH_UPDATE_CHECK_INTERVAL_MS) return;
+  const ghPls=(typeof pls!=='undefined'?pls:[]).filter(p=>p&&p.github);
+  if(!ghPls.length){ localStorage.setItem(GH_UPDATE_LS_KEY,String(Date.now())); return; }
+  let changedCount=0;
+  for(const pl of ghPls){ if(await ghCheckOneForUpdate(pl)) changedCount++; }
+  localStorage.setItem(GH_UPDATE_LS_KEY,String(Date.now()));
+  if(changedCount>0){
+    if(typeof savePls==='function') savePls();
+    if(typeof renderSaved==='function') renderSaved();
+    if(typeof actPl==='number' && pls[actPl] && pls[actPl].github && typeof renderCh==='function'){
+      channels=pls[actPl].channels||channels;
+      renderCh();
+    }
+    if(typeof toast==='function') toast(changedCount+' GitHub listesi güncellendi','ok');
+    ghMergeIndexDirty=true;
+  }
+}
+
+window.addEventListener('load',function(){ setTimeout(function(){ ghCheckAllForUpdates(false); },4000); });
+setInterval(function(){ ghCheckAllForUpdates(false); },GH_UPDATE_CHECK_INTERVAL_MS);
+
+/* ---------- 2) LİSTELER ARASI KANAL EŞLEŞTİRME + OTOMATİK YEDEK LİNK ----------
+   buildMergedChannels(): kayıtlı TÜM listelerin kanallarını mevcut
+   normEpgName() normalizasyonuyla (kalite/kaynak etiketlerini atan aynı
+   fonksiyon, EPG eşleştirmede de kullanılıyor) tek anahtar altında
+   gruplar; aynı kanal birden fazla listede varsa TEK kayıt (ilk
+   bulunanın adı/logosu ile) + altUrls[] (diğer listelerdeki linkler)
+   üretilir. toggleMergedChannelView() bu birleşik listeyi mevcut
+   "channels" dizisine atayıp renderCh() ile normal kart görünümünde
+   gösterir — grid/liste render koduna dokunulmaz. Oynatma sırasında
+   <video>'nun 'error' event'i dinlenip, kanalın altUrls kuyruğundan
+   sırayla otomatik yedek denenir (streamLoad tekrar çağrılır). */
+let ghMergeIndexDirty=true;
+let mergedChannelsCache=null;
+let mergeViewActive=false;
+
+function buildMergedChannels(){
+  const all=(typeof pls!=='undefined'?pls:[]).filter(p=>p&&Array.isArray(p.channels)&&p.channels.length);
+  const map=new Map();
+  all.forEach(function(pl){
+    pl.channels.forEach(function(ch){
+      if(!ch||!ch.url) return;
+      const key=(typeof normEpgName==='function'?normEpgName(ch.name):String(ch.name||'').toUpperCase())||ch.name;
+      if(!key) return;
+      let rec=map.get(key);
+      if(!rec){ rec=Object.assign({},ch,{altUrls:[],sourceLists:[]}); map.set(key,rec); }
+      const already=rec.url===ch.url||rec.altUrls.some(a=>a.url===ch.url);
+      if(!already) rec.altUrls.push({url:ch.url,listName:pl.name});
+      if(!rec.logo && ch.logo) rec.logo=ch.logo;
+      if(!rec.sourceLists.includes(pl.name)) rec.sourceLists.push(pl.name);
+    });
+  });
+  return Array.from(map.values()).map(function(r,i){ r.num=r.num||(i+1); return r; });
+}
+
+function getMergedChannels(){
+  if(ghMergeIndexDirty||!mergedChannelsCache){ mergedChannelsCache=buildMergedChannels(); ghMergeIndexDirty=false; }
+  return mergedChannelsCache;
+}
+
+function toggleMergedChannelView(){
+  mergeViewActive=!mergeViewActive;
+  if(mergeViewActive){
+    ghMergeIndexDirty=true;
+    channels=getMergedChannels();
+    if(typeof toast==='function') toast('Listeler birleştirildi ('+channels.length+' kanal) — aynı kanal artık tek kart, otomatik yedek link aktif','ok');
+  }else{
+    channels=(typeof actPl==='number'&&pls[actPl]&&pls[actPl].channels)||[];
+    if(typeof toast==='function') toast('Birleştirilmiş görünüm kapatıldı','ok');
+  }
+  if(typeof renderCh==='function') renderCh();
+  updMergeBtnUI();
+}
+
+let chAltTrying=false;
+(function hookAutoFallback(){
+  const vid=document.getElementById('vid');
+  if(!vid) return;
+  vid.addEventListener('error',function(){
+    if(chAltTrying) return;
+    const ch=(typeof channels!=='undefined'&&typeof curIdx==='number')?channels[curIdx]:null;
+    if(!ch||!Array.isArray(ch.altUrls)||!ch.altUrls.length) return;
+    tryNextAltUrl(ch);
+  },true);
+})();
+
+function tryNextAltUrl(ch){
+  if(!ch.__altTried) ch.__altTried=0;
+  if(ch.__altTried>=ch.altUrls.length) return;
+  const next=ch.altUrls[ch.__altTried];
+  ch.__altTried++;
+  chAltTrying=true;
+  if(typeof toast==='function') toast('Kaynak açılamadı, yedek link deneniyor: '+(next.listName||''),'warn');
+  if(typeof setStatus==='function') setStatus('Yedek kaynağa geçiliyor...','buf');
+  try{ if(typeof streamLoad==='function') streamLoad(next.url); }
+  finally{ setTimeout(function(){chAltTrying=false;},1500); }
+}
+
+/* ---------- 3) Gerçek Picture-in-Picture + AirPlay + Chromecast ----------
+   Mevcut "mini-player" (pipShrinkToMini) sayfa İÇİNDE küçülen bir
+   kutu — burada eklenen ise tarayıcı/işletim sisteminin GERÇEK PiP'i
+   (document.pictureInPictureElement): sekme değiştirilse hatta
+   uygulama arka plana alınsa bile ayrı bir yüzen pencerede oynatmaya
+   devam eder. AirPlay (Safari/iOS/tvOS) ve Chromecast (Remote
+   Playback API — Chrome/Android, native <video> üzerinden, ayrı bir
+   Cast SDK/receiver kurulumu gerektirmez) butonları da sadece o
+   tarayıcı/cihazda destekleniyorsa görünür. */
+function injectMediaButtons(){
+  const pw=document.getElementById('pw');
+  const vid=document.getElementById('vid');
+  if(!pw||!vid||document.getElementById('umitMediaBtnBar')) return;
+
+  const bar=document.createElement('div');
+  bar.id='umitMediaBtnBar';
+  bar.style.cssText='position:absolute;top:10px;right:10px;z-index:60;display:flex;gap:8px;';
+
+  function mkBtn(id,label,svg,onclick){
+    const b=document.createElement('button');
+    b.id=id; b.title=label; b.setAttribute('aria-label',label); b.type='button';
+    b.style.cssText='width:36px;height:36px;border-radius:50%;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.45);color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;backdrop-filter:blur(6px);padding:0;';
+    b.innerHTML=svg;
+    b.addEventListener('click',onclick);
+    return b;
+  }
+
+  if(document.pictureInPictureEnabled){
+    bar.appendChild(mkBtn('umitRealPipBtn','Picture-in-Picture (sistem PiP)',
+      '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor"/></svg>',
+      async function(){
+        try{ if(document.pictureInPictureElement) await document.exitPictureInPicture(); else await vid.requestPictureInPicture(); }
+        catch(err){ if(typeof toast==='function') toast('PiP açılamadı: '+err.message,'warn'); }
+      }));
+  }
+
+  if(typeof vid.webkitShowPlaybackTargetPicker==='function'){
+    bar.appendChild(mkBtn('umitAirplayBtn','AirPlay',
+      '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 17H3V5a2 2 0 012-2h14a2 2 0 012 2v12h-2"/><path d="M12 15l5 6H7l5-6z"/></svg>',
+      function(){ try{ vid.webkitShowPlaybackTargetPicker(); }catch(err){} }));
+  }
+
+  if('remote' in vid){
+    vid.remote.watchAvailability(function(available){
+      const existing=document.getElementById('umitCastBtn');
+      if(available&&!existing){
+        bar.appendChild(mkBtn('umitCastBtn','Chromecast',
+          '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 16.1A5 5 0 015.9 20M2 12.05A9 9 0 019.95 20M2 8V6a2 2 0 012-2h16a2 2 0 012 2v12a2 2 0 01-2 2h-8"/><circle cx="4" cy="20" r="1" fill="currentColor"/></svg>',
+          async function(){ try{ await vid.remote.prompt(); }catch(err){ if(typeof toast==='function'&&err.name!=='NotFoundError') toast('Cast cihazı bulunamadı','warn'); } }));
+      }else if(!available&&existing){ existing.remove(); }
+    }).catch(function(){});
+  }
+
+  bar.appendChild(mkBtn('umitMergeBtn','Tüm Listeleri Birleştir (aynı kanal = tek kart + otomatik yedek)',
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="8" r="4"/><circle cx="16" cy="16" r="4"/><path d="M11 11l2 2"/></svg>',
+    function(){ toggleMergedChannelView(); }));
+
+  pw.appendChild(bar);
+  updMergeBtnUI();
+}
+
+function updMergeBtnUI(){
+  const b=document.getElementById('umitMergeBtn');
+  if(b) b.style.background=mergeViewActive?'rgba(220,38,38,.8)':'rgba(0,0,0,.45)';
+}
+
+document.addEventListener('DOMContentLoaded',function(){ setTimeout(injectMediaButtons,1000); });
+window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); });
+</script>
 
 </body>
 </html>
