@@ -6388,10 +6388,33 @@ const STREAM_PROXY2 = 'https://proxy1.umittv.workers.dev/?stream=';
 // STREAM_PROXY+encodeURIComponent(url) ile birebir aynı sonucu üretir —
 // hiçbir mevcut linki etkilemez. STREAM_PROXY2 (eski/fallback worker)
 // bu parametreleri desteklemediğinden ona dokunulmuyor.
+// [istek: "açmadı bunu" — Diziler/bölüm oynatma akışında da prectv 403
+// veriyordu] Dizi/bölüm linkleri M3U'dan değil ayrı bir API/Xtream
+// kataloğundan geliyor (ep/item nesnesi) — bu nesnede httpReferrer/
+// httpUserAgent alanı YOK, o yüzden yukarıdaki M3U-kaynaklı mekanizma
+// (ch.httpReferrer) burada devreye giremiyordu. Çözüm: load.prectv/
+// a.prectv gibi bilinen "prectv" ailesi domainleri için sabit
+// Referer/UA'yı (rectv-alt.m3u'daki #EXTVLCOPT değerleriyle birebir
+// aynı: Referer https://twitter.com/, UA googleusercontent) BURADA,
+// domain eşleşmesine göre otomatik uyguluyoruz — kanal nesnesinde
+// bilgi olsun ya da olmasın, hem canlı/M3U hem VOD/dizi/API kaynaklı
+// TÜM prectv linkleri için tek noktadan garanti ediliyor.
+const KNOWN_DOMAIN_REFERER_UA = [
+  { match:'prectv', referrer:'https://twitter.com/', userAgent:'googleusercontent' }
+];
+function lookupKnownRefererUa(rawUrl){
+  for(const e of KNOWN_DOMAIN_REFERER_UA){
+    if(rawUrl.includes(e.match)) return e;
+  }
+  return null;
+}
 function buildStreamProxyUrl(rawUrl, ch){
   let u = STREAM_PROXY + encodeURIComponent(rawUrl);
-  if(ch && ch.httpReferrer) u += '&ref=' + encodeURIComponent(ch.httpReferrer);
-  if(ch && ch.httpUserAgent) u += '&ua=' + encodeURIComponent(ch.httpUserAgent);
+  const known = lookupKnownRefererUa(rawUrl);
+  const referrer = (ch && ch.httpReferrer) || (known && known.referrer);
+  const userAgent = (ch && ch.httpUserAgent) || (known && known.userAgent);
+  if(referrer) u += '&ref=' + encodeURIComponent(referrer);
+  if(userAgent) u += '&ua=' + encodeURIComponent(userAgent);
   return u;
 }
 // [fix: "ip.gw25.net gibi Xtream linkleri redirect zincirini takip
@@ -11970,7 +11993,7 @@ function loadVodStream(url){
   // [fix: VOD .ts yayınları — mpegts.js ile doğrudan demux]
   if(isRawTsVod && typeof mpegts!=='undefined'){
     const proxyUrl=(url.startsWith('http:')||needsStreamProxy||needsXtreamResolve)
-      ? STREAM_PROXY+encodeURIComponent(url) : url;
+      ? buildStreamProxyUrl(url,null) : url;
     // [fix: "zincir proxy bilgisini kaybediyor"] VOD tarafında da zaten
     // hesaplanmış needsDirect/needsStreamProxy/needsXtreamResolve bilgisi
     // artık playWithMpegts üzerinden mpegtsFallbackChain →
@@ -12100,7 +12123,7 @@ function loadVodStream(url){
           startVodHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(url));
         }else if(!rawStreamUrl.includes(STREAM_PROXY)&&!rawStreamUrl.includes(STREAM_PROXY2)){
           setStatus('Yedek bağlantı deneniyor...','buf');
-          startVodHls(STREAM_PROXY+encodeURIComponent(url));
+          startVodHls(buildStreamProxyUrl(url,null));
         }else if(!rawStreamUrl.includes(STREAM_PROXY2)){
           setStatus('Yedek bağlantı deneniyor...','buf');
           startVodHls(STREAM_PROXY2+encodeURIComponent(url));
@@ -12111,13 +12134,13 @@ function loadVodStream(url){
       hls.attachMedia(vid); hls.loadSource(streamUrl);
     };
     if(needsXtreamResolve) startVodHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(url));
-    else if(needsStreamProxy) startVodHls(STREAM_PROXY+encodeURIComponent(url));
+    else if(needsStreamProxy) startVodHls(buildStreamProxyUrl(url,null));
     else startVodHls(url);
   }else{
     // .mp4/.webm/.ogg/.mov/.avi/.mkv/.wmv ve benzeri doğrudan dosya
     // akışları (m3u8 manifest değil): önce doğrudan dene, CORS/Referer/
     // bağlantı hatası alırsa proxy zincirine düş.
-    vodPlayDirectWithFallback(url,needsStreamProxy?STREAM_PROXY+encodeURIComponent(url):url,0);
+    vodPlayDirectWithFallback(url,needsStreamProxy?buildStreamProxyUrl(url,null):url,0);
   }
 }
 
