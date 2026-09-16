@@ -2869,6 +2869,37 @@ html.vod-skin #ppbtn svg{width:26px;height:26px;}
   background:var(--scrim);backdrop-filter:blur(10px);padding:20px;
 }
 #fmt-modal.show{display:flex;animation:ctIn .2s ease;}
+.fmt-debug-btn{
+  background:var(--bg3);color:var(--text2);border:1px solid rgba(255,255,255,.12);
+  border-radius:var(--r2);padding:9px 12px;font-family:'Outfit',sans-serif;
+  font-size:.72rem;font-weight:600;cursor:pointer;width:100%;margin-top:8px;
+  opacity:.9;
+}
+.fmt-debug-btn:active{opacity:1;}
+#vod-debug-panel{
+  position:fixed;left:8px;right:8px;bottom:8px;z-index:9999;
+  max-height:46vh;display:none;flex-direction:column;
+  background:rgba(6,7,10,.96);border:1px solid rgba(249,115,22,.4);
+  border-radius:14px;box-shadow:0 8px 32px rgba(0,0,0,.6);
+  font-family:'SFMono-Regular',Consolas,monospace;
+}
+#vod-debug-panel.show{display:flex;}
+#vod-debug-hdr{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:8px 12px;border-bottom:1px solid rgba(255,255,255,.1);
+  font-family:'Outfit',sans-serif;font-size:.75rem;font-weight:800;color:#fff;
+}
+#vod-debug-hdr button{
+  background:none;border:none;color:var(--text2);font-size:.9rem;
+  cursor:pointer;padding:2px 8px;
+}
+#vod-debug-body{
+  overflow-y:auto;padding:8px 12px 12px;font-size:.68rem;line-height:1.5;
+  color:#8fe388;white-space:pre-wrap;word-break:break-all;
+}
+#vod-debug-body .vdl-err{color:#ff6b6b;}
+#vod-debug-body .vdl-warn{color:#ffcc66;}
+#vod-debug-body .vdl-info{color:#7bb8ff;}
 .fmt-card{
   width:min(88vw,380px);background:var(--card-bg);
   border:1px solid rgba(249,115,22,.35);border-radius:20px;
@@ -5071,8 +5102,20 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
             <div class="fmt-btns">
               <button class="fmt-btn" onclick="openInDevicePlayer()">Cihazda Aç</button>
             </div>
+            <button class="fmt-debug-btn" onclick="toggleVodDebugPanel()">Hata Kaydı (Debug)</button>
             <button class="fmt-close" onclick="closeFmtModal()">Kapat</button>
           </div>
+        </div>
+
+        <div id="vod-debug-panel">
+          <div id="vod-debug-hdr">
+            <span>VOD Hata Kaydı</span>
+            <span>
+              <button onclick="clearVodDebugLog()" title="Temizle">🗑</button>
+              <button onclick="toggleVodDebugPanel()" title="Kapat">✕</button>
+            </span>
+          </div>
+          <div id="vod-debug-body"></div>
         </div>
 
         <div id="extplay-overlay">
@@ -12064,6 +12107,9 @@ function loadVodStream(url){
   const needsXtreamResolve = isXtreamRedirectUrl(url);
   const wrapVodIfTs=(u)=>isRawTsVod?wrapRawTsAsHlsPlaylist(u):u;
 
+  vodDebugLog('▶ VOD başlatılıyor: '+url,'info');
+  vodDebugLog('karar: isM3u8='+isM3u8+' isRawTsVod='+isRawTsVod+' needsDirect='+needsDirect+' needsStreamProxy='+needsStreamProxy+' needsXtreamResolve='+needsXtreamResolve);
+
   // [fix: VOD .ts yayınları — mpegts.js ile doğrudan demux]
   if(isRawTsVod && typeof mpegts!=='undefined'){
     const proxyUrl=(url.startsWith('http:')||needsStreamProxy||needsXtreamResolve)
@@ -12075,6 +12121,7 @@ function loadVodStream(url){
     // Video.js/Clappr/Plyr) zincirine taşınıyor — VOD akışları da bu
     // paylaşımlı zincire düşebildiğinden (mpegts.js tükendiğinde) canlı
     // yayın tarafındaki aynı iyileştirmeden faydalanır.
+    vodDebugLog('adım: raw .ts → mpegts.js demux deneniyor: '+proxyUrl);
     playWithMpegts(proxyUrl, url, {needsDirect,needsStreamProxy,needsXtreamResolve,isTsExtension:true});
     return;
   }
@@ -12082,6 +12129,7 @@ function loadVodStream(url){
   if(isM3u8 && typeof Hls!=='undefined' && Hls.isSupported()){
     const startVodHls=(rawStreamUrl)=>{
       const streamUrl=wrapVodIfTs(rawStreamUrl);
+      vodDebugLog('adım: hls.js deneniyor → '+streamUrl);
       if(hls){hls.destroy();hls=null;}
       hls=new Hls({
         enableWorker:true,
@@ -12187,6 +12235,7 @@ function loadVodStream(url){
         if(fallbackDone)return;
         fallbackDone=true;
         console.error('VOD HLS hatası:',d);
+        vodDebugLog('HLS FATAL hata: type='+d.type+' details='+d.details+' url='+rawStreamUrl,'error');
         hls.destroy();hls=null;
         // [fix: ".ts sarmalandığında streamUrl artık bir Blob URL'i —
         // proxy adres kontrollerinin ASIL (sarmalanmamış) rawStreamUrl
@@ -12194,17 +12243,22 @@ function loadVodStream(url){
         // dönüp fallback zinciri yanlış adımı tekrar tekrar dener.]
         if(!rawStreamUrl.includes(XTREAM_RESOLVE_PROXY)&&needsXtreamResolve){
           setStatus('Yedek bağlantı deneniyor...','buf');
+          vodDebugLog('fallback → xtream resolve proxy deneniyor','warn');
           startVodHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(url));
         }else if(!rawStreamUrl.includes(STREAM_PROXY)&&!rawStreamUrl.includes(STREAM_PROXY2)){
           setStatus('Yedek bağlantı deneniyor...','buf');
+          vodDebugLog('fallback → proxy1 deneniyor','warn');
           startVodHls(buildStreamProxyUrl(url,null));
         }else if(!rawStreamUrl.includes(STREAM_PROXY2)){
           setStatus('Yedek bağlantı deneniyor...','buf');
+          vodDebugLog('fallback → proxy2 deneniyor','warn');
           startVodHls(STREAM_PROXY2+encodeURIComponent(url));
         }else if(!rawStreamUrl.includes(STREAM_PROXY3)){
           setStatus('Gelişmiş yedek bağlantı deneniyor...','buf');
+          vodDebugLog('fallback → proxy3 (amk) deneniyor','warn');
           startVodHls(buildStreamProxyUrl(url,null,STREAM_PROXY3));
         }else{
+          vodDebugLog('tüm HLS adımları tükendi → vodFinalFallback','error');
           vodFinalFallback(url);
         }
       });
@@ -12247,6 +12301,7 @@ const VOD_DIRECT_RETRY_WATCHDOG_MS=5000; // retry denemesi zaten bir kez başar�
 function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
   showSpin(true);
   setStatus(step===0?'Bağlanıyor...':'Yedek bağlantı deneniyor...','buf');
+  vodDebugLog('adım '+step+(retried?' (retry)':'')+': doğrudan/proxy video deneniyor → '+triedUrl,'info');
   const myAttempt=++vodDirectAttemptToken;
   let settled=false;
   const advance=(reason,skipRetry)=>{
@@ -12254,6 +12309,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
     settled=true;
     clearTimeout(watchdog);
     console.error('VOD oynatma hatası (adım '+step+', '+reason+', uzantı:'+((originalUrl.match(/\.([a-z0-9]{2,4})(\?|$)/i)||[])[1]||'?')+'):',vid.error,triedUrl);
+    vodDebugLog('HATA adım '+step+': reason='+reason+' mediaError.code='+(vid.error&&vid.error.code)+' url='+triedUrl,'error');
     // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] VLC/ExoPlayer
     // gibi oynatıcılar geçici bir ağ kesintisinde bağlantıyı hemen terk
     // etmez, kısa bir gecikmeyle aynı kaynağı tekrar dener. Burada da her
@@ -12269,12 +12325,16 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
       return;
     }
     if(step===0 && !triedUrl.includes(STREAM_PROXY)){
+      vodDebugLog('fallback → proxy1 (adım 1) deneniyor','warn');
       vodPlayDirectWithFallback(originalUrl,STREAM_PROXY+encodeURIComponent(originalUrl),1);
     }else if(step<=1 && !triedUrl.includes(STREAM_PROXY2)){
+      vodDebugLog('fallback → proxy2 (adım 2) deneniyor','warn');
       vodPlayDirectWithFallback(originalUrl,STREAM_PROXY2+encodeURIComponent(originalUrl),2);
     }else if(step<=2 && !triedUrl.includes(STREAM_PROXY3)){
+      vodDebugLog('fallback → proxy3/amk (adım 3) deneniyor','warn');
       vodPlayDirectWithFallback(originalUrl,buildStreamProxyUrl(originalUrl,null,STREAM_PROXY3),3);
     }else{
+      vodDebugLog('tüm doğrudan/proxy adımları tükendi → vodFinalFallback','error');
       vodFinalFallback(originalUrl);
     }
   };
@@ -12366,6 +12426,42 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried){
    (visibilitychange ile "başka uygulamaya geçildi" sinyali gelmediyse)
    düz bir yönlendirmeyle (location.href=url) devam ediyoruz — tarayıcının/
    OS'un/WebView'ın kendi indirme ya da "birlikte aç" davranışına bırakır. */
+/* ══ GÖRÜNÜR VOD DEBUG PANELİ ══ — konsola erişimi olmayan (telefon,
+   USB debug yok) kullanıcılar için oynatma zincirinin (doğrudan→proxy1→
+   proxy2→amk→hls.js/mpegts.js→vodGiveUp) her adımını ekranda canlı
+   gösteren katlanabilir log kutusu. vodDebugLog() tüm zincir noktalarına
+   serpiştirilir; toggleVodDebugPanel() "Hata Kaydı (Debug)" butonuyla açılır. */
+const vodDebugLines=[];
+function vodDebugLog(msg,level){
+  const t=new Date();
+  const ts=String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0')+':'+String(t.getSeconds()).padStart(2,'0')+'.'+String(t.getMilliseconds()).padStart(3,'0');
+  vodDebugLines.push({ts,msg,level:level||'log'});
+  if(vodDebugLines.length>300) vodDebugLines.shift();
+  const body=document.getElementById('vod-debug-body');
+  if(body){
+    const cls=level==='error'?'vdl-err':level==='warn'?'vdl-warn':level==='info'?'vdl-info':'';
+    const line=document.createElement('div');
+    if(cls) line.className=cls;
+    line.textContent='['+ts+'] '+msg;
+    body.appendChild(line);
+    body.scrollTop=body.scrollHeight;
+  }
+}
+function toggleVodDebugPanel(){
+  const p=document.getElementById('vod-debug-panel');
+  if(!p)return;
+  p.classList.toggle('show');
+  if(p.classList.contains('show')){
+    const body=document.getElementById('vod-debug-body');
+    if(body) body.scrollTop=body.scrollHeight;
+  }
+}
+function clearVodDebugLog(){
+  vodDebugLines.length=0;
+  const body=document.getElementById('vod-debug-body');
+  if(body) body.innerHTML='';
+}
+
 let fmtModalUrl='';
 function showExternalPlayerHint(url){
   fmtModalUrl=url||'';
@@ -12804,7 +12900,9 @@ function onExtplayVisibility(){
    Üç native denemenin (doğrudan+proxy1+proxy2) hepsi tükendikten SONRA,
    pes etmeden önceki son iki adım olarak burada devreye giriyor. */
 function vodFinalFallback(url){
+  vodDebugLog('▶ vodFinalFallback çağrıldı, url='+url,'warn');
   if(typeof Hls!=='undefined' && Hls.isSupported()){
+    vodDebugLog('adım son-çare: hls.js (fbHls) ile deneniyor');
     setStatus('Alternatif motor deneniyor...','buf');
     if(hls){try{hls.destroy();}catch(e){}hls=null;}
     vid.pause();vid.removeAttribute('src');vid.load();
@@ -12825,6 +12923,7 @@ function vodFinalFallback(url){
     });
     fbHls.on(Hls.Events.ERROR,(_,d)=>{
       if(!d.fatal)return;
+      vodDebugLog('son-çare hls.js FATAL: type='+d.type+' details='+d.details,'error');
       toMpegts();
     });
     // Manifest hiç gelmeden (bu bir m3u8 değil, düz dosya olduğundan çoğu
@@ -12838,10 +12937,11 @@ function vodFinalFallback(url){
   vodFinalFallbackMpegts(url);
 }
 function vodFinalFallbackMpegts(url){
+  vodDebugLog('adım son-çare: mpegts.js ile deneniyor, url='+url,'warn');
   if(typeof mpegts==='undefined'){
     (window._mpegtsReady||Promise.resolve(false)).then(ok=>{
       if(ok && typeof mpegts!=='undefined') vodFinalFallbackMpegts(url);
-      else vodGiveUp(url);
+      else { vodDebugLog('mpegts.js hiç yüklenemedi → vodGiveUp','error'); vodGiveUp(url); }
     });
     return;
   }
@@ -12855,8 +12955,9 @@ function vodFinalFallbackMpegts(url){
   }catch(e){ vodGiveUp(url); return; }
   window._mts=player;
   let mtsSettled=false;
-  player.on(mpegts.Events.ERROR,()=>{
+  player.on(mpegts.Events.ERROR,(errType,errDetail,errInfo)=>{
     if(mtsSettled)return; mtsSettled=true;
+    vodDebugLog('mpegts.js ERROR: type='+errType+' detail='+errDetail+' info='+JSON.stringify(errInfo||{}),'error');
     if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;}
     vodGiveUp(url);
   });
@@ -12904,9 +13005,10 @@ function vodFinalFallbackMpegts(url){
   player.attachMediaElement(vid);
   player.load();
   player.play().catch(()=>{});
-  setTimeout(()=>{ if(!mtsSettled){ mtsSettled=true; if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;} vodGiveUp(url); } },7000);
+  setTimeout(()=>{ if(!mtsSettled){ mtsSettled=true; vodDebugLog('mpegts.js zaman aşımı (7sn) → vodGiveUp','error'); if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;} vodGiveUp(url); } },7000);
 }
 function vodGiveUp(url){
+  vodDebugLog('✖ vodGiveUp — tüm zincir tükendi, harici oynatıcı öneriliyor: '+url,'error');
   showSpin(false);
   setStatus('Bu formatta oynatılamadı','err');
   toast('Tarayıcı bu dosya formatını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.','err');
