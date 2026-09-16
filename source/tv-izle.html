@@ -18669,6 +18669,10 @@ function injectMediaButtons(){
     '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="8" cy="8" r="4"/><circle cx="16" cy="16" r="4"/><path d="M11 11l2 2"/></svg>',
     function(){ toggleMergedChannelView(); }));
 
+  bar.appendChild(mkBtn('umitGridBtn','Çoklu Ekran (2-4 kanal birlikte)',
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>',
+    function(){ if(typeof openGridPicker==='function') openGridPicker(); }));
+
   pw.appendChild(bar);
   updMergeBtnUI();
 }
@@ -18680,6 +18684,336 @@ function updMergeBtnUI(){
 
 document.addEventListener('DOMContentLoaded',function(){ setTimeout(injectMediaButtons,1000); });
 window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); });
+
+/* ================================================================
+   4) TIMESHIFT (Canlı Yayında Geri Sarma) — HLS.js DVR-window
+   ================================================================
+   Bazı canlı HLS kaynakları, oynatma listesinde (m3u8) geçmişe dönük
+   birkaç dakikalık segmenti tutmaya devam eder (kayan "DVR penceresi").
+   Bu bir sunucu/kaynak özelliğidir — biz onu icat edemeyiz, sadece
+   kaynak destekliyorsa YAKALAYIP kullanıcıya bir kaydırma çubuğu olarak
+   sunarız. HLS.js her segment listesi güncellendiğinde (LEVEL_UPDATED)
+   bize o an oynatılabilir aralığı (hls.liveSyncPosition çevresi ve
+   level.details.fragments[0].start .. son fragmanın end'i) verir.
+   Pencere yeterince genişse (>=20 sn) çubuğu gösteriyoruz; dar/yok ise
+   (çoğu "sade" canlı TS/M3U kaynağı) çubuk hiç görünmez — sayfanın
+   geri kalanına ve player zincirine dokunmuyoruz. */
+(function(){
+  let dvrBar=null, dvrFill=null, dvrLiveBtn=null, dvrTimeLbl=null;
+  let dvrMinStart=0, dvrMaxEnd=0, dvrTrackingSeek=false, dvrHideTmr=null;
+  const DVR_MIN_WINDOW_SEC=20; // bu kadar geriye gidilebilir alan yoksa çubuğu gösterme
+
+  function buildDvrUI(){
+    if(dvrBar) return;
+    const pw=document.getElementById('pw');
+    if(!pw) return;
+    dvrBar=document.createElement('div');
+    dvrBar.id='umitDvrBar';
+    dvrBar.style.cssText='position:absolute;left:12px;right:12px;bottom:64px;z-index:58;display:none;align-items:center;gap:8px;background:rgba(0,0,0,.55);backdrop-filter:blur(6px);border-radius:10px;padding:6px 10px;';
+
+    dvrTimeLbl=document.createElement('span');
+    dvrTimeLbl.style.cssText='color:#fff;font-size:11px;min-width:40px;text-align:center;font-variant-numeric:tabular-nums;opacity:.85;';
+    dvrTimeLbl.textContent='-0:00';
+
+    const track=document.createElement('div');
+    track.style.cssText='position:relative;flex:1;height:5px;border-radius:3px;background:rgba(255,255,255,.25);cursor:pointer;';
+    dvrFill=document.createElement('div');
+    dvrFill.style.cssText='position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:#e11d48;width:100%;';
+    track.appendChild(dvrFill);
+
+    function seekFromClientX(clientX){
+      const r=track.getBoundingClientRect();
+      const ratio=Math.min(1,Math.max(0,(clientX-r.left)/r.width));
+      const span=dvrMaxEnd-dvrMinStart;
+      if(span<=0) return;
+      const target=dvrMinStart+ratio*span;
+      try{ vid.currentTime=target; }catch(e){}
+      updDvrUIFromCurrentTime();
+    }
+    track.addEventListener('pointerdown',function(e){
+      dvrTrackingSeek=true;
+      seekFromClientX(e.clientX);
+      track.setPointerCapture(e.pointerId);
+    });
+    track.addEventListener('pointermove',function(e){ if(dvrTrackingSeek) seekFromClientX(e.clientX); });
+    track.addEventListener('pointerup',function(){ dvrTrackingSeek=false; });
+
+    dvrLiveBtn=document.createElement('button');
+    dvrLiveBtn.type='button';
+    dvrLiveBtn.textContent='CANLI';
+    dvrLiveBtn.style.cssText='border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-weight:700;letter-spacing:.03em;background:#e11d48;color:#fff;cursor:pointer;flex-shrink:0;';
+    dvrLiveBtn.addEventListener('click',function(){
+      try{
+        if(hls && hls.liveSyncPosition!=null) vid.currentTime=hls.liveSyncPosition;
+        else vid.currentTime=vid.duration||dvrMaxEnd;
+      }catch(e){}
+      updDvrUIFromCurrentTime();
+    });
+
+    dvrBar.appendChild(dvrTimeLbl);
+    dvrBar.appendChild(track);
+    dvrBar.appendChild(dvrLiveBtn);
+    pw.appendChild(dvrBar);
+  }
+
+  function fmtNeg(sec){
+    sec=Math.max(0,Math.round(sec));
+    const m=Math.floor(sec/60), s=sec%60;
+    return '-'+m+':'+(s<10?'0':'')+s;
+  }
+
+  function updDvrUIFromCurrentTime(){
+    if(!dvrBar||dvrBar.style.display==='none') return;
+    const span=dvrMaxEnd-dvrMinStart;
+    if(span<=0) return;
+    const cur=vid.currentTime||dvrMaxEnd;
+    const ratio=Math.min(1,Math.max(0,(cur-dvrMinStart)/span));
+    dvrFill.style.width=(ratio*100).toFixed(1)+'%';
+    const behind=Math.max(0,dvrMaxEnd-cur);
+    dvrTimeLbl.textContent=behind<3?'CANLI':fmtNeg(behind);
+    const atLiveEdge=behind<3;
+    dvrLiveBtn.style.opacity=atLiveEdge?'1':'.55';
+    dvrLiveBtn.style.background=atLiveEdge?'#e11d48':'rgba(255,255,255,.2)';
+  }
+
+  function evaluateDvrWindow(){
+    try{
+      if(!hls || !hls.levels || hls.currentLevel==null) { hideDvrBar(); return; }
+      const lvl=hls.levels[hls.currentLevel>=0?hls.currentLevel:0];
+      const details=lvl && lvl.details;
+      if(!details || !details.live || !details.fragments || !details.fragments.length){ hideDvrBar(); return; }
+      const frags=details.fragments;
+      const start=frags[0].start;
+      const end=frags[frags.length-1].start+frags[frags.length-1].duration;
+      if((end-start)<DVR_MIN_WINDOW_SEC){ hideDvrBar(); return; }
+      dvrMinStart=start; dvrMaxEnd=end;
+      showDvrBar();
+      updDvrUIFromCurrentTime();
+    }catch(e){ hideDvrBar(); }
+  }
+
+  function showDvrBar(){
+    buildDvrUI();
+    if(!dvrBar) return;
+    dvrBar.style.display='flex';
+    clearTimeout(dvrHideTmr);
+    dvrHideTmr=setTimeout(function(){ if(dvrBar) dvrBar.style.opacity='0.25'; },4000);
+    dvrBar.addEventListener('pointerenter',function(){ dvrBar.style.opacity='1'; });
+  }
+  function hideDvrBar(){ if(dvrBar) dvrBar.style.display='none'; }
+
+  // hls.js hazır olduğunda ve her yeni video kaynağı yüklendiğinde
+  // (HLS.Events üzerinden) DVR penceresini yeniden değerlendiriyoruz.
+  // Bu, mevcut streamLoad/playIdx zincirine hiç müdahale etmeden,
+  // sadece "dışarıdan izleyerek" çalışır.
+  function hookHlsEvents(){
+    if(typeof Hls==='undefined') { setTimeout(hookHlsEvents,800); return; }
+    setInterval(function(){
+      if(hls && hls.levels && hls.levels.length){
+        if(!hls.__dvrHooked){
+          hls.__dvrHooked=true;
+          hls.on(Hls.Events.LEVEL_UPDATED,evaluateDvrWindow);
+          hls.on(Hls.Events.LEVEL_LOADED,evaluateDvrWindow);
+        }
+      } else {
+        hideDvrBar();
+      }
+    },1000);
+    if(vid){
+      vid.addEventListener('timeupdate',function(){ if(!dvrTrackingSeek) updDvrUIFromCurrentTime(); });
+      vid.addEventListener('emptied',hideDvrBar);
+    }
+  }
+  hookHlsEvents();
+})();
+
+/* ================================================================
+   5) ÇOKLU EKRAN / PIP GRID — aynı anda 2-4 kanal izleme
+   ================================================================
+   Ana oynatıcıya (#vid, hls, streamLoad vb.) HİÇ dokunmuyoruz —
+   tamamen ayrı, kendi <video> ve kendi Hls.js instance'larına sahip
+   bir tam-ekran overlay katmanı açıyoruz. Her kutucuk kendi kanalını
+   bağımsız seçtirir (mevcut "channels" dizisinden), bağımsız
+   sessize alınabilir (varsayılan hepsi sessiz — aynı anda 4 ses
+   karışmasın diye, kullanıcı istediğine tıklayıp sesi açar).
+   Kapatıldığında tüm hls instance'ları destroy edilip DOM temizlenir;
+   arkadaki ana oynatıcı bu süreçte kesintisiz çalışmaya devam eder
+   (istenirse ana oynatıcıyı da kutulardan birine "ödünç" almak yerine,
+   basitlik ve stabilite için ana oynatıcı ayrı bırakıldı). */
+(function(){
+  let gridOverlay=null, gridCells=[], gridCount=0;
+
+  window.openGridPicker=function(){
+    if(typeof ask==='function'){ /* proje içi bir seçim dialogu varsa kullanılabilir; yoksa basit prompt-benzeri kendi mini menümüz */ }
+    showGridSizeMenu();
+  };
+
+  function showGridSizeMenu(){
+    let menu=document.getElementById('umitGridSizeMenu');
+    if(menu){ menu.remove(); return; }
+    menu=document.createElement('div');
+    menu.id='umitGridSizeMenu';
+    menu.style.cssText='position:fixed;inset:0;z-index:9998;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;';
+    menu.innerHTML=
+      '<div style="background:#181818;border:1px solid rgba(255,255,255,.15);border-radius:14px;padding:22px 26px;min-width:240px;text-align:center;">'+
+        '<div style="color:#fff;font-size:15px;font-weight:600;margin-bottom:16px;">Kaç kanal birlikte izlensin?</div>'+
+        '<div style="display:flex;gap:10px;justify-content:center;">'+
+          '<button id="umitGrid2Btn" style="flex:1;padding:14px 0;border-radius:10px;border:none;background:#2a2a2a;color:#fff;font-size:14px;font-weight:600;cursor:pointer;">2 Kanal</button>'+
+          '<button id="umitGrid4Btn" style="flex:1;padding:14px 0;border-radius:10px;border:none;background:#2a2a2a;color:#fff;font-size:14px;font-weight:600;cursor:pointer;">4 Kanal</button>'+
+        '</div>'+
+        '<button id="umitGridCancelBtn" style="margin-top:14px;background:none;border:none;color:rgba(255,255,255,.55);font-size:12px;cursor:pointer;">Vazgeç</button>'+
+      '</div>';
+    document.body.appendChild(menu);
+    menu.addEventListener('click',function(e){ if(e.target===menu) menu.remove(); });
+    document.getElementById('umitGrid2Btn').onclick=function(){ menu.remove(); openGrid(2); };
+    document.getElementById('umitGrid4Btn').onclick=function(){ menu.remove(); openGrid(4); };
+    document.getElementById('umitGridCancelBtn').onclick=function(){ menu.remove(); };
+  }
+
+  function openGrid(count){
+    closeGrid(); // temiz başlangıç
+    gridCount=count;
+    gridOverlay=document.createElement('div');
+    gridOverlay.id='umitGridOverlay';
+    gridOverlay.style.cssText='position:fixed;inset:0;z-index:9997;background:#000;display:grid;gap:2px;'+
+      (count===2?'grid-template-columns:1fr 1fr;grid-template-rows:1fr;':'grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;');
+
+    const closeBtn=document.createElement('button');
+    closeBtn.textContent='✕ Çoklu Ekranı Kapat';
+    closeBtn.style.cssText='position:fixed;top:10px;right:10px;z-index:9999;background:rgba(220,38,38,.85);color:#fff;border:none;border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;';
+    closeBtn.onclick=closeGrid;
+
+    gridCells=[];
+    for(let i=0;i<count;i++){
+      const cell=buildGridCell(i);
+      gridOverlay.appendChild(cell.wrap);
+      gridCells.push(cell);
+    }
+    document.body.appendChild(gridOverlay);
+    document.body.appendChild(closeBtn);
+    gridOverlay.__closeBtn=closeBtn;
+
+    // İlk kutucuğa (varsa) şu an ana oynatıcıda açık olan kanalı öner
+    if(typeof channels!=='undefined' && typeof curIdx==='number' && curIdx>=0 && channels[curIdx]){
+      loadChannelIntoCell(gridCells[0],curIdx);
+    }
+  }
+
+  function buildGridCell(index){
+    const wrap=document.createElement('div');
+    wrap.style.cssText='position:relative;background:#111;overflow:hidden;';
+
+    const video=document.createElement('video');
+    video.autoplay=true; video.playsInline=true; video.muted=true; // varsayılan sessiz — sesler karışmasın
+    video.style.cssText='width:100%;height:100%;object-fit:contain;background:#000;';
+    wrap.appendChild(video);
+
+    const label=document.createElement('div');
+    label.style.cssText='position:absolute;top:6px;left:8px;color:#fff;font-size:12px;font-weight:600;text-shadow:0 1px 3px rgba(0,0,0,.9);pointer-events:none;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    label.textContent='Kanal seç';
+    wrap.appendChild(label);
+
+    const muteBtn=document.createElement('button');
+    muteBtn.type='button';
+    muteBtn.title='Sesi aç/kapat';
+    muteBtn.style.cssText='position:absolute;bottom:6px;right:6px;width:30px;height:30px;border-radius:50%;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.5);color:#fff;cursor:pointer;font-size:13px;';
+    muteBtn.textContent='🔇';
+    muteBtn.onclick=function(){
+      video.muted=!video.muted;
+      muteBtn.textContent=video.muted?'🔇':'🔊';
+      if(!video.muted){
+        // Karışıklık olmasın: bir kutu sesi açınca diğerleri otomatik sessize alınır
+        gridCells.forEach(function(c){ if(c.video!==video){ c.video.muted=true; c.muteBtn.textContent='🔇'; } });
+      }
+    };
+    wrap.appendChild(muteBtn);
+
+    const pickBtn=document.createElement('button');
+    pickBtn.type='button';
+    pickBtn.textContent='📺 Kanal Değiştir';
+    pickBtn.style.cssText='position:absolute;bottom:6px;left:6px;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.5);color:#fff;border-radius:8px;padding:5px 10px;font-size:11px;cursor:pointer;';
+    pickBtn.onclick=function(){ openCellChannelPicker(index); };
+    wrap.appendChild(pickBtn);
+
+    return {wrap:wrap,video:video,label:label,muteBtn:muteBtn,hlsInst:null,chIdx:-1};
+  }
+
+  function openCellChannelPicker(cellIndex){
+    let picker=document.getElementById('umitGridChPicker');
+    if(picker) picker.remove();
+    const list=(typeof channels!=='undefined'?channels:[])||[];
+    picker=document.createElement('div');
+    picker.id='umitGridChPicker';
+    picker.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;';
+    const box=document.createElement('div');
+    box.style.cssText='background:#181818;border-radius:12px;width:min(420px,90vw);max-height:70vh;display:flex;flex-direction:column;overflow:hidden;';
+    box.innerHTML='<div style="padding:14px 16px;color:#fff;font-weight:600;border-bottom:1px solid rgba(255,255,255,.1);display:flex;justify-content:space-between;align-items:center;">'+
+      '<span>Kanal Seç</span><input id="umitGridChSearch" placeholder="Ara..." style="background:#2a2a2a;border:none;border-radius:6px;color:#fff;padding:6px 10px;font-size:12px;width:130px;"></div>'+
+      '<div id="umitGridChList" style="overflow-y:auto;flex:1;"></div>';
+    picker.appendChild(box);
+    document.body.appendChild(picker);
+    picker.addEventListener('click',function(e){ if(e.target===picker) picker.remove(); });
+
+    function renderList(filter){
+      const listEl=document.getElementById('umitGridChList');
+      const f=(filter||'').toLocaleUpperCase('tr');
+      listEl.innerHTML='';
+      list.forEach(function(ch,idx){
+        if(f && !(ch.name||'').toLocaleUpperCase('tr').includes(f)) return;
+        const row=document.createElement('div');
+        row.textContent=(ch.num?ch.num+'. ':'')+(ch.name||'');
+        row.style.cssText='padding:10px 16px;color:#fff;font-size:13px;cursor:pointer;border-bottom:1px solid rgba(255,255,255,.06);';
+        row.onmouseenter=function(){row.style.background='rgba(255,255,255,.08)';};
+        row.onmouseleave=function(){row.style.background='';};
+        row.onclick=function(){ loadChannelIntoCell(gridCells[cellIndex],idx); picker.remove(); };
+        listEl.appendChild(row);
+      });
+    }
+    renderList('');
+    document.getElementById('umitGridChSearch').addEventListener('input',function(e){ renderList(e.target.value); });
+  }
+
+  function loadChannelIntoCell(cell,chIdx){
+    const list=(typeof channels!=='undefined'?channels:[])||[];
+    const ch=list[chIdx];
+    if(!ch||!ch.url) return;
+    cell.chIdx=chIdx;
+    cell.label.textContent=(ch.num?ch.num+'. ':'')+(ch.name||'');
+
+    if(cell.hlsInst){ try{cell.hlsInst.destroy();}catch(e){} cell.hlsInst=null; }
+    cell.video.removeAttribute('src'); cell.video.load();
+
+    const url=ch.url;
+    if(typeof Hls!=='undefined' && Hls.isSupported() && /\.m3u8($|\?)/i.test(url)){
+      const h=new Hls({maxBufferLength:15});
+      cell.hlsInst=h;
+      h.loadSource(url);
+      h.attachMedia(cell.video);
+      h.on(Hls.Events.MANIFEST_PARSED,function(){ cell.video.play().catch(function(){}); });
+      h.on(Hls.Events.ERROR,function(ev,data){
+        if(data && data.fatal){ cell.label.textContent+=' (açılamadı)'; }
+      });
+    } else {
+      // m3u8 değilse (native destekli mp4/ts vb.) doğrudan dene
+      cell.video.src=url;
+      cell.video.play().catch(function(){});
+    }
+  }
+
+  function closeGrid(){
+    gridCells.forEach(function(c){
+      if(c.hlsInst){ try{c.hlsInst.destroy();}catch(e){} }
+      try{ c.video.pause(); c.video.removeAttribute('src'); c.video.load(); }catch(e){}
+    });
+    gridCells=[];
+    const picker=document.getElementById('umitGridChPicker'); if(picker) picker.remove();
+    if(gridOverlay){
+      if(gridOverlay.__closeBtn) gridOverlay.__closeBtn.remove();
+      gridOverlay.remove();
+      gridOverlay=null;
+    }
+  }
+})();
 </script>
 
 </body>
