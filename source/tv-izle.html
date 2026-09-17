@@ -14790,16 +14790,16 @@ function streamLoadImmediate(rawUrl){
       // yüzden bu türde retry döngüsüne hiç girmiyoruz.
       if(d.type===Hls.ErrorTypes.NETWORK_ERROR && !isFormatMismatch){
         networkErrorCount++;
-        // [istek: "Kanal geçişleri anlık hemen olsun"] Bu retry turu (aynı
-        // kaynağı biraz bekleyip yeniden deneme) eskiden 2 tur × 400/800ms
-        // idi — kaynak gerçekten erişilemezse, fallback'e düşmeden önce
-        // fazladan ~1.2sn harcanıyordu. 1 tur ve daha kısa gecikmeye
-        // indirildi; kaynak gerçekten anlık bir kesinti yaşıyorsa yine de
-        // bir şans veriliyor, kalıcı olarak erişilemezse çok daha hızlı
-        // fallback zincirine (proxy/mpegts/Shaka) geçiliyor.
-        if(networkErrorCount<=1){
+        // [fix: "Canlı yayınlar açılmıyor, Film/Dizi gibi çalışsın"] Bu
+        // retry turu eskiden Canlı TV'de 1 tur/200ms idi, VOD'da (bkz.
+        // loadVodStream'deki aynı blok) ise 2 tur/400ms+800ms — yani
+        // Canlı TV, VOD'un yarısı kadar bile geçici kesintiye tahammül
+        // etmeden proxy zincirine (ve dolayısıyla "0/1 kişi" limitli
+        // hesaplarda yeni bir bağlantı denemesine) düşüyordu. Artık
+        // VOD ile BİREBİR aynı: 2 tur, 400ms/800ms.
+        if(networkErrorCount<=2){
           setStatus('Bağlantı yeniden deneniyor...','buf');
-          setTimeout(()=>{ try{ if(hls) hls.startLoad(); }catch(e){} },200);
+          setTimeout(()=>{ try{ if(hls) hls.startLoad(); }catch(e){} },400*networkErrorCount);
           return;
         }
       }
@@ -14807,6 +14807,7 @@ function streamLoadImmediate(rawUrl){
       if(fallbackDone)return;
       fallbackDone=true;
       console.error('HLS hatası:',d);
+      vodDebugLog('HLS FATAL hata(canlı): type='+d.type+' details='+d.details+' url='+streamUrl,'error');
       hls.destroy();hls=null;
 
       if(isFormatMismatch && !tsWrapTried){
@@ -14846,6 +14847,21 @@ function streamLoadImmediate(rawUrl){
   //    çağrısına hemen önce yapılıyor — fallback zincirindeki
   //    streamUrl.includes(...) kontrolleri gerçek proxy adresine baksın
   //    diye, Blob URL'e değil) ──
+  // [fix: "Canlı yayınlar açılmıyor, Film/Dizi gibi çalışsın"] VOD
+  // tarafında (loadVodStream) hiçbir özel domain durumu yoksa varsayılan
+  // ilk deneme HER ZAMAN STREAM_PROXY3 (amk) üzerindendi — Canlı TV
+  // tarafında ise bu "else" dalı eskiden doğrudan (proxy'siz) rawUrl
+  // deniyordu. Çoğu Xtream/IPTV sağlayıcısı canlı yayında da CORS/Referer
+  // başlıklarını VOD ile birebir aynı şekilde reddettiğinden, VOD'da hiç
+  // sorun çıkarmayan bir kaynak Canlı TV'de ilk (proxy'siz) denemede
+  // sessizce takılıp kalıyor, hls.js fatal hataya düşene kadar "Bağlantı
+  // yeniden deneniyor..." ekranında bekletiyordu. Artık VOD ile BİREBİR
+  // aynı mantık: özel bir durum (xtreamResolve/streamProxy/direct/
+  // highRes/mixed-content) yoksa ilk deneme de STREAM_PROXY3 üzerinden
+  // yapılıyor; proxy3 başarısız olursa aşağıdaki ERROR zincirinden zaten
+  // proxy1/proxy2/mpegts/Shaka'ya düşülmeye devam ediyor.
+  vodDebugLog('▶ Canlı yayın başlatılıyor: '+rawUrl,'info');
+  vodDebugLog('karar(canlı): needsDirect='+needsDirect+' needsStreamProxy='+needsStreamProxy+' needsXtreamResolve='+needsXtreamResolve+' isHighResDirect='+isHighResDirect);
   if(needsXtreamResolve){
     startHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl));  // Xtream redirect-zinciri → sunucu taraflı çözüm
   }else if(needsStreamProxy){
@@ -14855,7 +14871,7 @@ function streamLoadImmediate(rawUrl){
   }else if(rawUrl.startsWith('http:')){
     startHls(buildStreamProxyUrl(rawUrl,curCh));       // Mixed content → proxy zorunlu
   }else{
-    startHls(rawUrl);                                        // Normal HLS → önce direkt dene (.ts dahil)
+    startHls(buildStreamProxyUrl(rawUrl,curCh,STREAM_PROXY3)); // [fix] VOD ile aynı: önce STREAM_PROXY3 (amk) dene
   }
 
   vid.onwaiting=()=>{showSpin(true);setStatus('Tamponlanıyor...','buf');};
