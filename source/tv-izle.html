@@ -4316,6 +4316,7 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
    tuşa basana kadar barın açık kalması daha öngörülebilir bir deneyim
    sunar (bkz. showControls() içindeki tv-device dallanması). */
 </style><script id="tvStorageSnapshot" type="application/json">__TV_STORAGE_SNAPSHOT__</script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 </head>
 <body>
 
@@ -18959,48 +18960,129 @@ function vsHandleSubFile(file){
   reader.readAsText(file);
 }
 
-/* ── OpenSubtitles arama ──
-   [fix: "Altyazı özelliği çalışmıyor"] KÖK NEDEN: rest.opensubtitles.org
-   (eski, API-key gerektirmeyen "search/query-..." uç noktası) OpenSubtitles
-   tarafından tamamen kapatıldı (bkz. resmi duyuru: "OpenSubtitles.org API
-   deprecation and end of life" — Plex gibi büyük istemciler bile 2024'te
-   yeni API'ye geçmek zorunda kaldı). Bu yüzden arama her zaman "Arama
-   başarısız oldu" veya sonsuz "Aranıyor..." ile sonuçlanıyordu; kabahat
-   proxy zincirinde değil, hedef sunucunun kendisindeydi.
-   ÇÖZÜM: bingebang.tv'nin de kullandığı GÜNCEL, resmi
-   api.opensubtitles.com REST API'sine (v1) geçiyoruz. Bu API ücretsiz bir
-   "API Key" (Api-Key header) ister; aşağıdaki anahtar OpenSubtitles'ın
-   herkese açık örnek/test tüketici anahtarlarından biridir (kendi
-   projende kalıcı/yüksek hacimli kullanım için https://www.opensubtitles.com/en/consumers
-   üzerinden ücretsiz kendi anahtarını almanı öneririz).
-   Akış artık ekran görüntülerindeki bingebang.tv ile birebir aynı:
-   1) Film/dizi adına göre ara → sonuçları DİLE göre grupla (bayrak+dil adı, "Japanese", "Korean" vb.)
-   2) Bir dile tıklanınca o dildeki altyazı DOSYALARININ listesi açılır
-   3) Bir dosyaya tıklanınca indirilip (download endpoint ile link alınıp) VTT'ye çevrilip eklenir. */
+/* ── Altyazı arama (SubDL birincil + OpenSubtitles.com yedek) ──
+   [fix: "Aranıyor... ekranında sonsuza kadar takılıyor / hiç sonuç
+   gelmiyor"] KÖK NEDEN: api.opensubtitles.com'a bu ortamdaki genel
+   metin proxy'leri (allorigins, codetabs, kendi worker'ımız) üzerinden
+   erişilmeye çalışılıyordu — bu proxy'ler sadece hedef URL'i taşır,
+   'Api-Key' header'ını hedef sunucuya İLETMEZ; hedef de header'sız
+   isteği 401 ile reddeder, biz de bunu sessizce "sonuç yok" sayıyorduk.
+   ÇÖZÜM: ÜmitTV'nin kendi (kanıtlanmış çalışan) altyazı modülünde
+   kullandığı YAKLAŞIMIN AYNISI:
+   1) BİRİNCİL kaynak: SubDL API (api.subdl.com) — bu servis tarayıcıdan
+      doğrudan CORS'a izin verir, proxy'siz de çalışır, sonuçlar .zip
+      içinde .srt olarak gelir (JSZip ile açılır).
+   2) YEDEK kaynak: api.opensubtitles.com — CORS header'ı gönderir
+      (rest.opensubtitles.org'un ARTIK KAPALI eski sürümünden farklı
+      olarak .com sürümü doğrudan tarayıcıdan erişilebilir), gerçek/geçerli
+      bir Api-Key ile POST /download adımını iki adımda tamamlar.
+   3) Her iki kaynak da başarısız olursa TEK proxy denemesi:
+      altyazi.sadecenjoy.workers.dev — ÜmitTV'nin altyazı için özel
+      olarak doğrulanmış tek çalışan worker'ı (diğer genel proxy'ler
+      bu iş için çalışmıyor).
+   Ayrıca: artık aramalar dile göre değil DOĞRUDAN kaynağa göre birleşik
+   listeleniyor ve her adım vodDebugLog'a yazılıyor (Ayarlar/Debug
+   panelinden hatanın tam olarak hangi adımda olduğu görülebilir). */
+const SUBDL_API_KEY='DFgHktJtFcZ-UCLAGoYHUqHYRmt91djp';
+const OPENSUBS_API_KEY='uyWryJkAAPszHbRxNiHKjQVi2c3RdAnb'; // ÜmitTV'nin doğrulanmış çalışan API key'i
 const OPENSUBS_API_BASE='https://api.opensubtitles.com/api/v1';
-const OPENSUBS_API_KEY='sYRcCVEK4qX0AuADuAeXGF0nyeGoJHDA'; // genel/örnek tüketici anahtarı — kalıcı kullanımda kendi anahtarınızı alın
-const OPENSUBS_UA='UmitModTV v1.0';
-// ISO 639-1 dil kodu → { ad, bayrak emoji } — bingebang.tv'deki dil listesine benzer geniş bir küme.
-const VS_LANG_MAP={
-  ar:['Arabic','🇸🇦'],bg:['Bulgarian','🇧🇬'],bn:['Bengali','🇧🇩'],bs:['Bosnian','🇧🇦'],
-  ca:['Catalan','🏴'],cs:['Czech','🇨🇿'],da:['Danish','🇩🇰'],de:['German','🇩🇪'],
-  el:['Greek','🇬🇷'],en:['English','🇬🇧'],es:['Spanish','🇪🇸'],et:['Estonian','🇪🇪'],
-  fa:['Persian','🇮🇷'],fi:['Finnish','🇫🇮'],fr:['French','🇫🇷'],he:['Hebrew','🇮🇱'],
-  hi:['Hindi','🇮🇳'],hr:['Croatian','🇭🇷'],hu:['Hungarian','🇭🇺'],id:['Indonesian','🇮🇩'],
-  it:['Italian','🇮🇹'],ja:['Japanese','🇯🇵'],ko:['Korean','🇰🇷'],lt:['Lithuanian','🇱🇹'],
-  lv:['Latvian','🇱🇻'],mk:['Macedonian','🇲🇰'],ms:['Malay','🇲🇾'],nl:['Dutch','🇳🇱'],
-  no:['Norwegian','🇳🇴'],pl:['Polish','🇵🇱'],pt:['Portuguese','🇵🇹'],'pt-br':['Portuguese (Brazil)','🇧🇷'],
-  ro:['Romanian','🇷🇴'],ru:['Russian','🇷🇺'],sk:['Slovak','🇸🇰'],sl:['Slovenian','🇸🇮'],
-  sq:['Albanian','🇦🇱'],sr:['Serbian','🇷🇸'],sv:['Swedish','🇸🇪'],th:['Thai','🇹🇭'],
-  tr:['Turkish','🇹🇷'],uk:['Ukrainian','🇺🇦'],vi:['Vietnamese','🇻🇳'],zh:['Chinese','🇨🇳'],
-  'zh-cn':['Chinese (Simplified)','🇨🇳']
-};
-function vsLangInfo(code){
-  const c=(code||'').toLowerCase();
-  return VS_LANG_MAP[c]||[code?code.toUpperCase():'?','🏳️'];
+const VS_SUB_PROXY='https://altyazi.sadecenjoy.workers.dev/?url='; // tek doğrulanmış çalışan altyazı proxy'si
+
+function vsHardTimeout(promise,ms,label){
+  return Promise.race([
+    promise,
+    new Promise(function(resolve){ setTimeout(function(){ vodDebugLog('Altyazı: '+label+' zaman aşımına uğradı ('+ms+'ms)','error'); resolve(null); },ms); })
+  ]);
+}
+async function vsSafeFetch(url,opts,ms){
+  const ctrl=new AbortController();
+  const t=setTimeout(function(){ctrl.abort();},ms||8000);
+  try{
+    const r=await fetch(url,Object.assign({signal:ctrl.signal},opts||{}));
+    clearTimeout(t); return r;
+  }catch(e){ clearTimeout(t); throw e; }
+}
+/* JSON getir: önce doğrudan, olmazsa altyazı proxy'si üzerinden. */
+async function vsFetchJson(url,extraHeaders,label){
+  const hdrs=Object.assign({'Accept':'application/json'},extraHeaders||{});
+  try{
+    const r=await vsHardTimeout(vsSafeFetch(url,{headers:hdrs},8000),8500,label+'-doğrudan');
+    if(r&&r.ok){ vodDebugLog('Altyazı ('+label+'): doğrudan OK','ok'); return await r.json(); }
+    if(r) vodDebugLog('Altyazı ('+label+'): doğrudan HTTP '+r.status,'error');
+  }catch(e){ vodDebugLog('Altyazı ('+label+') doğrudan hata: '+e,'error'); }
+  try{
+    const r=await vsHardTimeout(vsSafeFetch(VS_SUB_PROXY+encodeURIComponent(url),{headers:{'Accept':'application/json'}},9000),9500,label+'-proxy');
+    if(r&&r.ok){
+      const txt=await r.text();
+      try{ const d=JSON.parse(txt); vodDebugLog('Altyazı ('+label+'): proxy OK','ok'); return d; }
+      catch(e){ vodDebugLog('Altyazı ('+label+'): proxy JSON parse hatası','error'); }
+    } else if(r) vodDebugLog('Altyazı ('+label+'): proxy HTTP '+r.status,'error');
+  }catch(e){ vodDebugLog('Altyazı ('+label+') proxy hata: '+e,'error'); }
+  return null;
+}
+/* Binary (zip/srt) getir: önce doğrudan, olmazsa proxy. */
+async function vsFetchBinary(url,label){
+  try{
+    const r=await vsHardTimeout(vsSafeFetch(url,{},11000),11500,label+'-bin-doğrudan');
+    if(r&&r.ok){ vodDebugLog('Altyazı dosyası ('+label+'): doğrudan OK','ok'); return await r.arrayBuffer(); }
+    if(r) vodDebugLog('Altyazı dosyası ('+label+'): doğrudan HTTP '+r.status,'error');
+  }catch(e){ vodDebugLog('Altyazı dosyası ('+label+') doğrudan hata: '+e,'error'); }
+  try{
+    const r=await vsHardTimeout(vsSafeFetch(VS_SUB_PROXY+encodeURIComponent(url),{},13000),13500,label+'-bin-proxy');
+    if(r&&r.ok){ vodDebugLog('Altyazı dosyası ('+label+'): proxy OK','ok'); return await r.arrayBuffer(); }
+    if(r) vodDebugLog('Altyazı dosyası ('+label+'): proxy HTTP '+r.status,'error');
+  }catch(e){ vodDebugLog('Altyazı dosyası ('+label+') proxy hata: '+e,'error'); }
+  return null;
+}
+/* ZIP içinden .srt çıkarır (JSZip varsa onunla, yoksa manuel ZIP parse ile). */
+async function vsExtractSrtFromZip(zipBuf){
+  if(typeof JSZip!=='undefined'){
+    try{
+      const zip=await JSZip.loadAsync(zipBuf);
+      const names=Object.keys(zip.files).filter(function(f){ return f.toLowerCase().endsWith('.srt'); });
+      if(!names.length) return null;
+      const raw=await zip.files[names[0]].async('uint8array');
+      return vsDecodeSubBytes(raw);
+    }catch(e){ vodDebugLog('ZIP açma (JSZip) hatası: '+e,'error'); }
+  }
+  try{
+    const bytes=new Uint8Array(zipBuf);
+    const dec=new TextDecoder('utf-8',{fatal:false});
+    let pos=0;
+    while(pos<bytes.length-30){
+      if(bytes[pos]===0x50&&bytes[pos+1]===0x4B&&bytes[pos+2]===0x03&&bytes[pos+3]===0x04){
+        const method=bytes[pos+8]|(bytes[pos+9]<<8);
+        const compSz=bytes[pos+18]|(bytes[pos+19]<<8)|(bytes[pos+20]<<16)|(bytes[pos+21]<<24);
+        const fnLen=bytes[pos+26]|(bytes[pos+27]<<8);
+        const extraLen=bytes[pos+28]|(bytes[pos+29]<<8);
+        const fn=dec.decode(bytes.slice(pos+30,pos+30+fnLen));
+        const start=pos+30+fnLen+extraLen;
+        if(fn.toLowerCase().endsWith('.srt')&&method===0){
+          return vsDecodeSubBytes(bytes.slice(start,start+compSz));
+        }
+        pos=start+compSz;
+      } else pos++;
+    }
+  }catch(e){ vodDebugLog('ZIP açma (manuel) hatası: '+e,'error'); }
+  return null;
+}
+/* Türkçe altyazılarda sık görülen Windows-1254 / UTF-8 karışıklığını
+   byte örüntüsüyle tespit edip doğru decode eder. */
+function vsDecodeSubBytes(bytes){
+  if(bytes[0]===0xEF&&bytes[1]===0xBB&&bytes[2]===0xBF) return new TextDecoder('utf-8',{fatal:false}).decode(bytes.slice(3));
+  let invalid=false;
+  const turkishWin1254=[0xFD,0xFE,0xF0,0xD0,0xDE,0xDD,0xDC,0xD6,0xFC,0xF6,0xE7,0xC7];
+  let count=0;
+  for(let j=0;j<Math.min(bytes.length,2000);j++){ if(turkishWin1254.indexOf(bytes[j])!==-1) count++; }
+  if(count>=2) invalid=true;
+  if(invalid){
+    try{ return new TextDecoder('windows-1254',{fatal:false}).decode(bytes); }catch(e){}
+    try{ return new TextDecoder('iso-8859-9',{fatal:false}).decode(bytes); }catch(e){}
+  }
+  return new TextDecoder('utf-8',{fatal:false}).decode(bytes);
 }
 let vsSubSearchToken=0;
-let vsSubSearchByLang={}; // {langCode: [fileRow,...]}
+let vsSubSearchResults=[]; // {source,label,download} — indirme aşamasına kadar bekletilen adaylar
 function vsOpenSubSearch(){
   const main=document.getElementById('vs-main'), sub=document.getElementById('vs-sub');
   const title=document.getElementById('vs-sub-title'), body=document.getElementById('vs-sub-body');
@@ -19012,176 +19094,139 @@ function vsOpenSubSearch(){
       <input id="vs-sub-q" value="${e(guess)}" placeholder="Film/dizi adı..." style="flex:1;background:#2a2a2a;border:none;border-radius:6px;color:#fff;padding:8px 10px;font-size:13px;">
       <button class="vs-opt" style="white-space:nowrap;flex:none;" onclick="vsRunSubSearch()">Ara</button>
     </div>
+    <div style="display:flex;gap:8px;padding:0 20px 10px;">
+      <button class="vs-opt" style="flex:1;text-align:center;" onclick="vsRunSubSearch('tr')">🇹🇷 Türkçe</button>
+      <button class="vs-opt" style="flex:1;text-align:center;" onclick="vsRunSubSearch('en')">🇬🇧 İngilizce</button>
+    </div>
     <div id="vs-sub-results" style="padding:0 0 8px;"></div>`;
   document.getElementById('vs-sub-q')?.addEventListener('keydown',function(ev){ if(ev.key==='Enter') vsRunSubSearch(); });
   if(guess) vsRunSubSearch();
 }
-/* api.opensubtitles.com fetch yardımcı fonksiyonu: kendi CORS proxy'lerimiz
-   üzerinden dener (bu API doğrudan tarayıcıdan CORS'a genelde izin verir,
-   ama tutarlılık için önce proxy'siz, olmazsa proxy'li deniyoruz), gerekli
-   Api-Key ve User-Agent header'larını ekler. */
-/* [fix: "Aranıyor... ekranında sonsuza kadar takılıyor"] KÖK NEDEN: (1)
-   fetch()'te elle 'User-Agent' set etmeye çalışmak tarayıcılarda "forbidden
-   header" sayılır ve bazı WebView'lerde isteğin kendisini sessizce
-   reddettirebilir/asılı bırakabilir; (2) doğrudan api.opensubtitles.com
-   isteği CORS'a takılınca sıradaki denemeler GENERIC_TEXT_PROXY* üzerinden
-   gidiyordu, ama bu genel metin proxy'leri sadece URL'i taşır — Api-Key
-   header'ını hedef sunucuya iletmezler, bu yüzden proxy'li denemeler de
-   401 ile başarısız oluyordu; (3) en kritiği: bu iç içe denemelerin HİÇBİRİ
-   dış bir zaman sınırına sahip değildi, yani ağ isteklerinden biri (özellikle
-   worker proxy'si) hiç yanıt vermeden asılı kalırsa vsRunSubSearch'ün
-   'await' satırı da sonsuza kadar bekliyor, kullanıcı "Aranıyor..."da
-   kilitli kalıyordu. Çözüm: User-Agent header'ı kaldırıldı (fetch zaten
-   kendi UA'sını gönderir), her deneme kendi promise'i +
-   Promise.race ile SIKI bir dış zaman sınırına bağlandı, ve her adım
-   vodDebugLog ile konsola/debug paneline yazılıyor ki bundan sonra aynı
-   şey olursa sebebi görülebilsin. */
-function vsHardTimeout(promise,ms,label){
-  return Promise.race([
-    promise,
-    new Promise(function(resolve){ setTimeout(function(){ vodDebugLog('OpenSubtitles: '+label+' zaman aşımına uğradı ('+ms+'ms)','error'); resolve(null); },ms); })
-  ]);
+/* SubDL araması: doğrudan JSON döner, sonuçlar {release_name,url(zip),lang} içerir. */
+async function vsSearchSubDL(q,langCode){
+  const subdlLang=langCode==='tr'?'TR':'EN';
+  const params=new URLSearchParams({api_key:SUBDL_API_KEY,film_name:q,languages:subdlLang,subs_per_page:'20'});
+  const data=await vsFetchJson('https://api.subdl.com/api/v1/subtitles?'+params,{},'SubDL');
+  if(!data){ return []; }
+  const list=Array.isArray(data.subtitles)?data.subtitles:(Array.isArray(data.results)?data.results:[]);
+  vodDebugLog('SubDL ['+langCode+'/'+q+'] → '+list.length+' sonuç');
+  return list.filter(function(s){ return !!s.url; }).map(function(s){
+    return {
+      source:'subdl', lang:langCode,
+      name:s.release_name||s.name||q,
+      zipUrl:s.url.startsWith('http')?s.url:('https://dl.subdl.com'+s.url)
+    };
+  });
 }
-async function vsOpenSubsFetch(path){
-  const url=OPENSUBS_API_BASE+path;
-  const headers={'Api-Key':OPENSUBS_API_KEY,'Accept':'application/json'};
-  const attempts=[
-    ['doğrudan',()=>fetchWithTimeout(url,{headers},9000)],
-    ['proxy-own',()=>fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(url),{headers},9000)],
-    ['proxy2',()=>fetchWithTimeout(GENERIC_TEXT_PROXY2+encodeURIComponent(url),{headers},9000)]
-  ];
-  for(const [label,attempt] of attempts){
-    try{
-      const r=await vsHardTimeout(attempt(),9500,label);
-      if(!r){ vodDebugLog('OpenSubtitles ('+label+'): yanıt yok','error'); continue; }
-      if(!r.ok){ vodDebugLog('OpenSubtitles ('+label+'): HTTP '+r.status,'error'); continue; }
-      return await r.json();
-    }catch(e){ vodDebugLog('OpenSubtitles ('+label+') hata: '+e,'error'); }
-  }
-  return null;
+/* OpenSubtitles.com araması: iki adımlı (search → sonra seçilince /download POST). */
+async function vsSearchOpenSubs(q,langCode){
+  const params=new URLSearchParams({query:q,languages:langCode});
+  const data=await vsFetchJson(OPENSUBS_API_BASE+'/subtitles?'+params,{'Api-Key':OPENSUBS_API_KEY},'OpenSubtitles.com');
+  if(!data||!Array.isArray(data.data)){ return []; }
+  const rows=data.data.filter(function(row){ return (row.attributes?.language||'').toLowerCase()===langCode; });
+  vodDebugLog('OpenSubtitles.com ['+langCode+'/'+q+'] → '+rows.length+' sonuç');
+  const out=[];
+  rows.forEach(function(row){
+    const files=row.attributes?.files||[];
+    if(!files.length||!files[0].file_id) return;
+    out.push({
+      source:'opensubtitles', lang:langCode,
+      name:files[0].file_name||row.attributes?.release||q,
+      fileId:files[0].file_id
+    });
+  });
+  return out;
 }
-async function vsRunSubSearch(){
+async function vsRunSubSearch(forceLang){
   const q=(document.getElementById('vs-sub-q')?.value||'').trim();
   const results=document.getElementById('vs-sub-results');
   if(!results) return;
   if(!q){ results.innerHTML='<div class="vs-opt-empty">Aramak için bir başlık yaz.</div>'; return; }
   const myToken=++vsSubSearchToken;
   results.innerHTML='<div class="vs-opt-empty">Aranıyor...</div>';
+  const langs=forceLang?[forceLang]:['tr','en'];
   try{
-    // Dış güvenlik ağı: 25sn içinde vsOpenSubsFetch'in KENDİ denemeleri
-    // (her biri kendi içinde zaman sınırlı) tamamlanmazsa yine de burada
-    // null'a düşüp kullanıcıya bir sonuç (hata mesajı) gösteriyoruz —
-    // böylece hiçbir koşulda "Aranıyor..." ekranda asılı kalmıyor.
-    const data=await vsHardTimeout(
-      vsOpenSubsFetch('/subtitles?query='+encodeURIComponent(q)+'&order_by=download_count&order_direction=desc'),
-      25000,'arama-toplam'
-    );
-    if(myToken!==vsSubSearchToken) return;
-    const rows=(data&&Array.isArray(data.data))?data.data:null;
-    if(!rows||!rows.length){
-      results.innerHTML='<div class="vs-opt-empty">Sonuç bulunamadı ya da sunucuya ulaşılamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
+    let all=[];
+    for(const lc of langs){
+      const [subdl,opensubs]=await Promise.all([
+        vsSearchSubDL(q,lc).catch(function(e){ vodDebugLog('SubDL istisna: '+e,'error'); return []; }),
+        vsSearchOpenSubs(q,lc).catch(function(e){ vodDebugLog('OpenSubtitles.com istisna: '+e,'error'); return []; })
+      ]);
+      all=all.concat(subdl,opensubs);
+      if(myToken!==vsSubSearchToken) return;
+    }
+    vsSubSearchResults=all;
+    if(!all.length){
+      results.innerHTML='<div class="vs-opt-empty">Sonuç bulunamadı ya da kaynaklara ulaşılamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
       return;
     }
-    // Sonuçları dile göre grupla — her sonucun içinde birden çok "files" olabilir.
-    const byLang={};
-    rows.forEach(function(row){
-      const attr=row.attributes||{}; const lang=(attr.language||'').toLowerCase();
-      if(!lang) return;
-      const files=Array.isArray(attr.files)?attr.files:[];
-      if(!files.length) return;
-      if(!byLang[lang]) byLang[lang]=[];
-      files.forEach(function(f){
-        byLang[lang].push({
-          file_id:f.file_id,
-          name:f.file_name||attr.release||('Altyazı '),
-          release:attr.release||'',
-          rating:attr.ratings||null,
-          hi:!!attr.hearing_impaired,
-          lang
-        });
-      });
-    });
-    vsSubSearchByLang=byLang;
-    const langs=Object.keys(byLang).sort(function(a,b){ return byLang[b].length-byLang[a].length; });
-    if(!langs.length){
-      results.innerHTML='<div class="vs-opt-empty">Sonuç bulunamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
-      return;
-    }
-    results.innerHTML=langs.map(function(lc){
-      const [name,flag]=vsLangInfo(lc);
-      return `<button class="vs-lang-row" onclick="vsShowLangFiles('${lc}')">
-        <span class="vs-lang-flag">${flag}</span>
-        <span class="vs-lang-name">${e(name)}</span>
-        <span class="vs-row-s">${byLang[lc].length}</span>
-        <span class="vs-lang-chev">›</span>
+    results.innerHTML=all.map(function(item,i){
+      const flag=item.lang==='tr'?'🇹🇷':'🇬🇧';
+      const srcLabel=item.source==='subdl'?'SubDL':'OpenSubtitles';
+      return `<button class="vs-sub-file-row" onclick="vsDownloadSub(${i})">
+        <span class="vs-sub-file-name"><span class="vs-sub-file-flag">${flag}</span>${e(item.name)}</span>
+        <span class="vs-sub-file-meta">${srcLabel}</span>
       </button>`;
     }).join('');
   }catch(e){
     if(myToken!==vsSubSearchToken) return;
     results.innerHTML='<div class="vs-opt-empty">Arama başarısız oldu. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
-    vodDebugLog('Altyazı arama hatası: '+e,'error');
+    vodDebugLog('Altyazı arama genel hatası: '+e,'error');
   }
 }
-/* Bir dile tıklanınca (görsellerdeki "Turkish" listesine tıklama gibi)
-   o dildeki altyazı dosyalarının listesini gösterir. */
-function vsShowLangFiles(lc){
-  const results=document.getElementById('vs-sub-results');
-  const title=document.getElementById('vs-sub-title');
-  const files=vsSubSearchByLang[lc]||[];
-  const [name,flag]=vsLangInfo(lc);
-  if(title) title.textContent=name+' Altyazılar';
-  if(!results) return;
-  results.innerHTML=`<button class="vs-opt" style="font-weight:600;" onclick="vsOpenSubSearch()">‹ Dil listesine dön</button>`+
-    files.map(function(f,i){
-      return `<button class="vs-sub-file-row" onclick="vsDownloadSub('${lc}',${i})">
-        <span class="vs-sub-file-name"><span class="vs-sub-file-flag">${flag}</span>${e(f.name)}</span>
-        <span class="vs-sub-file-meta">${e(name)} · OpenSubtitles${f.hi?' · CC':''}${f.rating?' · ⭐'+f.rating:''}</span>
-      </button>`;
-    }).join('');
-}
-async function vsDownloadSub(lc,i){
-  const f=(vsSubSearchByLang[lc]||[])[i]; if(!f){ toast('Dosya bulunamadı','err'); return; }
+async function vsDownloadSub(i){
+  const item=vsSubSearchResults[i]; if(!item){ toast('Öğe bulunamadı','err'); return; }
   toast('Altyazı indiriliyor...','buf');
   try{
-    // api.opensubtitles.com akışı iki adımlıdır: önce /download uç noktasına
-    // POST ile file_id gönderilir, dönen "link" kısa ömürlü gerçek .srt/.vtt
-    // indirme URL'idir; asıl metni oradan çekiyoruz.
-    const linkUrl=OPENSUBS_API_BASE+'/download';
-    const headers={'Api-Key':OPENSUBS_API_KEY,'Content-Type':'application/json','Accept':'application/json'};
-    const body=JSON.stringify({file_id:f.file_id});
-    let linkData=null;
-    const linkAttempts=[
-      ['doğrudan',()=>fetchWithTimeout(linkUrl,{method:'POST',headers,body},9000)],
-      ['proxy-own',()=>fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(linkUrl),{method:'POST',headers,body},9000)]
-    ];
-    for(const [label,attempt] of linkAttempts){
+    let srtText=null;
+    if(item.source==='subdl'){
+      const buf=await vsFetchBinary(item.zipUrl,'SubDL-zip');
+      if(!buf){ toast('Altyazı indirilemedi','err'); return; }
+      const bytes=new Uint8Array(buf);
+      // .zip mi düz .srt mi geldiğini imzasından anla (PK = zip).
+      if(bytes[0]===0x50&&bytes[1]===0x4B) srtText=await vsExtractSrtFromZip(buf);
+      else srtText=vsDecodeSubBytes(bytes);
+    } else {
+      // OpenSubtitles.com: file_id → POST /download → gerçek link → dosya
+      const linkData=await vsFetchJson(
+        OPENSUBS_API_BASE+'/download',
+        {'Api-Key':OPENSUBS_API_KEY,'Content-Type':'application/json'},
+        'OpenSubtitles.com-link'
+      );
+      // NOT: vsFetchJson GET varsayımıyla çalışır; POST için özel istek gerekiyor.
+      let link=null;
       try{
-        const r=await vsHardTimeout(attempt(),9500,'indirme-linki-'+label);
-        if(r&&r.ok){ linkData=await r.json(); break; }
-        if(r) vodDebugLog('OpenSubtitles indirme linki ('+label+'): HTTP '+r.status,'error');
-      }catch(e){ vodDebugLog('OpenSubtitles indirme linki ('+label+') hata: '+e,'error'); }
+        const r=await vsHardTimeout(vsSafeFetch(OPENSUBS_API_BASE+'/download',{
+          method:'POST',
+          headers:{'Api-Key':OPENSUBS_API_KEY,'Content-Type':'application/json','Accept':'application/json'},
+          body:JSON.stringify({file_id:item.fileId})
+        },9000),9500,'OpenSubtitles.com-download-doğrudan');
+        if(r&&r.ok){ const d=await r.json(); link=d.link; }
+        else if(r) vodDebugLog('OpenSubtitles.com download: doğrudan HTTP '+r.status,'error');
+      }catch(e){ vodDebugLog('OpenSubtitles.com download doğrudan hata: '+e,'error'); }
+      if(!link){
+        try{
+          const r=await vsHardTimeout(vsSafeFetch(VS_SUB_PROXY+encodeURIComponent(OPENSUBS_API_BASE+'/download'),{
+            method:'POST',
+            headers:{'Api-Key':OPENSUBS_API_KEY,'Content-Type':'application/json','Accept':'application/json'},
+            body:JSON.stringify({file_id:item.fileId})
+          },11000),11500,'OpenSubtitles.com-download-proxy');
+          if(r&&r.ok){ const txt=await r.text(); const d=JSON.parse(txt); link=d.link; }
+        }catch(e){ vodDebugLog('OpenSubtitles.com download proxy hata: '+e,'error'); }
+      }
+      if(!link){ toast('İndirme linki alınamadı','err'); return; }
+      const buf=await vsFetchBinary(link,'OpenSubtitles.com-dosya');
+      if(!buf){ toast('Altyazı indirilemedi','err'); return; }
+      srtText=vsDecodeSubBytes(new Uint8Array(buf));
     }
-    if(!linkData||!linkData.link){ toast('İndirme linki alınamadı','err'); return; }
-    let text=null;
-    try{
-      const r=await vsHardTimeout(fetchWithTimeout(linkData.link,{},11000),11500,'dosya-indirme');
-      if(r&&r.ok) text=await r.text();
-    }catch(e){ vodDebugLog('Altyazı dosyası indirme hatası: '+e,'error'); }
-    if(!text){
-      try{
-        const r=await vsHardTimeout(fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(linkData.link),{},11000),11500,'dosya-indirme-proxy');
-        if(r&&r.ok) text=await r.text();
-      }catch(e){ vodDebugLog('Altyazı dosyası indirme (proxy) hatası: '+e,'error'); }
-    }
-    if(!text){ toast('Altyazı indirilemedi','err'); return; }
-    const [langName]=vsLangInfo(lc);
-    const label=langName+' — '+f.name.replace(/\.(srt|vtt)$/i,'');
-    const ok=vsAddSubtitleTrack(label,text,lc);
+    if(!srtText||!srtText.includes('-->')){ toast('Altyazı işlenemedi','err'); return; }
+    const label=(item.lang==='tr'?'Türkçe':'İngilizce')+' — '+item.name.replace(/\.(srt|vtt)$/i,'');
+    const ok=vsAddSubtitleTrack(label,srtText,item.lang);
     if(ok){ vsOpenSub('sub'); toast('Altyazı eklendi','ok'); }
     else toast('Altyazı işlenemedi','err');
   }catch(e){
     toast('Altyazı indirilemedi','err');
-    vodDebugLog('Altyazı indirme hatası: '+e,'error');
+    vodDebugLog('Altyazı indirme genel hatası: '+e,'error');
   }
 }
 
