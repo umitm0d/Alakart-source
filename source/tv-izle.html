@@ -19020,19 +19020,43 @@ function vsOpenSubSearch(){
    üzerinden dener (bu API doğrudan tarayıcıdan CORS'a genelde izin verir,
    ama tutarlılık için önce proxy'siz, olmazsa proxy'li deniyoruz), gerekli
    Api-Key ve User-Agent header'larını ekler. */
+/* [fix: "Aranıyor... ekranında sonsuza kadar takılıyor"] KÖK NEDEN: (1)
+   fetch()'te elle 'User-Agent' set etmeye çalışmak tarayıcılarda "forbidden
+   header" sayılır ve bazı WebView'lerde isteğin kendisini sessizce
+   reddettirebilir/asılı bırakabilir; (2) doğrudan api.opensubtitles.com
+   isteği CORS'a takılınca sıradaki denemeler GENERIC_TEXT_PROXY* üzerinden
+   gidiyordu, ama bu genel metin proxy'leri sadece URL'i taşır — Api-Key
+   header'ını hedef sunucuya iletmezler, bu yüzden proxy'li denemeler de
+   401 ile başarısız oluyordu; (3) en kritiği: bu iç içe denemelerin HİÇBİRİ
+   dış bir zaman sınırına sahip değildi, yani ağ isteklerinden biri (özellikle
+   worker proxy'si) hiç yanıt vermeden asılı kalırsa vsRunSubSearch'ün
+   'await' satırı da sonsuza kadar bekliyor, kullanıcı "Aranıyor..."da
+   kilitli kalıyordu. Çözüm: User-Agent header'ı kaldırıldı (fetch zaten
+   kendi UA'sını gönderir), her deneme kendi promise'i +
+   Promise.race ile SIKI bir dış zaman sınırına bağlandı, ve her adım
+   vodDebugLog ile konsola/debug paneline yazılıyor ki bundan sonra aynı
+   şey olursa sebebi görülebilsin. */
+function vsHardTimeout(promise,ms,label){
+  return Promise.race([
+    promise,
+    new Promise(function(resolve){ setTimeout(function(){ vodDebugLog('OpenSubtitles: '+label+' zaman aşımına uğradı ('+ms+'ms)','error'); resolve(null); },ms); })
+  ]);
+}
 async function vsOpenSubsFetch(path){
   const url=OPENSUBS_API_BASE+path;
-  const headers={'Api-Key':OPENSUBS_API_KEY,'User-Agent':OPENSUBS_UA,'Accept':'application/json'};
+  const headers={'Api-Key':OPENSUBS_API_KEY,'Accept':'application/json'};
   const attempts=[
-    ()=>fetchWithTimeout(url,{headers},10000),
-    ()=>fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(url),{headers},10000),
-    ()=>fetchWithTimeout(GENERIC_TEXT_PROXY2+encodeURIComponent(url),{headers},10000)
+    ['doğrudan',()=>fetchWithTimeout(url,{headers},9000)],
+    ['proxy-own',()=>fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(url),{headers},9000)],
+    ['proxy2',()=>fetchWithTimeout(GENERIC_TEXT_PROXY2+encodeURIComponent(url),{headers},9000)]
   ];
-  for(const attempt of attempts){
+  for(const [label,attempt] of attempts){
     try{
-      const r=await attempt();
-      if(r&&r.ok) return await r.json();
-    }catch(e){ /* sıradaki denemeye geç */ }
+      const r=await vsHardTimeout(attempt(),9500,label);
+      if(!r){ vodDebugLog('OpenSubtitles ('+label+'): yanıt yok','error'); continue; }
+      if(!r.ok){ vodDebugLog('OpenSubtitles ('+label+'): HTTP '+r.status,'error'); continue; }
+      return await r.json();
+    }catch(e){ vodDebugLog('OpenSubtitles ('+label+') hata: '+e,'error'); }
   }
   return null;
 }
@@ -19044,11 +19068,18 @@ async function vsRunSubSearch(){
   const myToken=++vsSubSearchToken;
   results.innerHTML='<div class="vs-opt-empty">Aranıyor...</div>';
   try{
-    const data=await vsOpenSubsFetch('/subtitles?query='+encodeURIComponent(q)+'&order_by=download_count&order_direction=desc');
+    // Dış güvenlik ağı: 25sn içinde vsOpenSubsFetch'in KENDİ denemeleri
+    // (her biri kendi içinde zaman sınırlı) tamamlanmazsa yine de burada
+    // null'a düşüp kullanıcıya bir sonuç (hata mesajı) gösteriyoruz —
+    // böylece hiçbir koşulda "Aranıyor..." ekranda asılı kalmıyor.
+    const data=await vsHardTimeout(
+      vsOpenSubsFetch('/subtitles?query='+encodeURIComponent(q)+'&order_by=download_count&order_direction=desc'),
+      25000,'arama-toplam'
+    );
     if(myToken!==vsSubSearchToken) return;
     const rows=(data&&Array.isArray(data.data))?data.data:null;
     if(!rows||!rows.length){
-      results.innerHTML='<div class="vs-opt-empty">Sonuç bulunamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
+      results.innerHTML='<div class="vs-opt-empty">Sonuç bulunamadı ya da sunucuya ulaşılamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
       return;
     }
     // Sonuçları dile göre grupla — her sonucun içinde birden çok "files" olabilir.
@@ -19116,27 +19147,31 @@ async function vsDownloadSub(lc,i){
     // POST ile file_id gönderilir, dönen "link" kısa ömürlü gerçek .srt/.vtt
     // indirme URL'idir; asıl metni oradan çekiyoruz.
     const linkUrl=OPENSUBS_API_BASE+'/download';
-    const headers={'Api-Key':OPENSUBS_API_KEY,'User-Agent':OPENSUBS_UA,'Content-Type':'application/json','Accept':'application/json'};
+    const headers={'Api-Key':OPENSUBS_API_KEY,'Content-Type':'application/json','Accept':'application/json'};
     const body=JSON.stringify({file_id:f.file_id});
     let linkData=null;
-    const attempts=[
-      ()=>fetchWithTimeout(linkUrl,{method:'POST',headers,body},10000),
-      ()=>fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(linkUrl),{method:'POST',headers,body},10000)
+    const linkAttempts=[
+      ['doğrudan',()=>fetchWithTimeout(linkUrl,{method:'POST',headers,body},9000)],
+      ['proxy-own',()=>fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(linkUrl),{method:'POST',headers,body},9000)]
     ];
-    for(const attempt of attempts){
-      try{ const r=await attempt(); if(r&&r.ok){ linkData=await r.json(); break; } }catch(e){}
+    for(const [label,attempt] of linkAttempts){
+      try{
+        const r=await vsHardTimeout(attempt(),9500,'indirme-linki-'+label);
+        if(r&&r.ok){ linkData=await r.json(); break; }
+        if(r) vodDebugLog('OpenSubtitles indirme linki ('+label+'): HTTP '+r.status,'error');
+      }catch(e){ vodDebugLog('OpenSubtitles indirme linki ('+label+') hata: '+e,'error'); }
     }
     if(!linkData||!linkData.link){ toast('İndirme linki alınamadı','err'); return; }
     let text=null;
     try{
-      const r=await fetchWithTimeout(linkData.link,{},12000);
+      const r=await vsHardTimeout(fetchWithTimeout(linkData.link,{},11000),11500,'dosya-indirme');
       if(r&&r.ok) text=await r.text();
-    }catch(e){}
+    }catch(e){ vodDebugLog('Altyazı dosyası indirme hatası: '+e,'error'); }
     if(!text){
       try{
-        const r=await fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(linkData.link),{},12000);
+        const r=await vsHardTimeout(fetchWithTimeout(GENERIC_TEXT_PROXY_OWN+encodeURIComponent(linkData.link),{},11000),11500,'dosya-indirme-proxy');
         if(r&&r.ok) text=await r.text();
-      }catch(e){}
+      }catch(e){ vodDebugLog('Altyazı dosyası indirme (proxy) hatası: '+e,'error'); }
     }
     if(!text){ toast('Altyazı indirilemedi','err'); return; }
     const [langName]=vsLangInfo(lc);
