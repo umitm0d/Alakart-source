@@ -11524,6 +11524,7 @@ function closeDetailModal(fromPopstate){
 }
 
 function playVod(item){
+  vsClearExtSubs();
   curPlayItem={kind:'vod',id:item.id,name:item.name,url:item.url,poster:item.poster};
   openPlayerOverlay(item.name, item.poster);
   loadVodStream(item.url);
@@ -11539,6 +11540,7 @@ function playEpisode(ep,series){
   // [fix: aynı sağlayıcı-kaynaklı yanlış görsel sorunu — bkz. ep-thumb
   // render notundaki açıklama] Oynatıcı ekranındaki poster da artık
   // ep.still'e değil, her zaman güvenilir olan series.poster'a bakıyor.
+  vsClearExtSubs();
   curPlayItem={kind:'ep',id:ep.id,name:series.name+' — '+ep.episode_num+'. '+ep.title,url:ep.url,poster:series.poster,seriesId:series.id,seriesName:series.name,seriesPoster:series.poster};
   openPlayerOverlay(curPlayItem.name, curPlayItem.poster);
   loadVodStream(ep.url);
@@ -11594,6 +11596,7 @@ function closeVodPlayer(fromPopstate){
   // Burada da token'ı artırarak kapanışta tüm bekleyen zincirleri anında
   // geçersiz kılıyoruz.
   ++vodDirectAttemptToken;
+  vsClearExtSubs();
   vid.pause(); vid.removeAttribute('src'); vid.load();
   curPlayItem=null;
   document.documentElement.classList.remove('vod-skin');
@@ -18811,7 +18814,18 @@ function vsAudioChannelLabel(){
   return null;
 }
 
-/* ── Altyazı (text track) ── */
+/* ── Altyazı (text track) ──
+   [özellik: "Alt yazı özelliği ekle vodlara"] VOD/dizi bölümlerinde
+   dosyanın kendi içine gömülü (embedded) altyazı parçası neredeyse hiç
+   olmuyor (mp4/mkv doğrudan <video src> ile açılıyor, HLS.js'in text
+   track çıkarma özelliği de sadece m3u8+WebVTT içindir). Bu yüzden
+   bingebang.tv/UmiDoTiVi tarzı "OpenSubtitles'ta ara" + "Dosya Yükle"
+   akışını ekliyoruz: kullanıcı bir altyazı seçince .srt/.vtt indirilip
+   (veya yerelden okunup) SRT→VTT çevrilir, bir Blob URL olarak <video>
+   içine <track kind="subtitles"> şeklinde eklenir ve otomatik "showing"
+   moduna alınır — böylece aşağıdaki vsGetTextTracks/vsSelectSubtitle
+   mekanizması bunu da native text track gibi görür. */
+let vsExtSubs=[]; // {label, url(blobURL), trackEl}
 function vsGetTextTracks(){
   const out=[]; const tt=vid.textTracks;
   for(let i=0;i<tt.length;i++){ out.push({idx:i,label:tt[i].label||tt[i].language||('Altyazı '+(i+1)),active:tt[i].mode==='showing'}); }
@@ -18823,8 +18837,16 @@ function vsSubtitleTrackLabel(){
 function vsSubtitleOptionsHtml(){
   const tracks=vsGetTextTracks();
   let html='<button class="vs-opt'+(tracks.every(t=>!t.active)?' on':'')+'" onclick="vsSelectSubtitle(-1)">Kapalı</button>';
-  if(!tracks.length) return html+'<div class="vs-opt-empty">Bu videoda altyazı bulunamadı.</div>';
-  html+=tracks.map(t=>`<button class="vs-opt${t.active?' on':''}" onclick="vsSelectSubtitle(${t.idx})">${e(t.label)}</button>`).join('');
+  if(tracks.length){
+    html+=tracks.map(t=>`<button class="vs-opt${t.active?' on':''}" onclick="vsSelectSubtitle(${t.idx})">${e(t.label)}</button>`).join('');
+  } else {
+    html+='<div class="vs-opt-empty">Bu videoda altyazı bulunamadı. Aşağıdan arayabilir veya kendi dosyanı yükleyebilirsin.</div>';
+  }
+  html+=`<div style="display:flex;gap:8px;padding:10px 20px 4px;">
+    <button class="vs-opt" style="flex:1;text-align:center;" onclick="vsOpenSubSearch()">🔍 Altyazı Ara</button>
+    <button class="vs-opt" style="flex:1;text-align:center;" onclick="document.getElementById('vs-sub-file-input').click()">⬆️ Dosya Yükle</button>
+  </div>
+  <input type="file" id="vs-sub-file-input" accept=".srt,.vtt,text/vtt,application/x-subrip" style="display:none;" onchange="vsHandleSubFile(this.files[0])">`;
   return html;
 }
 function vsSelectSubtitle(idx){
@@ -18832,6 +18854,179 @@ function vsSelectSubtitle(idx){
   for(let i=0;i<tt.length;i++) tt[i].mode=(i===idx)?'showing':'disabled';
   vsOpenSub('sub'); vsRefreshMainValues();
   toast(idx===-1?'Altyazı kapatıldı':'Altyazı açıldı','ok');
+}
+
+/* SRT → WebVTT metin dönüşümü: sadece "WEBVTT" başlığı eklenir ve
+   virgüllü SRT zaman biçimi (00:00:20,000) VTT'nin nokta biçimine
+   (00:00:20.000) çevrilir — başka hiçbir şey değişmez. Halihazırda
+   VTT olan dosyalar (WEBVTT ile başlıyorsa) dokunulmadan geçer. */
+function srtToVtt(text){
+  const t=(text||'').replace(/^\uFEFF/,'').trim();
+  if(/^WEBVTT/i.test(t)) return t;
+  return 'WEBVTT\n\n'+t.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g,'$1.$2');
+}
+/* Bir altyazı metnini (VTT'ye çevirip) <video>'ya <track> olarak ekler
+   ve otomatik gösterime alır. label kullanıcıya görünen isimdir. */
+function vsAddSubtitleTrack(label,rawText,lang){
+  try{
+    const vtt=srtToVtt(rawText);
+    const blob=new Blob([vtt],{type:'text/vtt'});
+    const url=URL.createObjectURL(blob);
+    const tr=document.createElement('track');
+    tr.kind='subtitles'; tr.label=label; tr.srclang=lang||'tr'; tr.src=url;
+    vid.appendChild(tr);
+    vsExtSubs.push({label,url,trackEl:tr});
+    // Yeni eklenen track'i hemen aktif et, diğerlerini kapat.
+    tr.addEventListener('load',function(){
+      const tt=vid.textTracks;
+      for(let i=0;i<tt.length;i++) tt[i].mode=(tt[i].label===label)?'showing':'disabled';
+      vsRefreshMainValues();
+    },{once:true});
+    // Bazı tarayıcılarda track 'load' eventi ateşlenmeyebilir; kısa
+    // gecikmeyle de mode'u showing'e zorla ayarlıyoruz (yedek yol).
+    setTimeout(function(){
+      const tt=vid.textTracks;
+      for(let i=0;i<tt.length;i++) tt[i].mode=(tt[i].label===label)?'showing':'disabled';
+      vsRefreshMainValues();
+    },300);
+    return true;
+  }catch(e){ vodDebugLog('Altyazı track eklenemedi: '+e,'error'); return false; }
+}
+/* VOD/bölüm kapanınca veya yeni içerik açılınca eski external altyazı
+   <track>'larını ve blob URL'lerini temizler — aksi halde bellek sızar
+   ve bir önceki içeriğin altyazısı yeni içerikte de listede kalır. */
+function vsClearExtSubs(){
+  vsExtSubs.forEach(function(s){
+    try{ s.trackEl.remove(); }catch(e){}
+    try{ URL.revokeObjectURL(s.url); }catch(e){}
+  });
+  vsExtSubs=[];
+}
+function vsHandleSubFile(file){
+  if(!file) return;
+  const reader=new FileReader();
+  reader.onload=function(){
+    const ok=vsAddSubtitleTrack(file.name.replace(/\.(srt|vtt)$/i,''),reader.result,'tr');
+    if(ok){ vsOpenSub('sub'); toast('Altyazı yüklendi','ok'); }
+    else toast('Altyazı dosyası okunamadı','err');
+  };
+  reader.onerror=function(){ toast('Dosya okunamadı','err'); };
+  reader.readAsText(file);
+}
+
+/* ── OpenSubtitles arama ── bingebang.tv'deki "OpenSubtitles" akışının
+   basitleştirilmiş hali: rest.opensubtitles.org'un eski, API-key
+   gerektirmeyen arama uç noktasını (search/query-...) CORS proxy
+   üzerinden kullanıyoruz — sonuçtan seçilen dosya .srt olarak indirilip
+   otomatik VTT'ye çevrilip ekleniyor. Bu servis her zaman/her ülkede
+   çalışmayabilir; başarısız olursa kullanıcı yine Dosya Yükle'yi
+   kullanabilir (bkz. vsSubtitleOptionsHtml). */
+const OPENSUBS_SEARCH_BASE='https://rest.opensubtitles.org/search/query-';
+let vsSubSearchToken=0;
+function vsOpenSubSearch(){
+  const main=document.getElementById('vs-main'), sub=document.getElementById('vs-sub');
+  const title=document.getElementById('vs-sub-title'), body=document.getElementById('vs-sub-body');
+  if(!main||!sub||!title||!body) return;
+  main.style.display='none'; sub.style.display='';
+  title.textContent='Altyazı Ara';
+  const guess=(curPlayItem&&curPlayItem.name)?cleanTitleForSearch(curPlayItem.name).name:'';
+  body.innerHTML=`<div style="display:flex;gap:8px;padding:10px 20px;">
+      <input id="vs-sub-q" value="${e(guess)}" placeholder="Film/dizi adı..." style="flex:1;background:#2a2a2a;border:none;border-radius:6px;color:#fff;padding:8px 10px;font-size:13px;">
+      <button class="vs-opt" style="white-space:nowrap;" onclick="vsRunSubSearch()">Ara</button>
+    </div>
+    <div id="vs-sub-results" style="padding:0 0 8px;"></div>`;
+  document.getElementById('vs-sub-q')?.addEventListener('keydown',function(ev){ if(ev.key==='Enter') vsRunSubSearch(); });
+  if(guess) vsRunSubSearch();
+}
+async function vsRunSubSearch(){
+  const q=(document.getElementById('vs-sub-q')?.value||'').trim();
+  const results=document.getElementById('vs-sub-results');
+  if(!results) return;
+  if(!q){ results.innerHTML='<div class="vs-opt-empty">Aramak için bir başlık yaz.</div>'; return; }
+  const myToken=++vsSubSearchToken;
+  results.innerHTML='<div class="vs-opt-empty">Aranıyor...</div>';
+  const url=OPENSUBS_SEARCH_BASE+'moviename-'+encodeURIComponent(q)+'/sublanguageid-tur,eng';
+  try{
+    const proxied=[GENERIC_TEXT_PROXY_OWN,GENERIC_TEXT_PROXY,GENERIC_TEXT_PROXY2];
+    let data=null;
+    for(const px of proxied){
+      try{
+        const r=await fetchWithTimeout(px+encodeURIComponent(url),{headers:{'X-User-Agent':'TemporaryUserAgent'}},9000);
+        if(!r||!r.ok) continue;
+        const txt=await r.text();
+        data=JSON.parse(txt);
+        if(Array.isArray(data)) break;
+      }catch(e){ /* sıradaki proxy'ye geç */ }
+    }
+    if(myToken!==vsSubSearchToken) return;
+    if(!Array.isArray(data)||!data.length){
+      results.innerHTML='<div class="vs-opt-empty">Sonuç bulunamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
+      return;
+    }
+    const seen=new Set();
+    const rows=data.filter(function(d){
+      const key=(d.SubFileName||'')+d.SubDownloadLink;
+      if(seen.has(key)) return false; seen.add(key); return true;
+    }).slice(0,25);
+    results.innerHTML=rows.map(function(d,i){
+      const lang=d.LanguageName||d.ISO639||'?';
+      const name=d.SubFileName||d.MovieReleaseName||('Altyazı '+(i+1));
+      return `<button class="vs-opt" style="display:block;width:100%;text-align:left;white-space:normal;" onclick="vsDownloadSub(${i})">
+        <span style="display:block;font-weight:600;">${e(name)}</span>
+        <span style="display:block;font-size:.72rem;color:var(--vs-text2);">${e(lang)}${d.SubRating?' · ⭐'+e(d.SubRating):''}</span>
+      </button>`;
+    }).join('');
+    vsSubSearchResults=rows;
+  }catch(e){
+    if(myToken!==vsSubSearchToken) return;
+    results.innerHTML='<div class="vs-opt-empty">Arama başarısız oldu. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
+    vodDebugLog('Altyazı arama hatası: '+e,'error');
+  }
+}
+let vsSubSearchResults=[];
+async function vsDownloadSub(i){
+  const d=vsSubSearchResults[i]; if(!d) return;
+  const link=d.SubDownloadLink; if(!link){ toast('İndirme linki yok','err'); return; }
+  toast('Altyazı indiriliyor...','buf');
+  try{
+    // .srt.gz olarak sunulur; gzip'i tarayıcıda açmak yerine
+    // rest.opensubtitles.org'un düz metin döndüren varyantını (SubDownloadLink
+    // genelde .gz olsa da bazı proxy'ler otomatik decode eder) deniyoruz;
+    // olmazsa DecompressionStream ile gzip çözülüyor (destekleyen tarayıcılarda).
+    const proxied=[GENERIC_TEXT_PROXY_OWN,GENERIC_TEXT_PROXY,GENERIC_TEXT_PROXY2];
+    let text=null;
+    for(const px of proxied){
+      try{
+        const r=await fetchWithTimeout(px+encodeURIComponent(link),{},12000);
+        if(!r||!r.ok) continue;
+        const buf=await r.arrayBuffer();
+        text=await vsMaybeGunzip(buf);
+        if(text) break;
+      }catch(e){}
+    }
+    if(!text){ toast('Altyazı indirilemedi','err'); return; }
+    const label=(d.LanguageName||'Altyazı')+(d.SubFileName?(' — '+d.SubFileName.replace(/\.(srt|vtt)(\.gz)?$/i,'')):'');
+    const ok=vsAddSubtitleTrack(label,text,(d.ISO639||'tr'));
+    if(ok){ vsOpenSub('sub'); toast('Altyazı eklendi','ok'); }
+    else toast('Altyazı işlenemedi','err');
+  }catch(e){
+    toast('Altyazı indirilemedi','err');
+    vodDebugLog('Altyazı indirme hatası: '+e,'error');
+  }
+}
+/* Gelen veri gzip ise (SRT dosyaları genelde .gz sıkıştırılmış sunulur)
+   DecompressionStream ile açar, değilse düz metin olarak döndürür. */
+async function vsMaybeGunzip(buf){
+  const bytes=new Uint8Array(buf);
+  const isGzip=bytes[0]===0x1f&&bytes[1]===0x8b;
+  if(!isGzip) return new TextDecoder('utf-8').decode(bytes);
+  if(typeof DecompressionStream==='undefined') return null; // eski tarayıcı desteklemiyor
+  try{
+    const ds=new DecompressionStream('gzip');
+    const stream=new Blob([bytes]).stream().pipeThrough(ds);
+    const out=await new Response(stream).arrayBuffer();
+    return new TextDecoder('utf-8').decode(out);
+  }catch(e){ return null; }
 }
 
 /* ── Hız (playbackRate) ── */
