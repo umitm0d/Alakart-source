@@ -19099,22 +19099,7 @@ function vsHandleSubFile(file){
 const SUBDL_API_KEY='DFgHktJtFcZ-UCLAGoYHUqHYRmt91djp';
 const OPENSUBS_API_KEY='uyWryJkAAPszHbRxNiHKjQVi2c3RdAnb'; // ÜmitTV'nin doğrulanmış çalışan API key'i
 const OPENSUBS_API_BASE='https://api.opensubtitles.com/api/v1';
-// [fix: "hala bulamıyor — derin araştırma"] Tek bir proxy'ye (altyazi.
-// sadecenjoy.workers.dev) bağımlı kalmak, o proxy herhangi bir sebeple
-// (kapasite, süre dolması, sahibinin kapatması) çevrimdışı kaldığında
-// TÜM altyazı aramasını (SubDL dahil) çökertiyordu — ekran görüntüsünde
-// görülen "OpenSubtitles.com: yanıt alınamadı" tam olarak bu. Artık
-// birden fazla genel-amaçlı CORS proxy sırayla deneniyor. NOT: bu genel
-// proxy'lerin çoğu sadece URL'i yönlendirir, orijinal isteğin custom
-// header'larını (örn. Api-Key) TAŞIMAZ — bu yüzden Api-Key gerektiren
-// OpenSubtitles.com için hâlâ öncelik header-taşıyan workers.dev
-// proxy'sinde; SubDL'de API key zaten URL parametresi olduğundan
-// (api_key=...) bu genel proxy'lerin hepsiyle çalışır.
-const VS_SUB_PROXIES=[
-  {url:'https://altyazi.sadecenjoy.workers.dev/?url=',forwardsHeaders:true},
-  {url:'https://api.codetabs.com/v1/proxy?quest=',forwardsHeaders:false},
-  {url:'https://api.allorigins.win/raw?url=',forwardsHeaders:false}
-];
+const VS_SUB_PROXY='https://altyazi.sadecenjoy.workers.dev/?url='; // tek doğrulanmış çalışan altyazı proxy'si
 
 function vsHardTimeout(promise,ms,label){
   return Promise.race([
@@ -19130,28 +19115,22 @@ async function vsSafeFetch(url,opts,ms){
     clearTimeout(t); return r;
   }catch(e){ clearTimeout(t); throw e; }
 }
-/* JSON getir: önce doğrudan, olmazsa sırayla her proxy'yi dener.
-   needsAuthHeaders=true ise (ör. OpenSubtitles.com Api-Key gerektirir),
-   header taşımayan proxy'ler atlanır — onlarla denemek zaten 401/403 ile
-   sonuçlanacağından boşuna zaman kaybettirir. */
-async function vsFetchJson(url,extraHeaders,label,needsAuthHeaders){
+/* JSON getir: önce doğrudan, olmazsa altyazı proxy'si üzerinden. */
+async function vsFetchJson(url,extraHeaders,label){
   const hdrs=Object.assign({'Accept':'application/json'},extraHeaders||{});
   try{
     const r=await vsHardTimeout(vsSafeFetch(url,{headers:hdrs},8000),8500,label+'-doğrudan');
     if(r&&r.ok){ vodDebugLog('Altyazı ('+label+'): doğrudan OK','ok'); return await r.json(); }
     if(r) vodDebugLog('Altyazı ('+label+'): doğrudan HTTP '+r.status,'error');
   }catch(e){ vodDebugLog('Altyazı ('+label+') doğrudan hata: '+e,'error'); }
-  for(const proxy of VS_SUB_PROXIES){
-    if(needsAuthHeaders && !proxy.forwardsHeaders) continue; // custom header taşımayan proxy'ler auth gerektiren isteklerde işe yaramaz
-    try{
-      const r=await vsHardTimeout(vsSafeFetch(proxy.url+encodeURIComponent(url),{headers:{'Accept':'application/json'}},9000),9500,label+'-proxy('+proxy.url+')');
-      if(r&&r.ok){
-        const txt=await r.text();
-        try{ const d=JSON.parse(txt); vodDebugLog('Altyazı ('+label+'): '+proxy.url+' OK','ok'); return d; }
-        catch(e){ vodDebugLog('Altyazı ('+label+'): '+proxy.url+' JSON parse hatası','error'); }
-      } else if(r) vodDebugLog('Altyazı ('+label+'): '+proxy.url+' HTTP '+r.status,'error');
-    }catch(e){ vodDebugLog('Altyazı ('+label+') '+proxy.url+' hata: '+e,'error'); }
-  }
+  try{
+    const r=await vsHardTimeout(vsSafeFetch(VS_SUB_PROXY+encodeURIComponent(url),{headers:{'Accept':'application/json'}},9000),9500,label+'-proxy');
+    if(r&&r.ok){
+      const txt=await r.text();
+      try{ const d=JSON.parse(txt); vodDebugLog('Altyazı ('+label+'): proxy OK','ok'); return d; }
+      catch(e){ vodDebugLog('Altyazı ('+label+'): proxy JSON parse hatası','error'); }
+    } else if(r) vodDebugLog('Altyazı ('+label+'): proxy HTTP '+r.status,'error');
+  }catch(e){ vodDebugLog('Altyazı ('+label+') proxy hata: '+e,'error'); }
   return null;
 }
 /* Binary (zip/srt) getir: önce doğrudan, olmazsa proxy. */
@@ -19161,15 +19140,11 @@ async function vsFetchBinary(url,label){
     if(r&&r.ok){ vodDebugLog('Altyazı dosyası ('+label+'): doğrudan OK','ok'); return await r.arrayBuffer(); }
     if(r) vodDebugLog('Altyazı dosyası ('+label+'): doğrudan HTTP '+r.status,'error');
   }catch(e){ vodDebugLog('Altyazı dosyası ('+label+') doğrudan hata: '+e,'error'); }
-  // [fix: "hala bulamıyor — derin araştırma"] tek proxy'ye bağımlılığı
-  // kaldırmak için indirmede de aynı çoklu-proxy zinciri kullanılıyor.
-  for(const proxy of VS_SUB_PROXIES){
-    try{
-      const r=await vsHardTimeout(vsSafeFetch(proxy.url+encodeURIComponent(url),{},13000),13500,label+'-bin-proxy('+proxy.url+')');
-      if(r&&r.ok){ vodDebugLog('Altyazı dosyası ('+label+'): '+proxy.url+' OK','ok'); return await r.arrayBuffer(); }
-      if(r) vodDebugLog('Altyazı dosyası ('+label+'): '+proxy.url+' HTTP '+r.status,'error');
-    }catch(e){ vodDebugLog('Altyazı dosyası ('+label+') '+proxy.url+' hata: '+e,'error'); }
-  }
+  try{
+    const r=await vsHardTimeout(vsSafeFetch(VS_SUB_PROXY+encodeURIComponent(url),{},13000),13500,label+'-bin-proxy');
+    if(r&&r.ok){ vodDebugLog('Altyazı dosyası ('+label+'): proxy OK','ok'); return await r.arrayBuffer(); }
+    if(r) vodDebugLog('Altyazı dosyası ('+label+'): proxy HTTP '+r.status,'error');
+  }catch(e){ vodDebugLog('Altyazı dosyası ('+label+') proxy hata: '+e,'error'); }
   return null;
 }
 /* ZIP içinden .srt çıkarır (JSZip varsa onunla, yoksa manuel ZIP parse ile). */
@@ -19312,7 +19287,7 @@ async function vsSearchSubDL(q,langCode){
 /* OpenSubtitles.com araması: iki adımlı (search → sonra seçilince /download POST). */
 async function vsSearchOpenSubs(q,langCode){
   const params=new URLSearchParams({query:q,languages:langCode});
-  const data=await vsFetchJson(OPENSUBS_API_BASE+'/subtitles?'+params,{'Api-Key':OPENSUBS_API_KEY},'OpenSubtitles.com',true);
+  const data=await vsFetchJson(OPENSUBS_API_BASE+'/subtitles?'+params,{'Api-Key':OPENSUBS_API_KEY},'OpenSubtitles.com');
   if(!data){ const msg='OpenSubtitles.com: yanıt alınamadı (ağ/CORS/zaman aşımı)'; vodDebugLog('['+langCode+'/'+q+'] '+msg,'error'); return {items:[],err:msg}; }
   if(!Array.isArray(data.data)){
     // [fix] OpenSubtitles.com da geçersiz/süresi dolmuş Api-Key'de HTTP
@@ -19365,19 +19340,11 @@ async function vsRunSubSearch(langCode){
   const myToken=++vsSubSearchToken;
   results.innerHTML='<div class="vs-opt-empty">Aranıyor...</div>';
   // [fix: "Alt yazı bulmuyor"] Önce ana başlığı (ilk " - " öncesi kısmı)
-  // dene; sonuç çıkmazsa kullanıcının yazdığı TAM metni dene; hâlâ sonuç
-  // yoksa " - " SONRASI kısmı (genelde orijinal/yabancı dildeki ad, ör.
-  // "Lueat Rak Nakkha") üçüncü deneme olarak dene — altyazı siteleri
-  // yabancı yapımları çoğu zaman orijinal isimle kataloglar, Türkçe
-  // pazarlama adıyla değil.
+  // dene; sonuç çıkmazsa kullanıcının yazdığı TAM metni ikinci deneme
+  // olarak dene — böylece hem "Ad - Orijinal Ad" birleşik başlıklar hem
+  // de kullanıcının bilerek tam/özel bir sorgu yazdığı durumlar kapsanır.
   const primary=firstTitlePart(qRaw);
-  const secondPart=(function(){
-    const parts=qRaw.split(/\s+[-—–]\s+/);
-    return parts.length>1 ? parts.slice(1).join(' - ').trim() : '';
-  })();
-  const queries=[qRaw];
-  if(primary && primary!==qRaw) queries.unshift(primary);
-  if(secondPart && !queries.includes(secondPart)) queries.push(secondPart);
+  const queries=primary && primary!==qRaw ? [primary,qRaw] : [qRaw];
   try{
     let all=[];
     let lastErrs=[];
@@ -19430,6 +19397,11 @@ async function vsDownloadSub(i){
       else srtText=vsDecodeSubBytes(bytes);
     } else {
       // OpenSubtitles.com: file_id → POST /download → gerçek link → dosya
+      const linkData=await vsFetchJson(
+        OPENSUBS_API_BASE+'/download',
+        {'Api-Key':OPENSUBS_API_KEY,'Content-Type':'application/json'},
+        'OpenSubtitles.com-link'
+      );
       // NOT: vsFetchJson GET varsayımıyla çalışır; POST için özel istek gerekiyor.
       let link=null;
       try{
@@ -19441,22 +19413,15 @@ async function vsDownloadSub(i){
         if(r&&r.ok){ const d=await r.json(); link=d.link; }
         else if(r) vodDebugLog('OpenSubtitles.com download: doğrudan HTTP '+r.status,'error');
       }catch(e){ vodDebugLog('OpenSubtitles.com download doğrudan hata: '+e,'error'); }
-      // [fix: "hala bulamıyor — derin araştırma"] POST + Api-Key header
-      // taşıyabilen TEK proxy vardı; o proxy erişilemezse indirme linki
-      // hiç alınamıyordu. Artık header-taşıyan proxy'ler (VS_SUB_PROXIES
-      // içinde forwardsHeaders:true olanlar) sırayla deneniyor.
       if(!link){
-        for(const proxy of VS_SUB_PROXIES){
-          if(!proxy.forwardsHeaders) continue;
-          try{
-            const r=await vsHardTimeout(vsSafeFetch(proxy.url+encodeURIComponent(OPENSUBS_API_BASE+'/download'),{
-              method:'POST',
-              headers:{'Api-Key':OPENSUBS_API_KEY,'Content-Type':'application/json','Accept':'application/json'},
-              body:JSON.stringify({file_id:item.fileId})
-            },11000),11500,'OpenSubtitles.com-download-proxy('+proxy.url+')');
-            if(r&&r.ok){ const txt=await r.text(); const d=JSON.parse(txt); link=d.link; if(link) break; }
-          }catch(e){ vodDebugLog('OpenSubtitles.com download '+proxy.url+' hata: '+e,'error'); }
-        }
+        try{
+          const r=await vsHardTimeout(vsSafeFetch(VS_SUB_PROXY+encodeURIComponent(OPENSUBS_API_BASE+'/download'),{
+            method:'POST',
+            headers:{'Api-Key':OPENSUBS_API_KEY,'Content-Type':'application/json','Accept':'application/json'},
+            body:JSON.stringify({file_id:item.fileId})
+          },11000),11500,'OpenSubtitles.com-download-proxy');
+          if(r&&r.ok){ const txt=await r.text(); const d=JSON.parse(txt); link=d.link; }
+        }catch(e){ vodDebugLog('OpenSubtitles.com download proxy hata: '+e,'error'); }
       }
       if(!link){ toast('İndirme linki alınamadı','err'); return; }
       const buf=await vsFetchBinary(link,'OpenSubtitles.com-dosya');
@@ -20345,19 +20310,9 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     // (kanal/EPG state'i bozulmasın diye durdurmuyoruz) ama sesi karışıyordu.
     // Grid açıkken ana oynatıcıyı geçici olarak sessize alıp, kullanıcının
     // kendi ayarladığı ses durumunu kapanışta geri yüklüyoruz.
-    // [fix: "aşırı donma kasma yaptı"] Ana oynatıcı arkada sessizce de
-    // olsa segment indirip decode etmeye devam ediyordu; buna ek olarak
-    // ilk hücreye AYNI içerik ikinci bir HLS instance'ıyla daha
-    // yükleniyordu (yani aynı akış için birden fazla decoder aynı anda
-    // çalışıyordu). Zayıf/orta cihazlarda bu, grid açılır açılmaz anlık
-    // donmaya yol açıyordu. Çözüm: grid açıkken ana video tamamen
-    // duraklatılıyor (pause — sadece mute değil), kapanışta eski haline
-    // (oynatma durumu dahil) geri döndürülüyor.
     try{
       window.__umitMainVidWasMuted = vid.muted;
-      window.__umitMainVidWasPaused = vid.paused;
       vid.muted = true;
-      if(!vid.paused) vid.pause();
     }catch(e){}
 
     // Düzen → CSS grid şablonu eşlemesi. 'row' tüm kutuları yan yana
@@ -20428,13 +20383,10 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     document.body.appendChild(closeBtn);
     gridOverlay.__closeBtn=closeBtn;
 
-    // [fix: "aşırı donma kasma yaptı"] İlk hücreye ana oynatıcıdaki
-    // içeriği OTOMATİK yükleme kaldırıldı — bu, aynı akış için ana
-    // oynatıcının (artık duraklatılmış olsa da yeniden play edilebilecek)
-    // kendi kaynağıyla çakışan ikinci bir gereksiz HLS decode yüküydü ve
-    // düşük/orta seviye cihazlarda grid açılır açılmaz donmaya sebep
-    // oluyordu. Kutucuklar artık boş açılıyor; kullanıcı "Kanal Değiştir"
-    // ile istediği içeriği seçer.
+    // İlk kutucuğa (varsa) şu an ana oynatıcıda açık olan kanalı öner
+    if(typeof channels!=='undefined' && typeof curIdx==='number' && curIdx>=0 && channels[curIdx]){
+      loadChannelIntoCell(gridCells[0],curIdx);
+    }
     // Açılışta kısa süreliğine kontrolleri göster (nereye basılacağı belli
     // olsun), sonra normal otomatik-gizlenme akışına gir.
     showGridControls();
@@ -20501,116 +20453,37 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     return {wrap:wrap,video:video,label:label,muteBtn:muteBtn,pickBtn:pickBtn,hlsInst:null,chIdx:-1};
   }
 
-  // [fix: "vodlarda çoklu kanal açılmıyor"] Eskiden seçici sadece
-  // `channels` (canlı yayın) listesini gösteriyordu; Film/Dizi kutucuğa
-  // hiç eklenemiyordu. Artık Canlı/Film/Dizi sekmeli — dizide bir seriye
-  // tıklanınca sezon/bölüm listesi (lazy, xtFetchSeriesInfo ile) açılır.
   function openCellChannelPicker(cellIndex){
     let picker=document.getElementById('umitGridChPicker');
     if(picker) picker.remove();
-    const hasVod=typeof vodList!=='undefined' && vodList && vodList.length;
-    const hasSeries=typeof seriesList!=='undefined' && seriesList && seriesList.length;
+    const list=(typeof channels!=='undefined'?channels:[])||[];
     picker=document.createElement('div');
     picker.id='umitGridChPicker';
     picker.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;';
     const box=document.createElement('div');
     box.style.cssText='background:#181818;border-radius:12px;width:min(420px,90vw);max-height:70vh;display:flex;flex-direction:column;overflow:hidden;';
-    box.innerHTML='<div style="padding:10px 16px 0;color:#fff;font-weight:600;display:flex;justify-content:space-between;align-items:center;">'+
-      '<span>İçerik Seç</span><input id="umitGridChSearch" placeholder="Ara..." style="background:#2a2a2a;border:none;border-radius:6px;color:#fff;padding:6px 10px;font-size:12px;width:130px;"></div>'+
-      '<div id="umitGridTabs" style="display:flex;gap:6px;padding:10px 16px;border-bottom:1px solid rgba(255,255,255,.1);">'+
-      '<button data-tab="live" class="umitGridTabBtn" style="flex:1;padding:6px 0;border-radius:6px;border:1px solid rgba(255,255,255,.2);background:#333;color:#fff;font-size:12px;cursor:pointer;">Canlı</button>'+
-      (hasVod?'<button data-tab="vod" class="umitGridTabBtn" style="flex:1;padding:6px 0;border-radius:6px;border:1px solid rgba(255,255,255,.2);background:#222;color:#fff;font-size:12px;cursor:pointer;">Film</button>':'')+
-      (hasSeries?'<button data-tab="series" class="umitGridTabBtn" style="flex:1;padding:6px 0;border-radius:6px;border:1px solid rgba(255,255,255,.2);background:#222;color:#fff;font-size:12px;cursor:pointer;">Dizi</button>':'')+
-      '</div>'+
+    box.innerHTML='<div style="padding:14px 16px;color:#fff;font-weight:600;border-bottom:1px solid rgba(255,255,255,.1);display:flex;justify-content:space-between;align-items:center;">'+
+      '<span>Kanal Seç</span><input id="umitGridChSearch" placeholder="Ara..." style="background:#2a2a2a;border:none;border-radius:6px;color:#fff;padding:6px 10px;font-size:12px;width:130px;"></div>'+
       '<div id="umitGridChList" style="overflow-y:auto;flex:1;"></div>';
     picker.appendChild(box);
     document.body.appendChild(picker);
     picker.addEventListener('click',function(e){ if(e.target===picker) picker.remove(); });
 
-    let curTab='live';
-    let curSeriesObj=null; // dizi seçilip sezon/bölüm ekranındaysak
-
-    function setTabStyles(){
-      box.querySelectorAll('.umitGridTabBtn').forEach(function(b){
-        b.style.background=(b.getAttribute('data-tab')===curTab)?'#333':'#222';
-      });
-    }
-
-    function rowEl(text,onClick){
-      const row=document.createElement('div');
-      row.textContent=text;
-      row.style.cssText='padding:10px 16px;color:#fff;font-size:13px;cursor:pointer;border-bottom:1px solid rgba(255,255,255,.06);';
-      row.onmouseenter=function(){row.style.background='rgba(255,255,255,.08)';};
-      row.onmouseleave=function(){row.style.background='';};
-      row.onclick=onClick;
-      return row;
-    }
-
-    async function renderList(filter){
+    function renderList(filter){
       const listEl=document.getElementById('umitGridChList');
       const f=(filter||'').toLocaleUpperCase('tr');
       listEl.innerHTML='';
-
-      if(curTab==='series' && curSeriesObj){
-        // Sezon/bölüm görünümü
-        const backRow=rowEl('‹ Dizilere dön',function(){ curSeriesObj=null; renderList(document.getElementById('umitGridChSearch').value); });
-        backRow.style.color='#4ea1ff';
-        listEl.appendChild(backRow);
-        listEl.appendChild(rowEl('Yükleniyor...',null));
-        try{
-          const xt=curXtream;
-          if(!xt){ listEl.lastChild.textContent='Bu kaynak için bölüm bilgisi alınamıyor.'; return; }
-          const info=await xtFetchSeriesInfo(xt,curSeriesObj.id||curSeriesObj.series_id);
-          listEl.removeChild(listEl.lastChild);
-          (info.seasons||[]).forEach(function(season){
-            const sHead=document.createElement('div');
-            sHead.textContent='Sezon '+season.season;
-            sHead.style.cssText='padding:8px 16px;color:#9aa;font-size:11px;font-weight:700;text-transform:uppercase;';
-            listEl.appendChild(sHead);
-            (season.episodes||[]).forEach(function(ep){
-              if(f && !((ep.title||'').toLocaleUpperCase('tr').includes(f))) return;
-              listEl.appendChild(rowEl(ep.episode_num+'. '+(ep.title||'Bölüm'),function(){
-                loadUrlIntoCell(gridCells[cellIndex],ep.url,curSeriesObj.name+' — '+ep.episode_num+'. '+ep.title);
-                picker.remove();
-              }));
-            });
-          });
-        }catch(e){
-          listEl.lastChild.textContent='Bölümler yüklenemedi.';
-        }
-        return;
-      }
-
-      let list=[];
-      if(curTab==='live') list=(typeof channels!=='undefined'?channels:[])||[];
-      else if(curTab==='vod') list=(typeof vodList!=='undefined'?vodList:[])||[];
-      else if(curTab==='series') list=(typeof seriesList!=='undefined'?seriesList:[])||[];
-
-      list.forEach(function(it,idx){
-        if(f && !(it.name||'').toLocaleUpperCase('tr').includes(f)) return;
-        const label=curTab==='live'?((it.num?it.num+'. ':'')+(it.name||'')):(it.name||'');
-        listEl.appendChild(rowEl(label,function(){
-          if(curTab==='live'){
-            loadChannelIntoCell(gridCells[cellIndex],idx);
-            picker.remove();
-          }else if(curTab==='vod'){
-            loadUrlIntoCell(gridCells[cellIndex],it.url,it.name||'Film');
-            picker.remove();
-          }else{
-            curSeriesObj=it;
-            renderList('');
-          }
-        }));
+      list.forEach(function(ch,idx){
+        if(f && !(ch.name||'').toLocaleUpperCase('tr').includes(f)) return;
+        const row=document.createElement('div');
+        row.textContent=(ch.num?ch.num+'. ':'')+(ch.name||'');
+        row.style.cssText='padding:10px 16px;color:#fff;font-size:13px;cursor:pointer;border-bottom:1px solid rgba(255,255,255,.06);';
+        row.onmouseenter=function(){row.style.background='rgba(255,255,255,.08)';};
+        row.onmouseleave=function(){row.style.background='';};
+        row.onclick=function(){ loadChannelIntoCell(gridCells[cellIndex],idx); picker.remove(); };
+        listEl.appendChild(row);
       });
-      if(!list.length){
-        listEl.appendChild(rowEl('İçerik bulunamadı',null));
-      }
     }
-
-    box.querySelectorAll('.umitGridTabBtn').forEach(function(b){
-      b.onclick=function(){ curTab=b.getAttribute('data-tab'); curSeriesObj=null; setTabStyles(); renderList(document.getElementById('umitGridChSearch').value); };
-    });
-    setTabStyles();
     renderList('');
     document.getElementById('umitGridChSearch').addEventListener('input',function(e){ renderList(e.target.value); });
   }
@@ -20620,48 +20493,12 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     const ch=list[chIdx];
     if(!ch||!ch.url) return;
     cell.chIdx=chIdx;
-    loadUrlIntoCell(cell,ch.url,(ch.num?ch.num+'. ':'')+(ch.name||''));
-  }
-
-  // [fix: "vodlarda çoklu kanal açılmıyor"] Kanal, film ve dizi bölümü
-  // ayrımı yapmadan herhangi bir url'i bir hücreye yükleyen genel
-  // fonksiyon. İki ayrı sorunu çözer:
-  // 1) Önceden sadece canlı kanal listesinden (channels/chIdx) besleniyordu,
-  //    VOD/bölüm linkleri hiç bir hücreye yüklenemiyordu.
-  // 2) Aynı VOD linki (özellikle Xtream/direct-play tekil linkler veya
-  //    proxy arkasındaki kaynaklar) iki hücrede birden AYNI url ile
-  //    açılınca sunucu/proxy tarafında tekilleştirme veya oturum
-  //    çakışması yüzünden ikinci istek reddedilip "açılamadı"
-  //    hatası dönüyordu. Aynı link farklı hücrelerde açılacaksa her
-  //    hücreye benzersiz bir cache-buster parametresi ekleyerek bunu
-  //    ayrı bir istek gibi göstermek, çoğu proxy/CDN önünde bu tekil
-  //    bağlantı sınırlamasını aşıyor. Ayrıca native <video> yolunda da
-  //    artık gerçek hata (onerror) yakalanıp etikete yansıtılıyor —
-  //    eskiden sessizce başarısız oluyordu.
-  function loadUrlIntoCell(cell,url,label){
-    if(!url) return;
-    cell.label.textContent=label||'İçerik';
+    cell.label.textContent=(ch.num?ch.num+'. ':'')+(ch.name||'');
 
     if(cell.hlsInst){ try{cell.hlsInst.destroy();}catch(e){} cell.hlsInst=null; }
-    cell.video.onerror=null;
     cell.video.removeAttribute('src'); cell.video.load();
 
-    // Aynı kaynağın başka bir hücrede de açık olup olmadığını kontrol et;
-    // öyleyse bu hücre için benzersiz bir sorgu parametresi ekleyerek
-    // sunucu/proxy tarafındaki "aynı url'e ikinci eşzamanlı istek"
-    // çakışmasını önle.
-    const sameUrlElsewhere=(gridCells||[]).some(function(c){ return c!==cell && c.loadedUrl===url; });
-    let finalUrl=url;
-    if(sameUrlElsewhere){
-      const sep=url.includes('?')?'&':'?';
-      finalUrl=url+sep+'_g='+Date.now()+Math.floor(Math.random()*1000);
-    }
-    cell.loadedUrl=url;
-
-    cell.video.onerror=function(){
-      cell.label.textContent=(label||'İçerik')+' (açılamadı)';
-    };
-
+    const url=ch.url;
     if(typeof Hls!=='undefined' && Hls.isSupported() && /\.m3u8($|\?)/i.test(url)){
       // [fix: "2li 4lü yayınlar açılınca donma oluyor"] Aynı anda birden
       // fazla HLS.js instance'ı, her biri tam kalitede segment indirmeye
@@ -20674,8 +20511,8 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       // yüzden kalite kaybı fark edilmezken CPU/ağ yükü katlanarak
       // azalıyor ve donmalar ortadan kalkıyor.
       const h=new Hls({
-        maxBufferLength:4,
-        maxMaxBufferLength:8,
+        maxBufferLength:8,
+        maxMaxBufferLength:15,
         backBufferLength:0,
         capLevelToPlayerSize:true,
         startLevel:0,
@@ -20683,7 +20520,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
         enableWorker:true
       });
       cell.hlsInst=h;
-      h.loadSource(finalUrl);
+      h.loadSource(url);
       h.attachMedia(cell.video);
       h.on(Hls.Events.MANIFEST_PARSED,function(){
         // En düşük kaliteyi zorla (autoLevelCapping bazı sürümlerde ilk
@@ -20693,39 +20530,11 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
         cell.video.play().catch(function(){});
       });
       h.on(Hls.Events.ERROR,function(ev,data){
-        if(data && data.fatal){
-          // İlk denemede çakışma yüzünden başarısız olduysa (network
-          // hatası + zaten cache-buster eklemediysek) bir kez daha,
-          // bu sefer kesin benzersiz bir url ile dene.
-          if(!sameUrlElsewhere && data.type==='networkError' && finalUrl===url){
-            try{h.destroy();}catch(e){}
-            const sep=url.includes('?')?'&':'?';
-            loadUrlIntoCellForce(cell,url+sep+'_g='+Date.now()+Math.floor(Math.random()*1000),label);
-            return;
-          }
-          cell.label.textContent=(label||'İçerik')+' (açılamadı)';
-        }
+        if(data && data.fatal){ cell.label.textContent+=' (açılamadı)'; }
       });
     } else {
       // m3u8 değilse (native destekli mp4/ts vb.) doğrudan dene
-      cell.video.src=finalUrl;
-      cell.video.play().catch(function(){});
-    }
-  }
-
-  // İkinci deneme (yeniden çakışma kontrolü yapmadan doğrudan verilen
-  // url ile) — sonsuz döngüye girmemesi için ayrı, daha basit fonksiyon.
-  function loadUrlIntoCellForce(cell,finalUrl,label){
-    cell.video.onerror=function(){ cell.label.textContent=(label||'İçerik')+' (açılamadı)'; };
-    if(typeof Hls!=='undefined' && Hls.isSupported() && /\.m3u8($|\?)/i.test(finalUrl)){
-      const h=new Hls({maxBufferLength:4,maxMaxBufferLength:8,backBufferLength:0,capLevelToPlayerSize:true,startLevel:0,autoLevelCapping:0,enableWorker:true});
-      cell.hlsInst=h;
-      h.loadSource(finalUrl);
-      h.attachMedia(cell.video);
-      h.on(Hls.Events.MANIFEST_PARSED,function(){ try{h.currentLevel=0;}catch(e){} cell.video.play().catch(function(){}); });
-      h.on(Hls.Events.ERROR,function(ev,data){ if(data && data.fatal){ cell.label.textContent=(label||'İçerik')+' (açılamadı)'; } });
-    } else {
-      cell.video.src=finalUrl;
+      cell.video.src=url;
       cell.video.play().catch(function(){});
     }
   }
@@ -20737,15 +20546,11 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     });
     gridCells=[];
     const picker=document.getElementById('umitGridChPicker'); if(picker) picker.remove();
-    // Ana oynatıcının ses/oynatma durumunu grid açılmadan önceki haline geri al
+    // Ana oynatıcının ses durumunu grid açılmadan önceki haline geri al
     try{
       if(typeof window.__umitMainVidWasMuted!=='undefined'){
         vid.muted=window.__umitMainVidWasMuted;
         delete window.__umitMainVidWasMuted;
-      }
-      if(typeof window.__umitMainVidWasPaused!=='undefined'){
-        if(!window.__umitMainVidWasPaused) vid.play().catch(function(){});
-        delete window.__umitMainVidWasPaused;
       }
     }catch(e){}
     if(gridOverlay){
