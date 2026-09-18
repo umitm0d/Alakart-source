@@ -19258,26 +19258,58 @@ async function vsSearchSubDL(q,langCode){
   // VS_OPENSUBS_LANGS'daki kodlar zaten ISO 639-1 (tr,en,ar,de,fr...) —
   // SubDL bunları büyük harfli 2 harfli kod olarak bekliyor.
   const subdlLang=(langCode||'en').toUpperCase();
-  const params=new URLSearchParams({api_key:SUBDL_API_KEY,film_name:q,languages:subdlLang,subs_per_page:'20'});
+  // [fix: "hala bulamıyor — derin araştırma"] SubDL'in resmi API
+  // dokümantasyonundaki örnek istek "unpack" parametresini de içeriyor
+  // (unpack=1 olmadan bazı hesap/plan tiplerinde sonuçlar paketlenmiş/
+  // eksik dönebiliyor) — eklendi. "type=movie" SABİT eklenmedi: bu arama
+  // dizi bölümlerinde ve kanal isimlerinde de çağrılıyor; type'ı movie'ye
+  // sabitlemek dizi/diğer içerik aramalarında TÜM sonuçları keserdi —
+  // SubDL'de type parametresi zaten opsiyonel, boş bırakılınca hem film
+  // hem dizi sonuçlarını tarıyor.
+  const params=new URLSearchParams({api_key:SUBDL_API_KEY,film_name:q,languages:subdlLang,unpack:'1',subs_per_page:'20'});
   const data=await vsFetchJson('https://api.subdl.com/api/v1/subtitles?'+params,{},'SubDL');
-  if(!data){ return []; }
+  if(!data){ const msg='SubDL: yanıt alınamadı (ağ/CORS/zaman aşımı)'; vodDebugLog('['+langCode+'/'+q+'] '+msg,'error'); return {items:[],err:msg}; }
+  // [fix] SubDL kimlik doğrulama/kota hatalarında da HTTP 200 ile birlikte
+  // {status:false, error:"..."} gövdesi dönebiliyor — bu durumda liste boş
+  // sayılır ama sebep (geçersiz API key, kota doldu vb.) önceden hiç
+  // loglanmıyordu; kullanıcı "sonuç yok" sanıp asıl sebebi hiç göremiyordu.
+  if(data.status===false){ const msg='SubDL API hatası: '+(data.error||'bilinmiyor'); vodDebugLog('['+langCode+'/'+q+'] '+msg,'error'); return {items:[],err:msg}; }
   const list=Array.isArray(data.subtitles)?data.subtitles:(Array.isArray(data.results)?data.results:[]);
   vodDebugLog('SubDL ['+langCode+'/'+q+'] → '+list.length+' sonuç');
-  return list.filter(function(s){ return !!s.url; }).map(function(s){
+  return {items:list.filter(function(s){ return !!s.url; }).map(function(s){
     return {
       source:'subdl', lang:langCode,
       name:s.release_name||s.name||q,
       zipUrl:s.url.startsWith('http')?s.url:('https://dl.subdl.com'+s.url)
     };
-  });
+  }),err:null};
 }
 /* OpenSubtitles.com araması: iki adımlı (search → sonra seçilince /download POST). */
 async function vsSearchOpenSubs(q,langCode){
   const params=new URLSearchParams({query:q,languages:langCode});
   const data=await vsFetchJson(OPENSUBS_API_BASE+'/subtitles?'+params,{'Api-Key':OPENSUBS_API_KEY},'OpenSubtitles.com');
-  if(!data||!Array.isArray(data.data)){ return []; }
-  const rows=data.data.filter(function(row){ return (row.attributes?.language||'').toLowerCase()===langCode; });
-  vodDebugLog('OpenSubtitles.com ['+langCode+'/'+q+'] → '+rows.length+' sonuç');
+  if(!data){ const msg='OpenSubtitles.com: yanıt alınamadı (ağ/CORS/zaman aşımı)'; vodDebugLog('['+langCode+'/'+q+'] '+msg,'error'); return {items:[],err:msg}; }
+  if(!Array.isArray(data.data)){
+    // [fix] OpenSubtitles.com da geçersiz/süresi dolmuş Api-Key'de HTTP
+    // 200 dışı bir kod + {message:"..."} gövdesi dönebiliyor; bu durumda
+    // data.data hiç dizi olmaz ve fonksiyon sessizce boş dönerdi — artık
+    // API'nin kendi hata mesajı (varsa) loglanıyor VE arayüze taşınıyor.
+    const msg='OpenSubtitles.com API hatası: '+(data.message||JSON.stringify(data).slice(0,120));
+    vodDebugLog('['+langCode+'/'+q+'] '+msg,'error');
+    return {items:[],err:msg};
+  }
+  // [fix: "hala bulamıyor"] row.attributes.language TAM eşleşme arıyordu
+  // ("tr"==="tr"); ama API bazı satırlarda bölgeli/varyant kod (ör. "pt-BR"
+  // Portekizce içinde, ya da language alanı boş/farklı case) dönebiliyor —
+  // bu satırlar sessizce elenip listeyi gereksiz yere küçültüyordu. Artık
+  // tam eşleşme yoksa dilin İLK İKİ HARFİYLE başlayan (case-insensitive)
+  // satırlar da kabul ediliyor.
+  const wantLc=(langCode||'').toLowerCase();
+  const rows=data.data.filter(function(row){
+    const rl=(row.attributes?.language||'').toLowerCase();
+    return rl===wantLc || rl.startsWith(wantLc+'-') || wantLc.startsWith(rl+'-');
+  });
+  vodDebugLog('OpenSubtitles.com ['+langCode+'/'+q+'] → '+data.data.length+' toplam, '+rows.length+' dil eşleşti');
   const out=[];
   rows.forEach(function(row){
     const files=row.attributes?.files||[];
@@ -19288,7 +19320,7 @@ async function vsSearchOpenSubs(q,langCode){
       fileId:files[0].file_id
     });
   });
-  return out;
+  return {items:out,err:null};
 }
 async function vsRunSubSearch(langCode){
   const qRaw=((document.getElementById('vs-sub-q')?.value)||vsSubSearchQuery||'').trim();
@@ -19315,18 +19347,27 @@ async function vsRunSubSearch(langCode){
   const queries=primary && primary!==qRaw ? [primary,qRaw] : [qRaw];
   try{
     let all=[];
+    let lastErrs=[];
     for(const q of queries){
-      const [subdl,opensubs]=await Promise.all([
-        vsSearchSubDL(q,langCode).catch(function(e){ vodDebugLog('SubDL istisna: '+e,'error'); return []; }),
-        vsSearchOpenSubs(q,langCode).catch(function(e){ vodDebugLog('OpenSubtitles.com istisna: '+e,'error'); return []; })
+      const [subdlRes,opensubsRes]=await Promise.all([
+        vsSearchSubDL(q,langCode).catch(function(e){ vodDebugLog('SubDL istisna: '+e,'error'); return {items:[],err:'SubDL istisna: '+e}; }),
+        vsSearchOpenSubs(q,langCode).catch(function(e){ vodDebugLog('OpenSubtitles.com istisna: '+e,'error'); return {items:[],err:'OpenSubtitles.com istisna: '+e}; })
       ]);
       if(myToken!==vsSubSearchToken) return;
-      all=subdl.concat(opensubs);
+      all=subdlRes.items.concat(opensubsRes.items);
+      lastErrs=[subdlRes.err,opensubsRes.err].filter(Boolean);
       if(all.length) break; // ilk sorguda sonuç bulunduysa ikinciye geçme
     }
     vsSubSearchResults=all;
     if(!all.length){
-      results.innerHTML='<div class="vs-opt-empty">Sonuç bulunamadı ya da kaynaklara ulaşılamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
+      // [fix: "hala bulamıyor — derin araştırma"] Her iki kaynak da
+      // gerçek bir HATA (ağ/CORS/API-key/kota) döndüyse bunu kullanıcıya
+      // GÖSTERİYORUZ — önceden "sonuç bulunamadı" ile "kaynağa hiç
+      // ulaşılamadı" ayrımı yapılmıyordu, kullanıcı gerçek sebebi asla
+      // göremiyordu.
+      results.innerHTML = lastErrs.length
+        ? '<div class="vs-opt-empty">Kaynaklara ulaşılamadı:<br>'+lastErrs.map(function(m){return '• '+e(m);}).join('<br>')+'<br><br>Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>'
+        : '<div class="vs-opt-empty">Bu içerik için sonuç bulunamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
       return;
     }
     results.innerHTML=all.map(function(item,i){
