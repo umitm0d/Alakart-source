@@ -19222,8 +19222,8 @@ function vsOpenSubSearch(){
   if(!main||!sub||!title||!body) return;
   main.style.display='none'; sub.style.display='';
   title.textContent='OpenSubtitles';
-  vsSubSearchQuery=(curPlayItem&&curPlayItem.name)?cleanTitleForSearch(curPlayItem.name).name
-    :(mediaMode==='live' && typeof channels!=='undefined' && typeof curIdx==='number' && channels[curIdx] && channels[curIdx].name)?channels[curIdx].name
+  vsSubSearchQuery=(curPlayItem&&curPlayItem.name)?firstTitlePart(cleanTitleForSearch(curPlayItem.name).name)
+    :(mediaMode==='live' && typeof channels!=='undefined' && typeof curIdx==='number' && channels[curIdx] && channels[curIdx].name)?firstTitlePart(channels[curIdx].name)
     :'';
   body.innerHTML=`<div style="display:flex;gap:8px;padding:10px 20px;">
       <input id="vs-sub-q" value="${e(vsSubSearchQuery)}" placeholder="Film/dizi adı..." style="flex:1;background:#2a2a2a;border:none;border-radius:6px;color:#fff;padding:8px 10px;font-size:13px;">
@@ -19239,8 +19239,25 @@ function vsOpenSubSearch(){
 }
 function vsBestGuessLang(){ return 'tr'; }
 /* SubDL araması: doğrudan JSON döner, sonuçlar {release_name,url(zip),lang} içerir. */
+/* [fix: "Alt yazı bulmuyor" — sağlayıcı başlıkları genelde "Türkçe Ad -
+   Orijinal Ad" (ör. "Sevgili Suikastçım - Lueat Rak Nakkha") birleşik
+   geliyor; bu tam string SubDL/OpenSubtitles'a gönderildiğinde hemen
+   hiçbir zaman eşleşmiyordu, çünkü ne yayıncılar dosyalarını böyle
+   isimlendiriyor ne de bu API'ler böyle bir string'i ayrıştırıyor.
+   Burada " - " veya " — " ile ayrılmışsa SADECE ilk (ana) parçayı arama
+   sorgusu olarak kullanıyoruz; sonuç boş dönerse vsRunSubSearch tam
+   ismi ikinci deneme olarak ayrıca dener (bkz. aşağıdaki fallback). */
+function firstTitlePart(n){
+  const parts=(n||'').split(/\s+[-—–]\s+/);
+  return (parts[0]||n||'').trim();
+}
 async function vsSearchSubDL(q,langCode){
-  const subdlLang=langCode==='tr'?'TR':'EN';
+  // [fix: "Alt yazı bulmuyor" — SubDL'e dil ne seçilirse seçilsin her
+  // zaman sabit TR/EN gönderiliyordu; Arabic/Dutch/German vb. seçilince
+  // SubDL'e yanlışlıkla "EN" gidiyor, o dilde eşleşme bulunamıyordu.
+  // VS_OPENSUBS_LANGS'daki kodlar zaten ISO 639-1 (tr,en,ar,de,fr...) —
+  // SubDL bunları büyük harfli 2 harfli kod olarak bekliyor.
+  const subdlLang=(langCode||'en').toUpperCase();
   const params=new URLSearchParams({api_key:SUBDL_API_KEY,film_name:q,languages:subdlLang,subs_per_page:'20'});
   const data=await vsFetchJson('https://api.subdl.com/api/v1/subtitles?'+params,{},'SubDL');
   if(!data){ return []; }
@@ -19274,7 +19291,7 @@ async function vsSearchOpenSubs(q,langCode){
   return out;
 }
 async function vsRunSubSearch(langCode){
-  const q=((document.getElementById('vs-sub-q')?.value)||vsSubSearchQuery||'').trim();
+  const qRaw=((document.getElementById('vs-sub-q')?.value)||vsSubSearchQuery||'').trim();
   const title=document.getElementById('vs-sub-title'), body=document.getElementById('vs-sub-body');
   if(!body) return;
   const langMeta=VS_OPENSUBS_LANGS.find(l=>l.code===langCode)||{code:langCode,name:langCode,flag:'🌐'};
@@ -19287,16 +19304,26 @@ async function vsRunSubSearch(langCode){
   window.__vsSubBackOverride=vsOpenSubSearch;
   body.innerHTML=`<div id="vs-sub-results" style="padding:6px 0 8px;"></div>`;
   const results=document.getElementById('vs-sub-results');
-  if(!q){ results.innerHTML='<div class="vs-opt-empty">Aramak için önce başlık yaz.</div>'; return; }
+  if(!qRaw){ results.innerHTML='<div class="vs-opt-empty">Aramak için önce başlık yaz.</div>'; return; }
   const myToken=++vsSubSearchToken;
   results.innerHTML='<div class="vs-opt-empty">Aranıyor...</div>';
+  // [fix: "Alt yazı bulmuyor"] Önce ana başlığı (ilk " - " öncesi kısmı)
+  // dene; sonuç çıkmazsa kullanıcının yazdığı TAM metni ikinci deneme
+  // olarak dene — böylece hem "Ad - Orijinal Ad" birleşik başlıklar hem
+  // de kullanıcının bilerek tam/özel bir sorgu yazdığı durumlar kapsanır.
+  const primary=firstTitlePart(qRaw);
+  const queries=primary && primary!==qRaw ? [primary,qRaw] : [qRaw];
   try{
-    const [subdl,opensubs]=await Promise.all([
-      vsSearchSubDL(q,langCode).catch(function(e){ vodDebugLog('SubDL istisna: '+e,'error'); return []; }),
-      vsSearchOpenSubs(q,langCode).catch(function(e){ vodDebugLog('OpenSubtitles.com istisna: '+e,'error'); return []; })
-    ]);
-    if(myToken!==vsSubSearchToken) return;
-    const all=subdl.concat(opensubs);
+    let all=[];
+    for(const q of queries){
+      const [subdl,opensubs]=await Promise.all([
+        vsSearchSubDL(q,langCode).catch(function(e){ vodDebugLog('SubDL istisna: '+e,'error'); return []; }),
+        vsSearchOpenSubs(q,langCode).catch(function(e){ vodDebugLog('OpenSubtitles.com istisna: '+e,'error'); return []; })
+      ]);
+      if(myToken!==vsSubSearchToken) return;
+      all=subdl.concat(opensubs);
+      if(all.length) break; // ilk sorguda sonuç bulunduysa ikinciye geçme
+    }
     vsSubSearchResults=all;
     if(!all.length){
       results.innerHTML='<div class="vs-opt-empty">Sonuç bulunamadı ya da kaynaklara ulaşılamadı. Dosya Yükle ile kendi altyazını ekleyebilirsin.</div>';
