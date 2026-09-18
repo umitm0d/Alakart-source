@@ -20345,9 +20345,19 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     // (kanal/EPG state'i bozulmasın diye durdurmuyoruz) ama sesi karışıyordu.
     // Grid açıkken ana oynatıcıyı geçici olarak sessize alıp, kullanıcının
     // kendi ayarladığı ses durumunu kapanışta geri yüklüyoruz.
+    // [fix: "aşırı donma kasma yaptı"] Ana oynatıcı arkada sessizce de
+    // olsa segment indirip decode etmeye devam ediyordu; buna ek olarak
+    // ilk hücreye AYNI içerik ikinci bir HLS instance'ıyla daha
+    // yükleniyordu (yani aynı akış için birden fazla decoder aynı anda
+    // çalışıyordu). Zayıf/orta cihazlarda bu, grid açılır açılmaz anlık
+    // donmaya yol açıyordu. Çözüm: grid açıkken ana video tamamen
+    // duraklatılıyor (pause — sadece mute değil), kapanışta eski haline
+    // (oynatma durumu dahil) geri döndürülüyor.
     try{
       window.__umitMainVidWasMuted = vid.muted;
+      window.__umitMainVidWasPaused = vid.paused;
       vid.muted = true;
+      if(!vid.paused) vid.pause();
     }catch(e){}
 
     // Düzen → CSS grid şablonu eşlemesi. 'row' tüm kutuları yan yana
@@ -20418,15 +20428,13 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     document.body.appendChild(closeBtn);
     gridOverlay.__closeBtn=closeBtn;
 
-    // İlk kutucuğa (varsa) şu an ana oynatıcıda açık olan içeriği öner.
-    // [fix: "vodlarda çoklu kanal açılmıyor"] Önceden sadece canlı kanal
-    // (channels/curIdx) kontrol ediliyordu; ana oynatıcıda bir VOD/bölüm
-    // açıkken (curPlayItem) bu dal hiç çalışmıyordu.
-    if(typeof curPlayItem!=='undefined' && curPlayItem && curPlayItem.url){
-      loadUrlIntoCell(gridCells[0],curPlayItem.url,curPlayItem.name||'İçerik');
-    }else if(typeof channels!=='undefined' && typeof curIdx==='number' && curIdx>=0 && channels[curIdx]){
-      loadChannelIntoCell(gridCells[0],curIdx);
-    }
+    // [fix: "aşırı donma kasma yaptı"] İlk hücreye ana oynatıcıdaki
+    // içeriği OTOMATİK yükleme kaldırıldı — bu, aynı akış için ana
+    // oynatıcının (artık duraklatılmış olsa da yeniden play edilebilecek)
+    // kendi kaynağıyla çakışan ikinci bir gereksiz HLS decode yüküydü ve
+    // düşük/orta seviye cihazlarda grid açılır açılmaz donmaya sebep
+    // oluyordu. Kutucuklar artık boş açılıyor; kullanıcı "Kanal Değiştir"
+    // ile istediği içeriği seçer.
     // Açılışta kısa süreliğine kontrolleri göster (nereye basılacağı belli
     // olsun), sonra normal otomatik-gizlenme akışına gir.
     showGridControls();
@@ -20666,8 +20674,8 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       // yüzden kalite kaybı fark edilmezken CPU/ağ yükü katlanarak
       // azalıyor ve donmalar ortadan kalkıyor.
       const h=new Hls({
-        maxBufferLength:8,
-        maxMaxBufferLength:15,
+        maxBufferLength:4,
+        maxMaxBufferLength:8,
         backBufferLength:0,
         capLevelToPlayerSize:true,
         startLevel:0,
@@ -20710,7 +20718,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
   function loadUrlIntoCellForce(cell,finalUrl,label){
     cell.video.onerror=function(){ cell.label.textContent=(label||'İçerik')+' (açılamadı)'; };
     if(typeof Hls!=='undefined' && Hls.isSupported() && /\.m3u8($|\?)/i.test(finalUrl)){
-      const h=new Hls({maxBufferLength:8,maxMaxBufferLength:15,backBufferLength:0,capLevelToPlayerSize:true,startLevel:0,autoLevelCapping:0,enableWorker:true});
+      const h=new Hls({maxBufferLength:4,maxMaxBufferLength:8,backBufferLength:0,capLevelToPlayerSize:true,startLevel:0,autoLevelCapping:0,enableWorker:true});
       cell.hlsInst=h;
       h.loadSource(finalUrl);
       h.attachMedia(cell.video);
@@ -20729,11 +20737,15 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     });
     gridCells=[];
     const picker=document.getElementById('umitGridChPicker'); if(picker) picker.remove();
-    // Ana oynatıcının ses durumunu grid açılmadan önceki haline geri al
+    // Ana oynatıcının ses/oynatma durumunu grid açılmadan önceki haline geri al
     try{
       if(typeof window.__umitMainVidWasMuted!=='undefined'){
         vid.muted=window.__umitMainVidWasMuted;
         delete window.__umitMainVidWasMuted;
+      }
+      if(typeof window.__umitMainVidWasPaused!=='undefined'){
+        if(!window.__umitMainVidWasPaused) vid.play().catch(function(){});
+        delete window.__umitMainVidWasPaused;
       }
     }catch(e){}
     if(gridOverlay){
