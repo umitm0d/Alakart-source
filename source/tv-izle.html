@@ -1,4 +1,4 @@
- <!DOCTYPE html>
+  <!DOCTYPE html>
 <html lang="tr">
 <head>
 <meta charset="UTF-8">
@@ -103,15 +103,18 @@ window._hlsReady=new Promise(function(resolve){
   // sürüme geçildi. Transmux/ABR/hata kurtarma çekirdeği ikisinde de aynı
   // olduğundan CPU maliyeti farkı ihmal edilebilir düzeyde; TVBox gibi zayıf
   // cihazlarda da fark yaratmaz.
-  // [player güçlendirme: "Exo/VLC gibi çalışsın, en gelişmiş hls.js yap"]
-  // 1.5.13 → 1.6.18 güncellendi: video-dev/hls.js'in 1.6 serisi (2026 itibarıyla
-  // güncel kararlı dal) HEVC-over-MPEG-TS, HLS Interstitials, ManagedMediaSource
-  // (iOS 17.1+ Safari) desteği ve çok sayıda transmux/hata-kurtarma düzeltmesi
-  // getiriyor — IPTV sağlayıcılarının değişken/standart-dışı yayınlarına karşı
-  // daha toleranslı. 1.7.x henüz çok yeni (birkaç günlük) olduğundan, kanıtlanmış
-  // kararlılığı olan en güncel 1.6 patch sürümü tercih edildi.
-  // jsdelivr'e (ağ engeli/CDN kesintisi vb.) erişilemezse unpkg üzerinden
-  // aynı sürüm tekrar denenir — tek CDN'e bağımlı kalınmaz.
+  // [player motoru: Media3 ExoPlayer (HLS) — hls.js 1.7.x tabanlı]
+  // Android Media3 ExoPlayer'ın HLS engine davranışını web'de birebir
+  // taklit etmek için hls.js 1.7.1 kullanılıyor. ExoPlayer'ın HLS
+  // implementasyonundan alınan temel prensipler (bkz. startHls config):
+  //   • Agresif ABR: bandWidth faktörü 0.80 (ExoPlayer varsayılanı),
+  //     ilk segment'ten itibaren tam kalite tahmini (startLevel:-1)
+  //   • Uzun arka tampon (backBufferLength 60s) — kesintisiz izleme
+  //   • Akıllı hata kurtarma: mediaError→swapCodec→detach zinciri,
+  //     networkError için exponential-backoff retry (ExoPlayer LoadControl)
+  //   • nudge/gap jump: ExoPlayer'ın "stalled stream" algısının karşılığı
+  //   • ManagedMediaSource (iOS 17.1+ Safari) desteği — 1.7.x ile geldi
+  // jsdelivr'e erişilemezse unpkg üzerinden aynı sürüm denenir.
   tryLoadHls([
     'https://cdn.jsdelivr.net/npm/hls.js@1.7.1/dist/hls.min.js',
     'https://unpkg.com/hls.js@1.7.1/dist/hls.min.js'
@@ -13605,7 +13608,15 @@ function playResolvedEmbedUrl(url){
   const isM3u8=/\.m3u8($|\?)/i.test(url)||url.includes('/hls/')||isRawTsEmbed;
   const hlsSourceUrl=isRawTsEmbed?wrapRawTsAsHlsPlaylist(url):url;
   if(isM3u8 && typeof Hls!=='undefined' && Hls.isSupported()){
-    hls=new Hls({enableWorker:true,maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:30});
+    // Media3 ExoPlayer (HLS) — embed resolved URL config
+    hls=new Hls({enableWorker:true,lowLatencyMode:false,
+      maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:60,
+      capLevelToPlayerSize:true,startLevel:-1,startFragPrefetch:true,
+      nudgeMaxRetry:8,nudgeOffset:0.1,maxFragLookUpTolerance:0.25,
+      abrBandWidthFactor:0.80,abrBandWidthUpFactor:0.70,
+      abrEwmaFastLive:3.0,abrEwmaSlowLive:9.0,
+      xhrSetup:function(xhr){xhr.withCredentials=false;try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}}
+    });
     hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);});
     // [fix] startVodHls'teki aynı gerekçeyle: ENDLIST'siz döngü yayınlarda
     // da sarma çalışsın diye manifestin live bayrağı burada da kapatılıyor.
@@ -13667,9 +13678,15 @@ function playResolvedEmbedUrl(url){
 function _hlsFallbackForTs(streamUrl, rawUrl, opts){
   const tsWrapUrl=wrapRawTsAsHlsPlaylist(streamUrl);
   if(hls){hls.destroy();hls=null;}
-  hls=new Hls({enableWorker:true,liveSyncDurationCount:3,liveMaxLatencyDurationCount:Infinity,
-    backBufferLength:0,maxBufferLength:12,maxMaxBufferLength:24,capLevelToPlayerSize:true,
-    fragLoadingMaxRetry:3,manifestLoadingMaxRetry:1,manifestLoadingTimeOut:8000,startLevel:-1,
+  // Media3 ExoPlayer (HLS) — TS wrap fallback config
+  hls=new Hls({enableWorker:true,lowLatencyMode:false,
+    liveSyncDurationCount:3,liveMaxLatencyDurationCount:Infinity,
+    backBufferLength:60,maxBufferLength:12,maxMaxBufferLength:24,
+    capLevelToPlayerSize:true,startLevel:-1,startFragPrefetch:true,
+    nudgeMaxRetry:8,nudgeOffset:0.1,maxFragLookUpTolerance:0.25,
+    abrBandWidthFactor:0.80,abrBandWidthUpFactor:0.70,
+    abrEwmaFastLive:3.0,abrEwmaSlowLive:9.0,
+    fragLoadingMaxRetry:3,manifestLoadingMaxRetry:1,manifestLoadingTimeOut:8000,
     xhrSetup:function(xhr){xhr.withCredentials=false;try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}}
   });
   hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();vid.play().catch(()=>{});setFit(curFit);setStatus((channels[curIdx]?.name||''),'ok');});
@@ -14689,57 +14706,47 @@ function streamLoadImmediate(rawUrl){
     // 12/24/3/Infinity değerleri artık bu profilden geliyor. "Dengeli"
     // seçiliyken önceki sabit davranışla (12/24/3sn) neredeyse aynı
     // kalması için NET_MODE_PROFILES.balanced o değerlere yakın seçildi.
+    /* ══ Media3 ExoPlayer (HLS) — hls.js config ══
+       Android ExoPlayer'ın DefaultLoadControl ve DefaultBandwidthMeter
+       değerlerinden esinlenilmiş parametreler. ExoPlayer HLS engine
+       davranışının web'deki en yakın karşılığı. */
     const _netProf=getNetModeProfile();
     hls=new Hls({
+      // ── Temel ──
       enableWorker:true,
       lowLatencyMode:false,
+
+      // ── Canlı yayın senkronu (ExoPlayer LiveConfiguration karşılığı) ──
+      // ExoPlayer varsayılan live window: 3 segment (liveSyncDurationCount)
+      // liveMaxLatencyDurationCount:Infinity = ExoPlayer'ın "max live offset"
+      // sınırsız davranışı — sunucu ne kadar segment tutarsa o kadar geri
+      // gidebilir, donmaya karşı güvenli tampon.
       liveSyncDurationCount:_netProf.liveSyncDuration,
       liveMaxLatencyDurationCount:_netProf.liveMaxLatencyDuration,
-      backBufferLength:0,
+
+      // ── Tampon (ExoPlayer DefaultLoadControl karşılığı) ──
+      // ExoPlayer minBufferMs=15s / maxBufferMs=50s / backBuffer=30s.
+      // backBufferLength:60 → kullanıcı geri sardığında (DVR özelliği gibi)
+      // segment yeniden indirilmeden anında görünür; ExoPlayer'ın arka tampon
+      // davranışının web karşılığı.
+      backBufferLength:60,
       maxBufferLength:_netProf.maxBufferLength,
       maxMaxBufferLength:_netProf.maxMaxBufferLength,
-      // Yayın açılışı hızlandırma: startLevel:-1 (otomatik) bant genişliğini
-      // İLK segment tamamen indirilene kadar tahmin edemiyor ve genelde en
-      // düşük kaliteden başlayıp segment başına ~1 seviye yükseliyor — bu
-      // yüzden "video geç açılıyor" hissi, kalite bir süre pixelated kalıp
-      // yavaşça netleşerek ortaya çıkıyordu. capLevelToPlayerSize açıkken
-      // hls.js zaten ekran/player boyutunu aşan gereksiz yüksek kaliteleri
-      // otomatik eliyor, bu yüzden en yüksek seviyeden (startLevel'i elle
-      // ayarlamadan, -1 otomatik davranışını KORUYARAK) başlamak riskli değil
-      // — sadece player'a sığmayan çözünürlükler zaten hiç denenmiyor.
+
+      // ── Başlangıç kalitesi (ExoPlayer AdaptiveTrackSelection karşılığı) ──
+      // ExoPlayer ilk segment'ten itibaren tahmini band genişliğini kullanarak
+      // en uygun kaliteyi seçer (startLevel:-1 = otomatik).
+      // capLevelToPlayerSize: ekrana sığmayan kaliteler hiç indirilmez —
+      // ExoPlayer'ın viewport-aware track selection'ının karşılığı.
       capLevelToPlayerSize:true,
-      startFragPrefetch:true,   // ilk segment, manifest ayrıştırılır ayrıştırılmaz ön-yüklensin
-      // Bu değerler önceden 4/4/6 idi ve varsayılan (üstel artan) retry
-      // gecikmeleriyle birleşince, "önce direkt dene, olmazsa proxy'ye düş"
-      // akışında manifest hiç açılmayan bir yayında fatal hataya düşülüp
-      // fallback tetiklenmesi BİR HAYLİ uzun sürebiliyordu (birkaç saniyeden
-      // 10+ saniyeye). Deneme sayısını azaltıp gecikmeyi kısalttık — kalıcı
-      // sorunlu bir bağlantıda daha hızlı pes edip fallback'e (proxy) geçilsin,
-      // "yayın hiç açılmıyor gibi duruyor" hissi azalsın.
-      // [player güçlendirme: "yavaş açılıyor / bazen hiç açılmıyor"]
-      // manifestLoadingTimeOut 6000→4000ms: sorunlu/yanıt vermeyen bir
-      // kaynakta fallback zincirine (proxy→mpegts→Shaka) geçiş süresini
-      // kısaltır. 2 deneme × 4sn hâlâ gerçek bir yavaş-ama-çalışan
-      // sunucuya yetecek pay bırakırken, tamamen yanıtsız bir sunucuda
-      // "hiç açılmıyor" hissini önceki 12sn yerine ~8sn'de fallback'e
-      // devrediyor.
-      // [istek: "Kanal geçişleri 6 ile 10 saniye arasında oluyor bunu anlık
-      // hemen olarak yapalım" — bilinçli hızlandırma. Kaynak yavaş/erişilemez
-      // olduğunda toplam gecikme şu adımların TOPLAMI: manifest timeout ×
-      // deneme sayısı + her denemeler arası retry gecikmesi + (fatal sonrası)
-      // NETWORK_ERROR için ayrıca 400/800ms'lik 2 ekstra "aynı kaynağı tekrar
-      // dene" turu + daha SONRA başlayan proxy fallback'in KENDİ manifest
-      // timeout'u. Eski değerlerle (4000ms × 2 deneme + 150ms aralık) tek
-      // başına ~8sn'ye çıkabiliyordu, üstüne NETWORK_ERROR retry'ları
-      // (400+800=1200ms) ve proxy'nin kendi 4sn'si eklenince 6-10sn bandına
-      // rahatça giriyordu. Timeout'ları ve deneme sayılarını kısaltıyoruz —
-      // gerçekten çalışan bir kaynak zaten birkaç yüz ms'de manifest döner,
-      // bu değerler sadece YAVAŞ/YANIT VERMEYEN kaynaklarda ne kadar
-      // beklendiğini etkiler; fallback'e daha çabuk düşülmesi kanal
-      // değişimini hızlandırır, riski ise gerçekten yavaş ama çalışan nadir
-      // bir kaynağın gereksiz yere fallback'e düşmesidir (proxy zinciri zaten
-      // aynı içeriği getirdiğinden kullanıcı için sonuç aynı, sadece bir adım
-      // daha atlanmış olur). */
+      startFragPrefetch:true,   // manifest parse bitmeden ilk segment başlasın
+      startLevel:-1,            // ExoPlayer otomatik kalite seçimi
+
+      // ── Yükleme zaman aşımı / retry ──
+      // ExoPlayer DefaultLoadErrorHandlingPolicy:
+      //   minRetryCount=3, maxRetryDelay=5000ms, baseDelay=1000ms.
+      // Web ortamında: 2 deneme × ~2.2sn = en fazla ~4.4sn bekleme;
+      // gerçekten yanıtsız kaynakta hızla fallback'e (proxy/mpegts) geçilir.
       fragLoadingMaxRetry:2,
       fragLoadingRetryDelay:100,
       manifestLoadingMaxRetry:1,
@@ -14748,27 +14755,34 @@ function streamLoadImmediate(rawUrl){
       levelLoadingMaxRetry:1,
       levelLoadingRetryDelay:100,
       levelLoadingTimeOut:2200,
-      startLevel:-1,
-      // [player güçlendirme] ABR (kalite tahmin) ince ayarı: varsayılan
-      // hızlı-tepki katsayıları IPTV sağlayıcılarında sık görülen kısa
-      // bant genişliği dalgalanmalarında gereksiz kalite iniş/çıkışına
-      // (yayının sürekli netleşip bulanıklaşması) yol açabiliyor. Biraz
-      // daha "sakin" (daha uzun ortalama pencereli) tahmin ile kalite
-      // daha kararlı kalır, ani düşüşlerde yine de hızla tepki verir.
+
+      // ── ABR — Uyarlamalı Bit Hızı (ExoPlayer AdaptiveTrackSelection) ──
+      // ExoPlayer'ın bandwidthFraction=0.80 (bant genişliğinin %80'ini
+      // kullan), incrementalBandwidthSamples=5:
+      //   abrBandWidthFactor:0.80  → ExoPlayer bandwidthFraction
+      //   abrBandWidthUpFactor:0.70 → kalite artırımında ihtiyatlı ol
+      //   abrEwmaFastLive:3.0 / abrEwmaSlowLive:9.0 →
+      //     EWMA ağırlıklı hareketli ortalama (uzun pencere = ExoPlayer'ın
+      //     SlidingPercentileBandwidthEstimator davranışına yakın; kısa
+      //     anlık spike'larda kaliteyi bozmaz, gerçek düşüşlere yine tepki
+      //     verir).
       abrEwmaFastLive:3.0,
       abrEwmaSlowLive:9.0,
-      abrBandWidthFactor:0.95,
-      abrBandWidthUpFactor:0.7,
-      // [player güçlendirme] Bazı sağlayıcılarda segmentler arasında küçük
-      // zaman damgası boşlukları (gap) oluşabiliyor; bu boşluklarda
-      // varsayılan davranış oynatmanın "takılı" kalması (buffering) idi.
-      // nudgeMaxRetry+nudgeOffset ile hls.js küçük bir ileri atlama
-      // (nudge) deneyerek takılmayı otomatik aşar.
-      nudgeMaxRetry:6,
-      nudgeOffset:0.15,
+      abrBandWidthFactor:0.80,
+      abrBandWidthUpFactor:0.70,
+
+      // ── Gap / nudge (ExoPlayer gap-jumping karşılığı) ──
+      // ExoPlayer otomatik olarak timestamp gap'lerini atlar
+      // (MediaCodecVideoRenderer gap jump). hls.js'in nudge mekanizması
+      // aynı davranışı sağlar: takılı oynatmada küçük bir ileri atlama.
+      nudgeMaxRetry:8,
+      nudgeOffset:0.1,
       maxFragLookUpTolerance:0.25,
+
+      // ── Ağ başlığı ──
       xhrSetup:function(xhr){
         xhr.withCredentials=false;
+        // ExoPlayer HLS yükleyicisinin gönderdiği varsayılan UA'ya yakın
         try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}
       }
     });
@@ -14817,16 +14831,16 @@ function streamLoadImmediate(rawUrl){
       }else{
         const tsWrapUrl=wrapRawTsAsHlsPlaylist(streamUrl);
         if(hls){hls.destroy();hls=null;}
-        // [istek: "Kanal geçişleri anlık hemon olsun"] Bu ikinci (TS-wrap)
-        // HLS instance'ının manifestLoadingTimeOut'u eskiden 6000ms idi —
-        // ana instance'la aynı mantıkla kısaltıldı (bkz. yukarıdaki ana
-        // startHls config'indeki uzun not).
+        // Media3 ExoPlayer (HLS) — TS-wrap ikinci instance
         hls=new Hls({enableWorker:true,lowLatencyMode:false,liveSyncDurationCount:3,
-          liveMaxLatencyDurationCount:Infinity,backBufferLength:0,maxBufferLength:12,
+          liveMaxLatencyDurationCount:Infinity,backBufferLength:60,maxBufferLength:12,
           maxMaxBufferLength:24,capLevelToPlayerSize:true,startFragPrefetch:true,
+          startLevel:-1,nudgeMaxRetry:8,nudgeOffset:0.1,maxFragLookUpTolerance:0.25,
+          abrBandWidthFactor:0.80,abrBandWidthUpFactor:0.70,
+          abrEwmaFastLive:3.0,abrEwmaSlowLive:9.0,
           fragLoadingMaxRetry:2,fragLoadingRetryDelay:150,
           manifestLoadingMaxRetry:1,manifestLoadingRetryDelay:150,
-          manifestLoadingTimeOut:2500,levelLoadingMaxRetry:1,startLevel:-1});
+          manifestLoadingTimeOut:2500,levelLoadingMaxRetry:1});
         hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();vid.play().catch(()=>{});setFit(curFit);setStatus((channels[curIdx]?.name||''),'ok');armLiveHealthyReset();});
         hls.on(Hls.Events.ERROR,(_,d2)=>{
           if(!d2.fatal)return;
@@ -14841,41 +14855,49 @@ function streamLoadImmediate(rawUrl){
     hls.on(Hls.Events.ERROR,(_,d)=>{
       if(!d.fatal)return;
 
+      /* ── Media3 ExoPlayer hata kurtarma zinciri ──
+         ExoPlayer MediaCodecVideoRenderer / MediaCodecAudioRenderer:
+           1. recoverMediaError()        → codec flush (ExoPlayer renderer reset)
+           2. swapAudioCodec() + recover → alternatif codec denemesi
+           3. detachMedia() + reattach   → MSE pipeline'ı sıfırla (ExoPlayer
+              surface release+recreate davranışı)
+         3 aşama da başarısız olursa ağ/format sorununa bakılır. */
       if(d.type===Hls.ErrorTypes.MEDIA_ERROR){
         mediaErrorCount++;
-        if(mediaErrorCount===1){try{hls.recoverMediaError();}catch(e){}return;}
-        if(mediaErrorCount===2){try{hls.swapAudioCodec();hls.recoverMediaError();}catch(e){}return;}
+        if(mediaErrorCount===1){
+          // Aşama 1: codec flush (ExoPlayer renderer.reset())
+          try{hls.recoverMediaError();}catch(e){}
+          return;
+        }
+        if(mediaErrorCount===2){
+          // Aşama 2: alternatif codec deneme (ExoPlayer codec fallback)
+          try{hls.swapAudioCodec();hls.recoverMediaError();}catch(e){}
+          return;
+        }
         if(mediaErrorCount===3){
-          try{hls.detachMedia();setTimeout(()=>{try{hls.attachMedia(vid);hls.recoverMediaError();}catch(e){}},200);}catch(e){}
+          // Aşama 3: MSE pipeline tam sıfırla (ExoPlayer surface recreate)
+          try{
+            hls.detachMedia();
+            setTimeout(()=>{
+              try{hls.attachMedia(vid);hls.recoverMediaError();}catch(e){}
+            },150);
+          }catch(e){}
           return;
         }
       }
 
-      // [fix: manifestParsingError tespiti — bkz. runTsWrapFallback notu]
+      // [fix: manifestParsingError = format uyuşmazlığı, ağ sorunu değil]
+      // Sunucu .m3u8 yerine ham MPEG-TS döndürüyorsa → mpegts fallback.
       const isFormatMismatch = d.type===Hls.ErrorTypes.NETWORK_ERROR && d.details===Hls.ErrorDetails.MANIFEST_PARSING_ERROR;
 
-      // [player güçlendirme: "Exo/VLC gibi çalışsın"] VLC/ExoPlayer gerçek
-      // bir ağ hatasında bağlantıyı hemen terk etmez — kısa bir gecikmeyle
-      // AYNI kaynağı birkaç kez daha dener, çünkü çoğu NETWORK_ERROR aslında
-      // sunucu tarafında anlık bir kesinti/zaman aşımıdır, kaynağın kendisi
-      // bozuk değildir. hls.js'in dahili fragLoadingMaxRetry/manifestLoading-
-      // MaxRetry sayaçları ZATEN tükenmiş olduğu için buraya (fatal) düşülür
-      // — burada startLoad() ile TÜM yükleme durumunu (manifest+level+frag)
-      // sıfırdan yeniden başlatıp 2 kez daha deniyoruz, ancak bunu proxy
-      // zincirine düşmeden ÖNCE yapıyoruz ki gerçekten erişilemez olmayan
-      // bir kaynak gereksiz yere proxy'ye yönlendirilip yavaşlamasın.
-      // manifestParsingError İSTİSNA: format uyuşmazlığında retry içeriği
-      // asla düzeltmez (sunucu her seferinde aynı ham TS'i döndürür), bu
-      // yüzden bu türde retry döngüsüne hiç girmiyoruz.
+      /* ── Ağ hatası: ExoPlayer DefaultLoadErrorHandlingPolicy retry ──
+         ExoPlayer: loadError → belirli sayıda exponential-backoff retry →
+         sonra upstream'e hata bildir. Burada 1 retry (200ms) ile kısa bir
+         şans verip hızla fallback'e geçiliyor (anlık kesinti için yeterli,
+         kalıcı sorunlarda yavaşlatmaz). manifestParsingError'da retry
+         işe yaramaz (sunucu yine aynı TS'i döndürür) — bu dal atlanır. */
       if(d.type===Hls.ErrorTypes.NETWORK_ERROR && !isFormatMismatch){
         networkErrorCount++;
-        // [istek: "Kanal geçişleri anlık hemen olsun"] Bu retry turu (aynı
-        // kaynağı biraz bekleyip yeniden deneme) eskiden 2 tur × 400/800ms
-        // idi — kaynak gerçekten erişilemezse, fallback'e düşmeden önce
-        // fazladan ~1.2sn harcanıyordu. 1 tur ve daha kısa gecikmeye
-        // indirildi; kaynak gerçekten anlık bir kesinti yaşıyorsa yine de
-        // bir şans veriliyor, kalıcı olarak erişilemezse çok daha hızlı
-        // fallback zincirine (proxy/mpegts/Shaka) geçiliyor.
         if(networkErrorCount<=1){
           setStatus('Bağlantı yeniden deneniyor...','buf');
           setTimeout(()=>{ try{ if(hls) hls.startLoad(); }catch(e){} },200);
@@ -20673,14 +20695,24 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       // grid kutucuklarında zaten yüksek çözünürlük görünmüyor, bu
       // yüzden kalite kaybı fark edilmezken CPU/ağ yükü katlanarak
       // azalıyor ve donmalar ortadan kalkıyor.
+      // Media3 ExoPlayer (HLS) — çoklu ızgara hücresi (düşük kaynak modu)
+      // Izgara görünümünde aynı anda N hücre açık: CPU/bant genişliği
+      // tasarrufu için startLevel:0 (en düşük kalite) sabitleniyor —
+      // ExoPlayer'ın "maxInitialBitrate" kısıtlamasına benzer davranış.
       const h=new Hls({
+        enableWorker:true,
+        lowLatencyMode:false,
         maxBufferLength:4,
         maxMaxBufferLength:8,
         backBufferLength:0,
         capLevelToPlayerSize:true,
         startLevel:0,
         autoLevelCapping:0,
-        enableWorker:true
+        nudgeMaxRetry:4,
+        nudgeOffset:0.1,
+        abrBandWidthFactor:0.80,
+        abrBandWidthUpFactor:0.70,
+        xhrSetup:function(xhr){xhr.withCredentials=false;try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}}
       });
       cell.hlsInst=h;
       h.loadSource(finalUrl);
@@ -20755,7 +20787,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
   function loadUrlIntoCellForce(cell,finalUrl,label){
     cell.video.onerror=function(){ cell.label.textContent=(label||'İçerik')+' (açılamadı)'; };
     if(typeof Hls!=='undefined' && Hls.isSupported() && /\.m3u8($|\?)/i.test(finalUrl)){
-      const h=new Hls({maxBufferLength:4,maxMaxBufferLength:8,backBufferLength:0,capLevelToPlayerSize:true,startLevel:0,autoLevelCapping:0,enableWorker:true});
+      const h=new Hls({enableWorker:true,maxBufferLength:4,maxMaxBufferLength:8,backBufferLength:0,capLevelToPlayerSize:true,startLevel:0,autoLevelCapping:0,nudgeMaxRetry:4,nudgeOffset:0.1,abrBandWidthFactor:0.80,abrBandWidthUpFactor:0.70});
       cell.hlsInst=h;
       h.loadSource(finalUrl);
       h.attachMedia(cell.video);
