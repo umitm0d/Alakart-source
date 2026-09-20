@@ -12453,8 +12453,12 @@ function loadVodStream(url){
     // kilitli/proxy reddeden DIRECT_DOMAINS sağlayıcıları dışında — İLK
     // denenen adım; direkt/eski proxy'ler ancak bu da başarısız olursa
     // (yukarıdaki ERROR handler zinciriyle) sırayla denenir.
+    // [istek: "doğrudan denemek yap ilkten"] Xtream redirect deseni (USER/PASS/ID)
+    // bilinçli olarak redirect-çözen worker'a gider (değişmedi). Diğer m3u8'ler:
+    // güvenliyse (bkz. vodDirectFirstOk) önce DOĞRUDAN; hata (CORS dahil) olursa
+    // yukarıdaki ERROR zinciri proxy1 → proxy2 → amk → demux sırasıyla sürer.
     if(needsXtreamResolve) startVodHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(url));
-    else if(needsDirect) startVodHls(url);
+    else if(needsDirect || vodDirectFirstOk(url)) startVodHls(url);
     else startVodHls(buildStreamProxyUrl(url,null,STREAM_PROXY3));
   }else{
     // .mp4/.webm/.ogg/.mov/.avi/.mkv/.wmv ve benzeri doğrudan dosya
@@ -12464,7 +12468,18 @@ function loadVodStream(url){
     // STREAM_PROXY3 (amk) artık ilk denenen adım — ama DIRECT_DOMAINS'teki
     // (IP'ye kilitli/proxy reddeden) sağlayıcılar için hâlâ önce doğrudan
     // bağlantı denenir; proxy zinciri ancak o başarısız olursa devreye girer.
-    vodPlayDirectWithFallback(url,needsDirect?url:buildStreamProxyUrl(url,null,STREAM_PROXY3),0,false,{needsDirect,needsXtreamResolve});
+    // [istek: "burdaaciyor'daki gibi doğrudan denemek yap ilkten, redirect çoğu
+    // yayın linki" / log: red23.eu/movie/.../422015.mp4 amk proxy'sinde adım 0
+    // 'stalled', adım 1-2 'code:4' verip tüm zinciri tüketiyordu] Eskiden
+    // yalnızca DIRECT_DOMAINS'tekiler doğrudan denenirdi, geri kalan HER şey
+    // önce amk proxy'sine gidiyordu. Xtream panelleri (red23.eu vb.) 302 ile
+    // token'lı adrese yönlendirdiğinden <video> bunu doğrudan takip edebilir;
+    // proxy ise ek gecikme/kesinti ekliyordu. Artık native konteynerlar
+    // (mp4/mkv/avi/mov/m4v/webm) ÖNCE doğrudan denenir; başarısız olursa
+    // aşağıdaki zincir (proxy1 → proxy2 → amk → demux) aynen devam eder.
+    // Doğrudan deneme YALNIZCA güvenli olduğunda yapılır (bkz. vodDirectFirstOk).
+    const directFirst = needsDirect || vodDirectFirstOk(url);
+    vodPlayDirectWithFallback(url,directFirst?url:buildStreamProxyUrl(url,null,STREAM_PROXY3),0,false,{needsDirect,needsXtreamResolve});
   }
 }
 
@@ -12482,6 +12497,27 @@ function loadVodStream(url){
    onerror ile aynı şekilde bir sonraki adıma geçiliyor. */
 const VOD_DIRECT_WATCHDOG_MS=9000;
 const VOD_DIRECT_RETRY_WATCHDOG_MS=5000; // retry denemesi zaten bir kez başarısız oldu, daha kısa beklensin
+/* [istek: "doğrudan denemek yap ilkten"] VOD native dosyalar (mp4/mkv/avi/...)
+   için ilk adımın PROXY'siz (doğrudan) denenmesinin güvenli olup olmadığı.
+   Doğrudan denemek şu durumlarda YANLIŞ olur ve proxy ilk kalır:
+   1) Sayfa https: ve içerik http: → tarayıcı <video src="http://...">'yi
+      mixed-content diye sessizce engeller (bkz. DIRECT_DOMAINS'teki
+      ruzgarplayer notu). Sayfa localhost/dosya/App24 WebView'dan
+      (http:/file:/app:) açıldığında bu kısıt YOKTUR → doğrudan güvenli.
+   2) Referer/Origin korumalı sağlayıcılar (REFERER_PROTECTED_DOMAINS) →
+      sayfanın origin'i Referer gider, sunucu reddeder; bunlar zaten
+      needsStreamProxy olarak proxy'ye yönlendiriliyor.
+   Ayar: localStorage 'umittv_vod_direct_first' = '0' ile kapatılabilir. */
+function vodDirectFirstOk(url){
+  try{
+    if(localStorage.getItem('umittv_vod_direct_first')==='0') return false;
+    const u=String(url||'');
+    if(REFERER_PROTECTED_DOMAINS.some(d=>u.includes(d))) return false;
+    const pageHttps=(typeof location!=='undefined' && location.protocol==='https:');
+    if(pageHttps && /^http:/i.test(u)) return false;   // mixed-content: proxy şart
+    return true;
+  }catch(e){ return false; }
+}
 function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
   if(step===0 && !retried) vodFormatErrorStreak=0;
   showSpin(true);
