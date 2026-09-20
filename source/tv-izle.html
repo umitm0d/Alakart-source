@@ -11589,6 +11589,21 @@ function playVod(item){
   maybeOfferResume('vod',item.id);
   updVodSettingsBtnVisibility();
 }
+function umitCaptureSeriesCtx(series){
+  const prev=window.__umitSeriesCtx;
+  if(openSeries&&openSeries.seasons&&openSeries.series&&String(openSeries.series.id)===String(series.id))
+    return {series:openSeries.series,seasons:openSeries.seasons};
+  if(prev&&prev.seasons&&prev.series&&String(prev.series.id)===String(series.id)) return prev;
+  if(series.m3uSeasons) return {series:series,seasons:series.m3uSeasons};
+  // Bağlam yok (Son İzlenen / yer imi / keşfet'ten açılış) → sezonları arkadan çek
+  const ctx={series:series,seasons:null};
+  try{
+    if(typeof curXtream!=='undefined'&&curXtream&&typeof xtFetchSeriesInfo==='function'){
+      xtFetchSeriesInfo(curXtream,series.id).then(function(r){ctx.seasons=r&&r.seasons;}).catch(function(){});
+    }
+  }catch(e){}
+  return ctx;
+}
 function playEpisode(ep,series){
   // [özellik: "Keşif bölümüne son izlenen dizi filmleri gösteren özellik
   // ekle"] Bölüm ilerlemesi tek başına dizinin id'sini taşımıyordu — "Son
@@ -11601,6 +11616,11 @@ function playEpisode(ep,series){
   vsClearExtSubs();
   setFit('contain'); // [fix: "video zoom şeklinde açılıyor"] önceki bölüm/kanaldan kalma fit modu yeni bölüme taşınmasın
   curPlayItem={kind:'ep',id:ep.id,name:series.name+' — '+ep.episode_num+'. '+ep.title,url:ep.url,poster:series.poster,seriesId:series.id,seriesName:series.name,seriesPoster:series.poster};
+  // [fix: "sonraki bölüm önizleme çıkmıyor"] closeDetailModal() openSeries'i
+  // null'ladığı için (bölüm satırına tıklayınca playEpisode → closeDetailModal)
+  // oynatma sırasında sezon/bölüm listesi kalmıyor ve "sıradaki bölüm" hiç
+  // bulunamıyordu. Sezon listesini oynatma bağlamına ayrıca kopyalıyoruz.
+  try{ window.__umitSeriesCtx=umitCaptureSeriesCtx(series); }catch(e){}
   openPlayerOverlay(curPlayItem.name, curPlayItem.poster);
   loadVodStream(ep.url);
   maybeOfferResume('ep',ep.id);
@@ -20642,7 +20662,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     const ch=list[chIdx];
     if(!ch||!ch.url) return;
     cell.chIdx=chIdx;
-    loadUrlIntoCell(cell,ch.url,(ch.num?ch.num+'. ':'')+(ch.name||''));
+    loadUrlIntoCell(cell,ch.url,(ch.num?ch.num+'. ':'')+(ch.name||''),ch);
   }
 
   // [fix: "vodlarda çoklu kanal açılmıyor"] Kanal, film ve dizi bölümü
@@ -20660,45 +20680,92 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
   //    bağlantı sınırlamasını aşıyor. Ayrıca native <video> yolunda da
   //    artık gerçek hata (onerror) yakalanıp etikete yansıtılıyor —
   //    eskiden sessizce başarısız oluyordu.
-  function loadUrlIntoCell(cell,url,label){
-    if(!url) return;
-    cell.label.textContent=label||'İçerik';
-
-    if(cell.hlsInst){ try{cell.hlsInst.destroy();}catch(e){} cell.hlsInst=null; }
+  function cellKillEngine(cell){
+    if(cell.__wd){ clearTimeout(cell.__wd); cell.__wd=null; }
+    if(cell.__hls){ try{cell.__hls.destroy();}catch(e){} cell.__hls=null; }
+    if(cell.__mts){ try{cell.__mts.destroy();}catch(e){} cell.__mts=null; }
     cell.video.onerror=null;
-    cell.video.removeAttribute('src'); cell.video.load();
+    try{ cell.video.removeAttribute('src'); cell.video.load(); }catch(e){}
+  }
 
-    // Aynı kaynağın başka bir hücrede de açık olup olmadığını kontrol et;
-    // öyleyse bu hücre için benzersiz bir sorgu parametresi ekleyerek
-    // sunucu/proxy tarafındaki "aynı url'e ikinci eşzamanlı istek"
-    // çakışmasını önle.
-    const sameUrlElsewhere=(gridCells||[]).some(function(c){ return c!==cell && c.loadedUrl===url; });
-    let finalUrl=url;
-    if(sameUrlElsewhere){
-      const sep=url.includes('?')?'&':'?';
-      finalUrl=url+sep+'_g='+Date.now()+Math.floor(Math.random()*1000);
-    }
+  // [fix: "çoklu kanallarda yayınlar açılmıyor, tekli izlemede açılıyor"]
+  // Hücre eskiden SADECE ham URL'yi deniyordu; tekli oynatıcıdaki Xtream
+  // resolve / Referer-UA proxy / mixed-content proxy / yedek proxy zinciri
+  // yoktu (Mother Mary gibi kanallar bu yüzden "açılamadı" oluyordu).
+  // Aynı karar mantığı burada aday URL listesi olarak kuruluyor; biri
+  // hata verirse veya zaman aşımına uğrarsa sıradakine geçilir.
+  function buildCellCandidates(url,ch,unique){
+    const enc=encodeURIComponent;
+    const has=function(list,u){ return list.some(function(d){ return u.indexOf(d)>=0; }); };
+    const needsDirect=typeof DIRECT_DOMAINS!=='undefined' && has(DIRECT_DOMAINS,url) && !(typeof DIRECT_EXCEPTIONS!=='undefined' && has(DIRECT_EXCEPTIONS,url));
+    const vlcRef=!!(ch&&(ch.httpReferrer||ch.httpUserAgent));
+    const needsProxy=!needsDirect && ((typeof REFERER_PROTECTED_DOMAINS!=='undefined' && has(REFERER_PROTECTED_DOMAINS,url))||vlcRef);
+    const hiRes=!needsDirect && typeof HIGH_RES_DIRECT_DOMAINS!=='undefined' && has(HIGH_RES_DIRECT_DOMAINS,url);
+    const needsXt=!needsDirect && typeof isXtreamRedirectUrl==='function' && isXtreamRedirectUrl(url);
+    const isHttp=/^http:/i.test(url);
+    const list=[];
+    const add=function(u){ if(u && list.indexOf(u)<0) list.push(u); };
+    // Aynı URL başka hücrede de açıksa benzersiz parametre ekle (tekil bağlantı çakışması)
+    const directUrl=unique ? url+(url.indexOf('?')>=0?'&':'?')+'_g='+Date.now()+Math.floor(Math.random()*1000) : url;
+    const px=function(base){ return buildStreamProxyUrl(url,ch,base); };
+    // 1) Ana oynatıcıyla aynı öncelik sırası
+    if(needsXt) add(enc && XTREAM_RESOLVE_PROXY+enc(url));
+    if(needsProxy) add(px());
+    if(needsDirect||hiRes) add(directUrl);
+    else if(isHttp) add(px());
+    else if(!needsXt&&!needsProxy) add(directUrl);
+    // 2) Yedek zincir
+    add(px());
+    add(STREAM_PROXY2+enc(url));
+    add(px(STREAM_PROXY3));
+    if(!isHttp) add(directUrl);
+    return list;
+  }
+
+  function loadUrlIntoCell(cell,url,label,ch){
+    if(!url) return;
+    const name=label||'İçerik';
+    cell.label.textContent=name;
+
+    if(cell.hlsInst){ try{cell.hlsInst.destroy();}catch(e){} }
+    const tok=(cell.__tok=(cell.__tok||0)+1);
+    cell.hlsInst={destroy:function(){ cell.__tok++; cellKillEngine(cell); }};
+    cellKillEngine(cell);
+
+    const unique=(gridCells||[]).some(function(c){ return c!==cell && c.loadedUrl===url; });
     cell.loadedUrl=url;
 
-    cell.video.onerror=function(){
-      cell.label.textContent=(label||'İçerik')+' (açılamadı)';
+    const cands=buildCellCandidates(url,ch,unique);
+    const isRawFile=/\.(mp4|mkv|avi|flv|webm|mov|wmv|m4v)($|\?)/i.test(url);
+    const isTs=/\.ts($|\?)/i.test(url);
+    const kind=isRawFile?'file':(isTs?'ts':'hls');
+    let step=0, mtsTried=false;
+
+    const alive=function(){ return cell.__tok===tok; };
+    const fail=function(){ if(alive()) cell.label.textContent=name+' (açılamadı)'; };
+    const okState=function(){
+      if(!alive()) return;
+      if(cell.__wd){ clearTimeout(cell.__wd); cell.__wd=null; }
+      cell.label.textContent=name;
+    };
+    const armWd=function(ms){
+      if(cell.__wd) clearTimeout(cell.__wd);
+      cell.__wd=setTimeout(function(){ if(alive()) next(); },ms);
     };
 
-    if(typeof Hls!=='undefined' && Hls.isSupported() && /\.m3u8($|\?)/i.test(url)){
-      // [fix: "2li 4lü yayınlar açılınca donma oluyor"] Aynı anda birden
-      // fazla HLS.js instance'ı, her biri tam kalitede segment indirmeye
-      // çalışınca (özellikle 4'lü ızgarada) toplam bant genişliği/CPU
-      // (segment decode) talebi cihazın kaldıramayacağı seviyeye çıkıp
-      // tüm hücrelerde tekrarlayan tamponlanma/donmaya yol açıyordu.
-      // Çözüm: her hücre baştan EN DÜŞÜK kaliteye sabitleniyor
-      // (capLevelToPlayerSize + startLevel:0 + kısa tampon) — küçük
-      // grid kutucuklarında zaten yüksek çözünürlük görünmüyor, bu
-      // yüzden kalite kaybı fark edilmezken CPU/ağ yükü katlanarak
-      // azalıyor ve donmalar ortadan kalkıyor.
-      // Media3 ExoPlayer (HLS) — çoklu ızgara hücresi (düşük kaynak modu)
-      // Izgara görünümünde aynı anda N hücre açık: CPU/bant genişliği
-      // tasarrufu için startLevel:0 (en düşük kalite) sabitleniyor —
-      // ExoPlayer'ın "maxInitialBitrate" kısıtlamasına benzer davranış.
+    function next(){
+      if(!alive()) return;
+      step++;
+      if(step<cands.length){ attempt(); return; }
+      if(!mtsTried && kind!=='ts'){
+        mtsTried=true;
+        useMpegts(buildStreamProxyUrl(url,ch,STREAM_PROXY3));
+        return;
+      }
+      fail();
+    }
+
+    function useHls(u){
       const h=new Hls({
         enableWorker:true,
         lowLatencyMode:false,
@@ -20712,91 +20779,67 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
         nudgeOffset:0.1,
         abrBandWidthFactor:0.80,
         abrBandWidthUpFactor:0.70,
-        xhrSetup:function(xhr){xhr.withCredentials=false;try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}}
+        manifestLoadingMaxRetry:1,
+        manifestLoadingTimeOut:8000,
+        levelLoadingMaxRetry:2,
+        levelLoadingTimeOut:8000,
+        xhrSetup:function(xhr){ xhr.withCredentials=false; }
       });
-      cell.hlsInst=h;
-      h.loadSource(finalUrl);
-      h.attachMedia(cell.video);
+      cell.__hls=h;
+      let recovered=false;
       h.on(Hls.Events.MANIFEST_PARSED,function(){
-        // En düşük kaliteyi zorla (autoLevelCapping bazı sürümlerde ilk
-        // seviyeyi hemen uygulamayabiliyor — startLevel ile birlikte
-        // garantiye alınıyor).
+        if(!alive()||cell.__hls!==h) return;
         try{ h.currentLevel=0; }catch(e){}
         cell.video.play().catch(function(){});
       });
-      h.on(Hls.Events.ERROR,function(ev,data){
-        if(data && data.fatal){
-          // İlk denemede çakışma yüzünden başarısız olduysa (network
-          // hatası + zaten cache-buster eklemediysek) bir kez daha,
-          // bu sefer kesin benzersiz bir url ile dene.
-          if(!sameUrlElsewhere && data.type==='networkError' && finalUrl===url){
-            try{h.destroy();}catch(e){}
-            const sep=url.includes('?')?'&':'?';
-            loadUrlIntoCellForce(cell,url+sep+'_g='+Date.now()+Math.floor(Math.random()*1000),label);
-            return;
-          }
-          cell.label.textContent=(label||'İçerik')+' (açılamadı)';
+      h.on(Hls.Events.ERROR,function(ev,d){
+        if(!alive()||cell.__hls!==h||!d||!d.fatal) return;
+        // Sunucu .m3u8 yerine ham MPEG-TS döndürüyorsa mpegts ile aç
+        if(d.details===Hls.ErrorDetails.MANIFEST_PARSING_ERROR && !mtsTried){
+          mtsTried=true; useMpegts(u); return;
         }
+        if(d.type===Hls.ErrorTypes.MEDIA_ERROR && !recovered){
+          recovered=true; try{ h.recoverMediaError(); return; }catch(e){}
+        }
+        next();
       });
-    } else {
-      // [fix: "açılmadı" — VOD/dizi bölümü .mp4/.mkv gibi bir konteyner
-      // olduğunda tek başına native <video src> çoğu zaman yetmiyor:
-      // .mkv tarayıcıda native decode edilemez, .mp4 de bazı sağlayıcılarda
-      // aslında farklı bir konteyner/CORS korumalı olabiliyor. Ana
-      // oynatıcıdaki tam zincir (proxy1/2/3 + mpegts.js + Shaka) grid
-      // hücreleri için performans riski taşıdığından buraya taşınmadı;
-      // bunun yerine kısa, 3 adımlı bir zincir kullanılıyor:
-      // 1) doğrudan url  2) proxy (CORS/Referer sorunu varsa)
-      // 3) mpegts.js ile ham demux (konteyner native oynatılamıyorsa).
-      // Bu, donma riskini artırmadan "açılamadı" oranını belirgin azaltır.
-      const nativeErrorHandler=function(){
-        if(cell.__gridStep===undefined) cell.__gridStep=0;
-        cell.__gridStep++;
-        if(cell.__gridStep===1 && typeof buildStreamProxyUrl==='function' && typeof STREAM_PROXY3!=='undefined'){
-          cell.video.onerror=nativeErrorHandler;
-          cell.video.src=buildStreamProxyUrl(url,null,STREAM_PROXY3);
-          cell.video.play().catch(function(){});
-        }else if(cell.__gridStep<=2 && typeof mpegts!=='undefined' && mpegts.isSupported && mpegts.isSupported()){
-          try{
-            cell.video.onerror=null;
-            cell.video.removeAttribute('src'); cell.video.load();
-            const proxied=(typeof buildStreamProxyUrl==='function' && typeof STREAM_PROXY3!=='undefined')?buildStreamProxyUrl(url,null,STREAM_PROXY3):url;
-            const player=mpegts.createPlayer({type:'mse',isLive:false,url:proxied});
-            cell.hlsInst={destroy:function(){ try{player.destroy();}catch(e){} }}; // ortak temizlik yolu (cell.hlsInst.destroy) ile uyumlu olsun
-            player.attachMediaElement(cell.video);
-            player.load();
-            player.play().catch(function(){});
-            player.on(mpegts.Events.ERROR,function(){
-              cell.label.textContent=(label||'İçerik')+' (açılamadı)';
-            });
-          }catch(e){
-            cell.label.textContent=(label||'İçerik')+' (açılamadı)';
-          }
-        }else{
-          cell.label.textContent=(label||'İçerik')+' (açılamadı)';
-        }
-      };
-      cell.video.onerror=nativeErrorHandler;
-      cell.video.src=finalUrl;
-      cell.video.play().catch(function(){});
-    }
-  }
-
-  // İkinci deneme (yeniden çakışma kontrolü yapmadan doğrudan verilen
-  // url ile) — sonsuz döngüye girmemesi için ayrı, daha basit fonksiyon.
-  function loadUrlIntoCellForce(cell,finalUrl,label){
-    cell.video.onerror=function(){ cell.label.textContent=(label||'İçerik')+' (açılamadı)'; };
-    if(typeof Hls!=='undefined' && Hls.isSupported() && /\.m3u8($|\?)/i.test(finalUrl)){
-      const h=new Hls({enableWorker:true,maxBufferLength:4,maxMaxBufferLength:8,backBufferLength:0,capLevelToPlayerSize:true,startLevel:0,autoLevelCapping:0,nudgeMaxRetry:4,nudgeOffset:0.1,abrBandWidthFactor:0.80,abrBandWidthUpFactor:0.70});
-      cell.hlsInst=h;
-      h.loadSource(finalUrl);
       h.attachMedia(cell.video);
-      h.on(Hls.Events.MANIFEST_PARSED,function(){ try{h.currentLevel=0;}catch(e){} cell.video.play().catch(function(){}); });
-      h.on(Hls.Events.ERROR,function(ev,data){ if(data && data.fatal){ cell.label.textContent=(label||'İçerik')+' (açılamadı)'; } });
-    } else {
-      cell.video.src=finalUrl;
+      h.loadSource(u);
+      armWd(14000);
+    }
+
+    function useNative(u){
+      cell.video.onerror=function(){ if(alive()) next(); };
+      armWd(14000);
+      cell.video.src=u;
       cell.video.play().catch(function(){});
     }
+
+    function useMpegts(u){
+      cellKillEngine(cell);
+      cell.video.onplaying=okState; cell.video.onloadeddata=okState;
+      if(typeof mpegts==='undefined'||!mpegts.isSupported||!mpegts.isSupported()){ next(); return; }
+      try{
+        const p=mpegts.createPlayer({type:'mse',isLive:kind!=='file',url:u},{enableWorker:true});
+        cell.__mts=p;
+        p.attachMediaElement(cell.video);
+        p.on(mpegts.Events.ERROR,function(){ if(alive()&&cell.__mts===p) next(); });
+        p.load();
+        const pr=p.play(); if(pr&&pr.catch) pr.catch(function(){});
+        armWd(14000);
+      }catch(e){ next(); }
+    }
+
+    function attempt(){
+      cellKillEngine(cell);
+      cell.video.onplaying=okState; cell.video.onloadeddata=okState;
+      const u=cands[step];
+      if(kind==='ts') return useMpegts(u);
+      if(kind==='hls' && typeof Hls!=='undefined' && Hls.isSupported()) return useHls(u);
+      return useNative(u);
+    }
+
+    attempt();
   }
 
   function closeGrid(){
@@ -21486,11 +21529,12 @@ X12.next={
   setEnabled:function(v){jset(NEXT_KEY,!!v);if(!v)X12.next.cancel();},
   find:function(){
     if(typeof curPlayItem==='undefined'||!curPlayItem||curPlayItem.kind!=='ep')return null;
-    if(typeof openSeries==='undefined'||!openSeries||!openSeries.seasons)return null;
-    var sid=curPlayItem.seriesId;if(openSeries.series&&openSeries.series.id!==sid)return null;
-    var flat=[];openSeries.seasons.forEach(function(s){(s.episodes||[]).forEach(function(e){flat.push(e);});});
+    var sid=curPlayItem.seriesId;
+    var os=(typeof openSeries!=='undefined'&&openSeries&&openSeries.seasons&&openSeries.series&&String(openSeries.series.id)===String(sid))?openSeries:window.__umitSeriesCtx;
+    if(!os||!os.seasons||!os.series||String(os.series.id)!==String(sid))return null;
+    var flat=[];os.seasons.forEach(function(s){(s.episodes||[]).forEach(function(e){flat.push(e);});});
     var i=flat.findIndex(function(e){return String(e.id)===String(curPlayItem.id);});
-    return (i>=0&&i<flat.length-1)?{ep:flat[i+1],series:openSeries.series}:null;
+    return (i>=0&&i<flat.length-1)?{ep:flat[i+1],series:os.series}:null;
   },
   offer:function(){
     if(!X12.next.enabled())return;
@@ -22771,7 +22815,7 @@ X13.pre=(function(){
   }
   function tick(){
     if(!enabled()||dismissed)return;
-    if(!inVodMode()||curPlayItem.kind!=='ep'){if(shown)hide();return;}
+    if(!curPlayItem||curPlayItem.kind!=='ep'){if(shown)hide();return;}
     var v=video();if(!v||v.paused&&!shown&&v.currentTime<1)return;
     var d=vodDuration();if(!d||!isFinite(d)||d<60)return;
     var left=d-v.currentTime;
