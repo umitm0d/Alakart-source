@@ -23033,6 +23033,736 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 })();
 </script>
 
+<!-- ══════════════════════════════════════════════════════════════
+     ÜmitTV TVX PAKETİ — TVBox / Android TV kumanda iyileştirmeleri (izole blok)
+     1 Medya tuşları (⏯ ⏩ ⏪ CH± Stop)        2 Renkli tuşlar + OK uzun basış "Hızlı Menü"
+     3 VOD hızlanan seek + ▲▼ ses              3b Çift-basış tam ekran çakışma çözümü
+     4 Ağ kopunca otomatik yeniden bağlan       5 Kanal no büyük overlay + bilgi bandı
+     6 Ekran kenar boşluğu (overscan)           7 TV yazı boyutu
+     8 Odak animasyonu (scale + glow)           9 Ekranda ses çubuğu
+     10 Son kanala dön (Geri/Son Kanal)         12 İlk açılış otomatik odak
+     13 Arka planda interval/animasyon duraklatma
+     Tüm ayarlar "umittv_tvx_" önekiyle saklanır. Ayarlar → "TV Kumanda Araçları".
+     Mevcut koda dokunmaz: capture fazında dinler, gerektiğinde stopImmediatePropagation yapar.
+     ══════════════════════════════════════════════════════════════ -->
+<style id="tvx-style">
+/* ── Overscan (güvenli alan) ──
+   #app ve #setup zaten position:fixed;inset:0 olduğundan, kenar boşluğunu padding ile değil
+   İNSET ile veriyoruz: içerik ve sabit konumlu alt katmanlar (kanal paneli vb.) birlikte küçülür,
+   #setup'ın kendi padding'i (16px 16px 32px) korunur. Video da güvenli alan içinde kalır. */
+html{--tvx-safe-h:0%;--tvx-safe-v:0%;}
+html.tvx-safe #app,
+html.tvx-safe #setup{
+  inset:var(--tvx-safe-v) var(--tvx-safe-h);
+  height:auto;
+}
+/* Kenarlar siyah kalsın (overscan çerçevesi) */
+html.tvx-safe body{background:#000;}
+html.tv-device.tvx-fs-lg{font-size:112.5%;}
+html.tv-device.tvx-fs-xl{font-size:125%;}
+html.tv-device.tvx-fs-lg .ov-btn,html.tv-device.tvx-fs-xl .ov-btn{font-size:1rem;}
+
+/* ── Odak animasyonu (kartlar) ──
+   DİKKAT: .chi sanal listede position:absolute + inline top/left ile konumlanıyor; bu yüzden
+   position/z-index/top/left'e HİÇ dokunmuyoruz (yalnızca transform + gölge). Kartlar overflow:hidden
+   olduğundan dış gölge kırpılır → parıltıyı iç gölge (inset) ile veriyoruz, büyüme transform ile. */
+html.tv-device.tvx-focusfx .chi:focus,
+html.tv-device.tvx-focusfx .chi:focus-visible,
+html.tv-device.tvx-focusfx .chi.kbd-hi,
+html.tv-device.tvx-focusfx .vcard:focus,
+html.tv-device.tvx-focusfx .vcard:focus-visible{
+  transform:scale(1.04);
+  outline:3px solid var(--acc3);
+  outline-offset:-3px;
+  box-shadow:inset 0 0 0 2px var(--acc3),inset 0 0 26px color-mix(in srgb,var(--acc) 45%,transparent);
+  transition:transform .14s ease,box-shadow .14s ease;
+}
+@media (prefers-reduced-motion:reduce){
+  html.tv-device.tvx-focusfx .chi:focus,html.tv-device.tvx-focusfx .vcard:focus{transition:none;transform:none;}
+}
+
+/* ── Kanal numarası büyük overlay ── */
+#tvxNum{
+  position:fixed;top:5%;right:5%;z-index:620;display:none;
+  min-width:120px;padding:10px 22px;border-radius:14px;
+  background:rgba(0,0,0,.72);border:2px solid var(--acc3);
+  color:var(--acc3);font-family:'Outfit',sans-serif;font-weight:900;
+  font-size:clamp(2.6rem,7vw,5rem);letter-spacing:4px;text-align:center;line-height:1.1;
+  box-shadow:0 8px 30px rgba(0,0,0,.6);
+}
+#tvxNum.show{display:block;}
+#tvxNum small{display:block;font-size:clamp(.8rem,1.8vw,1.2rem);font-weight:700;letter-spacing:.5px;
+  color:var(--text);max-width:42vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px;}
+#tvxNum small.miss{color:var(--red);}
+
+/* ── Kanal bilgi bandı ── */
+#tvxBar{
+  position:fixed;left:5%;right:5%;bottom:6%;z-index:610;display:none;
+  align-items:center;gap:16px;padding:14px 20px;border-radius:16px;
+  background:linear-gradient(180deg,rgba(0,0,0,.62),rgba(0,0,0,.88));
+  border:1px solid var(--bord2);color:var(--text);font-family:'Outfit',sans-serif;
+  box-shadow:0 10px 36px rgba(0,0,0,.6);
+}
+#tvxBar.show{display:flex;animation:tvxUp .18s ease;}
+@keyframes tvxUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:none}}
+#tvxBar .tn{font-size:clamp(1.6rem,4vw,2.6rem);font-weight:900;color:var(--acc3);min-width:2.4ch;text-align:center;}
+#tvxBar img{height:clamp(34px,6vw,56px);max-width:90px;object-fit:contain;border-radius:6px;}
+#tvxBar .tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;}
+#tvxBar .nm{font-size:clamp(1.05rem,2.4vw,1.6rem);font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#tvxBar .pr{font-size:clamp(.85rem,1.8vw,1.15rem);color:var(--acc2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#tvxBar .nx{font-size:clamp(.75rem,1.5vw,1rem);color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#tvxBar .pb{height:5px;border-radius:3px;background:rgba(255,255,255,.16);overflow:hidden;margin-top:4px;}
+#tvxBar .pb i{display:block;height:100%;background:var(--acc);width:0;}
+
+/* ── Ses çubuğu ── */
+#tvxVol{
+  position:fixed;top:50%;right:4%;z-index:615;display:none;transform:translateY(-50%);
+  flex-direction:column;align-items:center;gap:8px;padding:14px 12px;border-radius:14px;
+  background:rgba(0,0,0,.74);border:1px solid var(--bord2);color:var(--text);font-family:'Outfit',sans-serif;
+}
+#tvxVol.show{display:flex;}
+#tvxVol .tr{width:12px;height:clamp(120px,26vh,220px);border-radius:6px;background:rgba(255,255,255,.18);position:relative;overflow:hidden;}
+#tvxVol .tr i{position:absolute;left:0;right:0;bottom:0;background:var(--acc);border-radius:6px;}
+#tvxVol b{font-size:1rem;}
+
+/* ── Seek göstergesi ── */
+#tvxSeek{
+  position:fixed;left:50%;top:42%;transform:translateX(-50%);z-index:615;display:none;
+  padding:10px 22px;border-radius:14px;background:rgba(0,0,0,.76);border:1px solid var(--bord2);
+  color:var(--acc3);font-family:'Outfit',sans-serif;font-weight:900;font-size:clamp(1.3rem,3.4vw,2.2rem);
+}
+#tvxSeek.show{display:block;}
+
+/* ── Ağ durumu şeridi ── */
+#tvxNet{
+  position:fixed;top:0;left:0;right:0;z-index:640;display:none;text-align:center;
+  padding:8px 12px;font:700 .9rem 'Outfit',sans-serif;color:#fff;background:#b45309;
+}
+#tvxNet.show{display:block;}
+#tvxNet.ok{background:#047857;}
+
+/* ── Hızlı Menü ── */
+#tvxQM{
+  position:fixed;inset:0;z-index:650;display:none;align-items:center;justify-content:center;
+  background:rgba(0,0,0,.66);
+}
+#tvxQM.show{display:flex;}
+#tvxQM .box{
+  width:min(560px,92vw);max-height:88vh;overflow:auto;background:var(--bg1);border:2px solid var(--bord2);
+  border-radius:18px;padding:16px;box-shadow:0 20px 60px rgba(0,0,0,.7);font-family:'Outfit',sans-serif;
+}
+#tvxQM h3{margin:0 0 4px;font-size:1.15rem;color:var(--acc3);font-weight:900;}
+#tvxQM .sub{font-size:.75rem;color:var(--text2);margin-bottom:10px;}
+#tvxQM .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;}
+#tvxQM button{
+  display:flex;align-items:center;gap:10px;min-height:54px;padding:10px 14px;border-radius:12px;
+  border:1px solid var(--bord2);background:var(--bg3);color:var(--text);cursor:pointer;
+  font:700 .95rem 'Outfit',sans-serif;text-align:left;
+}
+#tvxQM button .k{
+  flex-shrink:0;width:14px;height:14px;border-radius:50%;background:var(--bord2);
+}
+#tvxQM button .k.r{background:#ef4444}#tvxQM button .k.g{background:#22c55e}
+#tvxQM button .k.y{background:#eab308}#tvxQM button .k.b{background:#3b82f6}
+#tvxQM button:focus,#tvxQM button:focus-visible,#tvxQM button:hover{
+  outline:3px solid var(--acc3);outline-offset:1px;background:var(--acc);color:#000;
+}
+#tvxQM .ft{margin-top:10px;font-size:.72rem;color:var(--text2);text-align:center;}
+
+/* ── Arka planda animasyon duraklat ── */
+html.tvx-paused *,html.tvx-paused *::before,html.tvx-paused *::after{animation-play-state:paused !important;}
+
+/* ── Ayarlar bölümü ── */
+#as-collapse-wrap-tvx.open .as-collapse-body{max-height:none !important;}
+.tvx-hint{font-size:.74rem;color:var(--text2);line-height:1.5;margin:6px 0 10px;}
+</style>
+
+<div id="tvxNum" aria-live="polite"><span id="tvxNumV"></span><small id="tvxNumN"></small></div>
+<div id="tvxBar" aria-live="polite">
+  <div class="tn" id="tvxBarN"></div>
+  <img id="tvxBarL" alt="" style="display:none">
+  <div class="tx">
+    <div class="nm" id="tvxBarNm"></div>
+    <div class="pr" id="tvxBarPr"></div>
+    <div class="nx" id="tvxBarNx"></div>
+    <div class="pb"><i id="tvxBarPb"></i></div>
+  </div>
+</div>
+<div id="tvxVol"><b id="tvxVolV">100</b><div class="tr"><i id="tvxVolF" style="height:100%"></i></div></div>
+<div id="tvxSeek"></div>
+<div id="tvxNet"></div>
+<div id="tvxQM" role="dialog" aria-modal="true" aria-label="Hızlı Menü">
+  <div class="box">
+    <h3>Hızlı Menü</h3>
+    <div class="sub">Yön tuşları ile gezin · OK seç · Geri kapat</div>
+    <div class="grid" id="tvxQMGrid"></div>
+    <div class="ft">Kırmızı · Yeşil · Sarı · Mavi tuşları doğrudan çalışır</div>
+  </div>
+</div>
+
+<script id="tvx-script">
+/* ══════════════ ÜmitTV TVX PAKETİ — MANTIK ══════════════ */
+(function(){
+'use strict';
+if(window.TVX) return;
+var TVX=window.TVX={};
+var LS=localStorage;
+var HTML=document.documentElement;
+function $(id){return document.getElementById(id);}
+function jget(k,d){try{var v=LS.getItem(k);return v==null?d:JSON.parse(v);}catch(e){return d;}}
+function jset(k,v){try{LS.setItem(k,JSON.stringify(v));}catch(e){}}
+function say(m,t){try{toast(m,t||'info');}catch(e){}}
+function safe(fn){return function(){try{return fn.apply(this,arguments);}catch(e){try{console.warn('[tvx]',e);}catch(_){}}};}
+function video(){return $('vid');}
+function isTv(){return HTML.classList.contains('tv-device');}
+function typing(){var t=(document.activeElement||{}).tagName;return t==='INPUT'||t==='TEXTAREA'||t==='SELECT'||!!(document.activeElement&&document.activeElement.isContentEditable);}
+function appVisible(){var a=$('app');return !!a&&a.style.display!=='none';}
+function modalOpen(){
+  try{
+    if($('detailModal')&&$('detailModal').style.display==='flex')return true;
+    if($('appSettingsModal')&&$('appSettingsModal').classList.contains('show'))return true;
+    if(document.querySelector('.x12-modal.show,.x13-modal.show'))return true;
+    if($('tvxQM')&&$('tvxQM').classList.contains('show'))return true;
+  }catch(e){}
+  return false;
+}
+function live(){try{return mediaMode==='live'&&curIdx>=0;}catch(e){return false;}}
+function vod(){try{return mediaMode!=='live'&&!!curPlayItem;}catch(e){return false;}}
+function fmtT(sec){
+  sec=Math.max(0,Math.round(sec||0));
+  var h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;
+  return (h?h+':'+('0'+m).slice(-2):m)+':'+('0'+s).slice(-2);
+}
+function clk(d){d=new Date(d);return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2);}
+
+/* ═══════ AYARLAR (varsayılanlar) ═══════ */
+var K='umittv_tvx_';
+var DEF={
+  media:true,      /* 1  medya tuşları */
+  color:true,      /* 2  renkli tuşlar + OK uzun basış */
+  seek:true,       /* 3  hızlanan seek + ▲▼ ses (VOD) */
+  dblfs:'side',    /* 3b çift-basış tam ekran: off | side | all */
+  reconnect:true,  /* 4  ağ dönünce yeniden bağlan */
+  numov:true,      /* 5  büyük numara overlay + bilgi bandı */
+  safe:0,          /* 6  overscan yüzdesi 0/2/3/5 */
+  fsize:'n',       /* 7  n | lg | xl */
+  focusfx:true,    /* 8  odak scale + glow */
+  volbar:true,     /* 9  ses çubuğu */
+  lastch:true,     /* 10 Geri/Son kanal tuşu */
+  autofocus:true,  /* 12 ilk açılış otomatik odak */
+  bgpause:true     /* 13 arka planda duraklat */
+};
+function cfg(k){var v=jget(K+k,undefined);return v===undefined?DEF[k]:v;}
+function setCfg(k,v){jset(K+k,v);applyCfg();}
+TVX.cfg=cfg;TVX.set=setCfg;
+
+/* ═══════ UYGULA: CSS sınıfları ═══════ */
+function applyCfg(){
+  var s=parseInt(cfg('safe'),10)||0;
+  HTML.classList.toggle('tvx-safe',s>0);
+  HTML.style.setProperty('--tvx-safe-h',s+'%');
+  HTML.style.setProperty('--tvx-safe-v',(s*0.6).toFixed(2)+'%');
+  var f=cfg('fsize');
+  HTML.classList.toggle('tvx-fs-lg',f==='lg');
+  HTML.classList.toggle('tvx-fs-xl',f==='xl');
+  HTML.classList.toggle('tvx-focusfx',!!cfg('focusfx'));
+}
+applyCfg();
+
+/* ═══════ 5) KANAL NUMARASI OVERLAY + BİLGİ BANDI ═══════ */
+var numTimer=null,barTimer=null;
+function chNameByNum(n){
+  try{var c=channels.find(function(x){return x.num===n;});return c?c.name:null;}catch(e){return null;}
+}
+function showNum(buf){
+  if(!cfg('numov'))return;
+  var el=$('tvxNum');if(!el)return;
+  $('tvxNumV').textContent=buf;
+  var n=parseInt(buf,10),nm=chNameByNum(n),sm=$('tvxNumN');
+  sm.textContent=nm?nm:(buf?'Kanal bulunamadı':'');
+  sm.classList.toggle('miss',!nm&&!!buf);
+  el.classList.add('show');
+  clearTimeout(numTimer);
+  numTimer=setTimeout(function(){el.classList.remove('show');},1900);
+}
+function hideNum(){var el=$('tvxNum');if(el)el.classList.remove('show');clearTimeout(numTimer);}
+function showInfoBar(){
+  if(!cfg('numov')||!live())return;
+  var ch=channels[curIdx];if(!ch)return;
+  var now=null,nxt=null;
+  try{
+    now=epgNow(ch.tvg_id,ch.name);
+    var up=epgUpco(ch.tvg_id,ch.name)||[];
+    nxt=up.find(function(p){return !now||+p.start>=+now.stop;})||null;
+  }catch(e){}
+  $('tvxBarN').textContent=ch.num!=null?ch.num:'';
+  $('tvxBarNm').textContent=ch.name||'';
+  $('tvxBarPr').textContent=now?(clk(now.start)+'  '+now.title):'';
+  $('tvxBarNx').textContent=nxt?('Sonra: '+clk(nxt.start)+'  '+nxt.title):'';
+  var pct=0;
+  if(now&&now.start&&now.stop){pct=Math.max(0,Math.min(100,(Date.now()-+now.start)/(+now.stop-+now.start)*100));}
+  $('tvxBarPb').style.width=pct+'%';
+  var img=$('tvxBarL');
+  if(ch.logo){img.src=ch.logo;img.style.display='';img.onerror=function(){img.style.display='none';};}
+  else img.style.display='none';
+  var b=$('tvxBar');b.classList.add('show');
+  clearTimeout(barTimer);
+  barTimer=setTimeout(function(){b.classList.remove('show');},4200);
+}
+/* Kanal değişince bilgi bandı: playIdx sarmalanır */
+(function(){
+  if(typeof playIdx!=='function')return;
+  var orig=playIdx;
+  window.playIdx=function(idx){
+    var r=orig.apply(this,arguments);
+    try{if(isTv()||cfg('numov'))setTimeout(showInfoBar,60);}catch(e){}
+    return r;
+  };
+})();
+
+/* ═══════ 9) SES ÇUBUĞU ═══════ */
+var volTimer=null;
+function showVol(){
+  if(!cfg('volbar'))return;
+  var v=video();if(!v)return;
+  var p=v.muted?0:Math.round(v.volume*100);
+  $('tvxVolV').textContent=v.muted?'🔇':p;
+  $('tvxVolF').style.height=p+'%';
+  var el=$('tvxVol');el.classList.add('show');
+  clearTimeout(volTimer);volTimer=setTimeout(function(){el.classList.remove('show');},1800);
+}
+function stepVol(d){
+  var v=video();if(!v)return;
+  if(v.muted&&d>0)v.muted=false;
+  var nv=Math.max(0,Math.min(1,Math.round((v.volume+d)*20)/20));
+  try{setVol(nv);}catch(e){v.volume=nv;}
+  var sl=$('volsl');if(sl)sl.value=nv;
+  showVol();
+}
+
+/* ═══════ 3) HIZLANAN SEEK (VOD) ═══════
+   Tek basış = 10 sn. Basılı tutunca (keydown repeat, ~30 Hz gelir) ilerleme OLAY SAYISINA değil
+   GEÇEN ZAMANA bağlıdır: 0–0.6 sn → 20 sn/sn, 0.6–1.6 sn → 60 sn/sn, sonrası → 120 sn/sn.
+   Bu sayede kumandanın repeat hızı ne olursa olsun ilerleme aynı kalır. */
+var seekHold={t0:0,tLast:0,dir:0,timer:null,target:0,active:false};
+function seekRate(hold){ /* saniyede kaç video-saniyesi */
+  if(hold<600)return 20;
+  if(hold<1600)return 60;
+  return 120;
+}
+function seekPress(dir,repeat){
+  var v=video();if(!v)return;
+  var now=Date.now();
+  var dur=Infinity;try{dur=vodDuration()||Infinity;}catch(e){dur=v.duration||Infinity;}
+  if(!seekHold.active||seekHold.dir!==dir){
+    if(seekHold.active&&seekHold.dir!==dir)seekCommit();
+    seekHold.active=true;seekHold.dir=dir;seekHold.target=v.currentTime;
+    seekHold.t0=now;seekHold.tLast=now;
+    /* İlk basış: sabit 10 sn */
+    seekHold.target+=dir*10;
+  }else if(!repeat){
+    /* Aynı yönde yeni (repeat olmayan) basış: yine 10 sn, tutma sayacı sıfırlanır */
+    seekHold.t0=now;seekHold.tLast=now;seekHold.target+=dir*10;
+  }else{
+    var dt=Math.min(250,now-seekHold.tLast);          /* olay aralığını sınırla (takılma zıplamasın) */
+    seekHold.tLast=now;
+    seekHold.target+=dir*seekRate(now-seekHold.t0)*dt/1000;
+  }
+  seekHold.target=Math.max(0,Math.min(isFinite(dur)?dur:seekHold.target,seekHold.target));
+  var el=$('tvxSeek');
+  el.textContent=(dir<0?'⏪ ':'⏩ ')+fmtT(seekHold.target)+(isFinite(dur)?' / '+fmtT(dur):'');
+  el.classList.add('show');
+  try{showControls();}catch(e){}
+  clearTimeout(seekHold.timer);
+  seekHold.timer=setTimeout(seekCommit,650);
+}
+function seekCommit(){
+  if(!seekHold.active)return;
+  seekHold.active=false;
+  clearTimeout(seekHold.timer);
+  try{vodCommitSeek(seekHold.target);}catch(e){var v=video();if(v)v.currentTime=seekHold.target;}
+  setTimeout(function(){if(!seekHold.active){var el=$('tvxSeek');if(el)el.classList.remove('show');}},500);
+}
+
+/* ═══════ 10) SON KANAL ═══════ */
+function goLast(){
+  try{if(live()&&prevIdx>=0&&prevIdx!==curIdx){playIdx(prevIdx);return true;}}catch(e){}
+  return false;
+}
+
+/* ═══════ 2) HIZLI MENÜ ═══════ */
+var QM_ACTIONS=[
+  {id:'intro', c:'r', t:'Girişi Geç',      when:function(){return vod();},
+    run:function(){try{var b=$('x13SkipBtn');if(b&&b.classList.contains('show')){X13.intro.skip();}else say('Şu an geçilecek giriş yok','info');}catch(e){say('Giriş atlama kullanılamıyor','warn');}}},
+  {id:'bm',    c:'g', t:'Yer İmi Ekle',    when:function(){return live()||vod();},
+    run:function(){try{X13.bm.add();}catch(e){say('Yer imi kullanılamıyor','warn');}}},
+  {id:'radio', c:'y', t:'Sadece Ses (Radyo)', when:function(){return live()||vod();},
+    run:function(){try{X13.radio.toggleMode();}catch(e){say('Radyo modu kullanılamıyor','warn');}}},
+  {id:'src',   c:'b', t:'Kaynak Seç',      when:function(){return live();},
+    run:function(){try{X12.src.open();}catch(e){say('Kaynak seçimi kullanılamıyor','warn');}}},
+  {id:'search',c:'',  t:'Global Arama',    when:function(){return true;},
+    run:function(){try{X13.openSearch();}catch(e){say('Arama kullanılamıyor','warn');}}},
+  {id:'sleep', c:'',  t:'Uyku Zamanlayıcı',when:function(){return true;},
+    run:function(){cycleSleep();}},
+  {id:'speed', c:'',  t:'Oynatma Hızı',    when:function(){return vod();},
+    run:function(){cycleSpeed();}},
+  {id:'last',  c:'',  t:'Son Kanala Dön',  when:function(){return live();},
+    run:function(){if(!goLast())say('Önceki kanal yok','info');}},
+  {id:'epg',   c:'',  t:'Program Rehberi', when:function(){return live();},
+    run:function(){try{toggleEPG();}catch(e){}}},
+  {id:'fit',   c:'',  t:'Görüntü Boyutu',  when:function(){return true;},
+    run:function(){try{cycleFit();}catch(e){}}},
+  {id:'mute',  c:'',  t:'Sessiz / Sesli',  when:function(){return true;},
+    run:function(){try{toggleMute();showVol();}catch(e){}}},
+  {id:'fs',    c:'',  t:'Tam Ekran',       when:function(){return true;},
+    run:function(){try{doFullscreen();}catch(e){}}}
+];
+var SLEEP_STEPS=[0,15,30,45,60,90];
+function cycleSleep(){
+  try{
+    var cur=0;
+    if(typeof vsSleepTimer!=='undefined'&&vsSleepTimer){cur=Math.round((vsSleepEndAt-Date.now())/60000);}
+    var idx=SLEEP_STEPS.findIndex(function(m){return m>=cur&&cur>0;});
+    var next=cur<=0?SLEEP_STEPS[1]:(idx<0||idx>=SLEEP_STEPS.length-1?0:SLEEP_STEPS[idx+1]);
+    vsSetSleep(next);
+    var b=$('vs-main');if(b&&b.style.display==='none'){try{vsCloseSub&&vsCloseSub();}catch(e){}}
+  }catch(e){say('Uyku zamanlayıcı kullanılamıyor','warn');}
+}
+function cycleSpeed(){
+  try{
+    var v=video(),sp=VS_SPEEDS,i=sp.indexOf(v.playbackRate);
+    var ni=(i<0?2:i+1)%sp.length;
+    vsSelectSpeedQuiet(sp[ni]);
+  }catch(e){}
+}
+var qmOpen=false,qmPrevFocus=null;
+function qmBuild(){
+  var g=$('tvxQMGrid');g.innerHTML='';
+  QM_ACTIONS.forEach(function(a){
+    var ok=true;try{ok=a.when();}catch(e){ok=false;}
+    if(!ok)return;
+    var b=document.createElement('button');
+    b.type='button';
+    b.innerHTML='<span class="k '+a.c+'"></span><span>'+a.t+'</span>';
+    b.onclick=function(){qmClose();setTimeout(function(){safe(a.run)();},60);};
+    g.appendChild(b);
+  });
+}
+function qmOpenMenu(){
+  if(qmOpen||!appVisible()||modalOpen())return;
+  qmBuild();
+  qmOpen=true;qmPrevFocus=document.activeElement;
+  $('tvxQM').classList.add('show');
+  HTML.classList.add('tv-device'); /* d-pad grid betiği devreye girsin */
+  try{leaveFsFallbackIfNeeded();}catch(e){}
+  setTimeout(function(){var f=$('tvxQMGrid').querySelector('button');if(f)f.focus();},40);
+}
+function leaveFsFallbackIfNeeded(){/* Hızlı menü #app dışında: gerçek tam ekranda görünmez → menüyü #app içine taşı */
+  var app=$('app'),qm=$('tvxQM');
+  if(app&&qm&&qm.parentElement!==app)app.appendChild(qm);
+}
+function qmClose(){
+  if(!qmOpen)return;
+  qmOpen=false;
+  $('tvxQM').classList.remove('show');
+  try{var a=qmPrevFocus;if(a&&a!==document.body&&document.contains(a))a.focus();else if(document.activeElement)document.activeElement.blur();}catch(e){}
+  qmPrevFocus=null;
+}
+TVX.openMenu=qmOpenMenu;TVX.closeMenu=qmClose;
+
+/* Hızlı menü içinde yön tuşları: kendi 2 sütunlu gezinme (genel grid betiğine güvenmeden) */
+function qmNav(ev){
+  var btns=[].slice.call($('tvxQMGrid').querySelectorAll('button'));
+  if(!btns.length)return;
+  var i=btns.indexOf(document.activeElement);if(i<0)i=0;
+  var cols=2,ni=i;
+  if(ev.key==='ArrowRight')ni=Math.min(btns.length-1,i+1);
+  else if(ev.key==='ArrowLeft')ni=Math.max(0,i-1);
+  else if(ev.key==='ArrowDown')ni=Math.min(btns.length-1,i+cols);
+  else if(ev.key==='ArrowUp')ni=Math.max(0,i-cols);
+  btns[ni].focus();
+}
+
+/* ═══════ ANA TUŞ İŞLEYİCİSİ (CAPTURE) ═══════ */
+var okDown={t:0,fired:false,el:null};
+var dpad2={key:null,t:0};
+function block(ev){ev.preventDefault();ev.stopImmediatePropagation();}
+
+document.addEventListener('keydown',function(ev){
+  if(!appVisible())return;
+  var k=ev.key;
+
+  /* Hızlı menü açıkken tüm tuşlar burada */
+  if(qmOpen){
+    if(k==='Escape'||k==='Backspace'||k==='GoBack'||k==='BrowserBack'||k==='ColorF0Red'||k==='ColorF1Green'||k==='ColorF2Yellow'||k==='ColorF3Blue'){
+      /* renkli tuş menü açıkken: kısayolu doğrudan çalıştır, Geri kapat */
+      if(k==='Escape'||k==='Backspace'||k==='GoBack'||k==='BrowserBack'){block(ev);qmClose();return;}
+    }
+    if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].indexOf(k)>=0){block(ev);qmNav(ev);return;}
+    if(k==='Enter'||k===' '){/* native click'e izin ver, ama alttaki handler'lara sızmasın */
+      ev.stopImmediatePropagation();return;}
+    return;
+  }
+
+  if(typing()||modalOpen())return;
+
+  /* ── 1) MEDYA TUŞLARI ── */
+  if(cfg('media')){
+    switch(k){
+      case 'MediaPlayPause':block(ev);try{togglePlay();}catch(e){}return;
+      case 'MediaPlay':block(ev);try{video().play();}catch(e){}return;
+      case 'MediaPause':block(ev);try{video().pause();}catch(e){}return;
+      case 'MediaStop':block(ev);try{video().pause();}catch(e){}return;
+      case 'MediaFastForward':
+        if(vod()){block(ev);seekPress(1,ev.repeat);return;}
+        break;
+      case 'MediaRewind':
+        if(vod()){block(ev);seekPress(-1,ev.repeat);return;}
+        break;
+      case 'MediaTrackNext':
+        if(live()){block(ev);try{nextCh();}catch(e){}return;}
+        if(vod()){block(ev);seekPress(1,ev.repeat);return;}
+        break;
+      case 'MediaTrackPrevious':
+        if(live()){block(ev);try{prevCh();}catch(e){}return;}
+        if(vod()){block(ev);seekPress(-1,ev.repeat);return;}
+        break;
+      case 'ChannelUp':block(ev);if(live()){try{nextCh();}catch(e){}}return;
+      case 'ChannelDown':block(ev);if(live()){try{prevCh();}catch(e){}}return;
+    }
+  }
+
+  /* ── 10) Son kanal: Geri/Son Kanal tuşu (yalnızca panel/modal kapalıyken) ── */
+  if(cfg('lastch')&&(k==='MediaLast'||k==='LastChannel'||k==='PreviousChannel'||k==='Exit'&&false)){
+    block(ev);if(!goLast())say('Önceki kanal yok','info');return;
+  }
+
+  /* ── 2) RENKLİ TUŞLAR ── */
+  if(cfg('color')){
+    var map={ColorF0Red:'intro',ColorF1Green:'bm',ColorF2Yellow:'radio',ColorF3Blue:'src',
+             /* Bazı kumandalar renkli tuşları harf/kod olarak gönderir */
+             F1:null};
+    var id=map[k];
+    if(id){
+      block(ev);
+      var a=QM_ACTIONS.find(function(x){return x.id===id;});
+      if(a)safe(a.run)();
+      return;
+    }
+    /* 'Info' / 'Guide' / 'Menu' tuşları */
+    if(k==='ContextMenu'||k==='Info'||k==='Settings'){block(ev);qmOpenMenu();return;}
+    if(k==='Guide'){block(ev);try{if(live())toggleEPG();}catch(e){}return;}
+  }
+
+  /* ── OK uzun basış = Hızlı Menü (yalnızca genel/boş odakta) ── */
+  if(cfg('color')&&(k==='Enter'||k==='Select')){
+    var ae=document.activeElement;
+    var neutral=!ae||ae===document.body||ae===$('app')||ae===$('vid')||ae===$('pw');
+    if(neutral&&!ev.repeat){okDown={t:Date.now(),fired:false};}
+    else if(neutral&&ev.repeat&&okDown.t&&!okDown.fired&&Date.now()-okDown.t>=650){
+      okDown.fired=true;block(ev);qmOpenMenu();return;
+    }
+    else if(neutral&&ev.repeat&&okDown.fired){block(ev);return;}
+  }
+
+  /* ── 3) VOD: ▲▼ ses, ◀▶ hızlanan seek ── */
+  if(cfg('seek')&&vod()){
+    var ae2=document.activeElement;
+    var inPanel=ae2&&ae2!==document.body&&ae2!==$('app')&&ae2!==$('vid')&&ae2!==$('pw')&&(($('ov')&&$('ov').contains(ae2))||($('chpanel')&&$('chpanel').contains(ae2)));
+    if(!inPanel){
+      if(k==='ArrowRight'){block(ev);seekPress(1,ev.repeat);return;}
+      if(k==='ArrowLeft'){block(ev);seekPress(-1,ev.repeat);return;}
+      if(k==='ArrowUp'){block(ev);stepVol(0.05);return;}
+      if(k==='ArrowDown'){block(ev);stepVol(-0.05);return;}
+    }
+  }
+
+  /* ── 3b) Çift-basış tam ekran: çakışma çözümü ──
+     Mevcut kod aynı yön tuşuna 1200 ms içinde 2 kez basınca tam ekran yapıyor. Canlıda ▲▼ kanal
+     değiştirdiği için hızlı zapping tam ekranı tetikliyordu. Mod:
+       off  → hiçbir yön tuşunda çift-basış yok
+       side → yalnızca ◀ ▶ (varsayılan; ▲▼ zapping'e ayrılır)
+       all  → eski davranış */
+  var dm=cfg('dblfs');
+  if(dm!=='all'&&['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].indexOf(k)>=0){
+    var kill=(dm==='off')||(dm==='side'&&(k==='ArrowUp'||k==='ArrowDown'));
+    if(kill){
+      /* Mevcut işleyicinin sayacı bu tuşta çift-basış saymasın: sayaç değişkenlerini sıfırlıyoruz. */
+      try{dpadLastKey=null;dpadLastTime=0;}catch(e){}
+      /* Sayaç sıfırlandı; olay normal akışa (kanal değiştirme) devam eder. Ama mevcut handler
+         olayı görünce sayacı yeniden kuracak. Bunu önlemek için keyup'ta da sıfırlarız. */
+      dpad2.key=k;
+    }
+  }
+
+  /* Numara girişi: büyük overlay (mevcut numBuf mantığı çalışmaya devam eder) */
+  if(/^[0-9]$/.test(k)&&live()&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey){
+    setTimeout(function(){try{if(numBuf)showNum(numBuf);}catch(e){}},0);
+  }
+  if(k==='Enter'&&live()){
+    try{if(numBuf){var n=parseInt(numBuf,10);hideNum();}}catch(e){}
+  }
+},true);
+
+/* Sayaç sıfırlama: yön tuşu bırakılınca çift-basış sayaçları temizlenir (kill modundaysa) */
+document.addEventListener('keyup',function(ev){
+  var k=ev.key;
+  if(['ArrowUp','ArrowDown'].indexOf(k)>=0&&cfg('dblfs')!=='all'){try{dpadLastKey=null;dpadLastTime=0;}catch(e){}}
+  if(k==='ArrowLeft'||k==='ArrowRight'){if(cfg('dblfs')==='off'){try{dpadLastKey=null;dpadLastTime=0;}catch(e){}}}
+  if(seekHold.active&&(k==='ArrowLeft'||k==='ArrowRight'||k==='MediaFastForward'||k==='MediaRewind'||k==='MediaTrackNext'||k==='MediaTrackPrevious')){
+    clearTimeout(seekHold.timer);seekHold.timer=setTimeout(seekCommit,180);
+  }
+  if(k==='Enter'||k==='Select'){okDown={t:0,fired:false};}
+},true);
+
+/* Numara yazılırken overlay güncelle; kanala atlanınca kapat.
+   NOT: Eşleşme mevcut mantıkla aynı (c.num). Sıra numarasına düşen bir "fallback" BİLEREK yok:
+   tvg-chno boşluklu listelerde (1,2,5,7…) "3" yazınca 3. sıradaki (5 numaralı) kanalı açmak yanlış olurdu. */
+(function(){
+  if(typeof jumpNum!=='function')return;
+  var orig=jumpNum;
+  window.jumpNum=function(n){hideNum();return orig.apply(this,arguments);};
+})();
+
+/* ═══════ 4) AĞ KOPMA / DÖNÜŞ ═══════ */
+var wasOffline=false,netTimer=null;
+function netMsg(txt,ok){
+  var el=$('tvxNet');if(!el)return;
+  el.textContent=txt;el.classList.toggle('ok',!!ok);el.classList.add('show');
+  clearTimeout(netTimer);
+  if(ok)netTimer=setTimeout(function(){el.classList.remove('show');},2600);
+}
+function reloadCurrent(){
+  try{
+    if(live()){var ch=channels[curIdx];if(ch){setStatus('Bağlantı yeniden kuruluyor...','buf');streamLoad(ch.url);return true;}}
+    if(vod()){
+      var v=video(),t=v.currentTime||0;
+      /* VOD: kaynak korunur, sadece oynatmayı sürdürmeyi dene */
+      var p=v.play();if(p&&p.catch)p.catch(function(){});
+      if(t>0)setTimeout(function(){try{if(Math.abs(v.currentTime-t)>3)v.currentTime=t;}catch(e){}},600);
+      return true;
+    }
+  }catch(e){}
+  return false;
+}
+window.addEventListener('offline',function(){
+  if(!cfg('reconnect'))return;
+  wasOffline=true;netMsg('Bağlantı koptu — internet bekleniyor…',false);
+});
+window.addEventListener('online',function(){
+  if(!cfg('reconnect')||!wasOffline)return;
+  wasOffline=false;
+  netMsg('Bağlantı geri geldi',true);
+  setTimeout(function(){safe(reloadCurrent)();},900);
+});
+/* Yayın durup kalırsa (stalled) ve online ise nazikçe yeniden dene */
+(function(){
+  var v=video();if(!v)return;
+  var stallT=null,tries=0;
+  function arm(){
+    if(!cfg('reconnect')||!live())return;
+    clearTimeout(stallT);
+    stallT=setTimeout(function(){
+      if(!navigator.onLine||document.hidden)return;
+      if(v.paused&&!v.ended)return;             /* kullanıcı duraklattı */
+      if(v.readyState>=3)return;                /* akış toparlamış */
+      if(tries>=3){tries=0;return;}
+      tries++;safe(reloadCurrent)();
+    },12000);
+  }
+  ['waiting','stalled'].forEach(function(e){v.addEventListener(e,arm);});
+  ['playing','loadeddata'].forEach(function(e){v.addEventListener(e,function(){clearTimeout(stallT);tries=0;});});
+})();
+
+/* ═══════ 13) ARKA PLANDA DURAKLAT (interval/animasyon) ═══════ */
+document.addEventListener('visibilitychange',function(){
+  if(!cfg('bgpause'))return;
+  HTML.classList.toggle('tvx-paused',document.hidden);
+});
+
+/* ═══════ 12) İLK AÇILIŞ OTOMATİK ODAK ═══════ */
+function autoFocusFirst(){
+  if(!cfg('autofocus')||!isTv())return;
+  var ae=document.activeElement;
+  if(ae&&ae!==document.body&&ae!==$('app'))return;
+  var setup=$('setup');
+  var scope=(setup&&setup.style.display!=='none'&&getComputedStyle(setup).display!=='none')?setup:null;
+  if(!scope)return; /* oynatıcı ekranında odak kanal değiştirmeyi bozmasın */
+  var el=scope.querySelector('button:not([disabled]),input:not([type=hidden]):not([disabled]),[tabindex]:not([tabindex="-1"])');
+  if(el){try{el.focus();}catch(e){}}
+}
+(function(){
+  var tries=0,iv=setInterval(function(){
+    tries++;autoFocusFirst();
+    if(tries>=10)clearInterval(iv);
+  },600);
+  /* goSetup() sonrası da odak ver */
+  if(typeof goSetup==='function'){
+    var og=goSetup;
+    window.goSetup=function(){var r=og.apply(this,arguments);setTimeout(autoFocusFirst,120);return r;};
+  }
+})();
+
+/* ═══════ AYARLAR BÖLÜMÜ ═══════ */
+function injectSettings(){
+  var modal=$('appSettingsModal');if(!modal||$('as-collapse-wrap-tvx'))return;
+  var body=modal.querySelector('.as-body');if(!body)return;
+  var ver=body.querySelector('.as-ver');
+  var sec=document.createElement('div');
+  sec.className='as-sec as-collapse';sec.id='as-collapse-wrap-tvx';
+  function tog(id,label){return '<label class="x12-toggle"><span>'+label+'</span><input type="checkbox" id="tvx_'+id+'"></label>';}
+  function sel(id,label,opts){
+    return '<div class="x12-row"><span>'+label+'</span><select id="tvx_'+id+'" class="x12-in" style="width:auto;margin:0">'+
+      opts.map(function(o){return '<option value="'+o[0]+'">'+o[1]+'</option>';}).join('')+'</select></div>';
+  }
+  sec.innerHTML=
+   '<button class="as-collapse-hd" onclick="asToggleCollapse(\'tvx\')">'+
+    '<span class="as-collapse-ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M21 3H3c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 1.99-.9 1.99-2L23 5c0-1.1-.9-2-2-2zm0 14H3V5h18v12z"/></svg></span>'+
+    '<span class="as-collapse-txt"><span class="as-collapse-t">TV Kumanda Araçları</span><span class="as-collapse-s">Medya tuşları, renkli tuşlar, hızlı menü, ekran ayarları</span></span>'+
+    '<span class="as-collapse-chev">›</span></button>'+
+   '<div class="as-collapse-body" id="as-collapse-tvx"><div style="padding:8px 14px">'+
+    tog('media','Kumanda medya tuşları (⏯ ⏩ ⏪ CH± Stop)')+
+    tog('color','Renkli tuşlar + OK uzun basış = Hızlı Menü')+
+    tog('seek','VOD: hızlanan sarma (10→30→60 sn) + ▲▼ ses')+
+    sel('dblfs','Çift basışla tam ekran',[['side','Yalnızca ◀ ▶ (önerilen)'],['off','Kapalı'],['all','Tüm yön tuşları']])+
+    tog('reconnect','Ağ dönünce yayını otomatik yeniden bağla')+
+    tog('numov','Büyük kanal numarası + kanal bilgi bandı')+
+    tog('volbar','Ekranda ses çubuğu')+
+    tog('lastch','Son kanala dön tuşu (kumanda)')+
+    tog('focusfx','Odak animasyonu (büyüme + parıltı)')+
+    tog('autofocus','İlk açılışta otomatik odak')+
+    tog('bgpause','Arka plandayken animasyonları duraklat')+
+    sel('safe','Ekran kenar boşluğu (overscan)',[['0','Yok'],['2','%2'],['3','%3'],['5','%5']])+
+    sel('fsize','TV yazı boyutu',[['n','Normal'],['lg','Büyük'],['xl','Çok büyük']])+
+    '<div class="tvx-hint">Hızlı Menü: OK\'a basılı tutun ya da kumandadaki <b>Menü / Info</b> tuşu. Kırmızı = Girişi geç · Yeşil = Yer imi · Sarı = Radyo · Mavi = Kaynak.</div>'+
+    '<div style="margin-top:6px"><button class="as-row" style="border:1px solid var(--bord2);border-radius:10px" onclick="TVX.openMenu()"><span class="as-row-t">Hızlı Menüyü Şimdi Aç</span><span class="as-chev">›</span></button></div>'+
+   '</div></div>';
+  if(ver)body.insertBefore(sec,ver);else body.appendChild(sec);
+  ['media','color','seek','reconnect','numov','volbar','lastch','focusfx','autofocus','bgpause'].forEach(function(k){
+    var c=$('tvx_'+k);if(!c)return;c.checked=!!cfg(k);c.onchange=function(){setCfg(k,this.checked);};
+  });
+  var d=$('tvx_dblfs');d.value=String(cfg('dblfs'));d.onchange=function(){setCfg('dblfs',this.value);};
+  var s=$('tvx_safe');s.value=String(cfg('safe'));s.onchange=function(){setCfg('safe',parseInt(this.value,10)||0);};
+  var f=$('tvx_fsize');f.value=String(cfg('fsize'));f.onchange=function(){setCfg('fsize',this.value);};
+}
+
+/* ── TAM EKRAN UYUMU: yeni katmanlar #app içine taşınır (top layer) ── */
+function reparent(){
+  var app=$('app');if(!app)return;
+  ['tvxNum','tvxBar','tvxVol','tvxSeek','tvxNet','tvxQM'].forEach(function(id){
+    var el=$(id);if(el&&el.parentElement!==app)app.appendChild(el);
+  });
+}
+
+function boot(){
+  injectSettings();reparent();applyCfg();
+  var tries=0,iv=setInterval(function(){tries++;injectSettings();reparent();if(tries>=8)clearInterval(iv);},1500);
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);else boot();
+})();
+</script>
+
+
 </body>
 </html>
  
