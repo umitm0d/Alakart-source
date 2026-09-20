@@ -14663,9 +14663,17 @@ function streamLoadImmediate(rawUrl){
     // (aşağıda, m3u8 dalında) önce, burada da ayrıca alıyoruz.
     const curChRaw = (typeof channels!=='undefined' && typeof curIdx==='number') ? channels[curIdx] : null;
     setStatus('Bağlanıyor...','buf');
-    const directTsUrl = (rawUrl.startsWith('http:')||isRawMp4)
-      ? buildStreamProxyUrl(rawUrl,curChRaw)  // mixed content veya redirect korumalı .mp4 → proxy zorunlu
-      : rawUrl;
+    // [istek: "canlı yayınlarda aynı olsun" — VOD ile aynı mantık] Eskiden
+    // http: linkler VE her .mp4 (302 redirect korumalı varsayımıyla) baştan
+    // proxy'ye zorlanıyordu. Artık önce DOĞRUDAN denenir (vodDirectFirstOk):
+    // https sayfada http video (mixed-content) ve Referer korumalı domainler
+    // hariç. Doğrudan başarısız olursa aşağıdaki onerror zinciri (tsStage:
+    // proxy1 → proxy2) aynen sürer. VLC-Referer'lı kanallar (httpReferrer/
+    // httpUserAgent) her zaman proxy'de kalır — sunucu onları zorunlu kılıyor.
+    const liveNeedsProxyHdr = !!(curChRaw && (curChRaw.httpReferrer||curChRaw.httpUserAgent));
+    const directTsUrl = (liveNeedsProxyHdr || !vodDirectFirstOk(rawUrl))
+      ? buildStreamProxyUrl(rawUrl,curChRaw)  // mixed-content / Referer-UA korumalı → proxy
+      : rawUrl;                                // güvenliyse önce doğrudan
     vid.src=directTsUrl;
     vid.load();
     vid.play().catch(e=>console.warn('Native .ts play hatası:',e));
@@ -15026,7 +15034,11 @@ function streamLoadImmediate(rawUrl){
     startHls(buildStreamProxyUrl(rawUrl,curCh));      // Referer korumalı → direkt proxy (ch.httpReferrer/httpUserAgent varsa &ref=/&ua= ile)
   }else if(needsDirect||isHighResDirect){
     startHls(rawUrl);                                        // Kendi proxy'si var / CORS izinli CDN → direkt
-  }else if(rawUrl.startsWith('http:')){
+  }else if(rawUrl.startsWith('http:') && !vodDirectFirstOk(rawUrl)){
+    // [istek: "canlı yayınlarda aynı olsun"] Mixed-content YALNIZCA sayfa
+    // https: iken gerçek bir engel (bkz. vodDirectFirstOk). App24 WebView/
+    // localhost'ta http: linkler doğrudan açılabildiğinden orada proxy'ye
+    // zorlamıyoruz; doğrudan başarısız olursa ERROR zinciri proxy'ye düşer.
     startHls(buildStreamProxyUrl(rawUrl,curCh));       // Mixed content → proxy zorunlu
   }else{
     startHls(rawUrl);                                        // Normal HLS → önce direkt dene (.ts dahil)
