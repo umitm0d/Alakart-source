@@ -1920,6 +1920,25 @@ html.tv-device #pw.shov #umitMediaBtnBar{opacity:1;pointer-events:auto;}
   box-shadow:0 0 8px color-mix(in srgb, var(--acc) 50%, transparent);
 }
 .prog-times{display:flex;justify-content:space-between;font-size:.65rem;color:rgba(255,255,255,.45);font-variant-numeric:tabular-nums;}
+/* [özellik: "sarma çubuğunda önizleme thumbnail'i"] Video elementinin o
+   anki karesini <canvas> ile anlık yakalayıp küçük bir kutu içinde
+   gösterir — ayrı bir sprite/VTT dosyası gerektirmez, sürükleme
+   sırasında videonun kendisi arka planda sessizce o zamana atlatılıp
+   kare çizdirilir (bkz. scrubPreviewUpdate). CORS korumalı bazı
+   kaynaklarda canvas "tainted" olup kare çizilemeyebilir — bu durumda
+   sessizce sadece zaman etiketi gösterilir, hata fırlatılmaz. */
+.scrub-preview{
+  position:absolute;bottom:100%;margin-bottom:10px;
+  transform:translateX(-50%);
+  background:rgba(10,10,12,.92);border:1px solid rgba(255,255,255,.18);
+  border-radius:8px;padding:4px;pointer-events:none;
+  box-shadow:0 6px 18px rgba(0,0,0,.5);backdrop-filter:blur(6px);
+  z-index:5;
+}
+.scrub-preview canvas{display:block;width:160px;height:90px;border-radius:5px;background:#000;object-fit:cover;}
+.scrub-time{text-align:center;font-size:.72rem;font-weight:700;color:#fff;margin-top:3px;font-variant-numeric:tabular-nums;}
+.scrub-preview.txt-only canvas{display:none;}
+.scrub-preview.txt-only{padding:6px 10px;}
 /* VOD/Dizi oynatımında zaman çubuğu daha kalın ve sürüklenebilir bir "seekbar"
    olarak kullanılıyor; dokunma hedefini büyütmek için gerçek yükseklik CSS'te,
    dokunma alanı ise .prog-bar-hit ile (görünmez, çubuğun üstünü/altını da
@@ -2564,7 +2583,7 @@ html.tv-device #pw.shov #umitMediaBtnBar{opacity:1;pointer-events:auto;}
    ÜZERİNE değil ALTINA oturuyor: .detail-modal position:relative +
    isolation:isolate yeni bir stacking context açıyor, .dm-bg z-index:0
    ile en altta, .dm-body z-index:1 + kendi arkaplanıyla üstte kalıyor. */
-.detail-modal{position:relative;isolation:isolate;}
+.detail-modal{isolation:isolate;}
 .dm-bg{position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none;}
 .dm-bg img{
   width:100%;height:100%;object-fit:cover;object-position:center 18%;
@@ -4933,6 +4952,7 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
          gösterir. Dizi kartına tıklayınca aynı kart alanında sezon/bölüm
          listesine geçilir (ayrı sayfa/modal yerine kartın içeriği değişir). -->
     <div id="vodview" style="display:none;">
+      <div id="vodContinueRow" style="display:none;"></div>
       <div id="vodcats"></div>
       <div id="vodgrid-wrap">
         <div id="vodgrid"></div>
@@ -5228,6 +5248,10 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
 
           <div class="ov-bot">
             <div class="prog-wrap">
+              <div class="scrub-preview" id="scrubPreview" style="display:none;">
+                <canvas id="scrubCanvas" width="160" height="90"></canvas>
+                <div class="scrub-time" id="scrubTime"></div>
+              </div>
               <div class="prog-bar" id="progbar">
                 <div class="prog-buf" id="progbuf" style="width:0%"></div>
                 <div class="prog-fill" id="progfill" style="width:0%"><div class="prog-fill-knob"></div></div>
@@ -10340,6 +10364,9 @@ function setMediaMode(mode){
     document.getElementById('vodgrid').style.display= mode==='discover' ? 'none' : 'grid';
     document.getElementById('discoverview').style.display = mode==='discover' ? 'block' : 'none';
     if(mode==='discover') document.getElementById('vodcats').style.display='none';
+    // Keşfet'te zaten kendi "Kaldığın Yerde" satırı var, mükerrer olmasın.
+    // "Son Eklenenler"de de göstermiyoruz — karışık liste zaten güncelliğe göre.
+    document.getElementById('vodContinueRow').style.display=(mode==='vod'||mode==='series')?'':'none';
     if(mode==='discover'){
       initDiscoverView();
     }else{
@@ -10373,6 +10400,7 @@ function setMediaMode(mode){
   document.getElementById('vodgrid').style.display= mode==='discover' ? 'none' : 'grid';
   document.getElementById('discoverview').style.display = mode==='discover' ? 'block' : 'none';
   if(mode==='discover') document.getElementById('vodcats').style.display='none';
+  document.getElementById('vodContinueRow').style.display=(mode==='vod'||mode==='series')?'':'none';
 
   // Canlı yayından çıkılırken (VOD/Dizi'ye geçiş): arkada gereksiz CPU/ağ
   // tüketip kasmaya yol açmaması için HLS/video'yu tamamen durdur.
@@ -10618,7 +10646,34 @@ function vcMeasure(wrap){
   return {cols,cardW,gap,padL,padT:parseFloat(cs.paddingTop)||0};
 }
 
+/* [özellik: "ana ekranda kaldığın yerden devam et rafı"] Filmler/Diziler
+   grid'lerinin (Keşfet sekmesinde zaten var olan "Kaldığın Yerde" satırıyla
+   AYNI veri/kart/tıklama/uzun-basma-sil mantığını kullanan) en üstüne aynı
+   satırı ekler. computeRecentlyWatched zaten dizi bazında gruplayıp en son
+   bırakılanı öne çıkarıyor; burada sadece görünüm yeri değişiyor. */
+function renderVodContinueRow(){
+  const wrap=document.getElementById('vodContinueRow');
+  if(!wrap) return;
+  const recent=getShowRecentFavHistory()?computeRecentlyWatched():[];
+  discoverState.recent=recent; // openRecentlyWatchedItem/uzun-basma-sil data-recent-idx ile buradan okuyor
+  if(!recent.length){ wrap.style.display='none'; wrap.innerHTML=''; return; }
+  wrap.style.display='block';
+  wrap.innerHTML=discoverRowHtml('Kaldığın Yerde', recent, discoverRecentCardHtml, 'disc-row-resume');
+  discoverBindResumeLongPress();
+}
+/* Aynı tıklama delegasyonunu (#discoverview'daki data-recent-idx click
+   handler'ı) bu yeni container için de kuruyoruz — #discoverview dışında
+   olduğu için o handler tetiklenmiyordu. */
+document.getElementById('vodContinueRow').addEventListener('click',function(ev){
+  const card=ev.target.closest('[data-recent-idx]');
+  if(!card) return;
+  const idx=parseInt(card.dataset.recentIdx,10);
+  const rec=discoverState.recent[idx];
+  if(!rec) return;
+  openRecentlyWatchedItem(rec);
+});
 function renderVodGrid(searchTerm){
+  renderVodContinueRow();
   document.getElementById('seriesdetail').style.display='none';
   const grid=document.getElementById('vodgrid');
   grid.style.display='grid';
@@ -17980,6 +18035,93 @@ function vodCommitSeek(target){
   setTimeout(verify,120);
 }
 
+/* ══ SARMA ÇUBUĞU ÖNİZLEME (scrubbing thumbnail) ══
+   [özellik: "sahne önizleme thumbnail'leri"] Ayrı bir sprite/VTT dosyası
+   YOK — burada gizli, ayrı bir <video> elementi (ana oynatımdan tamamen
+   bağımsız, hls.js'e dokunmuyor) mevcut kaynağın URL'siyle native
+   <video src> olarak açılıp sürüklenen zamana seek edilir; her seek
+   'seeked' event'inde o anki kare canvas'a çizilir. Ana `vid` elementine
+   HİÇ dokunulmadığından oynatım kesintiye uğramaz (bkz. commitSeek'in
+   ayrı, debounce'lu akışı — burada ayrıca bir "rapid seeking" riski
+   oluşturmuyoruz çünkü tamamen farklı bir <video>/decoder örneği).
+   Sınırlamalar (BİLİNÇLİ, sessizce es geçilir):
+   - HLS (.m3u8) kaynaklar native <video src> ile sadece Safari'de açılır;
+     diğer tarayıcılarda gizli video hiç yüklenemez → otomatik olarak
+     sadece-zaman (txt-only) moduna düşülür.
+   - CORS korumalı kaynaklarda canvas "tainted" olabilir → drawImage
+     try/catch içinde, hata olursa yine txt-only moduna düşülür.
+   - Bir kaynak için bir kez txt-only'e düşüldüyse (scrubPreviewBroken),
+     aynı oturumda tekrar denenmez — her sürüklemede başarısız seek
+     denemesiyle ağ/CPU harcamamak için. */
+let scrubVid=null, scrubBroken=false, scrubLastSrc=null, scrubSeekTimer=null, scrubPendingPct=null;
+const SCRUB_THROTTLE_MS=220;
+function scrubEnsureVid(){
+  if(scrubVid) return scrubVid;
+  const v=document.createElement('video');
+  v.muted=true; v.playsInline=true; v.preload='auto'; v.style.display='none';
+  v.crossOrigin='anonymous';
+  document.body.appendChild(v);
+  v.addEventListener('seeked',function(){
+    if(scrubPendingPct==null) return;
+    scrubDrawFrame();
+  });
+  v.addEventListener('error',function(){ scrubBroken=true; scrubApplyTxtOnlyMode(); });
+  scrubVid=v;
+  return v;
+}
+function scrubApplyTxtOnlyMode(){
+  const box=document.getElementById('scrubPreview');
+  if(box) box.classList.add('txt-only');
+}
+function scrubDrawFrame(){
+  const box=document.getElementById('scrubPreview');
+  const canvas=document.getElementById('scrubCanvas');
+  if(!box||!canvas||scrubBroken) return;
+  try{
+    const ctx=canvas.getContext('2d');
+    ctx.drawImage(scrubVid,0,0,canvas.width,canvas.height);
+    box.classList.remove('txt-only');
+  }catch(e){
+    // Tainted canvas (CORS) ya da henüz kare hazır değil — sessizce
+    // metin-only moda düş, tekrar tekrar denemeyi durdur.
+    scrubBroken=true; scrubApplyTxtOnlyMode();
+  }
+}
+function scrubPreviewUpdate(pct,dur){
+  const box=document.getElementById('scrubPreview');
+  const bar=document.getElementById('progbar');
+  const timeEl=document.getElementById('scrubTime');
+  if(!box||!bar||dur<=0) return;
+  box.style.display='block';
+  const r=bar.getBoundingClientRect();
+  const leftPx=Math.max(40,Math.min(r.width-40,pct*r.width));
+  box.style.left=leftPx+'px';
+  if(timeEl) timeEl.textContent=fmtDur(pct*dur);
+  if(scrubBroken) return; // zaten txt-only'e düştük, canvas tarafını hiç yorma
+  // Kaynak değiştiyse (yeni film/bölüm) gizli video'yu yeniden ata.
+  const src=vid.currentSrc||vid.src;
+  if(!src){ return; }
+  const v=scrubEnsureVid();
+  if(scrubLastSrc!==src){
+    scrubLastSrc=src; scrubBroken=false;
+    box.classList.remove('txt-only');
+    try{ v.src=src; }catch(e){ scrubBroken=true; scrubApplyTxtOnlyMode(); return; }
+  }
+  scrubPendingPct=pct;
+  clearTimeout(scrubSeekTimer);
+  scrubSeekTimer=setTimeout(function(){
+    if(scrubPendingPct==null||scrubBroken) return;
+    try{ v.currentTime=scrubPendingPct*dur; }
+    catch(e){ scrubBroken=true; scrubApplyTxtOnlyMode(); }
+  },SCRUB_THROTTLE_MS);
+}
+function scrubPreviewHide(){
+  const box=document.getElementById('scrubPreview');
+  if(box) box.style.display='none';
+  scrubPendingPct=null;
+  clearTimeout(scrubSeekTimer);
+}
+
 /* ══ VOD/DİZİ SEEKBAR: tıklama + sürükleme ile sarma ══ */
 let vodSeekState={dragging:false,pointerId:null};
 (function initVodSeekbar(){
@@ -17997,6 +18139,7 @@ let vodSeekState={dragging:false,pointerId:null};
     if(dur>0){
       document.getElementById('progs').textContent=fmtDur(pct*dur);
     }
+    scrubPreviewUpdate(pct,dur);
   }
   function commitSeek(pct){
     const dur=vodDuration();
@@ -18048,6 +18191,7 @@ let vodSeekState={dragging:false,pointerId:null};
     const pct=pctFromEvent(clientX);
     commitSeek(pct); // parmak kalkınca kesin/son konuma atla
     showControls();
+    scrubPreviewHide();
   }
   hit.addEventListener('mousedown',onDown);
   window.addEventListener('mousemove',onMove);
@@ -20558,16 +20702,110 @@ function vsSubtitleOptionsHtml(){
    ayarı burada; ekran görüntüsündeki üçüncü buton yer tutucusu olarak
    basit bir bilgi ekranı gösterir — ileride altyazı gecikme kaydırıcısı
    eklenebilecek şekilde ayrı fonksiyon olarak bırakıldı. */
+/* [özellik: "altyazı gecikmesi/boyutu ayarları"] Gecikme: aktif text
+   track'in TÜM cue'larının start/end zamanına bir offset (saniye)
+   uygulanır — VTTCue nesneleri doğrudan mutasyona izin verir, bu yüzden
+   yeniden yüklemeye gerek yok, offset her değiştirildiğinde önceki
+   offset geri alınıp yenisi uygulanıyor (kümülatif kaymayı önlemek
+   için). Boyut/arka plan: video üzerine bindirilen native <track>
+   cue'ları tarayıcının kendi altyazı render'ını kullandığından, CSS
+   ::cue sadece bazı tarayıcılarda (Chrome/Edge) --vs-sub-scale/--vs-
+   sub-bg custom property'leriyle çalışır; kapsamlı destek için ayrıca
+   font-size'ı doğrudan ::cue'ya px olarak yazıyoruz (bkz. aşağıdaki
+   <style> enjeksiyonu, tarayıcı CSS custom property'yi ::cue içinde her
+   yerde desteklemiyor). */
+let vsSubDelay=0; // saniye, +değer = altyazı daha geç çıkar
+let vsSubScale=100; // %
+let vsSubBgOn=true;
+(function(){
+  try{
+    const raw=localStorage.getItem('umittv_sub_style');
+    if(raw){ const o=JSON.parse(raw); if(o){ vsSubDelay=o.d||0; vsSubScale=o.sc||100; vsSubBgOn=o.bg!==false; } }
+  }catch(e){}
+})();
+function vsSaveSubStyle(){ try{ localStorage.setItem('umittv_sub_style',JSON.stringify({d:vsSubDelay,sc:vsSubScale,bg:vsSubBgOn})); }catch(e){} }
+function vsSubStyleEl(){
+  let s=document.getElementById('vs-sub-style-tag');
+  if(!s){ s=document.createElement('style'); s.id='vs-sub-style-tag'; document.head.appendChild(s); }
+  return s;
+}
+function vsApplySubStyle(){
+  const base=1.0; // rem, tarayıcı varsayılan altyazı boyutu
+  const size=(base*vsSubScale/100).toFixed(2);
+  vsSubStyleEl().textContent=
+    `#pw video::cue{font-size:${size}rem;background:${vsSubBgOn?'rgba(0,0,0,.6)':'transparent'};}`;
+}
+vsApplySubStyle();
+vsApplySubStyle();
+/* Her yeni video kaynağı yüklendiğinde ('loadedmetadata') text track'ler
+   sıfırdan gelir; önceki offset takibini sıfırlayıp kullanıcının
+   ayarladığı gecikmeyi (varsa) yeni cue'lara da uygula. */
+vid.addEventListener('loadedmetadata',function(){
+  vsSubDelayApplied=0;
+  if(Math.abs(vsSubDelay)>0.001) setTimeout(vsApplySubDelay,200);
+});
+/* Aktif cue'ların start/end'ine delta uygular; sıfırdan farklı bir
+   önceki offset varsa önce onu geri alır (kümülatif kaymayı önler). */
+let vsSubDelayApplied=0;
+function vsApplySubDelay(){
+  const tt=vid.textTracks; if(!tt) return;
+  const delta=vsSubDelay-vsSubDelayApplied;
+  if(Math.abs(delta)<0.001){ vsSubDelayApplied=vsSubDelay; return; }
+  for(let i=0;i<tt.length;i++){
+    const cues=tt[i].cues; if(!cues) continue;
+    for(let j=0;j<cues.length;j++){
+      try{ cues[j].startTime+=delta; cues[j].endTime+=delta; }catch(e){}
+    }
+  }
+  vsSubDelayApplied=vsSubDelay;
+}
+function vsSubOptionsPanelHtml(){
+  return `
+    <div class="vs-fx-row">
+      <div class="vs-fx-lbl"><span>Gecikme</span><span id="vs-subopt-d-val">${vsSubDelay>0?'+':''}${vsSubDelay.toFixed(1)} sn</span></div>
+      <input type="range" class="vs-fx-sl" min="-10" max="10" step="0.1" value="${vsSubDelay}" oninput="vsSetSubOpt('d',this.value)">
+    </div>
+    <div class="vs-fx-row">
+      <div class="vs-fx-lbl"><span>Yazı Boyutu</span><span id="vs-subopt-sc-val">${vsSubScale}%</span></div>
+      <input type="range" class="vs-fx-sl" min="60" max="200" step="5" value="${vsSubScale}" oninput="vsSetSubOpt('sc',this.value)">
+    </div>
+    <button class="vs-row" onclick="vsToggleSubBg()" style="margin-top:6px;">
+      <span class="vs-row-txt"><span class="vs-row-t">Arka Plan</span><span class="vs-row-s">${vsSubBgOn?'Açık (okunabilirlik için karartma)':'Kapalı (sadece metin)'}</span></span>
+    </button>
+    <button class="vs-opt" onclick="vsResetSubOpt()" style="margin-top:6px;">Sıfırla</button>`;
+}
+function vsSetSubOpt(kind,val){
+  val=Number(val);
+  if(kind==='d'){ vsSubDelay=val; vsApplySubDelay(); const l=document.getElementById('vs-subopt-d-val'); if(l)l.textContent=(val>0?'+':'')+val.toFixed(1)+' sn'; }
+  else{ vsSubScale=val; vsApplySubStyle(); const l=document.getElementById('vs-subopt-sc-val'); if(l)l.textContent=val+'%'; }
+  vsSaveSubStyle();
+}
+function vsToggleSubBg(){
+  vsSubBgOn=!vsSubBgOn; vsApplySubStyle(); vsSaveSubStyle();
+  vsOpenSubOptions();
+}
+function vsResetSubOpt(){
+  vsSubDelay=0; vsSubScale=100; vsSubBgOn=true;
+  vsApplySubDelay(); vsApplySubStyle(); vsSaveSubStyle();
+  vsOpenSubOptions();
+}
 function vsOpenSubOptions(){
   const title=document.getElementById('vs-sub-title'), body=document.getElementById('vs-sub-body');
   if(!title||!body) return;
   title.textContent='Altyazı Ayarları';
-  body.innerHTML='<div class="vs-opt-empty">Bu bölümde ileride altyazı gecikmesi/boyutu gibi ayarlar yer alacak.</div>';
+  body.innerHTML=vsSubOptionsPanelHtml();
 }
 function vsSelectSubtitle(idx){
   const tt=vid.textTracks;
   for(let i=0;i<tt.length;i++) tt[i].mode=(i===idx)?'showing':'disabled';
   vsOpenSub('sub'); vsRefreshMainValues();
+  // Yeni seçilen parçanın cue'ları ham (offsetsiz) zamanlarla geliyor —
+  // önceki oturumdan kalan gecikme ayarını bu yeni parçaya da uygula.
+  if(idx!==-1 && Math.abs(vsSubDelay)>0.001){
+    vsSubDelayApplied=0;
+    setTimeout(vsApplySubDelay,60); // cue listesi async doldurulabildiği için kısa gecikme
+  }
+  vsApplySubStyle();
   toast(idx===-1?'Altyazı kapatıldı':'Altyazı açıldı','ok');
 }
 
@@ -21737,8 +21975,53 @@ function injectMediaButtons(){
     '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="3" width="8" height="8" rx="1"/><rect x="3" y="13" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/></svg>',
     function(){ if(typeof openGridPicker==='function') openGridPicker(); }));
 
+  /* [özellik: "canlı TV'de de uyku zamanlayıcısı"] VOD/dizi tarafında
+     zaten var olan vsSleepTimer/vsSetSleep mantığı yeniden kullanılıyor
+     — canlı TV kendi ayrı buton çubuğunu (bu fonksiyon) kullandığından
+     oraya da aynı zamanlayıcıyı açan bir buton ekleniyor. Basılı
+     tutmaya gerek yok: tıklayınca küçük bir seçim menüsü açılır. */
+  bar.appendChild(mkBtn('umitLiveSleepBtn','Uyku Zamanlayıcısı',
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    function(){ openLiveSleepMenu(); }));
+
   pw.appendChild(bar);
   updMergeBtnUI();
+  updLiveSleepBtnUI();
+}
+
+/* Canlı TV için basit uyku zamanlayıcı menüsü — VOD tarafındaki
+   vsSleepTimer/vsSleepEndAt state'ini paylaşır (aynı global değişkenler),
+   böylece bir sekmede kurulan zamanlayıcı diğerinde de tutarlı görünür. */
+function openLiveSleepMenu(){
+  const existing=document.getElementById('umitLiveSleepMenu');
+  if(existing){ existing.remove(); return; }
+  const btn=document.getElementById('umitLiveSleepBtn');
+  if(!btn) return;
+  const menu=document.createElement('div');
+  menu.id='umitLiveSleepMenu';
+  menu.style.cssText='position:absolute;top:46px;right:0;z-index:61;background:rgba(10,10,12,.95);border:1px solid rgba(255,255,255,.18);border-radius:10px;padding:6px;display:flex;flex-direction:column;gap:2px;min-width:150px;backdrop-filter:blur(8px);';
+  VS_SLEEP_MIN.forEach(function(m){
+    const isOff=m===0;
+    const on=isOff?!vsSleepTimer:(vsSleepTimer && Math.round((vsSleepEndAt-Date.now())/60000)===m);
+    const b=document.createElement('button');
+    b.type='button';
+    b.textContent=isOff?'Kapalı':(m+' dakika');
+    b.style.cssText='background:'+(on?'rgba(249,115,22,.22)':'transparent')+';border:none;border-radius:7px;padding:9px 10px;color:#fff;font-size:.82rem;font-weight:600;text-align:left;cursor:pointer;';
+    b.onclick=function(){ vsSetSleep(m); menu.remove(); updLiveSleepBtnUI(); };
+    menu.appendChild(b);
+  });
+  btn.parentElement.style.position='relative';
+  btn.parentElement.appendChild(menu);
+  setTimeout(function(){
+    document.addEventListener('click',function h(ev){
+      if(!menu.contains(ev.target) && ev.target!==btn){ menu.remove(); document.removeEventListener('click',h); }
+    });
+  },0);
+}
+function updLiveSleepBtnUI(){
+  const b=document.getElementById('umitLiveSleepBtn');
+  if(!b) return;
+  b.style.background=vsSleepTimer?'rgba(249,115,22,.75)':'rgba(0,0,0,.45)';
 }
 
 function updMergeBtnUI(){
