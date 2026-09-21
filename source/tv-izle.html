@@ -5422,8 +5422,7 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
                    Format" ekranından açılıyordu, oynatım sırasında (video
                    akıyor ama ses yok gibi hatasız görünen durumlarda) hiç
                    erişilemiyordu. Teşhis bitince bu buton kaldırılacak. -->
-              <button class="ov-btn" onclick="toggleVodDebugPanel()" title="Debug Log" style="background:#e11d48 !important;">
-                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 2v2h6V2h2v2h1a2 2 0 012 2v13a2 2 0 01-2 2H6a2 2 0 01-2-2V6a2 2 0 012-2h1V2h2zm10 8H5v9h14v-9zm-4.5 2a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0z"/></svg>
+              <button class="ov-btn" onclick="toggleVodDebugPanel()" title="Debug Log">                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 2v2h6V2h2v2h1a2 2 0 012 2v13a2 2 0 01-2 2H6a2 2 0 01-2-2V6a2 2 0 012-2h1V2h2zm10 8H5v9h14v-9zm-4.5 2a2.5 2.5 0 11-5 0 2.5 2.5 0 015 0z"/></svg>
                 <span>DBG</span>
               </button>
               <button class="ov-btn" id="fav-ov-btn" onclick="toggleFavCur()" title="Favorilere Ekle">
@@ -6169,6 +6168,12 @@ let dpadLastKey=null, dpadLastTime=0;
 // için kullanılır (bkz. resolveEpgId, EPG bölümü).
 let epgNames={};
 let vodDirectAttemptToken=0; // vodPlayDirectWithFallback watchdog'unun eski denemeleri geçersiz kılması için
+let vodPlaySessionId=0; // [fix: "ses watchdog'u token karışıklığından hep iptal oluyordu"] vodDirectAttemptToken
+                          // her proxy/retry ADIMINDA da artıyor (vodPlayDirectWithFallback içinde), bu yüzden
+                          // 4sn sonra kontrol yapan bir watchdog için güvenilir değil — arada başka bir adıma
+                          // geçilmiş olsa bile aynı FİLM oynatılmaya devam ediyor olabilir. Bu ayrı sayaç
+                          // SADECE loadVodStream() her çağrıldığında (gerçekten yeni bir film/bölüm
+                          // seçildiğinde) artar; watchdog'lar bunu kıyaslar.
 let vodProbeRan=false; // [tanı v2] aynı içerik için kaynak yoklaması yalnızca bir kez
 let vodFormatErrorStreak=0; // [fix: bkz. advance() içindeki "2 farklı adımda üst üste format hatası" notu] art arda kaç adımda MEDIA_ERR_DECODE/SRC_NOT_SUPPORTED alındığını sayar, her yeni vodPlayDirectWithFallback zincirinin (adım 0) başında sıfırlanır.
 let favs=new Set(), curFit='contain';
@@ -13792,96 +13797,63 @@ document.addEventListener('click',ev=>{
    tek hata mesajı "Yüklenemedi" idi. Artık VOD/dizi bölümü oynatma da
    canlı yayındaki (streamLoad) proxy zinciri + format algılama +
    hata kurtarma mantığını kullanıyor: sırayla .m3u8→HLS.js,
-   .mp4/.webm/.ogg/.mov gibi tarayıcının native oynatabildiği formatlar
-   ve markalanmamış/uzantısız linkler için native <video>, bunlar patlarsa
-   STREAM_PROXY → STREAM_PROXY2 zinciriyle CORS/Referer engelini aşmayı
-   dener. .avi/.wmv/.mkv (H.264 dışı codec) gibi tarayıcının hiçbir
-   şekilde native çözemeyeceği container'lar için de aynı zincir denenir
-   (bazı .mkv/.avi dosyaları H.264+AAC içerdiğinden tarayıcı yine de
-   oynatabilir); son çare olarak kullanıcıya "tarayıcıda oynatılamıyor,
-   yeni sekmede aç" seçeneği sunulur — bu, codec desteğinin tarayıcı
-   seviyesinde bir kısıt olması nedeniyle JS ile aşılamayacak tek durum. */
-/* [teşhis modu] Önceki denemeler ("codec kontrolü", "byte-count
-   watchdog") sessizce return ediyordu ve gerçek sorunu göremedik. Artık
-   HER adım vodDebugLog'a yazılıyor (panel: sağ üstteki (i) veya debug
-   ikonuyla açılır) — hangi dala girdiğini, codec/track verisini ve
-   byte-count değerlerini görüp doğru teşhisi koyduktan sonra bu logları
-   sadeleştireceğiz. */
+/* [fix: "video oynuyor ama ses hiç yok" — .mkv/native container, eac3/ac3]
+   Teşhis doğrulandı: sorun bu tür akışlarda hls.js'e HİÇ girilmemesi —
+   .mkv/.avi gibi native container'lar doğrudan <video> ile açılıyor
+   (vodPlayDirectWithFallback), yani MediaSource/hls.js kontrollerinin
+   hiçbiri geçerli değil. Native <video>'da Chrome/WebView video
+   codec'ini (H.264/HEVC) sorunsuz oynatabilir ama konteyner içindeki
+   EAC3/AC3/DTS gibi ses codec'lerini decode edemez — video akar, ses
+   sessiz kalır, hiçbir hata fırlamaz.
+   Çözüm: <video>'nun salt-okunur webkitAudioDecodedByteCount sayacını
+   (yan etkisiz — AudioContext/MediaElementSource KULLANMIYORUZ, o CORS'lu
+   akışlarda sesi kalıcı susturabiliyordu) film birkaç saniye oynadıktan
+   sonra kontrol ediyoruz. 0 ise ses hiç decode edilmiyor demektir —
+   kullanıcıyı doğrudan "Harici Oynatıcı"ya yönlendiriyoruz (VLC/MX
+   Player native codec'lere eriştiği için bu akışları sorunsuz çalar). */
 let __vodByteWatchdogArmed=false;
 function vodArmDecodedByteCountWatchdog(){
-  vodDebugLog('[SES-TEŞHİS] watchdog kuruluyor (armed='+__vodByteWatchdogArmed+')','info');
-  try{ const p=document.getElementById('vod-debug-panel'); if(p) p.classList.add('show'); }catch(e){}
-  if(__vodByteWatchdogArmed){ vodDebugLog('[SES-TEŞHİS] watchdog zaten kurulu, atlanıyor','info'); return; }
+  if(__vodByteWatchdogArmed) return;
   __vodByteWatchdogArmed=true;
-  const myToken=vodDirectAttemptToken;
+  const mySession=vodPlaySessionId; // [fix] vodDirectAttemptToken proxy/retry
+  // adımlarında da arttığı için güvenilmezdi — bu ayrı sayaç sadece
+  // gerçekten yeni bir film/bölüm seçildiğinde değişir.
   setTimeout(()=>{
     try{
-      vodDebugLog('[SES-TEŞHİS] watchdog tetiklendi (4sn sonra) — token='+myToken+' güncelToken='+vodDirectAttemptToken,'info');
-      if(vodDirectAttemptToken!==myToken){ vodDebugLog('[SES-TEŞHİS] iptal: başka video yüklendi','info'); return; }
-      if(!vid){ vodDebugLog('[SES-TEŞHİS] iptal: vid yok','info'); return; }
-      vodDebugLog('[SES-TEŞHİS] vid.paused='+vid.paused+' vid.muted='+vid.muted+' vid.volume='+vid.volume+' vid.currentTime='+vid.currentTime.toFixed(2),'info');
-      if(vid.paused||vid.muted||vid.volume<=0){ vodDebugLog('[SES-TEŞHİS] iptal: kasıtlı sessizlik/duraklatma','info'); return; }
-      vodDebugLog('[SES-TEŞHİS] webkitAudioDecodedByteCount='+vid.webkitAudioDecodedByteCount+' (tip:'+typeof vid.webkitAudioDecodedByteCount+')','info');
-      vodDebugLog('[SES-TEŞHİS] mozHasAudio='+vid.mozHasAudio+' audioTracks.length='+(vid.audioTracks&&vid.audioTracks.length),'info');
-      if(typeof vid.webkitAudioDecodedByteCount==='undefined'){ vodDebugLog('[SES-TEŞHİS] iptal: bu tarayıcıda webkitAudioDecodedByteCount API\'si yok','warn'); return; }
-      if(vid.currentTime<1){ vodDebugLog('[SES-TEŞHİS] iptal: currentTime<1, henüz erken','info'); return; }
+      if(vodPlaySessionId!==mySession) return; // kullanıcı başka bir içeriğe geçti
+      if(!vid || vid.paused || vid.muted || vid.volume<=0) return; // kasıtlı sessizlik, kontrol dışı
+      if(typeof vid.webkitAudioDecodedByteCount==='undefined') return; // bu sayaç yalnızca WebKit/Chromium'da var
+      if(vid.currentTime<1 || vid.readyState<3) return; // henüz yeterince oynamadı
       if(vid.webkitAudioDecodedByteCount===0){
-        vodDebugLog('[SES-TEŞHİS] SONUÇ: byteCount=0 → ses decode edilmiyor, uyarı gösteriliyor','error');
+        vodDebugLog('Ses decode edilmiyor (webkitAudioDecodedByteCount=0) — muhtemelen eac3/ac3/dts, "Harici Oynatıcı" öneriliyor','warn');
         if(typeof toast==='function'){
-          toast('Bu film 5.1/Dolby (eac3) ses ile geliyor, tarayıcı bunu çalamıyor. Ses için "Harici Oynatıcı" ile açmanız önerilir.','err');
+          toast('Bu film 5.1/Dolby ses ile geliyor, tarayıcı bunu çalamıyor. Ses için "Harici Oynatıcı" ile açmanız önerilir.','err');
         }
         try{
           const extBtn=document.querySelector('.ov-keep-tv[onclick*="openCurrentInExternalPlayer"]');
-          if(extBtn){ extBtn.classList.add('umit-audio-codec-hint'); vodDebugLog('[SES-TEŞHİS] Harici Oynatıcı butonu vurgulandı (bulundu='+!!extBtn+')','info'); }
-          else vodDebugLog('[SES-TEŞHİS] UYARI: .ov-keep-tv butonu DOM\'da bulunamadı','warn');
-        }catch(e){ vodDebugLog('[SES-TEŞHİS] buton vurgulama hatası: '+e,'error'); }
-      } else {
-        vodDebugLog('[SES-TEŞHİS] SONUÇ: byteCount>0 → ses decode ediliyor görünüyor, sorun başka yerde olmalı','warn');
+          if(extBtn) extBtn.classList.add('umit-audio-codec-hint');
+        }catch(e){}
       }
-    }catch(e){ vodDebugLog('[SES-TEŞHİS] watchdog HATASI: '+e,'error'); }
+    }catch(e){}
   },4000);
 }
 function vodCheckAudioCodecSupport(hlsInst){
-  vodDebugLog('[SES-TEŞHİS] vodCheckAudioCodecSupport çağrıldı, hlsInst='+!!hlsInst,'info');
   try{
-    if(!hlsInst){ vodDebugLog('[SES-TEŞHİS] iptal: hlsInst yok','warn'); return; }
-    vodDebugLog('[SES-TEŞHİS] audioTracks.length='+(hlsInst.audioTracks&&hlsInst.audioTracks.length)+' currentAudioTrack='+hlsInst.audioTrack,'info');
-    if(hlsInst.audioTracks && hlsInst.audioTracks.length){
-      hlsInst.audioTracks.forEach((t,i)=>{
-        vodDebugLog('[SES-TEŞHİS] track['+i+']: name='+(t.name||'?')+' lang='+(t.lang||'?')+' attrs='+JSON.stringify(t.attrs||{}),'info');
-      });
-    }
-    vodDebugLog('[SES-TEŞHİS] levels.length='+(hlsInst.levels&&hlsInst.levels.length)+' currentLevel='+hlsInst.currentLevel,'info');
-    if(hlsInst.levels && hlsInst.levels.length){
-      const lvl0=hlsInst.levels[hlsInst.currentLevel]||hlsInst.levels[0];
-      vodDebugLog('[SES-TEŞHİS] currentLevel.audioCodec='+(lvl0&&lvl0.audioCodec)+' videoCodec='+(lvl0&&lvl0.videoCodec),'info');
-    }
+    if(!hlsInst) return;
     let codec=null;
     if(hlsInst.audioTracks && hlsInst.audioTracks.length){
       const activeTrack=hlsInst.audioTracks[hlsInst.audioTrack]||hlsInst.audioTracks[0];
       codec=activeTrack&&activeTrack.attrs&&(activeTrack.attrs['CODECS']||activeTrack.attrs.CODECS);
-      vodDebugLog('[SES-TEŞHİS] track\'ten okunan codec='+codec,'info');
     }
     if(!codec && hlsInst.levels && hlsInst.levels.length){
       const lvl=hlsInst.levels[hlsInst.currentLevel]||hlsInst.levels[0];
       codec=lvl&&lvl.audioCodec;
-      vodDebugLog('[SES-TEŞHİS] level\'dan okunan codec='+codec,'info');
     }
-    if(!codec){
-      vodDebugLog('[SES-TEŞHİS] codec hiçbir yerde bulunamadı → byte-count watchdog\'a düşülüyor','warn');
-      try{ const p=document.getElementById('vod-debug-panel'); if(p) p.classList.add('show'); }catch(e){}
-      vodArmDecodedByteCountWatchdog();
-      return;
-    }
+    if(!codec){ vodArmDecodedByteCountWatchdog(); return; }
     const mime='audio/mp4; codecs="'+codec+'"';
-    const msSupport=(typeof MediaSource!=='undefined');
-    const supported=msSupport&&MediaSource.isTypeSupported ? MediaSource.isTypeSupported(mime) : true;
-    vodDebugLog('[SES-TEŞHİS] mime="'+mime+'" MediaSource var mı='+msSupport+' isTypeSupported sonucu='+supported,'info');
-    if(supported){
-      vodDebugLog('[SES-TEŞHİS] MIME destekleniyor görünüyor → yine de byte-count watchdog kuruluyor (yanlış-pozitif ihtimaline karşı)','info');
-      vodArmDecodedByteCountWatchdog();
-      return;
-    }
+    const supported=(typeof MediaSource!=='undefined'&&MediaSource.isTypeSupported)
+      ? MediaSource.isTypeSupported(mime) : true;
+    if(supported){ vodArmDecodedByteCountWatchdog(); return; } // isTypeSupported bazı WebView'larda yanlış true dönebiliyor, yine de gerçek decode kontrolü yapıyoruz
     vodDebugLog('UYARI: ses codec\'i cihazda desteklenmiyor ('+codec+') — alternatif ses parçası aranıyor','warn');
     // Alternatif (desteklenen) bir audio track var mı diye bak
     if(hlsInst.audioTracks && hlsInst.audioTracks.length>1){
@@ -13890,7 +13862,6 @@ function vodCheckAudioCodecSupport(hlsInst){
         const t=hlsInst.audioTracks[i];
         const tc=t&&(t.attrs&&(t.attrs['CODECS']||t.attrs.CODECS))||'';
         const tSupported=tc?((typeof MediaSource!=='undefined'&&MediaSource.isTypeSupported)?MediaSource.isTypeSupported('audio/mp4; codecs="'+tc+'"'):true):true;
-        vodDebugLog('[SES-TEŞHİS] alternatif track['+i+'] codec='+tc+' destekleniyor mu='+tSupported,'info');
         if(tSupported){
           hlsInst.audioTrack=i;
           vodDebugLog('ses parçası değiştirildi → idx '+i,'info');
@@ -13952,6 +13923,7 @@ function loadVodStream(url){
   vid.classList.remove('video-js','vjs-fluid','vjs-16-9','vjs-4-3','vjs-default-skin','vjs-paused','vjs-playing','vjs-has-started','vjs-user-inactive','vjs-user-active','vjs-controls-disabled');
   vid.removeAttribute('data-vjs-player');
   ++vodDirectAttemptToken;
+  ++vodPlaySessionId;
   __vodByteWatchdogArmed=false; // yeni film için watchdog yeniden kurulabilsin
   vid.pause(); vid.removeAttribute('src'); vid.load();
   vid.dataset.fit=curFit;
@@ -14008,7 +13980,7 @@ function loadVodStream(url){
 
   vodDebugLog('▶ VOD başlatılıyor: '+url,'info');
   vodDebugLog('karar: isM3u8='+isM3u8+' isRawTsVod='+isRawTsVod+' needsDirect='+needsDirect+' needsStreamProxy='+needsStreamProxy+' needsXtreamResolve='+needsXtreamResolve);
-  vodDebugLog('[SES-TEŞHİS] uzantı analizi: url son 40 karakter="'+url.slice(-40)+'" isM3u8='+isM3u8+' → '+(isM3u8?'HLS.js yoluna girecek (ses teşhis kodu burada çalışır)':'NATIVE <video> veya başka bir motora girecek (ses teşhis kodu ÇALIŞMAZ, ayrıca loglanacak)'),'warn');
+
 
   // [fix: VOD .ts yayınları — mpegts.js ile doğrudan demux]
   if(isRawTsVod && typeof mpegts!=='undefined'){
@@ -14215,7 +14187,6 @@ function loadVodStream(url){
     // proxy 401'ine de mixed-content engeline de takılmaz. Yoksa eski davranış.
     const httpsCand = xtHttpsUpgradeUrl(url);
     if(httpsCand) vodDebugLog('HTTPS yükseltme deneniyor (server_info.https_port): '+httpsCand,'info');
-    vodDebugLog('[SES-TEŞHİS] NATIVE <video> yoluna girildi (hls.js YOK, MediaSource/isTypeSupported kontrolü GEÇERSİZ) — directFirst='+directFirst,'warn');
     vodArmDecodedByteCountWatchdog();
     vodPlayDirectWithFallback(url,httpsCand||(directFirst?url:buildStreamProxyUrl(url,null,STREAM_PROXY3)),0,false,{needsDirect,needsXtreamResolve,httpsFirst:httpsCand||''});
   }
