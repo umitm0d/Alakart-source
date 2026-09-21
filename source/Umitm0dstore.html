@@ -12099,6 +12099,7 @@ body.low-perf .alarm-text {
       transition: transform 0.1s ease;
     }
     .sohbet-reaction-chip:active { transform: scale(0.94); }
+    .sohbet-reaction-chip { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
     .sohbet-reaction-chip.mine {
       border-color: rgba(0,255,136,0.4);
       background: rgba(0,255,136,0.12);
@@ -46533,6 +46534,117 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         showToast('Tepki işlenemedi, tekrar dene.', 'error');
       }
     }
+    // ---------- Tepki verenleri gör (chip'e UZUN BAS / sağ tık) ----------
+    // Normal dokunuş tepkiyi ekler/kaldırır; uzun basınca o mesajın tepki verenleri
+    // emoji sekmeleriyle listelenir. Veri zaten sohbetMessagesCache'teki
+    // reactions = { emoji: {uid:true} } alanından gelir, isimler forumUserIndex'ten.
+    let sohbetReactorsLongPressAt = 0;
+    function closeSohbetReactorsModal() {
+      const m = document.getElementById('sohbetReactorsModal');
+      if (m) { m.remove(); unlockBodyScroll(); }
+    }
+    async function openSohbetReactorsModal(msgId, startEmoji) {
+      const msg = sohbetMessagesCache && sohbetMessagesCache[msgId];
+      const reactions = (msg && msg.reactions) || {};
+      const byEmoji = {};
+      SOHBET_REACTION_EMOJIS.forEach(em => {
+        const uids = Object.keys(reactions[em] || {}).filter(u => reactions[em][u]);
+        if (uids.length) byEmoji[em] = uids;
+      });
+      const emojis = Object.keys(byEmoji);
+      if (!emojis.length) return;
+      closeSohbetReactorsModal();
+      const modal = document.createElement('div');
+      modal.id = 'sohbetReactorsModal';
+      modal.style.cssText = 'position:fixed; inset:0; z-index:100020; background:rgba(0,0,0,0.85); display:flex; align-items:center; justify-content:center; padding:20px;';
+      modal.innerHTML = `
+        <div style="width:100%; max-width:380px; max-height:75vh; display:flex; flex-direction:column; background:var(--card); border:1px solid rgba(255,90,120,0.3); border-radius:18px; padding:16px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
+            <div style="color:var(--text); font-size:15px; font-weight:600;"><i class="fas fa-heart" style="color:#ff5a78; margin-right:6px;"></i>Tepki verenler</div>
+            <button type="button" id="sohbetReactorsClose" style="background:none; border:none; color:#9a9aa8; font-size:18px; cursor:pointer;"><i class="fas fa-times"></i></button>
+          </div>
+          <div id="sohbetReactorsTabs" style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;"></div>
+          <div id="sohbetReactorsList" style="overflow-y:auto; display:flex; flex-direction:column; gap:8px; color:#9a9aa8; font-size:13px;"><div style="text-align:center; padding:16px 0;"><i class="fas fa-spinner fa-spin"></i> Yükleniyor...</div></div>
+        </div>`;
+      document.body.appendChild(modal);
+      lockBodyScroll();
+      modal.addEventListener('click', (e) => { if (e.target === modal) closeSohbetReactorsModal(); });
+      modal.querySelector('#sohbetReactorsClose').addEventListener('click', closeSohbetReactorsModal);
+
+      const allUids = [...new Set(emojis.flatMap(em => byEmoji[em]))];
+      const info = {};
+      try {
+        const snaps = await Promise.all(allUids.map(uid => firebaseDB.ref('forumUserIndex/' + uid).once('value').catch(() => null)));
+        allUids.forEach((uid, i) => { info[uid] = (snaps[i] && snaps[i].val()) || {}; });
+      } catch (e) { console.error('Tepki verenler yüklenemedi:', e); }
+
+      const tabsEl = modal.querySelector('#sohbetReactorsTabs');
+      const listEl = modal.querySelector('#sohbetReactorsList');
+      let active = byEmoji[startEmoji] ? startEmoji : 'ALL';
+      function render() {
+        const tabs = [['ALL', 'Hepsi', allUids.length]].concat(emojis.map(em => [em, em, byEmoji[em].length]));
+        tabsEl.innerHTML = tabs.map(([key, label, n]) => {
+          const on = key === active;
+          return `<button type="button" data-tab="${key}" style="border-radius:12px; padding:4px 10px; font-size:12.5px; cursor:pointer; border:1px solid ${on ? 'rgba(0,255,136,0.4)' : 'rgba(255,255,255,0.12)'}; background:${on ? 'rgba(0,255,136,0.12)' : 'rgba(255,255,255,0.04)'}; color:${on ? '#00ff88' : '#c8c8d4'};">${label} ${n}</button>`;
+        }).join('');
+        // "Hepsi": kişi başına, verdiği tüm emojiler yan yana
+        const rows = (active === 'ALL' ? allUids : byEmoji[active]).map(uid => {
+          const ems = active === 'ALL' ? emojis.filter(em => byEmoji[em].includes(uid)).join(' ') : active;
+          const u = info[uid] || {};
+          const name = escapeHtml(u.name || 'Kullanıcı');
+          const photo = safePhotoUrl(forumGetLivePhoto(uid, ''));
+          try { forumEnsurePhotoLoaded(uid, () => {}); } catch (_) {}
+          const avatar = photo
+            ? `<img src="${escapeHtml(photo)}" alt="" style="width:34px; height:34px; border-radius:50%; object-fit:cover;">`
+            : `<div style="width:34px; height:34px; border-radius:50%; background:rgba(255,255,255,0.08); display:flex; align-items:center; justify-content:center;"><i class="fas fa-user" style="color:var(--text-secondary); font-size:13px;"></i></div>`;
+          return `<div class="sohbetReactorRow" data-uid="${escapeHtml(uid)}" data-name="${name}" style="display:flex; align-items:center; gap:10px; background:rgba(255,255,255,0.04); border-radius:12px; padding:8px 12px; cursor:pointer;">
+            ${avatar}<div style="flex:1; min-width:0; color:var(--text); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${name}</div><div style="font-size:16px;">${ems}</div></div>`;
+        }).join('');
+        listEl.innerHTML = rows;
+      }
+      render();
+      tabsEl.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-tab]');
+        if (b) { active = b.dataset.tab; render(); }
+      });
+      listEl.addEventListener('click', (e) => {
+        const row = e.target.closest('.sohbetReactorRow');
+        if (!row) return;
+        closeSohbetReactorsModal();
+        if (typeof openForumUserProfileModal === 'function') openForumUserProfileModal(row.dataset.uid, row.dataset.name || '');
+      });
+    }
+    (function initSohbetReactorsLongPress() {
+      const listEl = document.getElementById('sohbetMessagesList');
+      if (!listEl) return;
+      let timer = null, sx = 0, sy = 0;
+      const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
+      const fire = (chip) => {
+        sohbetReactorsLongPressAt = Date.now();
+        try { if (navigator.vibrate) navigator.vibrate(15); } catch (_) {}
+        openSohbetReactorsModal(chip.dataset.msgId, chip.dataset.emoji);
+      };
+      listEl.addEventListener('touchstart', (e) => {
+        const chip = e.target.closest('.sohbet-reaction-chip');
+        if (!chip) return;
+        const t = e.touches[0]; sx = t.clientX; sy = t.clientY;
+        clear();
+        timer = setTimeout(() => { timer = null; fire(chip); }, 450);
+      }, { passive: true });
+      listEl.addEventListener('touchmove', (e) => {
+        const t = e.touches[0];
+        if (timer && (Math.abs(t.clientX - sx) > 10 || Math.abs(t.clientY - sy) > 10)) clear();
+      }, { passive: true });
+      listEl.addEventListener('touchend', clear, { passive: true });
+      listEl.addEventListener('touchcancel', clear, { passive: true });
+      // Masaüstü: sağ tık. Mobilde uzun basınca çıkan sistem menüsünü de chip üzerinde engelle.
+      listEl.addEventListener('contextmenu', (e) => {
+        const chip = e.target.closest('.sohbet-reaction-chip');
+        if (!chip) return;
+        e.preventDefault();
+        if (Date.now() - sohbetReactorsLongPressAt > 700) fire(chip);
+      });
+    })();
     function sohbetReactionBarHtml(msgId, reactions) {
       const counts = sohbetReactionCounts(reactions);
       const myUid = currentUser ? currentUser.uid : null;
@@ -46957,6 +47069,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       const reactionChip = e.target.closest('.sohbet-reaction-chip');
       if (reactionChip) {
+        // Uzun basma "kimler tepki verdi" listesini açtıysa, parmak kalkınca gelen
+        // click tepkiyi geri almasın/eklemesin.
+        if (Date.now() - sohbetReactorsLongPressAt < 700) return;
         toggleSohbetMessageReaction(reactionChip.dataset.msgId, reactionChip.dataset.emoji);
         return;
       }
