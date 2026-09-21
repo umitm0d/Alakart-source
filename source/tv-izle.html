@@ -10856,7 +10856,7 @@ document.getElementById('vodContinueRow').addEventListener('click',function(ev){
   const idx=parseInt(card.dataset.recentIdx,10);
   const rec=discoverState.recent[idx];
   if(!rec) return;
-  openRecentlyWatchedItem(rec);
+  openRecentlyWatchedItem(rec,card);
 });
 function renderVodGrid(searchTerm){
   renderVodContinueRow();
@@ -11087,9 +11087,18 @@ async function _openSeriesDetailInner(series){
 function backToDetailInfo(){
   openSeries=null;
   if(dmCurItem){
+    // [fix: "dizi/film modalda hafif takılmalar"] Burada eskiden TAM
+    // openDetailModal() tekrar çağrılıyordu — bu da modalın display/dm-in
+    // sıfırlama+rAF zincirini, TMDB fetch'ini ve flyPosterIntoModal'ı flip
+    // animasyonunun ORTASINDA yeniden tetikliyordu: iki ayrı animasyon
+    // zinciri üst üste binip gözle görülür bir takılmaya yol açıyordu.
+    // Burada modal zaten açık — sadece #dmBody içeriğini (bilgi görünümüne)
+    // yeniden kurmak yeterli; TMDB verisi svCtx'te zaten önbellekte.
+    const item=dmCurItem, isVod=dmCurIsVod, myToken=dmFetchToken;
     dmFlipTo(()=>{
       renderDetailModalShell();
-      openDetailModal(dmCurItem,dmCurIsVod);
+      document.getElementById('dmPoster').src=item.poster||'';
+      if(isVod) svMovieModalInit(item,myToken); else svSeriesModalInit(item,myToken);
     });
   }else{
     closeDetailModal();
@@ -12231,12 +12240,12 @@ function svMyRowsHtml(){
          discoverRowHtml('Listem',discoverState.myrows.list,(it,i)=>svMyCardHtml(it,i,'list'))+
          discoverRowHtml('Favorilerim',discoverState.myrows.fav,(it,i)=>svMyCardHtml(it,i,'fav'));
 }
-function svMyOpen(it){
+function svMyOpen(it,originCardEl){
   if(!it) return;
   const isVod=it.k==='vod';
   const found=(isVod?vodList:seriesList).find(v=>String(v.id)===String(it.id));
-  if(found) openDetailModal(found,isVod);
-  else openDiscoverItem({title:it.t,media_type:isVod?'movie':'tv',poster:it.p||''});
+  if(found) openDetailModal(found,isVod,originCardEl);
+  else openDiscoverItem({title:it.t,media_type:isVod?'movie':'tv',poster:it.p||''},originCardEl);
 }
 function renderDiscoverView(){
   svListDirty=false;
@@ -12278,7 +12287,7 @@ document.getElementById('discoverview').addEventListener('click',(ev)=>{
       if(it){ svSerSet(kind,it.key,false); toast(kind==='fav'?'Favorilerden çıkarıldı':'Listeden çıkarıldı'); renderDiscoverView(); }
       return;
     }
-    svMyOpen(it);
+    svMyOpen(it,mlCard);
     return;
   }
   const heroSlide=ev.target.closest('[data-hero-id]');
@@ -12288,7 +12297,7 @@ document.getElementById('discoverview').addEventListener('click',(ev)=>{
     const item=discoverState.hero.find(h=>h.id===id && h.media_type===type);
     if(!item) return;
     const poster=discoverPosterUrl(item.poster_path);
-    openDiscoverItem({title:item.title||item.name||'',media_type:type,poster:poster||''});
+    openDiscoverItem({title:item.title||item.name||'',media_type:type,poster:poster||''},heroSlide);
     return;
   }
   const recentCard=ev.target.closest('[data-recent-idx]');
@@ -12296,7 +12305,7 @@ document.getElementById('discoverview').addEventListener('click',(ev)=>{
     const idx=parseInt(recentCard.dataset.recentIdx,10);
     const rec=discoverState.recent[idx];
     if(!rec) return;
-    openRecentlyWatchedItem(rec);
+    openRecentlyWatchedItem(rec,recentCard);
     return;
   }
   const card=ev.target.closest('[data-disc-idx]');
@@ -12307,22 +12316,22 @@ document.getElementById('discoverview').addEventListener('click',(ev)=>{
   const item=src[idx];
   if(!item) return;
   const poster=discoverPosterUrl(item.poster_path);
-  openDiscoverItem({title:item.title||item.name||'',media_type:type,poster:poster||''});
+  openDiscoverItem({title:item.title||item.name||'',media_type:type,poster:poster||''},card);
 });
 
 /* "Kaldığın Yerde" kartına tıklanınca — TMDB'de arama yapan
    openDiscoverItem'ın aksine, içerik zaten kullanıcının KENDİ
    kütüphanesinden geldiği için doğrudan vodList/seriesList içinde id ile
    bulunup normal detay modalı (dizilerse sezon/bölüm ekranıyla) açılır. */
-function openRecentlyWatchedItem(rec){
+function openRecentlyWatchedItem(rec,originCardEl){
   if(rec.kind==='vod'){
     const item=vodList.find(v=>String(v.id)===String(rec.id));
     if(!item){ toast('İçerik kütüphanenizde bulunamadı','warn'); return; }
-    openDetailModal(item,true);
+    openDetailModal(item,true,originCardEl);
   }else{
     const series=seriesList.find(s=>String(s.id)===String(rec.seriesId));
     if(!series){ toast('Dizi kütüphanenizde bulunamadı','warn'); return; }
-    openDetailModal(series,false);
+    openDetailModal(series,false,originCardEl);
   }
 }
 
@@ -12439,8 +12448,9 @@ async function initDiscoverView(force){
 
 /* ── KÜTÜPHANEDE ARA ── */
 let libSearchToken=0;
-function openDiscoverItem(item){
+function openDiscoverItem(item,originCardEl){
   const myToken=++libSearchToken;
+  libSearchOriginEl=originCardEl||null;
   const m=document.getElementById('libSearchModal');
   m.classList.add('show');
   document.getElementById('lsTitle').textContent=item.title;
@@ -12451,6 +12461,9 @@ function openDiscoverItem(item){
   resBox.style.display='none'; resBox.innerHTML='';
   searchAllListsFor(item, myToken);
 }
+let libSearchOriginEl=null; // [flip fix: "Keşfet'te flip animasyonu yok"] Keşfet kartından açılan
+  // arama/detay zincirinde orijin kartı taşımak için (Filmler/Diziler grid'indeki
+  // originCardEl deseniyle aynı amaç) — modal kapanınca sıfırlanır.
 function closeLibSearchModal(){
   libSearchToken++; // devam eden taramayı geçersiz kıl
   document.getElementById('libSearchModal').classList.remove('show');
@@ -12561,10 +12574,11 @@ function renderLibSearchResults(matches,item){
    launch() akışından geçmesi — kategoriler, EPG eşleşmesi vb. için —
    daha güvenli). */
 function openLibSearchResult(m){
+  const originEl=libSearchOriginEl; libSearchOriginEl=null;
   closeLibSearchModal();
   const plIdx=pls.findIndex(p=>p.name===m.plName);
   if(plIdx===actPl){
-    openDetailModal(m.item,m.isVod);
+    openDetailModal(m.item,m.isVod,originEl);
     return;
   }
   if(confirm(`Bu içerik "${m.plName}" listesinde bulundu. Şimdi o listeye geçilsin mi?`)){
@@ -12573,7 +12587,7 @@ function openLibSearchResult(m){
       // launch() canlıya döner; kullanıcının aradığı içeriği hemen
       // açmak için ilgili moda geçip detay modalını gösteriyoruz.
       setMediaMode(m.isVod?'vod':'series');
-      openDetailModal(m.item,m.isVod);
+      openDetailModal(m.item,m.isVod,originEl);
     });
   }
 }
@@ -12728,7 +12742,14 @@ function openDetailModal(item,isVod,originCardEl){
   document.getElementById('dmBody').scrollTop=0;
   document.getElementById('dmPoster').src=item.poster||'';
   setDmBg(item.poster||'');
-  if(originCardEl) flyPosterIntoModal(originCardEl);
+  // [fix: "dizi/film modalda hafif takılmalar"] flyPosterIntoModal kendi içinde
+  // getBoundingClientRect() çağırıyor — bu senkron bir layout (reflow)
+  // zorlar. Modalın kendi 'dm-in' transition'ını başlatan rAF çiftiyle TAM
+  // aynı anda tetiklenirse tarayıcı aynı karede hem reflow hem de yeni bir
+  // compositor katmanı kurmak zorunda kalıyor, bu da görünür bir sıçrama/
+  // takılma yaratıyordu. Bir adım geciktirip modalın giriş transition'ı
+  // zaten hareket etmeye başladıktan sonra kurulmasını sağlıyoruz.
+  if(originCardEl){ requestAnimationFrame(()=>requestAnimationFrame(()=>flyPosterIntoModal(originCardEl))); }
   removeDmTrailerOverlay();
   if(!isVod){ svSeriesModalInit(item,myToken); return; }
   svMovieModalInit(item,myToken); return;
@@ -12982,16 +13003,31 @@ function renderDetailActions(item,isVod){
    kapanışta (modal→kart) aynı klonlama/animasyon mantığı kullanılır,
    sadece from/to rect'leri ve görünürlük gizleme hedefi yer değiştirir. */
 function _dmFlipFly(fromEl,fromRect,toRect,srcUrl,hideEl,onDone){
+  // [fix: "dizi/film modalda hafif takılmalar"] Eskiden left/top/width/height
+  // animasyonluydu — bunlar her frame'de layout (reflow) tetikleyen özellikler,
+  // ve tam da detay modalının kendi açılış transition'ı (opacity/transform,
+  // compositor'da çalışır) ile AYNI ANDA koşuyordu. İki ayrı animasyon
+  // pipeline'ı (layout thread + compositor) çakışınca düşük güçlü
+  // cihazlarda (Android WebView) gözle görülür bir "takılma" hissi
+  // oluşuyordu. Artık klasik FLIP tekniği: klon HEDEF konum/boyutta sabit
+  // kuruluyor, sadece başlangıç farkı kadar transform:translate+scale ile
+  // GERİYE kaydırılıyor, sonra tek bir 'transform' geçişiyle 0'a getiriliyor
+  // — transform/opacity dışında hiçbir şey animasyonlu değil, tamamen
+  // compositor'da çalışır, reflow'a girmez.
   const clone=document.createElement('div');
   clone.className='dm-flip-clone';
-  clone.style.cssText=`position:fixed;z-index:70;pointer-events:none;`+
-    `left:${fromRect.left}px;top:${fromRect.top}px;`+
-    `width:${fromRect.width}px;height:${fromRect.height}px;`+
-    `border-radius:${getComputedStyle(fromEl).borderRadius};overflow:hidden;`+
+  const scaleX=fromRect.width/toRect.width, scaleY=fromRect.height/toRect.height;
+  const dx=fromRect.left-toRect.left, dy=fromRect.top-toRect.top;
+  const toRadius=toRect.__radius||getComputedStyle(fromEl).borderRadius;
+  const fromRadius=getComputedStyle(fromEl).borderRadius;
+  clone.style.cssText=`position:fixed;z-index:70;pointer-events:none;will-change:transform,border-radius,opacity;`+
+    `left:${toRect.left}px;top:${toRect.top}px;`+
+    `width:${toRect.width}px;height:${toRect.height}px;`+
+    `border-radius:${fromRadius};overflow:hidden;`+
     `box-shadow:0 12px 32px rgba(0,0,0,.45);`+
-    `transition:left .42s cubic-bezier(.16,1,.3,1),top .42s cubic-bezier(.16,1,.3,1),`+
-    `width .42s cubic-bezier(.16,1,.3,1),height .42s cubic-bezier(.16,1,.3,1),`+
-    `border-radius .42s cubic-bezier(.16,1,.3,1),opacity .42s ease;`;
+    `transform-origin:top left;`+
+    `transform:translate(${dx}px,${dy}px) scale(${scaleX},${scaleY});`+
+    `transition:transform .42s cubic-bezier(.16,1,.3,1),border-radius .42s cubic-bezier(.16,1,.3,1),opacity .42s ease;`;
   if(srcUrl){
     const img=document.createElement('img');
     img.src=srcUrl;
@@ -13002,11 +13038,8 @@ function _dmFlipFly(fromEl,fromRect,toRect,srcUrl,hideEl,onDone){
   if(hideEl) hideEl.style.visibility='hidden';
 
   requestAnimationFrame(()=>{
-    clone.style.left=toRect.left+'px';
-    clone.style.top=toRect.top+'px';
-    clone.style.width=toRect.width+'px';
-    clone.style.height=toRect.height+'px';
-    clone.style.borderRadius=toRect.__radius||getComputedStyle(fromEl).borderRadius;
+    clone.style.transform='translate(0,0) scale(1,1)';
+    clone.style.borderRadius=toRadius;
   });
 
   const cleanup=()=>{
@@ -13015,7 +13048,7 @@ function _dmFlipFly(fromEl,fromRect,toRect,srcUrl,hideEl,onDone){
     if(onDone) onDone();
   };
   clone.addEventListener('transitionend',(ev)=>{
-    if(ev.propertyName==='width') cleanup();
+    if(ev.propertyName==='transform') cleanup();
   });
   setTimeout(cleanup,520); // güvenlik ağı: transitionend kaçırılırsa
 }
