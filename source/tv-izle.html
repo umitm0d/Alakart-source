@@ -5836,6 +5836,9 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
           <span class="as-collapse-chev">›</span>
         </button>
         <div class="as-collapse-body" id="as-collapse-data">
+          <button class="as-row" onclick="asSetDlProxy()">
+            <span class="as-row-t">İndirme Sunucusu</span><span id="as-dlproxy-v" style="margin-left:auto;margin-right:8px;font-size:.75rem;font-weight:700;color:var(--text2);">Tanımsız</span><span class="as-chev">›</span>
+          </button>
           <button class="as-row" onclick="asClearWatchHistory()">
             <span class="as-row-t">İzleme Geçmişini Temizle</span><span class="as-chev">›</span>
           </button>
@@ -6704,6 +6707,8 @@ async function spdStart(){
   try{ spdSuggest(out); }catch(_){}
 }
 spdShowLast();
+// DL_PROXY_* sabitleri dosyada daha aşağıda tanımlı (TDZ) — script bitince çalışsın
+setTimeout(dlProxyRefreshLabel,0);
 
 function openParentalLockSettings(){
   // [istek: görseldeki Çocuk Modu İçerik Seçimi] Bu placeholder daha
@@ -21145,13 +21150,53 @@ function vsUnlockTap(){
 ══════════════════════════════════════════════════════════════ */
 let dlAbortController = null;
 
+/* [fix: "İndire basınca indirmiyor, film böyle video player çıkıyor"]
+   KÖK NEDEN: Film adresleri http://IP:PORT/movie/... biçiminde. Eski kod önce fetch()
+   ile tüm filmi belleğe (blob) çekmeye çalışıyordu — https sayfadan http'ye istek
+   (mixed-content) ve CORS yüzünden hep başarısız oluyordu; sonra da catch içinde
+   window.open(url) ile adresi Chrome'da açıyordu, sunucu "attachment" başlığı
+   göndermediğinden Chrome dosyayı indirmek yerine yerleşik video oynatıcıyla açıyordu.
+   (Başarılı olsaydı bile GB'larca film RAM'e yüklenip telefon çökerdi.)
+   Tarayıcı tarafında bunu düzeltmenin yolu yok: dosyanın "Content-Disposition:
+   attachment" ile https üzerinden akıtılması gerekiyor. Bu yüzden İNDİRME SUNUCUSU
+   (download-worker.js, Cloudflare Worker) kullanılıyor: adres Ayarlar → Sistem & Veri
+   Yönetimi → İndirme Sunucusu'ndan girilir (localStorage: umittv_dl_proxy).
+   Tanımlı değilse artık oynatıcı AÇILMAZ; bağlantı kopyalanır ve ayar yolu gösterilir. */
+const DL_PROXY_KEY='umittv_dl_proxy';
+const DL_PROXY_DEFAULT='https://indir.umittv.workers.dev/?url='; // varsayılan İndirme Sunucusu (Ayarlar'dan değiştirilebilir)
+function dlProxyGet(){
+  try{ const v=(localStorage.getItem(DL_PROXY_KEY)||'').trim(); return v||DL_PROXY_DEFAULT; }catch(_){ return DL_PROXY_DEFAULT; }
+}
+function dlProxyNormalize(v){
+  v=String(v||'').trim(); if(!v) return '';
+  if(!/^https?:\/\//i.test(v)) v='https://'+v;
+  if(v.indexOf('?')<0) v=v.replace(/\/+$/,'')+'/?url=';
+  return v;
+}
+function dlBuildUrl(proxy,url,fileName){
+  return proxy+encodeURIComponent(url)+'&name='+encodeURIComponent(fileName);
+}
+function dlProxyRefreshLabel(){
+  const el=document.getElementById('as-dlproxy-v'); if(!el) return;
+  const v=dlProxyGet();
+  el.textContent=v?'Tanımlı':'Tanımsız';
+  el.style.color=v?'var(--acc)':'var(--text2)';
+}
+function asSetDlProxy(){
+  let cur=''; try{ cur=localStorage.getItem(DL_PROXY_KEY)||''; }catch(_){}
+  const v=prompt('İndirme sunucusu (Cloudflare Worker) adresi.\nÖrnek: https://indir.hesabin.workers.dev\nBoş bırakırsan kaldırılır.',cur);
+  if(v===null) return;
+  const n=dlProxyNormalize(v);
+  try{ if(n) localStorage.setItem(DL_PROXY_KEY,n); else localStorage.removeItem(DL_PROXY_KEY); }catch(_){}
+  dlProxyRefreshLabel();
+  toast(n?'İndirme sunucusu kaydedildi':'İndirme sunucusu kaldırıldı','ok');
+}
 async function downloadVodItem(item, isVod){
   if(!item || !item.url){ toast('İndirme linki bulunamadı','warn'); return; }
   const url = item.url;
   const name = (item.name || 'video').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ\s]/g,'').trim().replace(/\s+/g,'-') || 'video';
 
-  // M3U8 (HLS) stream'ler tarayıcıda doğrudan blob indirilemiyor —
-  // kullanıcıyı yeni sekmede aç veya harici oynatıcı yönlendir
+  // HLS/canlı akışlar dosya olarak indirilemez
   const isM3u8 = /\.m3u8($|\?)/i.test(url) || /\/live\//.test(url);
   if(isM3u8){
     toast('Canlı akış (HLS) doğrudan indirilemez — Harici Oynatıcı kullanın','warn');
@@ -21159,45 +21204,30 @@ async function downloadVodItem(item, isVod){
     return;
   }
 
-  if(dlAbortController){
-    toast('Zaten bir indirme devam ediyor','warn');
+  const m = url.match(/\.(mp4|mkv|avi|mov|webm|m4v|ts)(?:$|\?)/i);
+  const fileName = name + '.' + (m ? m[1].toLowerCase() : 'mp4');
+
+  const proxy = dlProxyGet();
+  if(!proxy){
+    // Sunucu yok: oynatıcıyı açmak yerine bağlantıyı kopyala ve yolu göster
+    let copied=false;
+    try{ await navigator.clipboard.writeText(url); copied=true; }catch(_){}
+    toast('İndirme sunucusu tanımlı değil — Ayarlar → Sistem & Veri Yönetimi → İndirme Sunucusu'+(copied?'. Film bağlantısı kopyalandı (indirme yöneticisine yapıştırabilirsin).':''),'warn');
     return;
   }
-
-  dlAbortController = new AbortController();
-  toast('İndiriliyor: ' + item.name,'info');
-
   try{
-    const resp = await fetch(url, { signal: dlAbortController.signal });
-    if(!resp.ok) throw new Error('HTTP ' + resp.status);
-
-    const contentType = resp.headers.get('content-type') || 'video/mp4';
-    let ext = 'mp4';
-    if(contentType.includes('mkv') || url.endsWith('.mkv')) ext = 'mkv';
-    else if(contentType.includes('avi') || url.endsWith('.avi')) ext = 'avi';
-    else if(contentType.includes('mov') || url.endsWith('.mov')) ext = 'mov';
-    else if(contentType.includes('webm') || url.endsWith('.webm')) ext = 'webm';
-
-    const blob = await resp.blob();
-    const blobUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = blobUrl;
-    a.download = name + '.' + ext;
+    const a=document.createElement('a');
+    a.href=dlBuildUrl(proxy,url,fileName);
+    a.download=fileName;
+    a.rel='noopener';
+    a.style.display='none';
     document.body.appendChild(a);
     a.click();
-    setTimeout(() => { URL.revokeObjectURL(blobUrl); a.remove(); }, 2000);
-    toast('İndirildi: ' + a.download,'ok');
-  } catch(err){
-    if(err.name === 'AbortError'){
-      toast('İndirme iptal edildi','info');
-    } else {
-      console.error('İndirme hatası:', err);
-      // CORS hatası veya erişilemez ise yeni sekmede aç
-      toast('Direkt indirme başarısız — yeni sekmede açılıyor','warn');
-      window.open(url, '_blank');
-    }
-  } finally {
-    dlAbortController = null;
+    setTimeout(()=>a.remove(),1500);
+    toast('İndirme başlatıldı: '+fileName+' (bildirimlerden takip edebilirsin)','ok');
+  }catch(err){
+    console.error('İndirme hatası:', err);
+    toast('İndirme başlatılamadı','err');
   }
 }
 
