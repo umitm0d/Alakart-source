@@ -13788,6 +13788,48 @@ document.addEventListener('click',ev=>{
    oynatabilir); son çare olarak kullanıcıya "tarayıcıda oynatılamıyor,
    yeni sekmede aç" seçeneği sunulur — bu, codec desteğinin tarayıcı
    seviyesinde bir kısıt olması nedeniyle JS ile aşılamayacak tek durum. */
+/* [fix: "video oynuyor ama ses hiç yok"] Bazı sağlayıcılar akışı EC-3
+   (Dolby Digital Plus) veya AC-3 (Dolby Digital) sesle paketliyor.
+   Android WebView/Chrome bu codec'leri çoğu cihazda DECODE EDEMEZ —
+   ama bu bir HATA olarak fırlamıyor: video görüntüsü sorunsuz akmaya
+   devam ediyor, sadece ses hattı sessiz kalıyor. hls.js'in kendi
+   ERROR/MEDIA_ERROR mekanizması bu durumu hiç yakalamıyor (teknik
+   olarak "hata" yok), bu yüzden swapAudioCodec() otomatik tetiklenmiyor.
+   Çözüm: MANIFEST_PARSED sonrası aktif ses parçasının codec'ini
+   MediaSource.isTypeSupported ile kontrol ediyoruz; desteklenmiyorsa
+   önce alternatif bir audio track (varsa AAC/mp4a olan) arayıp ona
+   geçiyoruz, yoksa hls.js'in kendi swapAudioCodec()+recoverMediaError()
+   kurtarma zincirini manuel tetikliyoruz. */
+function vodCheckAudioCodecSupport(hlsInst){
+  try{
+    if(!hlsInst || !hlsInst.levels || !hlsInst.levels.length) return;
+    const lvl=hlsInst.levels[hlsInst.currentLevel]||hlsInst.levels[0];
+    const codec=lvl&&lvl.audioCodec;
+    if(!codec) return;
+    const mime='audio/mp4; codecs="'+codec+'"';
+    const supported=(typeof MediaSource!=='undefined'&&MediaSource.isTypeSupported)
+      ? MediaSource.isTypeSupported(mime) : true;
+    if(supported) return;
+    vodDebugLog('UYARI: ses codec\'i cihazda desteklenmiyor ('+codec+') — alternatif ses parçası aranıyor','warn');
+    // Alternatif (desteklenen) bir audio track var mı diye bak
+    if(hlsInst.audioTracks && hlsInst.audioTracks.length>1){
+      for(let i=0;i<hlsInst.audioTracks.length;i++){
+        if(i===hlsInst.audioTrack) continue;
+        const t=hlsInst.audioTracks[i];
+        const tc=t&&(t.attrs&&(t.attrs['CODECS']||t.attrs.CODECS))||'';
+        const tSupported=tc?((typeof MediaSource!=='undefined'&&MediaSource.isTypeSupported)?MediaSource.isTypeSupported('audio/mp4; codecs="'+tc+'"'):true):true;
+        if(tSupported){
+          hlsInst.audioTrack=i;
+          vodDebugLog('ses parçası değiştirildi → idx '+i,'info');
+          return;
+        }
+      }
+    }
+    // Alternatif track yok — hls.js'in kendi codec değiştirme/kurtarma
+    // zincirini manuel tetikle (normalde sadece MEDIA_ERROR'da çalışır).
+    try{ hlsInst.swapAudioCodec(); hlsInst.recoverMediaError(); vodDebugLog('swapAudioCodec + recoverMediaError tetiklendi','warn'); }catch(e){}
+  }catch(e){}
+}
 function loadVodStream(url){
   // [fix: aynı Hls-hazır-değil yarış durumu — bkz. streamLoad'daki not]
   if(typeof Hls==='undefined' && window._hlsReady && typeof window._hlsReady.then==='function'){
@@ -13964,7 +14006,7 @@ function loadVodStream(url){
         healthyResetTmr=setTimeout(()=>{vodMediaErrorCount=0;vodNetworkErrorCount=0;},12000);
       };
       vid.addEventListener('playing',armHealthyReset);
-      hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();if(!vid._resumePending)vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);armHealthyReset();});
+      hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();if(!vid._resumePending)vid.play().catch(()=>{});showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);armHealthyReset();vodCheckAudioCodecSupport(hls);});
       hls.on(Hls.Events.LEVEL_LOADED,(_,data)=>{
         const d=data&&data.details;
         if(!d)return;
