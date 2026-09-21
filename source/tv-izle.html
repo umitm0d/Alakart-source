@@ -11298,7 +11298,7 @@ function svRefreshActions(){
   box.onclick=(ev)=>{
     const b=ev.target.closest('[data-act]'); if(!b||b.disabled) return;
     const act=b.dataset.act;
-    if(act==='play'){const p=svPickEpisode(); if(p){playEpisode(p.x.ep,item);closeDetailModal();} return;}
+    if(act==='play'){const p=svPickEpisode(); if(p){playEpisode(p.x.ep,item,!!p.resume);closeDetailModal();} return;}
     if(act==='trailer'){
       const key=svCtx&&svCtx.tmdb&&svCtx.tmdb.trailer; if(!key) return;
       playDmTrailer(key,item.name);
@@ -12843,7 +12843,7 @@ function renderDetailActions(item,isVod){
     let html=`<button class="dm-play-btn" onclick="playVod(dmCurItem);closeDetailModal();">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>OYNAT</button>`;
     if(prog&&prog.duration&&prog.time/prog.duration>0.02&&prog.time/prog.duration<0.95){
-      html+=`<button class="dm-continue-btn" onclick="playVod(dmCurItem);closeDetailModal();">
+      html+=`<button class="dm-continue-btn" onclick="playVod(dmCurItem,true);closeDetailModal();">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 100 20 10 10 0 000-20zm1 10.59l4.24 4.24-1.41 1.41L11 13V7h2v5.59z"/></svg>DEVAM (%${Math.round(prog.time/prog.duration*100)})</button>`;
     }
     // [istek: "dizi film indirme özelliği ekle"] Film için indirme butonu
@@ -12986,13 +12986,20 @@ function closeDetailModal(fromPopstate){
   umitOverlayClosed(fromPopstate);
 }
 
-function playVod(item){
+function playVod(item,skipResumePrompt){
   vsClearExtSubs();
   setFit('contain'); // [fix: "video zoom şeklinde açılıyor"] önceki içerikten kalma Kırp/Doldur modu yeni VOD'a taşınmasın
   curPlayItem={kind:'vod',id:item.id,name:item.name,url:item.url,poster:item.poster};
   openPlayerOverlay(item.name, item.poster);
   loadVodStream(item.url);
-  maybeOfferResume('vod',item.id);
+  // [bugfix: "Devam Et diyince extra modal açılıyor"] Kullanıcı detay
+  // ekranındaki "DEVAM (%..)" butonuna zaten basıp niyetini açıkça
+  // belirtmişse (skipResumePrompt), oynatma başında AYNI soruyu bir daha
+  // sormuyoruz — doğrudan kaldığı saniyeden devam ediyor. maybeOfferResume
+  // sadece düz "Oynat"/kart tıklaması gibi niyetin belirsiz olduğu
+  // durumlarda çağrılıyor.
+  if(skipResumePrompt){ resumeSilently('vod',item.id); }
+  else { maybeOfferResume('vod',item.id); }
   updVodSettingsBtnVisibility();
 }
 function umitCaptureSeriesCtx(series){
@@ -13010,7 +13017,7 @@ function umitCaptureSeriesCtx(series){
   }catch(e){}
   return ctx;
 }
-function playEpisode(ep,series){
+function playEpisode(ep,series,skipResumePrompt){
   // [özellik: "Keşif bölümüne son izlenen dizi filmleri gösteren özellik
   // ekle"] Bölüm ilerlemesi tek başına dizinin id'sini taşımıyordu — "Son
   // İzlenen" satırının karta tıklanınca doğrudan ilgili DİZİYİ açabilmesi
@@ -13030,7 +13037,9 @@ function playEpisode(ep,series){
   openPlayerOverlay(curPlayItem.name, curPlayItem.poster);
   loadVodStream(ep.url);
   try{ svFollowSeries(series); }catch(_){}
-  maybeOfferResume('ep',ep.id);
+  // [bugfix: "Devam Et diyince extra modal açılıyor"] bkz. playVod'daki not.
+  if(skipResumePrompt){ resumeSilently('ep',ep.id); }
+  else { maybeOfferResume('ep',ep.id); }
   updVodSettingsBtnVisibility();
 }
 
@@ -14979,10 +14988,37 @@ function vodGiveUp(url){
   showExternalPlayerHint(url);
 }
 
+/* [bugfix: "Devam Et diyince extra modal açılıyor"] Kullanıcı detay
+   ekranındaki "DEVAM ET" butonuyla niyetini zaten açıkça belirtmişse,
+   maybeOfferResume'daki soru çubuğunu hiç göstermeden AYNI seek+play
+   mekanizmasını (otomatik play() bekletme dahil) sessizce çalıştırır —
+   böylece "en başa dönüp sürekli yeniliyor" sorununu önleyen mantık
+   burada da korunur, sadece kullanıcıya tekrar sorulmaz. */
+function resumeSilently(kind,id){
+  const prog=getProgress(kind,id);
+  const hint=document.getElementById('resume-hint');
+  if(hint) hint.classList.remove('show');
+  if(!prog || prog.time<5){ vid._resumePending=null; return; }
+  vid._resumePending=true;
+  let tries=0;
+  const trySeek=()=>{
+    tries++;
+    const sk=vid.seekable;
+    const covered = sk && sk.length>0 && prog.time>=sk.start(0) && prog.time<=sk.end(sk.length-1)+1;
+    if(covered || vid.readyState>=1){
+      vid.currentTime=prog.time;
+      if(!covered && tries<20){setTimeout(trySeek,150);return;}
+    } else if(tries<40){
+      setTimeout(trySeek,150);
+      return;
+    }
+    vid._resumePending=false;
+    vid.play().catch(()=>{});
+  };
+  vid._pendingResumeSeek=trySeek;
+  trySeek();
+}
 
-/* Kayıtlı ilerleme varsa video oynamaya başlamadan bir "Devam Et" çubuğu
-   gösterir; kullanıcı seçim yapana kadar baştan oynamaya devam eder,
-   "Devam Et"e basınca ilgili saniyeye atlar. */
 function maybeOfferResume(kind,id){
   const prog=getProgress(kind,id);
   const hint=document.getElementById('resume-hint');
