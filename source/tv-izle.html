@@ -6974,6 +6974,35 @@ function xtEpgUrl(host,user,pass){
    sayfa) veya iframe içi (about:srcdoc) durumunda ASLA doğrudan
    http:// fetch'ine düşme — STREAM_PROXY başarısız olursa STREAM_PROXY2
    ile tekrar dene, doğrudan denemeyi en sona (üçüncü sıraya) at. */
+/* [log kanıtı: ruzgarplayer.site tüm proxy'lere HTTP 401 veriyor; Store https
+   olduğundan doğrudan http:// de engelleniyor] Tek proxy'siz + mixed-content'siz
+   yol: sunucu HTTPS sunuyorsa tarayıcının KENDİ IP'sinden https:// ile doğrudan
+   bağlanmak. Xtream hesap yanıtındaki server_info.https_port bunu söyler
+   (updSrcConnBadge zaten aynı yanıtı çekiyor, ama atıyordu). Port yoksa ya da
+   sertifika geçersizse hiçbir şey değişmez: mevcut zincir aynen devam eder. */
+const xtServerInfo={}; // hostname -> {httpPort, httpsPort, proto}
+function xtRememberServerInfo(host,si,ui){
+  try{
+    if(!si) return;
+    const hn=new URL(xtNormHost(host)).hostname;
+    const hp=parseInt(si.https_port,10)||0;
+    xtServerInfo[hn]={httpPort:si.port,httpsPort:hp,proto:si.server_protocol||''};
+    vodDebugLog('SUNUCU: '+hn+' | port='+(si.port||'?')+' https_port='+(si.https_port||'YOK')+' server_protocol='+(si.server_protocol||'?')
+      +' | hesap: status='+(ui&&ui.status)+' active_cons='+(ui&&ui.active_cons)+' max_connections='+(ui&&ui.max_connections)
+      +' exp_date='+(ui&&ui.exp_date)+' formatlar='+JSON.stringify(ui&&ui.allowed_output_formats),'info');
+  }catch(e){}
+}
+function xtHttpsUpgradeUrl(u){
+  try{
+    // Sadece https sayfada / onun içindeki srcdoc iframe'de (about:) gerekli;
+    // http/localhost WebView'da doğrudan http zaten çalışır → dokunma.
+    if(!(location.protocol==='https:'||location.protocol==='about:')) return null;
+    if(!/^http:/i.test(String(u||''))) return null;
+    const x=new URL(u); const si=xtServerInfo[x.hostname];
+    if(!si||!si.httpsPort) return null;
+    return 'https://'+x.hostname+':'+si.httpsPort+x.pathname+x.search;
+  }catch(e){ return null; }
+}
 const _tvInIframe=(function(){try{return window.self!==window.top;}catch(e){return true;}})();
 async function xtFetchJSON(apiUrl){
   const isDirectDomain = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
@@ -8133,6 +8162,7 @@ async function updSrcConnBadge(pl){
     const data=await xtFetchJSON(xtApiUrl(pl.xtream.host,pl.xtream.user,pl.xtream.pass));
     const ui=data&&data.user_info;
     if(!ui){badge.style.display='none';return;}
+    xtRememberServerInfo(pl.xtream.host,data.server_info,ui);
     const maxConn=parseInt(ui.max_connections,10)||0;
     const active=parseInt(ui.active_cons,10)||0;
     badge.textContent=active+'/'+(maxConn||'∞')+' kişi';
@@ -12492,7 +12522,11 @@ function loadVodStream(url){
     // aşağıdaki zincir (proxy1 → proxy2 → amk → demux) aynen devam eder.
     // Doğrudan deneme YALNIZCA güvenli olduğunda yapılır (bkz. vodDirectFirstOk).
     const directFirst = needsDirect || vodDirectFirstOk(url);
-    vodPlayDirectWithFallback(url,directFirst?url:buildStreamProxyUrl(url,null,STREAM_PROXY3),0,false,{needsDirect,needsXtreamResolve});
+    // Sunucu HTTPS sunuyorsa (server_info.https_port) ilk deneme https:// doğrudan:
+    // proxy 401'ine de mixed-content engeline de takılmaz. Yoksa eski davranış.
+    const httpsCand = xtHttpsUpgradeUrl(url);
+    if(httpsCand) vodDebugLog('HTTPS yükseltme deneniyor (server_info.https_port): '+httpsCand,'info');
+    vodPlayDirectWithFallback(url,httpsCand||(directFirst?url:buildStreamProxyUrl(url,null,STREAM_PROXY3)),0,false,{needsDirect,needsXtreamResolve,httpsFirst:httpsCand||''});
   }
 }
 
@@ -12641,7 +12675,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     // PROXY adımlarında (step>=1) gerçek format hatası varsa artmalı; yoksa
     // doğrudan+ilk proxy iki hatasıyla zincir proxy2/proxy3'ü denemeden
     // 'Alternatif motor'a atlıyordu.]
-    const directTriedUrl = (triedUrl===originalUrl);
+    const directTriedUrl = (triedUrl===originalUrl) || !!(vodOpts && vodOpts.httpsFirst && triedUrl===vodOpts.httpsFirst);
     if((errCode===3||errCode===4) && !(step===0 && directTriedUrl)) vodFormatErrorStreak++;
     else if(!(errCode===3||errCode===4)) vodFormatErrorStreak=0;
     // [fix: "adım 1 ve adım 2'de iki farklı proxy zaten format hatası (code:4)
@@ -12891,6 +12925,11 @@ function vdlRenderEmpty(body){
   body.innerHTML='<div class="vdl-empty">Henüz kayıt yok</div>';
 }
 function vodDebugLog(msg,level){
+  // Log paylaşılabildiği için Xtream kimlik bilgileri maskelenir (password=…, /movie|series|live/USER/PASS/…).
+  msg=String(msg)
+    .replace(/(password(?:=|%3D))[^&\s%]+/gi,'$1***')
+    .replace(/(\/(?:movie|series|live)\/)([^\/\s]+)\/([^\/\s]+)\//gi,'$1$2/***/')
+    .replace(/(%2F(?:movie|series|live)%2F)([^%\s]+)%2F([^%\s]+)%2F/gi,'$1$2%2F***%2F');
   const t=new Date();
   const ts=String(t.getHours()).padStart(2,'0')+':'+String(t.getMinutes()).padStart(2,'0')+':'+String(t.getSeconds()).padStart(2,'0')+'.'+String(t.getMilliseconds()).padStart(3,'0');
   vodDebugLines.push({ts,msg,level:level||'log'});
@@ -12987,9 +13026,22 @@ function copyVodDebugLog(){
 }
 
 let fmtModalUrl='';
-function showExternalPlayerHint(url){
+function showExternalPlayerHint(url,reason){
   fmtModalUrl=url||'';
-  document.getElementById('fmt-modal')?.classList.add('show');
+  const m=document.getElementById('fmt-modal');
+  if(!m) return;
+  const t=m.querySelector('.fmt-ttl'), x=m.querySelector('.fmt-txt');
+  if(t&&x){
+    if(!m._dflt) m._dflt={t:t.textContent,x:x.textContent};
+    if(reason==='auth'){
+      // [log kanıtı] Format sorunu DEĞİL: sunucu tüm proxy yollarına HTTP 401 veriyor.
+      t.textContent='Sunucu Erişimi Reddetti';
+      x.textContent='Bu sunucu (HTTP 401) proxy üzerinden erişime izin vermiyor ve güvenli sayfadan doğrudan bağlanılamıyor. Cihazınızdaki bir video oynatıcıda (VLC, MX Player vb.) açabilirsiniz.';
+    }else{
+      t.textContent=m._dflt.t; x.textContent=m._dflt.x;
+    }
+  }
+  m.classList.add('show');
 }
 function closeFmtModal(){
   document.getElementById('fmt-modal')?.classList.remove('show');
@@ -13570,7 +13622,7 @@ function vodGiveUpAuth(url){
   showSpin(false);
   setStatus('Sunucu proxy erişimini reddetti','err');
   toast('Bu sunucu proxy üzerinden izin vermiyor (HTTP 401). Harici oynatıcıda (VLC vb.) açmayı deneyin.','err');
-  showExternalPlayerHint(url);
+  showExternalPlayerHint(url,'auth');
 }
 function vodGiveUp(url){
   vodDebugLog('✖ vodGiveUp — tüm zincir tükendi, harici oynatıcı öneriliyor: '+url,'error');
