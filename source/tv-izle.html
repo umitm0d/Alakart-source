@@ -7063,6 +7063,14 @@ function saveProgress(kind,id,time,duration,extra){
   saveProgressStore();
 }
 function getProgress(kind,id){return watchProgress[progKey(kind,id)]||null;}
+/* [bugfix: "modal açıkken video baştan oynamaya başlıyor"] playVod/
+   playEpisode'un loadVodStream'den ÖNCE "bu içerik için soracak mıyım"
+   sorusunu senkron olarak cevaplayabilmesi için — maybeOfferResume ile
+   AYNI eşik (time<5 sayılmaz). */
+function hasResumableProgress(kind,id){
+  const p=getProgress(kind,id);
+  return !!(p && p.time>=5);
+}
 
 // ── PROXY / DIRECT-DOMAIN TANIMLARI (UmiDoTiVi ile birebir) ──
 // [istek: "https://ank.umitm0d1.workers.dev/ ekle yaptim"] Yeni, sağlam
@@ -12991,7 +12999,19 @@ function playVod(item,skipResumePrompt){
   setFit('contain'); // [fix: "video zoom şeklinde açılıyor"] önceki içerikten kalma Kırp/Doldur modu yeni VOD'a taşınmasın
   curPlayItem={kind:'vod',id:item.id,name:item.name,url:item.url,poster:item.poster};
   openPlayerOverlay(item.name, item.poster);
+  // [bugfix: "modal açıkken video baştan oynamaya başlıyor, sonra
+  // Devam Et'e basınca sıçrıyor"] Kök sebep: loadVodStream() kendi
+  // içinde vid._resumePending=false yazıyor ve bu satırdan hemen sonra
+  // (senkron olarak ya da çok hızlı) MANIFEST_PARSED/oncanplay
+  // tetiklenip otomatik vid.play() çağırabiliyordu — maybeOfferResume()
+  // henüz çağrılmadığı, yani _resumePending henüz true olmadığı için bu
+  // otomatik play hiç engellenmiyordu. Kayıtlı ilerleme olup olmadığını
+  // loadVodStream'den ÖNCE öğrenip bayrağı baştan kuruyoruz; böylece
+  // akış hazır olur olmaz tetiklenen ilk otomatik play() bile bu
+  // bayrağı görüp bekliyor.
+  const willOfferResume=hasResumableProgress('vod',item.id);
   loadVodStream(item.url);
+  if(willOfferResume) vid._resumePending=true;
   // [bugfix: "Devam Et diyince extra modal açılıyor"] Kullanıcı detay
   // ekranındaki "DEVAM (%..)" butonuna zaten basıp niyetini açıkça
   // belirtmişse (skipResumePrompt), oynatma başında AYNI soruyu bir daha
@@ -13035,7 +13055,13 @@ function playEpisode(ep,series,skipResumePrompt){
   // bulunamıyordu. Sezon listesini oynatma bağlamına ayrıca kopyalıyoruz.
   try{ window.__umitSeriesCtx=umitCaptureSeriesCtx(series); }catch(e){}
   openPlayerOverlay(curPlayItem.name, curPlayItem.poster);
+  // [bugfix: bkz. playVod'daki aynı isimli not] loadVodStream'den önce
+  // kayıtlı ilerleme olup olmadığını öğrenip _resumePending'i baştan
+  // kuruyoruz ki akış hazır olur olmaz tetiklenen ilk otomatik play()
+  // dahi bu bayrağı görüp bekleyebilsin.
+  const willOfferResume=hasResumableProgress('ep',ep.id);
   loadVodStream(ep.url);
+  if(willOfferResume) vid._resumePending=true;
   try{ svFollowSeries(series); }catch(_){}
   // [bugfix: "Devam Et diyince extra modal açılıyor"] bkz. playVod'daki not.
   if(skipResumePrompt){ resumeSilently('ep',ep.id); }
