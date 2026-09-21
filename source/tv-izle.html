@@ -5741,6 +5741,7 @@ let dpadLastKey=null, dpadLastTime=0;
 // için kullanılır (bkz. resolveEpgId, EPG bölümü).
 let epgNames={};
 let vodDirectAttemptToken=0; // vodPlayDirectWithFallback watchdog'unun eski denemeleri geçersiz kılması için
+let vodProbeRan=false; // [tanı v2] aynı içerik için kaynak yoklaması yalnızca bir kez
 let vodFormatErrorStreak=0; // [fix: bkz. advance() içindeki "2 farklı adımda üst üste format hatası" notu] art arda kaç adımda MEDIA_ERR_DECODE/SRC_NOT_SUPPORTED alındığını sayar, her yeni vodPlayDirectWithFallback zincirinin (adım 0) başında sıfırlanır.
 let favs=new Set(), curFit='contain';
 
@@ -12552,14 +12553,16 @@ function vodDirectFirstOk(url){
     return true;
   }catch(e){ return false; }
 }
-/* [tanı] code:4 (MEDIA_ERR_SRC_NOT_SUPPORTED) TEK BAŞINA nedeni söylemez:
-   (a) proxy hata gövdesi (HTML/JSON/401/403) döndürüyor olabilir,
-   (b) gerçek video ama konteyner/codec Chrome <video>'ya uygun değil
-   (ör. Matroska/HEVC) olabilir. Bu fonksiyon proxy üzerinden ilk 32 baytı
-   (Range) çekip HTTP durumu + Content-Type + dosya imzası (magic bytes)
-   olarak debug log'a yazar; sonraki log'da sebep tahmin değil kanıt olur.
-   İmzalar: 1A 45 DF A3 = Matroska/WebM, 00 00 00 ?? 66 74 79 70 = MP4,
-   47 = MPEG-TS, '<' = HTML/hata sayfası, '{' = JSON hata. */
+/* [tanı v2 — log kanıtı: üç proxy de HTTP 401 döndü] code:4 TEK BAŞINA nedeni
+   söylemez. Bu fonksiyon kaynağı proxy'ler üzerinden PARALEL yoklar (ilk
+   baytlar + HTTP durumu + Content-Type + dosya imzası) ve sonuç dizisini
+   döndürür; çağıran taraf buna göre karar verir:
+     • geçerli yanıt veren bir yol varsa → native oynatma o URL ile,
+     • hepsi 401/403 ise → sunucu proxy'leri reddediyor, motor zincirini
+       denemek boşuna, doğrudan harici oynatıcı önerilir,
+     • aksi halde → eski demux motoru zinciri.
+   ÖNEMLİ: yanıt gövdesi ASLA tam okunmaz — Range'i yok sayan bir proxy tüm
+   filmi (GB'larca) akıtabilir; ilk parça okunur ve istek iptal edilir. */
 async function vodProbeSource(rawUrl){
   const hex=b=>Array.from(b).map(x=>x.toString(16).padStart(2,'0')).join(' ');
   const sig=b=>{
@@ -12571,24 +12574,43 @@ async function vodProbeSource(rawUrl){
     return 'bilinmeyen imza';
   };
   const targets=[
+    ['resolver/x-real-ip',XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl)],
+    ['amk+VLC-UA',buildStreamProxyUrl(rawUrl,{httpUserAgent:'VLC/3.0.20 LibVLC/3.0.20'},STREAM_PROXY3)],
     ['proxy3/amk',buildStreamProxyUrl(rawUrl,null,STREAM_PROXY3)],
     ['proxy1/ank',STREAM_PROXY+encodeURIComponent(rawUrl)],
     ['proxy2',STREAM_PROXY2+encodeURIComponent(rawUrl)]
   ];
-  for(const [label,u] of targets){
+  const one=async([label,u])=>{
+    const res={label,url:u,status:null,ok:false};
+    const ctrl=new AbortController(); const t=setTimeout(()=>ctrl.abort(),6000);
     try{
-      const ctrl=new AbortController(); const t=setTimeout(()=>ctrl.abort(),6000);
       const r=await fetch(u,{headers:{Range:'bytes=0-31'},signal:ctrl.signal,cache:'no-store'});
-      const buf=new Uint8Array(await r.arrayBuffer()).slice(0,32);
-      clearTimeout(t);
-      vodDebugLog('TANI['+label+']: HTTP '+r.status+' | Content-Type='+(r.headers.get('content-type')||'?')+' | imza='+sig(buf)+' | ilk baytlar='+hex(buf.slice(0,16)),'warn');
+      let buf=new Uint8Array(0);
+      if(r.body && r.body.getReader){
+        const rd=r.body.getReader();
+        const {value}=await rd.read();               // yalnızca İLK parça
+        if(value) buf=value.slice(0,400);
+        try{rd.cancel();}catch(e){}
+        try{ctrl.abort();}catch(e){}                  // kalan gövdeyi indirme
+      }else{
+        buf=new Uint8Array(await r.arrayBuffer()).slice(0,400);
+      }
+      const ct=r.headers.get('content-type')||'?';
+      const sg=sig(buf);
+      res.status=r.status; res.ct=ct; res.sig=sg;
+      res.ok=(r.status===200||r.status===206) && !/HTML|JSON/.test(sg);
+      const isText=/text|json|html/i.test(ct);
+      const body=isText?(' | gövde="'+new TextDecoder('utf-8',{fatal:false}).decode(buf).replace(/\s+/g,' ').slice(0,200)+'"'):'';
+      vodDebugLog('TANI['+label+']: HTTP '+r.status+' | Content-Type='+ct+' | imza='+sg+' | ilk baytlar='+hex(buf.slice(0,16))+body, res.ok?'info':'warn');
     }catch(e){
       vodDebugLog('TANI['+label+']: fetch HATA '+(e&&e.message?e.message:e),'error');
-    }
-  }
+    }finally{ clearTimeout(t); }
+    return res;
+  };
+  return Promise.all(targets.map(one));
 }
 function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
-  if(step===0 && !retried) vodFormatErrorStreak=0;
+  if(step===0 && !retried){ vodFormatErrorStreak=0; vodProbeRan=false; }
   showSpin(true);
   setStatus(step===0?'Bağlanıyor...':'Yedek bağlantı deneniyor...','buf');
   vodDebugLog('adım '+step+(retried?' (retry)':'')+': doğrudan/proxy video deneniyor → '+triedUrl,'info');
@@ -12665,9 +12687,24 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     // gerçekten çözer.
     if(vodFormatErrorStreak>=2){
       vodDebugLog('2 farklı adımda üst üste format hatası (code:'+errCode+', uzantı:'+((extMatch)||'?')+') — proxy değiştirmenin faydası yok, mpegts.js/hls.js demux motoruna atlanıyor','warn');
-      // [tanı] code:4'ün GERÇEK sebebini ölç: proxy neyi döndürüyor? Tahmin
-      // yerine Content-Type/HTTP durumu/ilk baytlar log'a yazılsın.
-      vodProbeSource(originalUrl);
+      // [tanı v2] code:4'ün GERÇEK sebebini ölç ve ona göre karar ver. Aynı
+      // içerik için yalnızca BİR kez yoklanır (vodProbeRan) — döngü olmasın.
+      if(!vodProbeRan){
+        vodProbeRan=true;
+        vodProbeSource(originalUrl).then(pr=>{
+          if(myAttempt!==vodDirectAttemptToken) return;   // kullanıcı başka içeriğe geçti
+          const okT=pr.find(r=>r.ok);
+          if(okT){
+            vodDebugLog('TANI sonucu: ['+okT.label+'] geçerli yanıt veriyor → native oynatma bu yolla deneniyor','info');
+            vodPlayDirectWithFallback(originalUrl,okT.url,3,false,vodOpts);
+            return;
+          }
+          const allAuth=pr.length>0 && pr.every(r=>r.status===401||r.status===403);
+          if(allAuth){ vodGiveUpAuth(originalUrl); return; }
+          vodFinalFallback(originalUrl,vodOpts);
+        }).catch(()=>vodFinalFallback(originalUrl,vodOpts));
+        return;
+      }
       vodFinalFallback(originalUrl,vodOpts);
       return;
     }
@@ -13523,6 +13560,17 @@ function vodFinalFallbackMpegts(url,vodOpts){
   player.load();
   player.play().catch(()=>{});
   setTimeout(()=>{ if(!mtsSettled){ mtsSettled=true; vodDebugLog('mpegts.js zaman aşımı (7sn) — Shaka/dash.js/Video.js/Clappr zincirine devrediliyor','warn'); if(window._mts===player){try{player.destroy();}catch(e){}window._mts=null;} runShakaFallback(url,Object.assign({isLive:false},vodOpts||{})); } },7000);
+}
+/* Tüm proxy'ler 401/403 döndürdüğünde: sunucu (ör. ruzgarplayer.site) proxy
+   IP'lerini reddediyor. hls.js/mpegts.js/Shaka/dash.js/Video.js/Clappr/Plyr
+   aynı proxy'lerden aynı 401'i alacağı için hepsini denemek ~20 sn boşa gider;
+   doğrudan harici oynatıcı (kullanıcının kendi IP'sinden) önerilir. */
+function vodGiveUpAuth(url){
+  vodDebugLog('✖ Tüm proxy yolları HTTP 401/403 döndürdü — sunucu proxy erişimini reddediyor; motor zinciri atlandı, harici oynatıcı öneriliyor: '+url,'error');
+  showSpin(false);
+  setStatus('Sunucu proxy erişimini reddetti','err');
+  toast('Bu sunucu proxy üzerinden izin vermiyor (HTTP 401). Harici oynatıcıda (VLC vb.) açmayı deneyin.','err');
+  showExternalPlayerHint(url);
 }
 function vodGiveUp(url){
   vodDebugLog('✖ vodGiveUp — tüm zincir tükendi, harici oynatıcı öneriliyor: '+url,'error');
