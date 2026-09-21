@@ -4827,7 +4827,7 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
     <div id="main">
 
       <div id="pw">
-        <video id="vid" autoplay playsinline webkit-playsinline></video>
+        <video id="vid" autoplay playsinline webkit-playsinline referrerpolicy="no-referrer"></video>
         <!-- [istek: "donarak yayın değiştirme olsun uydudaki gibi"] Kanal
              değişiminde bir önceki karenin dondurulmuş görüntüsü — bkz.
              chSwitchArmFreeze()/chSwitchClearFreeze(). Varsayılan gizli. -->
@@ -12513,7 +12513,23 @@ function vodDirectFirstOk(url){
     if(localStorage.getItem('umittv_vod_direct_first')==='0') return false;
     const u=String(url||'');
     if(REFERER_PROTECTED_DOMAINS.some(d=>u.includes(d))) return false;
-    const pageHttps=(typeof location!=='undefined' && location.protocol==='https:');
+    // [fix: "TV İzle tek başına açılınca yayınlar oynuyor ama ÜmitMod Store
+    // içine gömülü (about:srcdoc iframe) haldeyken hiç açılmıyor, 'Alternatif
+    // motor deneniyor...' ekranında sonsuza kadar takılı kalıyor"]
+    // KÖK NEDEN: about:srcdoc iframe'in location.protocol değeri 'https:'
+    // DEĞİL, 'about:' döner — sayfa fiilen https Store içinde (güvenli
+    // bağlamda) çalışsa bile. Bu yüzden pageHttps burada YANLIŞLIKLA false
+    // çıkıyor, http:// yayın adresi "mixed-content değil" sanılıp DOĞRUDAN
+    // <video>'ya veriliyordu. Tarayıcı bunu yine mixed-content olarak
+    // (sessizce, onerror bile fırlatmadan) engelliyor, video hiç
+    // başlamıyor ve zincir sürekli bir sonraki motoru deneyip duruyordu.
+    // Standalone açılışta location.protocol zaten doğru 'https:' döndüğü
+    // için orada sorun hiç görünmüyordu. Çözüm: gerçek güvenlik bağlamını
+    // location.protocol yerine self.isSecureContext ile ölç — bu, https
+    // Store içine gömülü srcdoc iframe'de de (ebeveynden miras aldığı için)
+    // doğru şekilde true döner, standalone http/file/app:// açılışlarda ise
+    // eskisi gibi false kalır.
+    const pageHttps=(typeof location!=='undefined' && (location.protocol==='https:' || (typeof self!=='undefined' && !!self.isSecureContext)));
     if(pageHttps && /^http:/i.test(u)) return false;   // mixed-content: proxy şart
     return true;
   }catch(e){ return false; }
@@ -14663,9 +14679,17 @@ function streamLoadImmediate(rawUrl){
     // (aşağıda, m3u8 dalında) önce, burada da ayrıca alıyoruz.
     const curChRaw = (typeof channels!=='undefined' && typeof curIdx==='number') ? channels[curIdx] : null;
     setStatus('Bağlanıyor...','buf');
-    const directTsUrl = (rawUrl.startsWith('http:')||isRawMp4)
-      ? buildStreamProxyUrl(rawUrl,curChRaw)  // mixed content veya redirect korumalı .mp4 → proxy zorunlu
-      : rawUrl;
+    // [istek: "canlı yayınlarda aynı olsun" — VOD ile aynı mantık] Eskiden
+    // http: linkler VE her .mp4 (302 redirect korumalı varsayımıyla) baştan
+    // proxy'ye zorlanıyordu. Artık önce DOĞRUDAN denenir (vodDirectFirstOk):
+    // https sayfada http video (mixed-content) ve Referer korumalı domainler
+    // hariç. Doğrudan başarısız olursa aşağıdaki onerror zinciri (tsStage:
+    // proxy1 → proxy2) aynen sürer. VLC-Referer'lı kanallar (httpReferrer/
+    // httpUserAgent) her zaman proxy'de kalır — sunucu onları zorunlu kılıyor.
+    const liveNeedsProxyHdr = !!(curChRaw && (curChRaw.httpReferrer||curChRaw.httpUserAgent));
+    const directTsUrl = (liveNeedsProxyHdr || !vodDirectFirstOk(rawUrl))
+      ? buildStreamProxyUrl(rawUrl,curChRaw)  // mixed-content / Referer-UA korumalı → proxy
+      : rawUrl;                                // güvenliyse önce doğrudan
     vid.src=directTsUrl;
     vid.load();
     vid.play().catch(e=>console.warn('Native .ts play hatası:',e));
@@ -15026,7 +15050,11 @@ function streamLoadImmediate(rawUrl){
     startHls(buildStreamProxyUrl(rawUrl,curCh));      // Referer korumalı → direkt proxy (ch.httpReferrer/httpUserAgent varsa &ref=/&ua= ile)
   }else if(needsDirect||isHighResDirect){
     startHls(rawUrl);                                        // Kendi proxy'si var / CORS izinli CDN → direkt
-  }else if(rawUrl.startsWith('http:')){
+  }else if(rawUrl.startsWith('http:') && !vodDirectFirstOk(rawUrl)){
+    // [istek: "canlı yayınlarda aynı olsun"] Mixed-content YALNIZCA sayfa
+    // https: iken gerçek bir engel (bkz. vodDirectFirstOk). App24 WebView/
+    // localhost'ta http: linkler doğrudan açılabildiğinden orada proxy'ye
+    // zorlamıyoruz; doğrudan başarısız olursa ERROR zinciri proxy'ye düşer.
     startHls(buildStreamProxyUrl(rawUrl,curCh));       // Mixed content → proxy zorunlu
   }else{
     startHls(rawUrl);                                        // Normal HLS → önce direkt dene (.ts dahil)
@@ -18123,6 +18151,7 @@ document.addEventListener('visibilitychange',()=>{ if(document.hidden) umitTvSyn
    mesajlar geldiğinde onun yerine VOD'un kendi vid/hls'ini durdurup/devam
    ettiriyor — canlı kanala asla atlamıyor. */
 let umitTvExternallyPaused=false;
+let umitTvVodPauseTime=0;
 function umitTvStopStream(){
   if(umitTvExternallyPaused)return;
   if(mediaMode==='live'){
@@ -18134,10 +18163,28 @@ function umitTvStopStream(){
     vid.load();
     setStatus('Yayın durduruldu','err');
   }else if(curPlayItem){
-    // VOD/dizi izlenirken: kaynağı SİLMEDEN sadece duraklat — devam
-    // ederken (resume) aynı filmden, kaldığı saniyeden sürsün.
+    // [fix: "sekme değişince/tab geçişinde film 403 ile açılmıyor"] KÖK
+    // NEDEN: vid.pause() tek başına altyapı bağlantısını (Xtream sunucusu
+    // tarafında sayılan aktif bağlantıyı) KAPATMIYOR — sadece decode/render
+    // durur, HTTP/TS soketi açık kalır. max_connections=1 (veya düşük)
+    // olan panellerde bu, sekme değişip geri dönüldüğünde "eski" bağlantı
+    // hâlâ açık sayıldığından yeni oynatma isteğinin sunucu tarafında 403
+    // ile reddedilmesine yol açıyordu (Store'da tab-switch olduğu için
+    // görülüyor, standalone tek-sekme testte hiç tetiklenmiyordu). ÇÖZÜM:
+    // gerçekten bağlantıyı serbest bırak — hls.js kullanılıyorsa
+    // stopLoad() ile segment indirmeyi durdur (instance'ı yok etmeden,
+    // pozisyon korunur); native <video> doğrudan akıştaysa src'yi sil ki
+    // altyapı soketi kapansın. Konum umitTvVodPauseTime'da saklanıp
+    // resume'da geri yükleniyor.
     umitTvExternallyPaused=true;
+    umitTvVodPauseTime=vid.currentTime||0;
     vid.pause();
+    if(hls){
+      try{ hls.stopLoad(); }catch(e){}
+    }else{
+      vid.removeAttribute('src');
+      vid.load();
+    }
   }
 }
 function umitTvResumeStream(){
@@ -18146,8 +18193,23 @@ function umitTvResumeStream(){
   if(mediaMode==='live'){
     if(curIdx>=0)streamLoad(channels[curIdx].url);
   }else if(curPlayItem){
-    // VOD/dizi: kaynak hiç silinmediği için sadece kaldığı yerden devam.
-    vid.play().catch(()=>{});
+    if(hls){
+      // Kaynak hiç silinmedi, sadece segment indirme durduruldu —
+      // devam ederken kaldığı saniyeden loadu yeniden başlat.
+      try{ hls.startLoad(umitTvVodPauseTime); }catch(e){}
+      vid.play().catch(()=>{});
+    }else{
+      // Native akış: src silinmişti, aynı item'ı kaldığı saniyeden
+      // yeniden yükle (loadVodStream zaten curPlayItem.url'i kullanıyor).
+      const resumeAt=umitTvVodPauseTime;
+      loadVodStream(curPlayItem.url);
+      const onceReady=function(){
+        vid.currentTime=resumeAt;
+        vid.play().catch(()=>{});
+        vid.removeEventListener('loadedmetadata',onceReady);
+      };
+      vid.addEventListener('loadedmetadata',onceReady);
+    }
   }
 }
 window.addEventListener('message',function(ev){
