@@ -12460,7 +12460,7 @@ function loadVodStream(url){
     // bilinçli olarak redirect-çözen worker'a gider (değişmedi). Diğer m3u8'ler:
     // güvenliyse (bkz. vodDirectFirstOk) önce DOĞRUDAN; hata (CORS dahil) olursa
     // yukarıdaki ERROR zinciri proxy1 → proxy2 → amk → demux sırasıyla sürer.
-    if(needsXtreamResolve) startVodHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(url));
+    if(needsXtreamResolve && !vodDirectFirstOk(url)) startVodHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(url));
     else if(needsDirect || vodDirectFirstOk(url)) startVodHls(url);
     else startVodHls(buildStreamProxyUrl(url,null,STREAM_PROXY3));
   }else{
@@ -12533,7 +12533,19 @@ function vodDirectFirstOk(url){
     // doğru şekilde true döner, standalone http/file/app:// açılışlarda ise
     // eskisi gibi false kalır.
     const pageHttps=(typeof location!=='undefined' && (location.protocol==='https:' || (typeof self!=='undefined' && !!self.isSecureContext)));
-    if(pageHttps && /^http:/i.test(u)) return false;   // mixed-content: proxy şart
+    // [fix: "önce proxysiz doğrudan deniyor, Umitm0dstore'a gömülüyken direkt
+    // alternatif motor deneniyor diyor"] Yukarıdaki isSecureContext düzeltmesi
+    // gömülüyken http: linklerin HER ZAMAN proxy'ye zorlanmasına yol açtı.
+    // Ama Xtream film/dizi linkleri (redirect'li /movie/USER/PASS/ID.mp4)
+    // standalone'da doğrudan sorunsuz oynuyordu; proxy ise (Origin:null +
+    // worker reddi → tarayıcıda code:4) ilk iki adımda üst üste 'format
+    // hatası' sayılıp zinciri hemen 'Alternatif motor'a atlatıyordu.
+    // Artık gömülüyken (srcdoc iframe) http: linkler de ÖNCE doğrudan
+    // denenir; gerçekten mixed-content engeline takılırsa vodPlayDirectWith-
+    // Fallback'in mevcut zinciri (retry → proxy1 → proxy2 → amk) zaten
+    // devralır ve aşağıdaki düzeltme sayesinde bu ilk (engellenen) deneme
+    // format-hatası sayacına yazılmaz.
+    if(pageHttps && /^http:/i.test(u) && !_tvInIframe) return false;   // mixed-content: proxy şart (gömülü değilken)
     return true;
   }catch(e){ return false; }
 }
@@ -12563,7 +12575,15 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     console.error('VOD oynatma hatası (adım '+step+', '+reason+', uzantı:'+((originalUrl.match(/\.([a-z0-9]{2,4})(\?|$)/i)||[])[1]||'?')+'):',vid.error,triedUrl);
     vodDebugLog('HATA adım '+step+': reason='+reason+' mediaError.code='+(vid.error&&vid.error.code)+' url='+triedUrl,'error');
     const errCode=vid.error&&vid.error.code;
-    if(errCode===3||errCode===4) vodFormatErrorStreak++; else vodFormatErrorStreak=0;
+    // [fix: gömülüyken doğrudan deneme mixed-content ile engellenirse tarayıcı
+    // bunu code:4 (SRC_NOT_SUPPORTED) diye bildirir — bu GERÇEK bir format
+    // hatası DEĞİL, sadece 'doğrudan yol kapalı' demek. Sayaç yalnızca
+    // PROXY adımlarında (step>=1) gerçek format hatası varsa artmalı; yoksa
+    // doğrudan+ilk proxy iki hatasıyla zincir proxy2/proxy3'ü denemeden
+    // 'Alternatif motor'a atlıyordu.]
+    const directTriedUrl = (triedUrl===originalUrl);
+    if((errCode===3||errCode===4) && !(step===0 && directTriedUrl)) vodFormatErrorStreak++;
+    else if(!(errCode===3||errCode===4)) vodFormatErrorStreak=0;
     // [fix: "adım 1 ve adım 2'de iki farklı proxy zaten format hatası (code:4)
     // veriyordu, ama zincir yine de proxy3'ü deneyip zaman kaybediyordu"]
     // MEDIA_ERR_DECODE/SRC_NOT_SUPPORTED proxy DEĞİŞTİRMEKLE çözülmez —
@@ -14746,6 +14766,7 @@ function streamLoadImmediate(rawUrl){
   // doğru kanalı gösteriyor).
   const curCh = (typeof channels!=='undefined' && typeof curIdx==='number') ? channels[curIdx] : null;
   const hasVlcOptReferer = !!(curCh && (curCh.httpReferrer||curCh.httpUserAgent));
+  const liveNeedsProxyHdrEarly = hasVlcOptReferer;
   const needsStreamProxy = !needsDirect && (REFERER_PROTECTED_DOMAINS.some(d=>rawUrl.includes(d)) || hasVlcOptReferer);
   const isHighResDirect = !needsDirect && HIGH_RES_DIRECT_DOMAINS.some(d=>rawUrl.includes(d));
   // [fix: "ip.gw25.net gibi Xtream linkleri redirect zincirini takip
@@ -15066,7 +15087,12 @@ function streamLoadImmediate(rawUrl){
   //    çağrısına hemen önce yapılıyor — fallback zincirindeki
   //    streamUrl.includes(...) kontrolleri gerçek proxy adresine baksın
   //    diye, Blob URL'e değil) ──
-  if(needsXtreamResolve){
+  if(needsXtreamResolve && vodDirectFirstOk(rawUrl) && !liveNeedsProxyHdrEarly){
+    // [istek: "önce kendi proxye girmeden deniyor linki redirect olarak"] Güvenliyse
+    // (bkz. vodDirectFirstOk) Xtream canlı linki ÖNCE doğrudan denenir; hata verirse
+    // aşağıdaki zincir (_liveTried: xr → p1 → p2 → p3 → ts-wrap → shaka) devralır.
+    startHls(rawUrl);
+  }else if(needsXtreamResolve){
     startHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl));  // Xtream redirect-zinciri → sunucu taraflı çözüm
   }else if(needsStreamProxy){
     startHls(buildStreamProxyUrl(rawUrl,curCh));      // Referer korumalı → direkt proxy (ch.httpReferrer/httpUserAgent varsa &ref=/&ua= ile)
