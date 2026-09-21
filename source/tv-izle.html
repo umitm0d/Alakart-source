@@ -3059,6 +3059,9 @@ html.vod-skin #ppbtn svg{width:26px;height:26px;}
 .ac-tab:focus-visible{outline:3px solid var(--acc3);outline-offset:2px;}
 .ac-grid{text-align:left;padding:0 4px;}
 
+.ml-rm{position:absolute;bottom:6px;right:6px;z-index:3;width:26px;height:26px;border-radius:50%;background:rgba(0,0,0,.72);border:1px solid rgba(255,255,255,.3);color:#fff;font-size:16px;line-height:1;padding:0;cursor:pointer;display:flex;align-items:center;justify-content:center;}
+.ml-rm:focus-visible{outline:3px solid var(--acc3);}
+
 /* Video üzerindeki "Devam Et" onay çubuğu (oynatma başında birkaç sn görünür) */
 #resume-hint{
   position:absolute;left:50%;bottom:96px;transform:translateX(-50%);
@@ -10646,10 +10649,21 @@ const SV_ICO2={
 };
 const SV_SER_KEYS={fav:'umittv_sv_fav',list:'umittv_sv_list',drop:'umittv_sv_drop',w:'umittv_sv_watched'};
 function svSerGet(k,id){try{return !!(JSON.parse(localStorage.getItem(SV_SER_KEYS[k])||'{}')||{})[String(id)];}catch(_){return false;}}
-function svSerSet(k,id,on){
+let svListDirty=false;
+function svSerSet(k,id,on,snap){
   let m={};try{m=JSON.parse(localStorage.getItem(SV_SER_KEYS[k])||'{}')||{};}catch(_){}
-  if(on) m[String(id)]=1; else delete m[String(id)];
+  if(on) m[String(id)]=snap?Object.assign({at:Date.now(),key:String(id)},snap):1; else delete m[String(id)];
   try{localStorage.setItem(SV_SER_KEYS[k],JSON.stringify(m));}catch(_){}
+  if(k==='fav'||k==='list') svListDirty=true;
+}
+/* Listem / Favorilerim satırları için kayıtlı özetler (en yeni önce). */
+function svMyItems(k){
+  let m={};try{m=JSON.parse(localStorage.getItem(SV_SER_KEYS[k])||'{}')||{};}catch(_){}
+  return Object.keys(m).map(x=>m[x]).filter(v=>v&&typeof v==='object'&&v.t).sort((a,b)=>(b.at||0)-(a.at||0));
+}
+function svSnap(item,kind){
+  const t=svCtx&&svCtx.tmdb||null;
+  return {k:kind,id:item.id,t:item.name,p:item.poster||(t&&t.poster)||'',y:item.year||(t&&t.year)||'',r:parseFloat(item.rating)||(t&&t.rating)||0};
 }
 function svSpoilOn(){try{return localStorage.getItem('umittv_spoiler_guard')==='1';}catch(_){return false;}}
 let svCtx=null;
@@ -10808,7 +10822,7 @@ function svRefreshMovieActions(){
       const body=document.getElementById('dmBody'); if(body) body.scrollTo({top:0,behavior:'smooth'});
       return;
     }
-    const on=!svSerGet(act==='watched'?'w':act,key); svSerSet(act==='watched'?'w':act,key,on);
+    const on=!svSerGet(act==='watched'?'w':act,key); svSerSet(act==='watched'?'w':act,key,on,svSnap(item,'vod'));
     toast(act==='fav'?(on?'Favorilere eklendi':'Favorilerden çıkarıldı'):act==='list'?(on?'Listene eklendi':'Listenden çıkarıldı'):(on?'İzlendi olarak işaretlendi':'İşaret kaldırıldı'));
     svRefreshMovieActions();
   };
@@ -10865,7 +10879,7 @@ function svRefreshActions(){
       return;
     }
     if(act==='fav'||act==='list'||act==='drop'){
-      const on=!svSerGet(act,item.id); svSerSet(act,item.id,on);
+      const on=!svSerGet(act,item.id); svSerSet(act,item.id,on,svSnap(item,'series'));
       toast(act==='fav'?(on?'Favorilere eklendi':'Favorilerden çıkarıldı'):act==='list'?(on?'Listene eklendi':'Listenden çıkarıldı'):(on?'Yarıda bırakıldı olarak işaretlendi':'İşaret kaldırıldı'));
       svRefreshActions(); return;
     }
@@ -11530,20 +11544,47 @@ function discoverHeroBindSwipe(){
   hero.addEventListener('pointerleave',(ev)=>{ if(dragging && ev.pointerType!=='touch') onUp(); });
 }
 
+function svMyCardHtml(it,i,kind){
+  const rating=it.r>0?Number(it.r).toFixed(1):null;
+  return `
+    <div class="vcard" tabindex="0" role="button" data-ml="${kind}" data-mi="${i}">
+      <div class="vcard-poster">
+        <div class="vcard-poster-inner">${it.p?`<img src="${e(it.p)}" loading="lazy" decoding="async" draggable="false">`:`<div class="vcard-noposter">${it.k==='vod'?SVG_FILM:SVG_TV}</div>`}</div>
+        ${rating?`<div class="vcard-badge" style="color:#ffd54a;">★ ${rating}</div>`:''}
+        <div class="vcard-typebadge ${it.k==='vod'?'tb-vod':'tb-series'}" style="display:flex;">${it.k==='vod'?'Film':'Dizi'}</div>
+        <button class="ml-rm" type="button" data-ml-rm="1" aria-label="Listeden çıkar">×</button>
+      </div>
+      <div class="vcard-title">${e(it.t)}</div>
+    </div>`;
+}
+function svMyRowsHtml(){
+  discoverState.myrows={list:svMyItems('list'),fav:svMyItems('fav')};
+  return discoverRowHtml('Listem',discoverState.myrows.list,(it,i)=>svMyCardHtml(it,i,'list'))+
+         discoverRowHtml('Favorilerim',discoverState.myrows.fav,(it,i)=>svMyCardHtml(it,i,'fav'));
+}
+function svMyOpen(it){
+  if(!it) return;
+  const isVod=it.k==='vod';
+  const found=(isVod?vodList:seriesList).find(v=>String(v.id)===String(it.id));
+  if(found) openDetailModal(found,isVod);
+  else openDiscoverItem({title:it.t,media_type:isVod?'movie':'tv',poster:it.p||''});
+}
 function renderDiscoverView(){
+  svListDirty=false;
   const el=document.getElementById('discoverview');
   if(discoverState.loading){
     el.innerHTML='<div class="disc-loading">Popüler içerikler yükleniyor...</div>';
     return;
   }
   if(!discoverState.movies.length && !discoverState.series.length){
-    el.innerHTML=`<div class="disc-loading">İçerik yüklenemedi.<br><button class="disc-retry" onclick="initDiscoverView(true)">Tekrar Dene</button></div>`;
+    el.innerHTML=svMyRowsHtml()+`<div class="disc-loading">İçerik yüklenemedi.<br><button class="disc-retry" onclick="initDiscoverView(true)">Tekrar Dene</button></div>`;
     return;
   }
   discoverState.recent=getShowRecentFavHistory()?computeRecentlyWatched():[];
   el.innerHTML =
     discoverHeroHtml() +
     discoverRowHtml('Kaldığın Yerde', discoverState.recent, discoverRecentCardHtml, 'disc-row-resume') +
+    svMyRowsHtml() +
     discoverRowHtml('Bugünün Popüler Filmleri', discoverState.movies, discoverCardHtml) +
     discoverRowHtml('Bugünün Popüler Dizileri', discoverState.series, discoverCardHtml);
   discHeroIdx=0;
@@ -11559,6 +11600,18 @@ function renderDiscoverView(){
 // çözülüyor. Hero slaytları ve "Kaldığın Yerde" kartları da aynı
 // listener'a data-hero-*/data-recent-idx ile eklendi.
 document.getElementById('discoverview').addEventListener('click',(ev)=>{
+  const mlCard=ev.target.closest('[data-ml]');
+  if(mlCard){
+    const kind=mlCard.dataset.ml;
+    const it=discoverState.myrows&&discoverState.myrows[kind]&&discoverState.myrows[kind][parseInt(mlCard.dataset.mi,10)];
+    if(ev.target.closest('[data-ml-rm]')){
+      ev.stopPropagation();
+      if(it){ svSerSet(kind,it.key,false); toast(kind==='fav'?'Favorilerden çıkarıldı':'Listeden çıkarıldı'); renderDiscoverView(); }
+      return;
+    }
+    svMyOpen(it);
+    return;
+  }
   const heroSlide=ev.target.closest('[data-hero-id]');
   if(heroSlide){
     const type=heroSlide.dataset.heroType;
@@ -12327,6 +12380,10 @@ function closeDetailModal(fromPopstate){
   closeDmTrailer(); // açık fragman varsa arkada çalmaya devam etmesin
   openSeries=null; // eski dizinin sezon/bölüm state'i bir sonraki açılışa sızmasın
   svCtx=null;
+  try{
+    const de=document.getElementById('discoverview');
+    if(svListDirty&&de&&de.style.display!=='none'&&discoverState&&discoverState.loaded) setTimeout(renderDiscoverView,340);
+  }catch(_){}
   const dmEl=document.getElementById('detailModal');
   // Modal kapanmadan ÖNCE, afiş hâlâ .dm-poster'ın yerindeyken (ve
   // orijin kart hâlâ ekranda/DOM'daysa) ters FLIP'i başlatıyoruz.
