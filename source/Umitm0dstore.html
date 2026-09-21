@@ -58528,6 +58528,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // ilk <script> bloğunda, bkz. tv-izle.html başı) bunu okuyup kendi
       // (yeni, boş) localStorage'ına geri yazıyor.
       const TV_STORAGE_PREFIX = 'umittv_';
+      // [yeni özellik: "Listem/Favori/İzlendi cihazlar arası senkron"] Bu anahtarlar
+      // "son yazan kazanır" ile ÜZERİNE YAZILMAZ — hem localStorage'a hem Firebase'e
+      // (users/{uid}/tvStorage/{anahtar}) BİRLEŞTİREREK yazılır. Aksi halde telefon
+      // ve TV aynı anda açıkken biri eskimiş kopyasıyla diğerinin eklediklerini silerdi.
+      // Kayıt biçimi (TV İzle tarafı aynı): { id: zamanDamgası | {at,...veri} | {del:1,at} }.
+      // Her id için en yeni "at" kazanır; silme mezar taşı ({del:1}) olarak tutulur ki
+      // silinen kayıt diğer cihazdan geri gelmesin; 45 günden eski mezar taşları temizlenir.
+      const TV_MERGE_KEYS = ['umittv_sv_fav','umittv_sv_list','umittv_sv_drop','umittv_sv_watched','umittv_ep_watched','umittv_ep_later','umittv_sv_seen','umittv_sv_follow'];
+      function tvMergeFlagJson(a, b) {
+        let A = {}, B = {};
+        try { A = JSON.parse(a || '{}') || {}; } catch (e) { A = {}; }
+        try { B = JSON.parse(b || '{}') || {}; } catch (e) { B = {}; }
+        if (typeof A !== 'object' || Array.isArray(A)) A = {};
+        if (typeof B !== 'object' || Array.isArray(B)) B = {};
+        const at = v => typeof v === 'number' ? v : (v && typeof v === 'object' ? (v.at || 0) : (v ? 1 : 0));
+        const cutoff = Date.now() - 45 * 864e5, out = {};
+        Object.keys(Object.assign({}, A, B)).sort().forEach(k => {
+          const x = A[k], y = B[k]; let v;
+          if (x === undefined) v = y; else if (y === undefined) v = x;
+          else { const ax = at(x), ay = at(y); v = ay > ax ? y : (ax > ay ? x : ((x && x.del) ? y : x)); }
+          if (v && v.del && (v.at || 0) < cutoff) return;
+          out[k] = v;
+        });
+        return JSON.stringify(out);
+      }
       function tvCollectPersistedStorage() {
         const out = {};
         try {
@@ -58577,7 +58602,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (!val || typeof val !== 'object') return;
           for (const k in val) {
             if (Object.prototype.hasOwnProperty.call(val, k) && k.indexOf(TV_STORAGE_PREFIX) === 0) {
-              localStorage.setItem(k, val[k]);
+              if (TV_MERGE_KEYS.indexOf(k) >= 0 && typeof val[k] === 'string') {
+                localStorage.setItem(k, tvMergeFlagJson(localStorage.getItem(k), val[k]));
+              } else {
+                localStorage.setItem(k, val[k]);
+              }
             }
           }
         } catch (e) { /* bulut okunamadı, mevcut yerel veriyle devam */ }
@@ -58831,6 +58860,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           try {
             for (const k in d.data) {
               if (Object.prototype.hasOwnProperty.call(d.data, k) && k.indexOf(TV_STORAGE_PREFIX) === 0) {
+                if (TV_MERGE_KEYS.indexOf(k) >= 0 && typeof d.data[k] === 'string') {
+                  d.data[k] = tvMergeFlagJson(localStorage.getItem(k), d.data[k]);
+                }
                 localStorage.setItem(k, d.data[k]);
               }
             }
@@ -58884,7 +58916,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const snapshot = Object.assign({}, data);
         _tvCloudSyncTimer = setTimeout(async () => {
           try {
-            await firebaseDB.ref('users/' + uid + '/tvStorage').update(snapshot);
+            const base = 'users/' + uid + '/tvStorage';
+            const flat = {}, toMerge = {};
+            for (const k in snapshot) {
+              if (!Object.prototype.hasOwnProperty.call(snapshot, k)) continue;
+              if (TV_MERGE_KEYS.indexOf(k) >= 0 && typeof snapshot[k] === 'string') toMerge[k] = snapshot[k];
+              else flat[k] = snapshot[k];
+            }
+            await firebaseDB.ref(base).update(flat);
+            // Listem/Favori/İzlendi vb.: buluttaki mevcut değerle BİRLEŞTİR (transaction) —
+            // başka cihazın eklediği/sildiği kayıtlar bu cihazın eski kopyasıyla ezilmez.
+            for (const k in toMerge) {
+              await firebaseDB.ref(base + '/' + k).transaction(cur => {
+                const curStr = (typeof cur === 'string') ? cur : '';
+                const next = tvMergeFlagJson(curStr, toMerge[k]);
+                if (next === '{}' && !curStr) return undefined;
+                return next === cur ? undefined : next;
+              });
+            }
           } catch (e) { console.error('TV İzle bulut senkronizasyon hatası:', e); }
         }, 300);
       }
@@ -58902,6 +58951,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // kullanıcı çıkış yapıp başka bir hesapla girse bile eski uid'in
       // referansı sızıp yanlış hesabın verisini dinlemeye devam edebilirdi.
       let tvCloudPlsRef = null;
+      let tvCloudFlagRefs = [];
       function tvWatchCloudPlsLive() {
         tvStopWatchingCloudPls(); // olası eski dinleyiciyi (varsa) önce kapat
         if (typeof currentUser === 'undefined' || !currentUser || !currentUser.uid) return;
@@ -58916,9 +58966,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'cloud-pls-update', data: val }, '*');
           } catch (e) {}
         });
+        // [yeni özellik: Listem/Favori/İzlendi/yeni-bölüm 'gördüm' işaretleri canlı senkron]
+        // Başka cihazda (telefon↔TV) bir değişiklik olunca burada birleştirip iframe'e iletir.
+        TV_MERGE_KEYS.forEach(key => {
+          const ref = firebaseDB.ref('users/' + currentUser.uid + '/tvStorage/' + key);
+          ref.on('value', snap => {
+            const val = snap.val();
+            if (typeof val !== 'string') return;
+            try { localStorage.setItem(key, tvMergeFlagJson(localStorage.getItem(key), val)); } catch (e) {}
+            const iframe = document.getElementById('tvIframe');
+            if (!iframe || !tvIframeReady || !iframe.contentWindow) return;
+            try {
+              iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'cloud-storage-update', key: key, data: val }, '*');
+            } catch (e) {}
+          });
+          tvCloudFlagRefs.push(ref);
+        });
       }
       function tvStopWatchingCloudPls() {
         if (tvCloudPlsRef) { try { tvCloudPlsRef.off(); } catch (e) {} tvCloudPlsRef = null; }
+        tvCloudFlagRefs.forEach(r => { try { r.off(); } catch (e) {} });
+        tvCloudFlagRefs = [];
       }
       function tvHideStoreChrome() {
         // [fix] header artık burada da gizleniyor — bkz. #tvView'in üstündeki
