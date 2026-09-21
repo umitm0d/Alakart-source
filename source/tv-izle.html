@@ -13792,100 +13792,84 @@ document.addEventListener('click',ev=>{
    oynatabilir); son çare olarak kullanıcıya "tarayıcıda oynatılamıyor,
    yeni sekmede aç" seçeneği sunulur — bu, codec desteğinin tarayıcı
    seviyesinde bir kısıt olması nedeniyle JS ile aşılamayacak tek durum. */
-/* [fix: "video oynuyor ama ses hiç yok"] Bazı sağlayıcılar akışı EC-3
-   (Dolby Digital Plus) veya AC-3 (Dolby Digital) sesle paketliyor.
-   Android WebView/Chrome bu codec'leri çoğu cihazda DECODE EDEMEZ —
-   ama bu bir HATA olarak fırlamıyor: video görüntüsü sorunsuz akmaya
-   devam ediyor, sadece ses hattı sessiz kalıyor. hls.js'in kendi
-   ERROR/MEDIA_ERROR mekanizması bu durumu hiç yakalamıyor (teknik
-   olarak "hata" yok), bu yüzden swapAudioCodec() otomatik tetiklenmiyor.
-   Çözüm: MANIFEST_PARSED sonrası aktif ses parçasının codec'ini
-   MediaSource.isTypeSupported ile kontrol ediyoruz; desteklenmiyorsa
-   önce alternatif bir audio track (varsa AAC/mp4a olan) arayıp ona
-   geçiyoruz, yoksa hls.js'in kendi swapAudioCodec()+recoverMediaError()
-   kurtarma zincirini manuel tetikliyoruz. */
-/* [fix: "codec bilgisi playlist'te hiç yazmıyor, uyarı yine çıkmadı"]
-   Codec string'i CODECS attribute'unda hiç bulunamadığında MIME
-   kontrolü yapılamıyor. ÖNEMLİ: burada Web Audio API ile gerçek genlik
-   ölçümü YAPMIYORUZ — çünkü AudioContext.createMediaElementSource(vid)
-   uygulamanın kendi "Ses Normalleştirme / Gece Modu" özelliğinde
-   (bkz. auSetup/AU nesnesi) zaten kullanılıyor ve dosyanın kendi
-   yorumunda da belirtildiği gibi ÇAPRAZ KAYNAKLI (CORS'suz) akışlarda
-   bu çağrının kendisi sesi KALICI OLARAK SUSTURABİLİYOR. Codec teşhisi
-   için ikinci bir MediaElementSource denemek, aslında sorunun asıl
-   kaynağı olabilecek bir yan etkiyi tetikleme riski taşır. Bu yüzden
-   codec bilgisi okunamadığında sessizce çıkıyoruz; ses sorunu devam
-   ederse önce "Ses Normalleştirme / Gece Modu" ayarının kapalı olduğu
-   doğrulanmalı (aşağıya bkz.).
-*/
-/* [fix güvenli sürüm] AudioContext.createMediaElementSource kullanmadan,
-   sadece <video>'nun kendi webkitAudioDecodedByteCount sayacını okuyarak
-   ses decode edilip edilmediğini anlıyoruz — bu API salt-okunur bir
-   sayaçtır, hiçbir yan etkisi (sesi susturma riski) yoktur. Uygulamanın
-   kendi "Ses Normalleştirme" özelliği (X12.audio.apply, yukarıda) zaten
-   aynı sayaçla kendi CORS-sessizliğini tespit edip geri alıyor — aynı
-   güvenli tekniği burada codec-sessizliği için kullanıyoruz. */
+/* [teşhis modu] Önceki denemeler ("codec kontrolü", "byte-count
+   watchdog") sessizce return ediyordu ve gerçek sorunu göremedik. Artık
+   HER adım vodDebugLog'a yazılıyor (panel: sağ üstteki (i) veya debug
+   ikonuyla açılır) — hangi dala girdiğini, codec/track verisini ve
+   byte-count değerlerini görüp doğru teşhisi koyduktan sonra bu logları
+   sadeleştireceğiz. */
 let __vodByteWatchdogArmed=false;
 function vodArmDecodedByteCountWatchdog(){
-  if(__vodByteWatchdogArmed) return;
+  vodDebugLog('[SES-TEŞHİS] watchdog kuruluyor (armed='+__vodByteWatchdogArmed+')','info');
+  try{ const p=document.getElementById('vod-debug-panel'); if(p) p.classList.add('show'); }catch(e){}
+  if(__vodByteWatchdogArmed){ vodDebugLog('[SES-TEŞHİS] watchdog zaten kurulu, atlanıyor','info'); return; }
   __vodByteWatchdogArmed=true;
   const myToken=vodDirectAttemptToken;
   setTimeout(()=>{
     try{
-      if(vodDirectAttemptToken!==myToken) return; // başka video yüklendi
-      if(!vid || vid.paused || vid.muted || vid.volume<=0) return; // kasıtlı sessizlik, kontrol dışı
-      if(typeof vid.webkitAudioDecodedByteCount==='undefined') return; // bu sayaç yalnızca WebKit/Chromium'da var
-      if(vid.currentTime<1) return; // henüz yeterince oynamadı
+      vodDebugLog('[SES-TEŞHİS] watchdog tetiklendi (4sn sonra) — token='+myToken+' güncelToken='+vodDirectAttemptToken,'info');
+      if(vodDirectAttemptToken!==myToken){ vodDebugLog('[SES-TEŞHİS] iptal: başka video yüklendi','info'); return; }
+      if(!vid){ vodDebugLog('[SES-TEŞHİS] iptal: vid yok','info'); return; }
+      vodDebugLog('[SES-TEŞHİS] vid.paused='+vid.paused+' vid.muted='+vid.muted+' vid.volume='+vid.volume+' vid.currentTime='+vid.currentTime.toFixed(2),'info');
+      if(vid.paused||vid.muted||vid.volume<=0){ vodDebugLog('[SES-TEŞHİS] iptal: kasıtlı sessizlik/duraklatma','info'); return; }
+      vodDebugLog('[SES-TEŞHİS] webkitAudioDecodedByteCount='+vid.webkitAudioDecodedByteCount+' (tip:'+typeof vid.webkitAudioDecodedByteCount+')','info');
+      vodDebugLog('[SES-TEŞHİS] mozHasAudio='+vid.mozHasAudio+' audioTracks.length='+(vid.audioTracks&&vid.audioTracks.length),'info');
+      if(typeof vid.webkitAudioDecodedByteCount==='undefined'){ vodDebugLog('[SES-TEŞHİS] iptal: bu tarayıcıda webkitAudioDecodedByteCount API\'si yok','warn'); return; }
+      if(vid.currentTime<1){ vodDebugLog('[SES-TEŞHİS] iptal: currentTime<1, henüz erken','info'); return; }
       if(vid.webkitAudioDecodedByteCount===0){
-        vodDebugLog('UYARI: webkitAudioDecodedByteCount=0 — ses hiç decode edilmiyor (muhtemelen eac3/ac3)','warn');
+        vodDebugLog('[SES-TEŞHİS] SONUÇ: byteCount=0 → ses decode edilmiyor, uyarı gösteriliyor','error');
         if(typeof toast==='function'){
           toast('Bu film 5.1/Dolby (eac3) ses ile geliyor, tarayıcı bunu çalamıyor. Ses için "Harici Oynatıcı" ile açmanız önerilir.','err');
         }
         try{
           const extBtn=document.querySelector('.ov-keep-tv[onclick*="openCurrentInExternalPlayer"]');
-          if(extBtn){ extBtn.classList.add('umit-audio-codec-hint'); }
-        }catch(e){}
+          if(extBtn){ extBtn.classList.add('umit-audio-codec-hint'); vodDebugLog('[SES-TEŞHİS] Harici Oynatıcı butonu vurgulandı (bulundu='+!!extBtn+')','info'); }
+          else vodDebugLog('[SES-TEŞHİS] UYARI: .ov-keep-tv butonu DOM\'da bulunamadı','warn');
+        }catch(e){ vodDebugLog('[SES-TEŞHİS] buton vurgulama hatası: '+e,'error'); }
+      } else {
+        vodDebugLog('[SES-TEŞHİS] SONUÇ: byteCount>0 → ses decode ediliyor görünüyor, sorun başka yerde olmalı','warn');
       }
-    }catch(e){}
+    }catch(e){ vodDebugLog('[SES-TEŞHİS] watchdog HATASI: '+e,'error'); }
   },4000);
 }
 function vodCheckAudioCodecSupport(hlsInst){
+  vodDebugLog('[SES-TEŞHİS] vodCheckAudioCodecSupport çağrıldı, hlsInst='+!!hlsInst,'info');
   try{
-    if(!hlsInst) return;
-    // [fix: "uyarı hiç çıkmadı, ses yine yok"] Codec bilgisi çoğu HLS
-    // master playlist'inde level (#EXT-X-STREAM-INF) seviyesinde DEĞİL,
-    // ayrı ses parçası etiketinin (#EXT-X-MEDIA:TYPE=AUDIO) CODECS
-    // attribute'unda bulunur — hls.js bunu audioTracks[].attrs.CODECS
-    // olarak sunar. Önceki sürüm SADECE level.audioCodec'e bakıyordu; bu
-    // alan boş geldiğinde (bu akışta olduğu gibi) fonksiyon hiçbir kontrol
-    // yapmadan sessizce çıkıyor, uyarı da asla tetiklenmiyordu. Şimdi önce
-    // aktif audio track'in CODECS'ine, yoksa level.audioCodec'e bakılıyor.
+    if(!hlsInst){ vodDebugLog('[SES-TEŞHİS] iptal: hlsInst yok','warn'); return; }
+    vodDebugLog('[SES-TEŞHİS] audioTracks.length='+(hlsInst.audioTracks&&hlsInst.audioTracks.length)+' currentAudioTrack='+hlsInst.audioTrack,'info');
+    if(hlsInst.audioTracks && hlsInst.audioTracks.length){
+      hlsInst.audioTracks.forEach((t,i)=>{
+        vodDebugLog('[SES-TEŞHİS] track['+i+']: name='+(t.name||'?')+' lang='+(t.lang||'?')+' attrs='+JSON.stringify(t.attrs||{}),'info');
+      });
+    }
+    vodDebugLog('[SES-TEŞHİS] levels.length='+(hlsInst.levels&&hlsInst.levels.length)+' currentLevel='+hlsInst.currentLevel,'info');
+    if(hlsInst.levels && hlsInst.levels.length){
+      const lvl0=hlsInst.levels[hlsInst.currentLevel]||hlsInst.levels[0];
+      vodDebugLog('[SES-TEŞHİS] currentLevel.audioCodec='+(lvl0&&lvl0.audioCodec)+' videoCodec='+(lvl0&&lvl0.videoCodec),'info');
+    }
     let codec=null;
     if(hlsInst.audioTracks && hlsInst.audioTracks.length){
       const activeTrack=hlsInst.audioTracks[hlsInst.audioTrack]||hlsInst.audioTracks[0];
       codec=activeTrack&&activeTrack.attrs&&(activeTrack.attrs['CODECS']||activeTrack.attrs.CODECS);
+      vodDebugLog('[SES-TEŞHİS] track\'ten okunan codec='+codec,'info');
     }
     if(!codec && hlsInst.levels && hlsInst.levels.length){
       const lvl=hlsInst.levels[hlsInst.currentLevel]||hlsInst.levels[0];
       codec=lvl&&lvl.audioCodec;
+      vodDebugLog('[SES-TEŞHİS] level\'dan okunan codec='+codec,'info');
     }
-    // [fix ek] Bazı sağlayıcılar CODECS attribute'unu hiç yazmıyor —
-    // codec string'i tamamen yoksa MIME kontrolü yapılamaz, ama dil
-    // etiketinden ("eac3"/"ac3" geçen NAME/GROUP-ID gibi) tahmin
-    // etmeye çalışmak yanıltıcı olur; bu durumda yalnızca fiilen SESSİZ
-    // KALDIĞINI (vid.play() sonrası muted=false, volume>0 olduğu halde
-    // AudioContext/track aktivitesi yoksa) ayrı bir kontrolle (aşağıdaki
-    // vodArmSilentAudioWatchdog) yakalıyoruz.
-    if(!codec){ vodArmDecodedByteCountWatchdog(); return; }
+    if(!codec){
+      vodDebugLog('[SES-TEŞHİS] codec hiçbir yerde bulunamadı → byte-count watchdog\'a düşülüyor','warn');
+      try{ const p=document.getElementById('vod-debug-panel'); if(p) p.classList.add('show'); }catch(e){}
+      vodArmDecodedByteCountWatchdog();
+      return;
+    }
     const mime='audio/mp4; codecs="'+codec+'"';
-    const supported=(typeof MediaSource!=='undefined'&&MediaSource.isTypeSupported)
-      ? MediaSource.isTypeSupported(mime) : true;
+    const msSupport=(typeof MediaSource!=='undefined');
+    const supported=msSupport&&MediaSource.isTypeSupported ? MediaSource.isTypeSupported(mime) : true;
+    vodDebugLog('[SES-TEŞHİS] mime="'+mime+'" MediaSource var mı='+msSupport+' isTypeSupported sonucu='+supported,'info');
     if(supported){
-      // [fix: "isTypeSupported bazı WebView'larda yanlış true dönüyor"]
-      // MIME kontrolü "destekleniyor" dese bile emin olmak için gerçek
-      // decode sayacını da (yan etkisiz) kontrol ediyoruz — codec
-      // etiketi doğru olsa bile bazı cihaz/WebView kombinasyonlarında
-      // fiili decode yine başarısız olabiliyor.
+      vodDebugLog('[SES-TEŞHİS] MIME destekleniyor görünüyor → yine de byte-count watchdog kuruluyor (yanlış-pozitif ihtimaline karşı)','info');
       vodArmDecodedByteCountWatchdog();
       return;
     }
@@ -13897,6 +13881,7 @@ function vodCheckAudioCodecSupport(hlsInst){
         const t=hlsInst.audioTracks[i];
         const tc=t&&(t.attrs&&(t.attrs['CODECS']||t.attrs.CODECS))||'';
         const tSupported=tc?((typeof MediaSource!=='undefined'&&MediaSource.isTypeSupported)?MediaSource.isTypeSupported('audio/mp4; codecs="'+tc+'"'):true):true;
+        vodDebugLog('[SES-TEŞHİS] alternatif track['+i+'] codec='+tc+' destekleniyor mu='+tSupported,'info');
         if(tSupported){
           hlsInst.audioTrack=i;
           vodDebugLog('ses parçası değiştirildi → idx '+i,'info');
