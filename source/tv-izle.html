@@ -6967,7 +6967,9 @@ function xtEpgUrl(host,user,pass){
 const _tvInIframe=(function(){try{return window.self!==window.top;}catch(e){return true;}})();
 async function xtFetchJSON(apiUrl){
   const isDirectDomain = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
-  const isMixedContent = location.protocol==='https:' && apiUrl.startsWith('http:');
+  // [fix] about:srcdoc iframe'de location.protocol 'about:' döner — vodDirectFirstOk ile aynı
+  // yöntemle (isSecureContext) ölçülüyor ki gömülüyken mixed-content doğru algılansın.
+  const isMixedContent = (location.protocol==='https:' || (typeof self!=='undefined' && !!self.isSecureContext)) && apiUrl.startsWith('http:');
   // Mixed-content veya embed (srcdoc) durumunda doğrudan fetch güvenilmez —
   // proxy zincirini önceliklendir, doğrudan denemeyi en sona at.
   const forceProxyFirst = isMixedContent || _tvInIframe;
@@ -14767,6 +14769,21 @@ function streamLoadImmediate(rawUrl){
   // .mp4/.mkv/.webm gibi düz konteynerler zaten yukarıdaki isRawFile
   // dalında ele alınıp fonksiyon return ile bitmiş olur — bu noktadan
   // sonrası sadece m3u8/ts/mpd adayları için çalışır.
+  /* [fix: "Xtream listeleri TV İzle'de çalışırken Umitm0dstore'a gömülüyken
+     çalışmıyor — 'Tamponlanıyor...' sonsuza kadar dönüyor"]
+     KÖK NEDEN: startHls() her çağrıldığında fallbackDone/tsWrapTried
+     yerel olarak yeniden false başlıyordu, yani hata zincirinin "hangi
+     proxy denendi" bilgisi çağrılar arasında KAYBOLUYORDU. Bu yüzden iki
+     proxy da hata verdiğinde zincir XTREAM_RESOLVE → STREAM_PROXY →
+     XTREAM_RESOLVE → ... diye SONSUZ döngüye giriyor, TS-wrap/mpegts/Shaka
+     son çarelerine HİÇ ulaşılamıyordu (ekranda hep 'Tamponlanıyor...').
+     Ayrıca 'proxy' alt-dizgi kontrolü (streamUrl.includes('proxy')) gerçek
+     worker adreslerinde (ank.umitm0d1 / amk.umitm0d1 / x-real-ip) YANLIŞ
+     sonuç veriyordu — bu adreslerin hiçbirinde 'proxy' geçmiyor.
+     Çözüm: bu kanal yüklemesi boyunca hangi kaynakların denendiğini
+     tutan kalıcı bir küme (_liveTried); her adım en fazla BİR KEZ denenir,
+     tükenince TS-wrap → Shaka zincirine geçilir. */
+  const _liveTried=new Set();
   const fallbackOpts={
     needsDirect,needsStreamProxy,needsXtreamResolve,
     isTsExtension,
@@ -14886,6 +14903,7 @@ function streamLoadImmediate(rawUrl){
     });
 
     let fallbackDone=false, mediaErrorCount=0, networkErrorCount=0, liveHealthyResetTmr=null, tsWrapTried=false;
+    _liveTried.add(streamUrl.indexOf('x-real-ip.umitm0d')>=0?'xr':(streamUrl.indexOf('ank.umitm0d1')>=0?'p1':(streamUrl.indexOf('proxy1.umittv')>=0?'p2':(streamUrl.indexOf('amk.umitm0d1')>=0?'p3':'direct'))));
     // [fix: "çık gir yapınca oynatmadı" — bkz. loadVodStream'deki aynı not]
     const armLiveHealthyReset=()=>{
       clearTimeout(liveHealthyResetTmr);
@@ -15013,16 +15031,19 @@ function streamLoadImmediate(rawUrl){
         // tamamen atlanır — proxy üzerinden de aynı ham TS içerik gelir,
         // sorun erişim değil sunucunun .m3u8 yerine TS döndürmesidir.
         runTsWrapFallback();
-      }else if(needsXtreamResolve && !streamUrl.includes('x-real-ip.umitm0d')){
+      }else if(needsXtreamResolve && !_liveTried.has('xr')){
         setStatus('Yedek bağlantı deneniyor...','buf');
         startHls(XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl));
-      }else if(needsStreamProxy && !streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
-        setStatus('Yedek bağlantı deneniyor...','buf');
-        startHls(STREAM_PROXY2+encodeURIComponent(rawUrl));
-      }else if(rawUrl.startsWith('http:')&&!streamUrl.includes('proxy')){
+      }else if((needsStreamProxy||needsXtreamResolve||rawUrl.startsWith('http:')) && !_liveTried.has('p1')){
         setStatus('Proxy üzerinden bağlanıyor...','buf');
         startHls(buildStreamProxyUrl(rawUrl,curCh));
-      }else if(!streamUrl.includes(STREAM_PROXY)&&!needsDirect){
+      }else if((needsStreamProxy||needsXtreamResolve||rawUrl.startsWith('http:')) && !_liveTried.has('p2')){
+        setStatus('Yedek proxy deneniyor...','buf');
+        startHls(STREAM_PROXY2+encodeURIComponent(rawUrl));
+      }else if((needsStreamProxy||needsXtreamResolve||rawUrl.startsWith('http:')) && !_liveTried.has('p3')){
+        setStatus('Gelişmiş proxy deneniyor...','buf');
+        startHls(buildStreamProxyUrl(rawUrl,curCh,STREAM_PROXY3));
+      }else if(!needsDirect && !_liveTried.has('p1')){
         setStatus('Proxy üzerinden bağlanıyor...','buf');
         startHls(buildStreamProxyUrl(rawUrl,curCh));
       }else if(!tsWrapTried){
