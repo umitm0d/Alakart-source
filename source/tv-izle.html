@@ -3089,6 +3089,16 @@ html.vod-skin #ppbtn svg{width:26px;height:26px;}
 .spd-sug-row .spd-sug-yes{background:var(--acc);border-color:var(--acc);color:#180d02;}
 .spd-sug-row button:focus-visible{outline:3px solid var(--acc3);outline-offset:2px;}
 
+#dlFailModal{position:fixed;inset:0;z-index:350;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.78);padding:16px;}
+#dlFailModal.show{display:flex;}
+.dlf-card{width:100%;max-width:440px;max-height:90vh;overflow-y:auto;background:var(--bg2);border:1px solid var(--bord2);border-radius:20px;padding:20px 16px 16px;display:flex;flex-direction:column;gap:10px;}
+.dlf-t{font-size:1.05rem;font-weight:800;color:var(--text);}
+.dlf-d{margin:0;background:var(--bg3);border:1px solid var(--bord);border-radius:10px;padding:10px;font-size:.72rem;line-height:1.5;color:var(--text2);white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,monospace;}
+.dlf-h{font-size:.78rem;line-height:1.5;color:var(--text2);}
+.dlf-b{border-radius:12px;padding:13px 10px;font-family:inherit;font-size:.85rem;font-weight:800;cursor:pointer;border:1px solid var(--bord);background:var(--bg3);color:var(--text);}
+.dlf-b.pri{background:linear-gradient(90deg,#f59e0b,#f97316 55%,#ef4444);border-color:transparent;color:#fff;}
+.dlf-b:focus-visible{outline:3px solid var(--acc3);outline-offset:2px;}
+
 /* Video üzerindeki "Devam Et" onay çubuğu (oynatma başında birkaç sn görünür) */
 #resume-hint{
   position:absolute;left:50%;bottom:96px;transform:translateX(-50%);
@@ -21191,6 +21201,37 @@ function asSetDlProxy(){
   dlProxyRefreshLabel();
   toast(n?'İndirme sunucusu kaydedildi':'İndirme sunucusu kaldırıldı','ok');
 }
+/* İndirme başarısız olduğunda: tam hata metni (worker'ın "Denemeler" satırı dahil) + telefonun KENDİ
+   bağlantısıyla harici uygulamada (ADM/1DM/VLC…) açma seçeneği. Panel Cloudflare IP'sini reddediyorsa
+   worker üzerinden indirme mümkün olmaz; harici uygulama ise doğrudan telefondan bağlanır. */
+function dlShowFail(url,title,detail,copied){
+  let m=document.getElementById('dlFailModal');
+  if(!m){
+    m=document.createElement('div'); m.id='dlFailModal';
+    m.addEventListener('click',ev=>{ if(ev.target===m) m.classList.remove('show'); });
+    document.body.appendChild(m);
+  }
+  m.innerHTML=`<div class="dlf-card" role="dialog" aria-modal="true">
+    <div class="dlf-t">${e(title)}</div>
+    ${detail?`<pre class="dlf-d">${e(detail)}</pre>`:''}
+    <div class="dlf-h">${copied?'Film bağlantısı panoya kopyalandı. ':''}Telefonun kendi bağlantısıyla harici bir uygulamada (ADM, 1DM, VLC…) açmayı deneyebilirsin.</div>
+    <button class="dlf-b pri" type="button" id="dlfOpen">Harici Uygulamada Aç</button>
+    <button class="dlf-b" type="button" id="dlfCopy">Bağlantıyı Kopyala</button>
+    <button class="dlf-b" type="button" id="dlfClose">Kapat</button>
+  </div>`;
+  m.classList.add('show');
+  document.getElementById('dlfClose').onclick=()=>m.classList.remove('show');
+  document.getElementById('dlfCopy').onclick=async()=>{
+    try{ await navigator.clipboard.writeText(url); toast('Bağlantı kopyalandı','ok'); }catch(_){ toast('Kopyalanamadı','err'); }
+  };
+  document.getElementById('dlfOpen').onclick=()=>{
+    const iu=/Android/i.test(navigator.userAgent)?buildAndroidIntentUrl(url):null;
+    if(!iu){ toast('Harici açma yalnızca Android cihazlarda desteklenir','err'); return; }
+    m.classList.remove('show');
+    location.href=iu;
+  };
+  setTimeout(()=>{ const b=document.getElementById('dlfOpen'); if(b) b.focus(); },50);
+}
 async function downloadVodItem(item, isVod){
   if(!item || !item.url){ toast('İndirme linki bulunamadı','warn'); return; }
   const url = item.url;
@@ -21212,7 +21253,7 @@ async function downloadVodItem(item, isVod){
     // Sunucu yok: oynatıcıyı açmak yerine bağlantıyı kopyala ve yolu göster
     let copied=false;
     try{ await navigator.clipboard.writeText(url); copied=true; }catch(_){}
-    toast('İndirme sunucusu tanımlı değil — Ayarlar → Sistem & Veri Yönetimi → İndirme Sunucusu'+(copied?'. Film bağlantısı kopyalandı (indirme yöneticisine yapıştırabilirsin).':''),'warn');
+    dlShowFail(url,'İndirme sunucusu tanımlı değil','Ayarlar → Sistem & Veri Yönetimi → İndirme Sunucusu',copied);
     return;
   }
   const dlUrl=dlBuildUrl(proxy,url,fileName);
@@ -21226,9 +21267,9 @@ async function downloadVodItem(item, isVod){
     const r=await fetch(dlUrl,{headers:{Range:'bytes=0-0'},signal:ctrl.signal});
     clearTimeout(tmo);
     if(!r.ok && r.status!==206){
-      let detail=''; try{ detail=(await r.text()).split('\n')[0]; }catch(_){}
+      let detail=''; try{ detail=(await r.text()).slice(0,700); }catch(_){}
       let copied=false; try{ await navigator.clipboard.writeText(url); copied=true; }catch(_){}
-      toast((detail||('Kaynak HTTP '+r.status+' verdi'))+((r.status===401||r.status===403)?' — panel indirme sunucusunu (Cloudflare IP) reddediyor olabilir.':'')+(copied?' Film bağlantısı kopyalandı; indirme yöneticisine yapıştırabilirsin.':''),'err');
+      dlShowFail(url,'İndirme başlatılamadı (HTTP '+r.status+')',detail||('Kaynak HTTP '+r.status+' verdi'),copied);
       return;
     }
     try{ if(r.body&&!r.body.locked) r.body.cancel().catch(()=>{}); }catch(_){}
