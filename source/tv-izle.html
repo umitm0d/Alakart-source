@@ -14484,6 +14484,39 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     clearTimeout(watchdog);
     showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);
   };
+  // [istek: "başka oynatıcıda (VLC) sorunsuz akıyor ama burda dona dona
+  // oynuyor, sanki bi kod sebep oluyor gibi" / log kanıtı: hiç onerror/
+  // stalled/abort tetiklenmeden içerik sürekli donarak ilerliyor] KÖK NEDEN:
+  // VLC agresif prefetch + akıllı Range/HTTP yönetimiyle aynı kaynağı
+  // sorunsuz oynatabiliyor; tarayıcının native <video> progressive-download
+  // mekanizması ise çok daha muhafazakâr ve bazı sunucularda (özellikle
+  // Content-Length/Accept-Ranges başlıkları eksik/garip olduğunda) sürekli
+  // "waiting" (tamponlanıyor) durumuna düşüp asla toparlanamıyor — bu bir
+  // hata DEĞİL (onerror/stalled hiç tetiklenmiyor), bu yüzden mevcut
+  // advance()/recoverMidPlayback() mantığı hiç devreye girmiyordu. Çözüm:
+  // 'waiting' event'i ART ARDA (gerçek ilerleme olmadan) belli bir süre
+  // (8sn) tekrarlanırsa, native <video>'yu bırakıp mpegts.js demux
+  // motoruna (kendi buffer/prefetch mantığı var, VLC'ninkine daha yakın)
+  // geçiyoruz — vodFinalFallback zaten bu motoru destekliyor, sadece buraya
+  // tetikleyici ekledik.
+  let waitingSince=0,lastProgressTime=-1,waitingFallbackDone=false;
+  const WAITING_STALL_MS=8000;
+  vid.addEventListener('waiting',()=>{
+    if(waitingFallbackDone || myAttempt!==vodDirectAttemptToken) return;
+    if(!waitingSince) waitingSince=Date.now();
+    lastProgressTime=vid.currentTime;
+    setTimeout(()=>{
+      if(waitingFallbackDone || myAttempt!==vodDirectAttemptToken) return;
+      if(!waitingSince) return; // bu arada 'playing' ile temizlenmiş
+      if(Date.now()-waitingSince<WAITING_STALL_MS) return;
+      if(Math.abs(vid.currentTime-lastProgressTime)>0.5) { waitingSince=0; return; } // aslında ilerlemiş
+      waitingFallbackDone=true;
+      vodDebugLog('native <video> '+(WAITING_STALL_MS/1000)+'sn boyunca ilerlemeden tamponlandı (hata YOK, sadece yavaş indirme) — mpegts.js demux motoruna geçiliyor','warn');
+      vodFinalFallback(originalUrl,vodOpts);
+    },WAITING_STALL_MS+200);
+  });
+  vid.addEventListener('playing',()=>{ waitingSince=0; });
+  vid.addEventListener('timeupdate',()=>{ if(waitingSince && vid.currentTime>lastProgressTime+0.5) waitingSince=0; });
   // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] Önceki sürümde
   // oncanplay tetiklenip settled=true olduktan sonra (video zaten
   // oynamaya başladıktan SONRA) oluşan bir ağ kesintisi/hata tamamen
