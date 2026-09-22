@@ -14498,38 +14498,51 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);
   };
   // [istek: "başka oynatıcıda (VLC) sorunsuz akıyor ama burda dona dona
-  // oynuyor, sanki bi kod sebep oluyor gibi" / log kanıtı: hiç onerror/
-  // stalled/abort tetiklenmeden içerik sürekli donarak ilerliyor] KÖK NEDEN:
-  // VLC agresif prefetch + akıllı Range/HTTP yönetimiyle aynı kaynağı
+  // oynuyor, sanki bi kod sebep oluyor gibi" / video kanıtı: video zamanı
+  // saniyeler boyunca (04:18:53→04:18:54, 1sn) neredeyse hiç ilerlemeden
+  // aynı karede donuyor, "Tamponlanıyor" göstergesi sürekli aktif] KÖK
+  // NEDEN: VLC agresif prefetch + akıllı Range/HTTP yönetimiyle aynı kaynağı
   // sorunsuz oynatabiliyor; tarayıcının native <video> progressive-download
-  // mekanizması ise çok daha muhafazakâr ve bazı sunucularda (özellikle
-  // Content-Length/Accept-Ranges başlıkları eksik/garip olduğunda) sürekli
-  // "waiting" (tamponlanıyor) durumuna düşüp asla toparlanamıyor — bu bir
-  // hata DEĞİL (onerror/stalled hiç tetiklenmiyor), bu yüzden mevcut
-  // advance()/recoverMidPlayback() mantığı hiç devreye girmiyordu. Çözüm:
-  // 'waiting' event'i ART ARDA (gerçek ilerleme olmadan) belli bir süre
-  // (8sn) tekrarlanırsa, native <video>'yu bırakıp mpegts.js demux
-  // motoruna (kendi buffer/prefetch mantığı var, VLC'ninkine daha yakın)
-  // geçiyoruz — vodFinalFallback zaten bu motoru destekliyor, sadece buraya
-  // tetikleyici ekledik.
-  let waitingSince=0,lastProgressTime=-1,waitingFallbackDone=false;
-  const WAITING_STALL_MS=8000;
-  vid.addEventListener('waiting',()=>{
+  // mekanizması ise çok daha muhafazakâr ve bazı sunucularda sürekli
+  // "waiting" (tamponlanıyor) durumuna düşüp asla toparlanamıyor.
+  // [fix v2: "hâlâ dona dona ilerliyor, düzelmedi"] İlk sürüm SADECE
+  // 'waiting' event'i ART ARDA 8sn boyunca hiç kesilmeden sürerse tetikleniyordu
+  // — ama gerçek davranış MİKRO-stall: video çok kısa bir kare ilerleyip
+  // ('playing' fırlıyor, waitingSince SIFIRLANIYOR) hemen tekrar donuyor
+  // ('waiting' yeniden başlıyor). Bu döngüde waitingSince hiç 8sn'ye
+  // ulaşamadan sürekli resetleniyordu, fallback asla tetiklenmiyordu.
+  // Çözüm: anlık 'waiting' süresi yerine KÜMÜLATİF oranı izliyoruz — son
+  // WINDOW_MS'lik gerçek zaman içinde video zamanı ne kadar ilerlemiş
+  // (playbackRate ile karşılaştırarak). Oran çok düşükse (video neredeyse
+  // hiç ilerlemiyorsa) ne kadar mikro-stall olursa olsun yakalanır.
+  let winWallStart=0,winVideoStart=0,waitingFallbackDone=false;
+  const STALL_WINDOW_MS=9000, STALL_MIN_PROGRESS_RATIO=0.25; // pencerenin en az %25'i kadar video zamanı ilerlemeli
+  const checkStallWindow=()=>{
     if(waitingFallbackDone || myAttempt!==vodDirectAttemptToken) return;
-    if(!waitingSince) waitingSince=Date.now();
-    lastProgressTime=vid.currentTime;
-    setTimeout(()=>{
-      if(waitingFallbackDone || myAttempt!==vodDirectAttemptToken) return;
-      if(!waitingSince) return; // bu arada 'playing' ile temizlenmiş
-      if(Date.now()-waitingSince<WAITING_STALL_MS) return;
-      if(Math.abs(vid.currentTime-lastProgressTime)>0.5) { waitingSince=0; return; } // aslında ilerlemiş
+    if(!winWallStart) return; // henüz oncanplay gelmedi, adım 0 watchdog'u zaten bunu kapsıyor
+    const wallElapsed=Date.now()-winWallStart;
+    if(wallElapsed<STALL_WINDOW_MS) return;
+    const videoElapsed=vid.currentTime-winVideoStart;
+    const rate=vid.playbackRate||1;
+    const expected=(wallElapsed/1000)*rate;
+    if(vid.paused || vid.ended){ winWallStart=Date.now(); winVideoStart=vid.currentTime; return; } // kullanıcı duraklattı, sayma
+    if(videoElapsed < expected*STALL_MIN_PROGRESS_RATIO){
       waitingFallbackDone=true;
-      vodDebugLog('native <video> '+(WAITING_STALL_MS/1000)+'sn boyunca ilerlemeden tamponlandı (hata YOK, sadece yavaş indirme) — mpegts.js demux motoruna geçiliyor','warn');
+      vodDebugLog('native <video> son '+(STALL_WINDOW_MS/1000)+'sn içinde beklenenin çok altında ilerledi (video='+videoElapsed.toFixed(1)+'sn / beklenen≈'+expected.toFixed(1)+'sn) — mikro-stall/sürekli tamponlanma (hata YOK, yavaş indirme) — mpegts.js demux motoruna geçiliyor','warn');
       vodFinalFallback(originalUrl,vodOpts);
-    },WAITING_STALL_MS+200);
-  });
-  vid.addEventListener('playing',()=>{ waitingSince=0; });
-  vid.addEventListener('timeupdate',()=>{ if(waitingSince && vid.currentTime>lastProgressTime+0.5) waitingSince=0; });
+      return;
+    }
+    winWallStart=Date.now(); winVideoStart=vid.currentTime;
+  };
+  const stallWindowTimer=setInterval(()=>{
+    if(myAttempt!==vodDirectAttemptToken){ clearInterval(stallWindowTimer); return; }
+    checkStallWindow();
+  },1000);
+  vid.addEventListener('canplay',()=>{ if(!winWallStart){ winWallStart=Date.now(); winVideoStart=vid.currentTime; } });
+  // vodCommitSeek sonrası pencere sıfırlansın diye (seek'in kendisi
+  // videoElapsed'i yanlışlıkla "hızlı ilerleme" gibi gösterip yanlış
+  // pozitife/negatife yol açmasın).
+  window._vodStallReset=()=>{ if(winWallStart){ winWallStart=Date.now(); winVideoStart=vid.currentTime; } };
   // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] Önceki sürümde
   // oncanplay tetiklenip settled=true olduktan sonra (video zaten
   // oynamaya başladıktan SONRA) oluşan bir ağ kesintisi/hata tamamen
@@ -18532,6 +18545,7 @@ let vodSeekVerifyToken=0;
 function vodCommitSeek(target){
   const myToken=++vodSeekVerifyToken;
   target=Math.max(0,target);
+  try{ if(window._vodStallReset) window._vodStallReset(); }catch(e){}
   // [istek: "sarma yapmıyor" teşhisi] Seek denemesinin gerçekte tutup
   // tutmadığını (ve hangi motorla) görebilmek için debug panele kaydediyoruz.
   const engineLabel=(typeof hls!=='undefined' && hls)?'hls.js':(window._mts?'mpegts.js':'native<video>');
