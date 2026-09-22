@@ -14515,34 +14515,18 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
   // WINDOW_MS'lik gerçek zaman içinde video zamanı ne kadar ilerlemiş
   // (playbackRate ile karşılaştırarak). Oran çok düşükse (video neredeyse
   // hiç ilerlemiyorsa) ne kadar mikro-stall olursa olsun yakalanır.
-  let winWallStart=0,winVideoStart=0,waitingFallbackDone=false;
-  const STALL_WINDOW_MS=9000, STALL_MIN_PROGRESS_RATIO=0.25; // pencerenin en az %25'i kadar video zamanı ilerlemeli
-  const checkStallWindow=()=>{
-    if(waitingFallbackDone || myAttempt!==vodDirectAttemptToken) return;
-    if(!winWallStart) return; // henüz oncanplay gelmedi, adım 0 watchdog'u zaten bunu kapsıyor
-    const wallElapsed=Date.now()-winWallStart;
-    if(wallElapsed<STALL_WINDOW_MS) return;
-    const videoElapsed=vid.currentTime-winVideoStart;
-    const rate=vid.playbackRate||1;
-    const expected=(wallElapsed/1000)*rate;
-    if(vid.paused || vid.ended){ winWallStart=Date.now(); winVideoStart=vid.currentTime; return; } // kullanıcı duraklattı, sayma
-    if(videoElapsed < expected*STALL_MIN_PROGRESS_RATIO){
-      waitingFallbackDone=true;
-      vodDebugLog('native <video> son '+(STALL_WINDOW_MS/1000)+'sn içinde beklenenin çok altında ilerledi (video='+videoElapsed.toFixed(1)+'sn / beklenen≈'+expected.toFixed(1)+'sn) — mikro-stall/sürekli tamponlanma (hata YOK, yavaş indirme) — mpegts.js demux motoruna geçiliyor','warn');
-      vodFinalFallback(originalUrl,vodOpts);
-      return;
-    }
-    winWallStart=Date.now(); winVideoStart=vid.currentTime;
-  };
-  const stallWindowTimer=setInterval(()=>{
-    if(myAttempt!==vodDirectAttemptToken){ clearInterval(stallWindowTimer); return; }
-    checkStallWindow();
-  },1000);
-  vid.addEventListener('canplay',()=>{ if(!winWallStart){ winWallStart=Date.now(); winVideoStart=vid.currentTime; } });
-  // vodCommitSeek sonrası pencere sıfırlansın diye (seek'in kendisi
-  // videoElapsed'i yanlışlıkla "hızlı ilerleme" gibi gösterip yanlış
-  // pozitife/negatife yol açmasın).
-  window._vodStallReset=()=>{ if(winWallStart){ winWallStart=Date.now(); winVideoStart=vid.currentTime; } };
+  // [GERİ ALINDI: "kümülatif stall tespiti"] Bu mekanizma vodCommitSeek ile
+  // çakışıyordu — kullanıcı seekbar'ı hızlı sürüklediğinde (art arda birden
+  // fazla seek isteği) winVideoStart senkron olmayan vid.currentTime
+  // okumasıyla yanlış bir ara değerde kalabiliyor, 9sn sonra checkStallWindow
+  // çalıştığında videoElapsed NEGATİF çıkabiliyor (log kanıtı: "video=
+  // -1425.3sn"). Bu durumda mekanizma GERÇEKTEN ÇALIŞAN bir native <video>
+  // oynatımını yanlışlıkla "stall" sanıp koparıp mpegts.js'e geçiriyordu —
+  // ki mpegts.js de sunucunun max_connections=1 limiti yüzünden 401
+  // alıyordu. Yani bu "düzeltme" aslında çalışan oynatımı bozan bir
+  // regresyondu. Daha güvenli bir tasarım kurulana kadar tamamen kaldırıldı;
+  // gerçek format hatalarında zaten mevcut advance()/recoverMidPlayback()
+  // zinciri (onerror/stalled/abort) devreye giriyor.
   // [player güçlendirme: "VLC gibi güçlü/sağlam oynatıcı"] Önceki sürümde
   // oncanplay tetiklenip settled=true olduktan sonra (video zaten
   // oynamaya başladıktan SONRA) oluşan bir ağ kesintisi/hata tamamen
@@ -18556,7 +18540,6 @@ let vodSeekVerifyToken=0;
 function vodCommitSeek(target){
   const myToken=++vodSeekVerifyToken;
   target=Math.max(0,target);
-  try{ if(window._vodStallReset) window._vodStallReset(); }catch(e){}
   // [istek: "sarma yapmıyor" teşhisi] Seek denemesinin gerçekte tutup
   // tutmadığını (ve hangi motorla) görebilmek için debug panele kaydediyoruz.
   const engineLabel=(typeof hls!=='undefined' && hls)?'hls.js':(window._mts?'mpegts.js':'native<video>');
