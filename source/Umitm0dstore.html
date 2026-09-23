@@ -322,6 +322,14 @@
     html {
       overflow-x: hidden;
       width: 100%;
+      /* [fix] "Aşağı kaydırınca yenileme yapıyor" — Chrome'un native
+         pull-to-refresh jesti, sayfa en üstteyken aşağı çekilince
+         tetikleniyordu çünkü html/body'de overscroll-behavior-y hiç
+         tanımlı değildi (sadece .scroll-locked durumunda vardı). Bunu
+         her zaman kapatıyoruz; iç kaydırılabilir kutular zaten kendi
+         overscroll-behavior:contain kurallarını koruyor, bu yüzden
+         onların iç scroll'u etkilenmez. */
+      overscroll-behavior-y: none;
       /* Chrome'da adres çubuğu daralıp genişlerken (100vh/100dvh değişimi)
          veya body içeriği henüz kısa iken (authGate fixed olduğu için normal
          akışa katkı yapmaz) html'in arkası bir an görünebiliyordu; kendi
@@ -344,6 +352,9 @@
       max-width: 100vw;
       position: relative;
       -webkit-tap-highlight-color: transparent;
+      /* [fix] Pull-to-refresh: body için de aynı overscroll kilidi (bkz. html
+         kuralındaki not). */
+      overscroll-behavior-y: none;
     }
 
     /* Modal açıkken arka planın (html dahil) scroll etmesini kesin olarak engeller.
@@ -58377,6 +58388,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       //     tuşu denemesi en azından state'i doğru bulur.
       // ----------------------------------------------------------------------
       let pwaLastPopstateAt = 0;
+      // [fix] "tekrar bas çıkmak için" onay penceresi zaman damgası (bkz.
+      // popstate(ana) level===0 dalı) — kök ekranda tek geri tuşuyla anında
+      // çıkışı önlemek için kullanılır.
+      let pwaExitConfirmAt = 0;
       window.addEventListener('popstate', () => { pwaLastPopstateAt = Date.now(); }, { capture: true });
 
       function pwaDiagnoseSilentBackButton(reasonLabel) {
@@ -59019,19 +59034,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // GÖSTERMİYORUZ — geri tuşu doğrudan uygulamadan çıkışı deniyor (istek
         // üzerine "Uygulamadan çık" onay modali kaldırıldı).
         if (!isAuthGateVisible() && !appExitInProgress) {
-          pushDebugLog('info', 'popstate(ana): kapatılacak modal/forum yok -> umitTryCloseApp() çağrılıyor');
-          // FIX: Bu basış tarayıcının history girişini tüketti (popstate zaten
-          // bunun sonucu). umitTryCloseApp() başarısız olursa (window.close()/
-          // native köprü çalışmazsa, bkz. o fonksiyondaki notlar) kullanıcı bir
-          // sonraki geri tuşuna bastığında history'de HİÇ giriş kalmamış olabilir
-          // — bu durumda platform JS'e hiç sormadan doğrudan kapatıyordu, "birkaç
-          // basıştan sonra aniden kapanma" hissi buydu. Sentinel'i burada hemen
-          // yeniden kuruyoruz ki bir sonraki basış da (kapanma başarısız olduysa)
-          // yine bizim popstate dinleyicimize düşsün ve umitTryCloseApp() tekrar
-          // (gerçek bir yeniden deneme olarak) çalışabilsin.
-          try { history.pushState({ umitRootSentinel: true }, ''); } catch (e) {}
-          appExitInProgress = true;
-          umitTryCloseApp();
+          // [fix] "Uygulamada uzun süre sekmeler arasında dolaşınca defalarca
+          // geri tuşuna basınca uygulamadan/PWA'dan çıkılıyor" — kök ekranda
+          // TEK geri tuşu artık doğrudan çıkış denemiyor. Sekmeler arasında
+          // (Store/Forum/Sohbet/TV/M3U/CS-Ümit/Diğer) uzun süre dolaşıp kök
+          // ekrana dönüldüğünde kullanıcı genelde son basılan geri tuşunun
+          // "bir önceki sekmeye/duruma" döneceğini bekliyor, ama level===0
+          // olduğu için doğrudan çıkışa düşüyordu — istemsiz kapanma buydu.
+          // Çözüm: "tekrar bas çıkmak için" desenine dönüyoruz — kısa bir
+          // pencere (2sn) içinde İKİNCİ kez geri tuşuna basılırsa gerçekten
+          // çıkış deneniyor, tek basışta sadece bir uyarı (toast) gösterip
+          // sentinel'i yeniden kuruyoruz ki uygulama açık kalsın.
+          const nowTs = Date.now();
+          if (pwaExitConfirmAt && (nowTs - pwaExitConfirmAt) < 2000) {
+            pushDebugLog('info', 'popstate(ana): 2. geri tuşu (onay penceresi içinde) -> umitTryCloseApp() çağrılıyor');
+            try { history.pushState({ umitRootSentinel: true }, ''); } catch (e) {}
+            appExitInProgress = true;
+            umitTryCloseApp();
+          } else {
+            pwaExitConfirmAt = nowTs;
+            pushDebugLog('info', 'popstate(ana): 1. geri tuşu -> çıkış onayı bekleniyor, sentinel yeniden kuruldu');
+            try { history.pushState({ umitRootSentinel: true }, ''); } catch (e) {}
+            if (typeof showToast === 'function') {
+              showToast('Çıkmak için tekrar geri tuşuna basın', 'success');
+            }
+          }
         } else {
           pushDebugLog('info', 'popstate(ana): hiçbir dal eşleşmedi (authGateVisible=' + isAuthGateVisible() + ', appExitInProgress=' + appExitInProgress + ')');
         }
