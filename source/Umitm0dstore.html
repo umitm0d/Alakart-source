@@ -322,19 +322,15 @@
     html {
       overflow-x: hidden;
       width: 100%;
-      /* [fix] "Aşağı kaydırınca yenileme yapıyor" — Chrome'un native
-         pull-to-refresh jesti, sayfa en üstteyken aşağı çekilince
-         tetikleniyordu çünkü html/body'de overscroll-behavior-y hiç
-         tanımlı değildi (sadece .scroll-locked durumunda vardı). Bunu
-         her zaman kapatıyoruz; iç kaydırılabilir kutular zaten kendi
-         overscroll-behavior:contain kurallarını koruyor, bu yüzden
-         onların iç scroll'u etkilenmez. */
-      overscroll-behavior-y: none;
-      /* Chrome'da adres çubuğu daralıp genişlerken (100vh/100dvh değişimi)
-         veya body içeriği henüz kısa iken (authGate fixed olduğu için normal
-         akışa katkı yapmaz) html'in arkası bir an görünebiliyordu; kendi
-         varsayılan rengi (genelde beyaz/sistem rengi) yerine site rengini
-         burada da tanımlıyoruz ki hiçbir köşede "sızıntı" olmasın. */
+      /* [fix] "Aşağı kaydırınca yenileme yapıyor" düzeltmesi için buraya
+         eklenen overscroll-behavior-y:none GERİ ALINDI — bazı Android
+         WebView/TVBox sürümlerinde (eski Chromium tabanlı) html/body'ye
+         doğrudan uygulanan overscroll-behavior, pull-to-refresh'i
+         engellemek yerine SAYFANIN TAMAMEN SCROLL OLMAMASINA sebep olan
+         bilinen bir motor hatasını tetikliyor. Çözüm artık aşağıda JS
+         tarafında, sadece "sayfa en üstteyken aşağı çekiliyor" durumunu
+         hedefleyen touchmove engelleme ile yapılıyor (bkz. dosya sonundaki
+         initPullToRefreshGuard). */
       background: var(--bg);
       -webkit-tap-highlight-color: transparent;
     }
@@ -352,9 +348,6 @@
       max-width: 100vw;
       position: relative;
       -webkit-tap-highlight-color: transparent;
-      /* [fix] Pull-to-refresh: body için de aynı overscroll kilidi (bkz. html
-         kuralındaki not). */
-      overscroll-behavior-y: none;
     }
 
     /* Modal açıkken arka planın (html dahil) scroll etmesini kesin olarak engeller.
@@ -61829,6 +61822,63 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (countEl) countEl.style.display = 'none';
         });
       };
+    })();
+  </script>
+  <script>
+    // ========================================================================
+    // PULL-TO-REFRESH ENGELİ (JS tabanlı, CSS overscroll-behavior DEĞİL)
+    // ------------------------------------------------------------------------
+    // [fix] "Aşağı kaydırınca yenileme yapıyor" sorununu html/body'ye
+    // overscroll-behavior-y:none ekleyerek çözmüştük, ANCAK bu bazı Android
+    // WebView/TVBox sürümlerinde (eski Chromium motoru) sayfanın TAMAMEN
+    // scroll olmamasına sebep olan bilinen bir motor hatasını tetikledi
+    // ("scroll bozuldu, scroll olmuyor"). O CSS kuralı geri alındı.
+    // Bunun yerine sadece gerçekten istenen tek şeyi (sayfa en üstteyken
+    // aşağı çekilince tetiklenen native pull-to-refresh) hedefleyen dar
+    // kapsamlı bir touchmove engeli kullanıyoruz:
+    //  - Dokunulan noktadan yukarı doğru KENDİ iç scroll'u olan bir kutu
+    //    (overflow-y:auto/scroll + scrollHeight>clientHeight) bulunursa hiç
+    //    karışmıyoruz — o kutu zaten kendi overscroll-behavior:contain
+    //    kuralıyla korunuyor ve normal şekilde kaydırılabilmeli.
+    //  - Böyle bir kutu YOKSA (yani gerçekten sayfanın/body'nin kendisi
+    //    kaydırılıyorsa) ve sayfa zaten en üstteyken (scrollTop<=0) parmak
+    //    aşağı doğru hareket ediyorsa, SADECE bu durumda preventDefault
+    //    ile native yenileme jestini engelliyoruz. Yukarı kaydırma veya
+    //    sayfa üstte değilken yapılan hareketler asla engellenmiyor.
+    // ========================================================================
+    (function initPullToRefreshGuard() {
+      let startY = 0;
+      let shouldBlock = false;
+      document.addEventListener('touchstart', function (e) {
+        if (!e.touches || e.touches.length !== 1) { shouldBlock = false; return; }
+        startY = e.touches[0].clientY;
+        let el = e.target;
+        let hasOwnScrollBox = false;
+        while (el && el !== document.body && el !== document.documentElement) {
+          try {
+            const cs = getComputedStyle(el);
+            if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 1) {
+              hasOwnScrollBox = true;
+              break;
+            }
+          } catch (e2) { /* sessiz geç */ }
+          el = el.parentElement;
+        }
+        const scroller = document.scrollingElement || document.documentElement;
+        const atTop = !scroller || scroller.scrollTop <= 0;
+        // Sadece kendi iç kutusu OLMAYAN (yani gerçekten body/html'in
+        // kaydığı) ve sayfa zaten en üstte olan dokunuşlarda engelleme
+        // adayı olarak işaretle. İç kutulu her durumda dokunmuyoruz —
+        // "scroll bozuldu" riskini almamak için.
+        shouldBlock = !hasOwnScrollBox && atTop;
+      }, { passive: true });
+      document.addEventListener('touchmove', function (e) {
+        if (!shouldBlock || !e.touches || e.touches.length !== 1) return;
+        const dy = e.touches[0].clientY - startY;
+        if (dy > 0 && e.cancelable) {
+          e.preventDefault();
+        }
+      }, { passive: false });
     })();
   </script>
 </body>
