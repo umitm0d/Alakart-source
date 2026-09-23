@@ -58411,6 +58411,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // dahil) gitmeye başladığında tetiklenir. Bunu popstate ile karşılaştırarak
       // "geri tuşu JS'e hiç uğramadan kapanışa gitti mi" sorusuna kanıt topluyoruz.
       window.addEventListener('pagehide', () => { pwaDiagnoseSilentBackButton('pagehide'); });
+      // [fix] "Geri tuşuna defalarca basınca bazen kapanmıyor" güvenlik ağı:
+      // bazı Android WebView/WebAPK'lerde close() denemesi sayfayı bfcache'e
+      // gönderip geri getirebiliyor; bu durumda visibilitychange her zaman
+      // tetiklenmeyebilir ama pageshow (event.persisted=true) her zaman
+      // tetiklenir. Kapanma denemesi başarısız olup sayfa geri geldiyse
+      // appExitInProgress ve onay penceresini burada da sıfırlıyoruz.
+      window.addEventListener('pageshow', (ev) => {
+        if (ev.persisted && appExitInProgress) {
+          pushDebugLog('warn', '[geri-tuşu-teşhis] pageshow(persisted) — appExitInProgress takılı kalmış bulundu, sıfırlanıyor', null, true);
+          appExitInProgress = false;
+          pwaExitConfirmAt = 0;
+        }
+      });
       // visibilitychange (hidden): bazı WebAPK sürümlerinde pagehide yerine/ek
       // olarak bunu kullanır (minimize/son-görevler ekranına atma).
       document.addEventListener('visibilitychange', () => {
@@ -58430,6 +58443,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               pushBackGuardState();
             }
           } catch (e) { /* sessiz geç */ }
+          // [fix] "Geri tuşuna defalarca basınca bazen kapanmıyor" — KÖK NEDEN:
+          // umitTryCloseApp() çağrıldıktan sonra appExitInProgress=true
+          // yapılıyor ve bunu sıfırlayan tek yer 200ms'lik setTimeout'tu, O DA
+          // sadece "sayfa hâlâ visible ise" sıfırlıyordu (bkz. umitTryCloseApp
+          // tanımı). Bazı Android/WebAPK ortamlarında window.close()/native
+          // köprü, sayfayı GERÇEKTEN kapatmıyor ama kısa süreliğine arka plana
+          // atıyor (visibilitychange: hidden tetikleniyor) — bu durumda 200ms
+          // timeout'u "hidden" olarak yakalıyor ve appExitInProgress'i SIFIRLAMADAN
+          // bırakıyordu. Kullanıcı uygulamayı tekrar öne getirdiğinde
+          // appExitInProgress hâlâ true olduğu için popstate(ana) artık HİÇBİR
+          // geri tuşuna tepki vermiyordu (ne yeni bir çıkış denemesi, ne de
+          // "tekrar bas" uyarısı) — "defalarca basınca bazen kapanmıyor" hissi
+          // tam olarak buydu. Uygulama öne her döndüğünde (gerçekten kapanma
+          // başarısız olduğunun kanıtı) bayrağı burada da sıfırlıyoruz.
+          if (appExitInProgress) {
+            pushDebugLog('warn', '[geri-tuşu-teşhis] visibilitychange:visible — appExitInProgress takılı kalmış bulundu, sıfırlanıyor', null, true);
+            appExitInProgress = false;
+          }
+          // Aynı nedenle "tekrar bas çıkmak için" onay penceresi de öne
+          // dönüldüğünde geçersiz kılınıyor — kapanma denemesi başarısız
+          // olduysa kullanıcı yeniden 2 basışlık pencereden başlamalı,
+          // arka plandan dönüşün kendisi ikinci basış gibi sayılmamalı.
+          pwaExitConfirmAt = 0;
         }
       });
       // Kapatılabilir modal/overlay id'leri — her biri için "bu modalı kapat" butonunu
