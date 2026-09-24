@@ -17257,7 +17257,10 @@ body.low-perf .alarm-text {
 
       // 1) Doğrudan dene (bazı cihazlarda/PWA'larda kullanıcı jesti sayılan
       // bir açılıştan geliniyorsa hemen çalar).
-      synthesizeAndPlay();
+      // [perf] AudioContext oluşturma + reverb impulse üretimi ana thread'i
+      // açılışta (HTML parse sırasında) bloke ediyordu; TVBox'ta belirgin.
+      // Artık sayfa yüklendikten sonra çalıyor.
+      window.addEventListener('load', function () { setTimeout(synthesizeAndPlay, 400); }, { once: true });
 
       // 2) Engellenmiş olabilir ihtimaline karşı, sayfadaki İLK dokunuş/tık/
       // tuş etkileşiminde bir kez daha dene (tarayıcı kuralına uygun, kesin
@@ -35875,10 +35878,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             const newCache = snap.val() || {};
             if (typeof detectNewlyOnlineUsers === 'function') detectNewlyOnlineUsers(onlineUsersCache, newCache);
             onlineUsersCache = newCache;
-            if (typeof renderForumOnlineBar === 'function') renderForumOnlineBar();
-            if (typeof renderSohbetOnlineBar === 'function') renderSohbetOnlineBar();
-            if (typeof renderForumTopicReaders === 'function') renderForumTopicReaders();
-            if (typeof sohbetUpdatePulseState === 'function') sohbetUpdatePulseState();
+            umitSchedulePresenceRender();
           });
         }
       } catch (e) {}
@@ -49774,9 +49774,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         forumTopicsCache = forumTopicsCache.filter(t => t.id !== snap.key);
         if (forumTopicsCache.length !== before) {
           scheduleForumTopicsCacheSave();
-          renderForumTopicsList();
+          scheduleForumTopicsRender();
         }
       });
+    }
+    // [perf] child_added/changed/removed art arda (ör. ilk delta yüklemesi)
+    // geldiğinde her olayda tüm konu kartları yeniden çiziliyordu; 120ms
+    // içindeki olaylar artık tek çizimde birleşiyor.
+    let __forumTopicsRenderTimer = null;
+    function scheduleForumTopicsRender() {
+      if (__forumTopicsRenderTimer) return;
+      __forumTopicsRenderTimer = setTimeout(() => { __forumTopicsRenderTimer = null; renderForumTopicsList(); }, 120);
     }
     function attachForumTopicsDeltaListeners() {
       // [fix: "adminde forum konularının bazıları gözükmüyor"] Kök sebep:
@@ -49798,11 +49806,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       deltaQuery.on('child_added', snap => {
         mergeForumTopicIntoCache(snap.key, snap.val());
         forumTopicsLoaded = true;
-        renderForumTopicsList();
+        scheduleForumTopicsRender();
       });
       deltaQuery.on('child_changed', snap => {
         mergeForumTopicIntoCache(snap.key, snap.val());
-        renderForumTopicsList();
+        scheduleForumTopicsRender();
       });
       // Ek güvence: cache'ten yüklenen (hasCache=true, once('value') hiç
       // çalışmayan) açılışlarda, IndexedDB'deki liste bir önceki oturumda
@@ -55267,6 +55275,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let presenceConnectedRef = null;
     let onlineUsersCache = {};
 
+    // [perf] presence düğümü herhangi bir kullanıcı değiştiğinde (giriş/çıkış,
+    // sohbet kategorisi, okunan konu) tüm dinleyicileri tetikliyor; her
+    // tetiklemede 4 ayrı liste yeniden çiziliyordu. Artık 250ms içindeki
+    // tetiklemeler tek bir çizimde birleşiyor.
+    let __presenceRenderTimer = null;
+    function umitSchedulePresenceRender() {
+      if (__presenceRenderTimer) return;
+      __presenceRenderTimer = setTimeout(() => {
+        __presenceRenderTimer = null;
+        try { renderForumOnlineBar(); } catch (e) {}
+        try { renderSohbetOnlineBar(); } catch (e) {}
+        try { renderForumTopicReaders(); } catch (e) {}
+        try { if (typeof sohbetUpdatePulseState === 'function') sohbetUpdatePulseState(); } catch (e) {}
+      }, 250);
+    }
     function startPresence(user) {
       if (!firebaseReady || !user) return;
       presenceRef = firebaseDB.ref('presence/' + user.uid);
@@ -55312,10 +55335,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const newCache = snap.val() || {};
           detectNewlyOnlineUsers(onlineUsersCache, newCache);
           onlineUsersCache = newCache;
-          renderForumOnlineBar();
-          renderSohbetOnlineBar();
-          renderForumTopicReaders();
-          if (typeof sohbetUpdatePulseState === 'function') sohbetUpdatePulseState();
+          umitSchedulePresenceRender();
         });
       }
     }
@@ -55401,13 +55421,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!countEl || !listEl) return;
       const users = Object.entries(onlineUsersCache).map(([uid, u]) => ({ uid, ...u }));
       countEl.textContent = `${users.length} kişi`;
-      listEl.innerHTML = users.map(u => {
+      applyKeyedChunks(listEl, users.map(u => {
         const photo = safePhotoUrl(u.photoURL);
         const safeName = escapeHtml(u.name || 'Kullanıcı');
         const chipFrameCls = (typeof forumRankFrameClass === 'function' && u.uid) ? forumRankFrameClass(forumGetCachedPoints(u.uid), u.uid, true) : '';
         const avatar = photo ? `<img loading="lazy" decoding="async" class="${chipFrameCls}" src="${escapeHtml(photo)}" alt="" style="pointer-events:none;" draggable="false">` : `<i class="fas fa-user-circle ${chipFrameCls}" style="pointer-events:none;"></i>`;
         return `<div class="forum-online-chip forum-user-trigger" data-uid="${escapeHtml(u.uid)}" data-user-name="${safeName}" style="cursor:pointer;">${avatar} ${safeName}</div>`;
-      }).join('');
+      }), null);
     }
     document.getElementById('forumOnlineSummary')?.addEventListener('click', () => {
       document.getElementById('forumOnlineList').classList.toggle('show');
@@ -55431,13 +55451,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         .filter(u => u.sohbetCat === sohbetCurrentCat);
       countEl.textContent = users.length > 0 ? `${users.length} kişi burada` : 'Canlı';
       if (listEl) {
-        listEl.innerHTML = users.map(u => {
+        applyKeyedChunks(listEl, users.map(u => {
           const photo = safePhotoUrl(u.photoURL);
           const safeName = escapeHtml(u.name || 'Kullanıcı');
           const chipFrameCls = (typeof forumRankFrameClass === 'function' && u.uid) ? forumRankFrameClass(forumGetCachedPoints(u.uid), u.uid, true) : '';
           const avatar = photo ? `<img loading="lazy" decoding="async" class="${chipFrameCls}" src="${escapeHtml(photo)}" alt="" style="pointer-events:none;" draggable="false">` : `<i class="fas fa-user-circle ${chipFrameCls}" style="pointer-events:none;"></i>`;
           return `<div class="forum-online-chip forum-user-trigger" data-uid="${escapeHtml(u.uid)}" data-user-name="${safeName}" style="cursor:pointer;">${avatar} ${safeName}</div>`;
-        }).join('');
+        }), null);
       }
     }
     document.getElementById('sohbetOnlineSummary')?.addEventListener('click', () => {
