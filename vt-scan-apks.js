@@ -248,6 +248,14 @@ async function main() {
     apps = await appsRes.json();
   }
 
+  // LOG GİZLEME: gerçek APK indirme linkleri (ve hata mesajlarında geçebilecek
+  // halleri) GitHub Actions loglarında görünmesin diye ::add-mask:: ile maskele.
+  for (const a of apps) {
+    if (a && typeof a.url === 'string' && a.url.length > 8) {
+      console.log('::add-mask::' + a.url);
+    }
+  }
+
   if (TEST_LIMIT) {
     apps = apps.slice(0, TEST_LIMIT);
     console.log(`TEST MODU: sadece ilk ${TEST_LIMIT} uygulama taranacak.`);
