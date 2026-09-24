@@ -33134,7 +33134,7 @@ function liveRenderChatMessages(val) {
         return;
     const wasNearBottom = (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight) < 120;
     const canModerate = liveChatCanModerate();
-    listEl.innerHTML = entries.map(([id, m]) => {
+    const liveChunkHtmls = entries.map(([id, m]) => {
         const safeName = escapeHtml(m.userName || 'Kullanıcı');
         const photo = typeof safePhotoUrl === 'function' ? safePhotoUrl(m.photoURL) : '';
         const chatFrameCls = (typeof forumRankFrameClass === 'function' && m.uid) ? forumRankFrameClass(0, m.uid, true) : '';
@@ -33167,7 +33167,8 @@ function liveRenderChatMessages(val) {
           ${replyBtn}
           ${deleteBtn}
         </div>`;
-    }).join('');
+    });
+    applyKeyedChunks(listEl, liveChunkHtmls, null);
     if (wasNearBottom)
         listEl.scrollTop = listEl.scrollHeight;
 }
@@ -41053,6 +41054,61 @@ function openSohbetReactionPicker(triggerEl, msgId) {
         });
     }, 0);
 }
+const __keyedChunkState = new WeakMap();
+function applyKeyedChunks(listEl, htmls, counts) {
+    const cnt = counts || htmls.map(() => 1);
+    let total = 0;
+    for (let i = 0; i < cnt.length; i++)
+        total += cnt[i];
+    const st = __keyedChunkState.get(listEl);
+    const commit = () => {
+        __keyedChunkState.set(listEl, {
+            htmls, counts: cnt, total,
+            first: listEl.firstElementChild, last: listEl.lastElementChild
+        });
+    };
+    const fullRebuild = () => { listEl.innerHTML = htmls.join(''); commit(); };
+    const valid = st && listEl.children.length === st.total &&
+        listEl.firstElementChild === st.first && listEl.lastElementChild === st.last;
+    if (!valid) {
+        fullRebuild();
+        return;
+    }
+    const a = st.htmls, b = htmls;
+    const max = Math.min(a.length, b.length);
+    let p = 0;
+    while (p < max && a[p] === b[p])
+        p++;
+    if (p === a.length && p === b.length)
+        return;
+    let sfx = 0;
+    while (sfx < max - p && a[a.length - 1 - sfx] === b[b.length - 1 - sfx])
+        sfx++;
+    let skipNodes = 0;
+    for (let i = 0; i < p; i++)
+        skipNodes += st.counts[i];
+    let delNodes = 0;
+    for (let i = p; i < a.length - sfx; i++)
+        delNodes += st.counts[i];
+    const kids = listEl.children;
+    const toRemove = [];
+    for (let k = 0; k < delNodes; k++)
+        toRemove.push(kids[skipNodes + k]);
+    const anchor = kids[skipNodes + delNodes] || null;
+    toRemove.forEach(n => n && n.remove());
+    const newHtml = b.slice(p, b.length - sfx).join('');
+    if (newHtml) {
+        if (anchor)
+            anchor.insertAdjacentHTML('beforebegin', newHtml);
+        else
+            listEl.insertAdjacentHTML('beforeend', newHtml);
+    }
+    if (listEl.children.length !== total) {
+        fullRebuild();
+        return;
+    }
+    commit();
+}
 function renderSohbetMessages(val) {
     const listEl = document.getElementById('sohbetMessagesList');
     const entries = Object.entries(val).sort((a, b) => (a[1].ts || 0) - (b[1].ts || 0));
@@ -41072,12 +41128,14 @@ function renderSohbetMessages(val) {
     const canDelete = forumCanDeleteChatMessage();
     const mutedUids = sohbetGetMutedUids();
     const SOHBET_GROUP_WINDOW_MS = 3 * 60 * 1000;
-    listEl.innerHTML = entries.map(([id, m], idx) => {
+    const sohbetChunkCounts = [];
+    const sohbetChunkHtmls = entries.map(([id, m], idx) => {
         const prev = idx > 0 ? entries[idx - 1][1] : null;
         let dateDividerHtml = '';
         if (!prev || !sohbetSameLocalDay(prev.ts, m.ts)) {
             dateDividerHtml = `<div class="sohbet-date-divider"><span>${escapeHtml(sohbetFormatDateDivider(m.ts))}</span></div>`;
         }
+        sohbetChunkCounts[idx] = dateDividerHtml ? 2 : 1;
         if (m.uid && mutedUids[m.uid] && !(currentUser && m.uid === currentUser.uid)) {
             return `${dateDividerHtml}<div class="sohbet-msg-muted-row" data-unmute-uid="${escapeHtml(m.uid)}"><i class="fas fa-volume-xmark"></i> Susturulmuş bir kullanıcının mesajı gizlendi <button class="sohbet-msg-unmute-inline" data-unmute-uid="${escapeHtml(m.uid)}">Göster</button></div>`;
         }
@@ -41172,7 +41230,8 @@ function renderSohbetMessages(val) {
             ${sohbetReactionBarHtml(id, m.reactions)}
           </div>
         </div>`;
-    }).join('');
+    });
+    applyKeyedChunks(listEl, sohbetChunkHtmls, sohbetChunkCounts);
     const newBotMsgIds = sohbetPrevRenderedIds === null ? [] : entries
         .filter(([mid, mv]) => mv && mv.uid === SOHBET_BOT_UID && !(mid in sohbetPrevRenderedIds))
         .map(([mid]) => mid);
