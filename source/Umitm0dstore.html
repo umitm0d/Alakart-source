@@ -6632,6 +6632,22 @@
       opacity: 1;
     }
 
+    /* [yeni] "Temiz rozeti dışında tarama tarihi/motor sayısı gösterilsin"
+       — bu bilgi eskiden sadece title (hover) tooltip'indeydi, mobilde
+       (dokunmatik ekranda hover olmadığı için) kullanıcı hiç göremiyordu.
+       Artık rozetin kendi içinde, ana metnin sağında küçük/soluk bir tarih
+       etiketi olarak görünüyor; motor sayısı zaten ana metne eklendi
+       (bkz. "Temiz · N motor" / "Şüpheli (x/N)"). */
+    .vt-badge-date {
+      opacity: 0.65;
+      font-weight: 500;
+      font-size: 9.5px;
+      padding-left: 5px;
+      margin-left: 1px;
+      border-left: 1px solid currentColor;
+      line-height: 1;
+    }
+
     /* [yeni] Kategori bazlı "en çok indirilen" rozeti — vt-badge ile aynı
        pill tarzını kullanır, rütbeye göre altın/gümüş/bronz renk alır. */
     .category-rank-badge {
@@ -33931,7 +33947,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 ${vt ? `
                   <div class="vt-badge vt-badge-${vt.verdict}" data-vt-permalink="${vt.permalink}" title="${vt.malicious} / ${vt.total} motor işaretledi · ${new Date(vt.scanDate).toLocaleDateString('tr-TR')}">
                     <i class="fas ${vt.verdict === 'clean' ? 'fa-shield-halved' : 'fa-triangle-exclamation'}"></i>
-                    ${vt.verdict === 'clean' ? 'Taranmış: Temiz' : vt.verdict === 'suspicious' ? `Şüpheli (${vt.malicious}/${vt.total})` : `Riskli (${vt.malicious}/${vt.total})`}
+                    ${vt.verdict === 'clean' ? `Temiz · ${vt.total} motor` : vt.verdict === 'suspicious' ? `Şüpheli (${vt.malicious}/${vt.total})` : `Riskli (${vt.malicious}/${vt.total})`}
+                    ${vt.scanDate ? `<span class="vt-badge-date">${new Date(vt.scanDate).toLocaleDateString('tr-TR', { day: '2-digit', month: 'short' })}</span>` : ''}
                     ${vt.verdict !== 'clean' ? `<i class="fas fa-circle-info vt-badge-info" data-vt-info="1" title="Neden riskli görünüyor?"></i>` : ''}
                   </div>
                 ` : ''}
@@ -55161,14 +55178,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ---------- Presence (kimler online, kaç kişi aktif) ----------
     let presenceRef = null;
     let allPresenceRef = null;
+    // [fix] "Firebase dinleyicilerinin uzun oturumlarda düzgün off() edilmesi"
+    // — connectedRef ('.info/connected') eskiden startPresence() içinde YEREL
+    // bir const'tu, .on('value') ile dinleniyordu ama HİÇBİR YERDE .off()
+    // edilmiyordu (stopPresence()'ın bundan haberi bile yoktu, çünkü referans
+    // fonksiyon dışına hiç çıkmıyordu). Asıl sorun şu: enterAppRespectingCapacity()
+    // içindeki "alreadyOnline" dalı (presenceRef !== null iken) startPresence()'ı
+    // TEKRAR çağırıyor — bu, onAuthStateChanged'in token yenileme gibi normal
+    // sebeplerle tekrar tetiklendiği her durumda gerçekleşebiliyor. Her tekrar
+    // çağrıda eski dinleyici hafızada/soket üzerinde asılı kalıp YENİ bir tane
+    // daha ekleniyordu — zamanla presence set() çağrıları N kat mükerrer
+    // yapılıyor, kapanmayan callback closure'ları (eski `user` nesnesini tutan)
+    // birikip bellek/bant genişliği sızıntısına yol açıyordu. Artık module-level
+    // saklanıyor ve her startPresence() çağrısında öncesi varsa temizleniyor.
+    let presenceConnectedRef = null;
     let onlineUsersCache = {};
 
     function startPresence(user) {
       if (!firebaseReady || !user) return;
       presenceRef = firebaseDB.ref('presence/' + user.uid);
       const lastSeenRef = firebaseDB.ref('lastSeen/' + user.uid);
-      const connectedRef = firebaseDB.ref('.info/connected');
-      connectedRef.on('value', snap => {
+      // Aynı süreçte (token yenileme, tekrarlı onAuthStateChanged tetiklemesi
+      // vb.) startPresence() ikinci kez çağrılırsa önce eski dinleyiciyi
+      // kapat — aksi halde her çağrıda bir tane daha eklenip asla temizlenmez.
+      if (presenceConnectedRef) {
+        try { presenceConnectedRef.off(); } catch (e) { /* sessiz geç */ }
+        presenceConnectedRef = null;
+      }
+      presenceConnectedRef = firebaseDB.ref('.info/connected');
+      presenceConnectedRef.on('value', snap => {
         if (snap.val() === true) {
           presenceRef.onDisconnect().remove();
           presenceRef.set({
@@ -55272,6 +55310,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try { await refToRemove.remove(); } catch (e) { /* auth zaten kapandıysa sessiz geç */ }
       }
       if (allPresenceRef) { allPresenceRef.off(); allPresenceRef = null; }
+      // [fix] bkz. startPresence() üzerindeki not — connectedRef artık burada
+      // da (gerçek çıkış/logout anında) temizleniyor, böylece bir sonraki
+      // startPresence() çağrısı da temiz bir durumdan başlıyor.
+      if (presenceConnectedRef) { presenceConnectedRef.off(); presenceConnectedRef = null; }
       onlineUsersCache = {};
       userOnlineToastFirstSnapshot = true;
       userOnlineToastQueue = [];
