@@ -18922,6 +18922,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     #radioMiniPlayerToast.show { opacity: 1; }
     #radioMiniPlayerCard { position: relative; }
+    #radioMiniPlayerHelpBtn {
+      background: none; border: none; color: var(--text-secondary,#94a3b8);
+      font-size: 13px; cursor: pointer; padding: 4px 6px; flex-shrink: 0;
+    }
+    #radioMiniPlayerHelp {
+      display: none;
+      margin: 0 12px 10px; padding: 10px 12px; border-radius: 12px;
+      background: color-mix(in srgb, var(--radio-mini-primary) 12%, transparent);
+      font-size: 11.5px; line-height: 1.6; color: var(--text-primary,#f1f5f9);
+    }
+    #radioMiniPlayerHelp.open { display: block; }
+    #radioMiniPlayerHelp b { color: var(--radio-mini-primary); }
     /* [yeniden tasarım: "küçültülünce ekranın altında sabit, zıplayan yukarı
        ok + soluk 'Radyo' yazısı olsun, yukarı sürtünce kart açılsın"]
        Önceki tasarımda küçültülmüş hâl kartın kendi konumunda (sürüklenmiş
@@ -18941,6 +18953,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     /* Küçültülmüş şerit açıkken yukarı çık butonunu şeridin üstüne kaldır */
     body.radio-mini-collapsed .scroll-to-top { bottom: 100px; }
+    /* Küçültülmüş radyo şeridi açıkken sohbet giriş alanı şeridin üstünde kalsın */
+    body.radio-mini-collapsed #sohbetView > .sohbet-input-sticky-wrap { padding-bottom: 80px; }
     #radioMiniPlayer.collapsed #radioMiniPlayerCard { display: none; }
     #radioMiniPlayerHandle {
       display: none;
@@ -19002,6 +19016,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <div id="radioMiniPlayerSpectrumWrap">
           <canvas id="radioMiniPlayerSpectrum"></canvas>
         </div>
+        <button id="radioMiniPlayerHelpBtn" title="Sesli komut yardımı">
+          <i class="fas fa-circle-question"></i>
+        </button>
         <button id="radioMiniPlayerCollapseBtn" title="Küçült (arka planda çalmaya devam eder)">
           <i class="fas fa-chevron-down"></i>
         </button>
@@ -19009,6 +19026,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <i class="fas fa-xmark"></i>
         </button>
       </div>
+    </div>
+    <div id="radioMiniPlayerHelp">
+      <b>Sesli komutlar</b><br>
+      🎙️ Kanal adı: <b>"Habertürk"</b>, <b>"Kiss FM"</b> gibi söyleyin<br>
+      ⏭️ <b>"sonraki"</b> / <b>"değiştir"</b> — sonraki kanal<br>
+      ⏮️ <b>"önceki"</b> / <b>"geri"</b> — önceki kanal<br>
+      ⏯️ <b>"oynat"</b> / <b>"dur"</b> — oynat veya duraklat
     </div>
     <div id="radioMiniPlayerToast"></div>
     </div>
@@ -60854,39 +60878,48 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               const alts = [];
               for (let i = 0; i < ev2.results[0].length; i++) alts.push(ev2.results[0][i].transcript || '');
               const text = (alts[0] || '').toLowerCase().trim();
-              // Önce kontrol komutları; eşleşmezse istasyon adı olarak radyoya gönder
-              const isControl = /(sonraki|ileri|next|geç|değiştir|başka|atla|farklı|önceki|geri git|geriye|prev|geri dön|dur|duraklat|kapat|sustur|pause|stop|oynat|başlat|devam|aç|play)/.test(text);
-              if (!isControl) {
-                const iframe = document.getElementById('radioIframe');
-                if (!iframe || !iframe.contentWindow || !radioIframeReady) {
-                  radioMiniShowToast('⚠️ Radyo henüz hazır değil, birazdan tekrar deneyin');
-                  return;
-                }
-                try {
-                  iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'radio-command', action: 'play-by-name', text: alts[0] || '', alternatives: alts }, '*');
-                } catch (e) {}
-                radioMiniShowToast('🔍 "' + (alts[0] || '') + '"');
-                return;
-              }
-              if (/(sonraki|ileri|next|geç|değiştir|başka|atla|farklı)/.test(text)) {
-                radioMiniSendVoiceCommand('next', 'Sonraki kanal ▸');
-              } else if (/(önceki|geri git|geriye|prev|geri dön)/.test(text)) {
-                radioMiniSendVoiceCommand('prev', '◂ Önceki kanal');
-              } else if (/(dur|duraklat|kapat|sustur|pause|stop)/.test(text)) {
+              // 1) Kontrol komutu mu? Yalnızca ifadenin TAMAMI komut olduğunda
+              //    (ör. "sonraki", "sonraki kanal", "değiştir"). Kanal adının
+              //    içinde geçen kelimeler yanlış tetiklemesin diye tam eşleşme.
+              const norm = text.replace(/[.,!?]/g, '').replace(/\s+/g, ' ').trim();
+              const NEXT = /^(sonraki( kanal| radyo)?|ileri|next|geç|değiştir( kanal| radyo)?|başka( kanal| radyo)?|atla|farklı( kanal| radyo)?|başka bir( kanal| radyo)?)$/;
+              const PREV = /^(önceki( kanal| radyo)?|geri( git)?|geriye|prev|geri dön)$/;
+              const STOP = /^(dur|duraklat|kapat|sustur|pause|stop|durdur)$/;
+              const PLAY = /^(oynat|başlat|devam( et)?|aç|play|çal)$/;
+              if (NEXT.test(norm)) { radioMiniSendVoiceCommand('next', 'Sonraki kanal ▸'); return; }
+              if (PREV.test(norm)) { radioMiniSendVoiceCommand('prev', '◂ Önceki kanal'); return; }
+              if (STOP.test(norm)) {
                 if (radioCurrentlyPlaying) { radioMiniSendVoiceCommand('toggle', 'Duraklatıldı'); radioCurrentlyPlaying = false; radioUpdateMiniPlayerUi(); }
                 else radioMiniShowToast('Zaten duraklatılmış');
-              } else if (/(oynat|başlat|devam|aç|play)/.test(text)) {
+                return;
+              }
+              if (PLAY.test(norm)) {
                 if (!radioCurrentlyPlaying) { radioMiniSendVoiceCommand('toggle', 'Oynatılıyor'); radioCurrentlyPlaying = true; radioUpdateMiniPlayerUi(); }
                 else radioMiniShowToast('Zaten çalıyor');
-              } else {
-                radioMiniShowToast('Anlaşılamadı: "' + text + '"');
+                return;
               }
+              // 2) Diğer her şey kanal adı: radyonun kendi eşleştiricisiyle ara
+              const iframe = document.getElementById('radioIframe');
+              if (!iframe || !iframe.contentWindow || !radioIframeReady) {
+                radioMiniShowToast('⚠️ Radyo henüz hazır değil, birazdan tekrar deneyin');
+                return;
+              }
+              try {
+                iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'radio-command', action: 'play-by-name', text: alts[0] || '', alternatives: alts }, '*');
+              } catch (e) {}
+              radioMiniShowToast('🔍 "' + (alts[0] || '') + '"');
             };
             radioMiniRecognition.start();
           } catch (err) { radioMiniListening = false; btn.classList.remove('listening'); }
         });
       }
       radioMiniSetupVoice();
+      (function radioMiniSetupHelp() {
+        const hb = document.getElementById('radioMiniPlayerHelpBtn');
+        const hp = document.getElementById('radioMiniPlayerHelp');
+        if (!hb || !hp) return;
+        hb.addEventListener('click', (e) => { e.stopPropagation(); hp.classList.toggle('open'); });
+      })();
       // openRadio() diğer tüm ekranları (TV/Forum/Sohbet/Studio/M3U/Futbol/
       // CS-Ümit) kapatır — openTv() ile birebir aynı desen.
       function openRadio() {
