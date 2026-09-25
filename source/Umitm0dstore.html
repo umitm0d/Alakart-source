@@ -19561,6 +19561,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <h4 style="font-size:14px; margin-bottom:10px; color: var(--text-secondary);">
             <i class="fas fa-comments"></i> Yorumlar
           </h4>
+          <div id="commentReplyPreview" style="display:none; align-items:flex-start; justify-content:space-between; gap:8px; background:rgba(0,255,136,0.06); border-left:2px solid #00ff88; border-radius:8px; padding:6px 8px; margin-bottom:6px; font-size:11.5px;">
+            <div style="min-width:0;">
+              <div style="color:#00ff88; font-weight:700; margin-bottom:2px;">Yanıtlanıyor: <span id="commentReplyPreviewName"></span></div>
+              <div id="commentReplyPreviewText" style="color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"></div>
+            </div>
+            <button type="button" id="commentReplyPreviewCancel" style="flex-shrink:0; background:none; border:none; color:#9a9aa8; font-size:14px; cursor:pointer; padding:2px 4px;">✕</button>
+          </div>
           <div class="comment-form">
             <input type="text" id="commentText" class="comment-input comment-input-text" placeholder="Yorumunu yaz..." maxlength="500">
             <button id="submitCommentBtn" class="comment-submit-btn">
@@ -21484,6 +21491,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // @bahsetme bildirimleri (Firebase 'mentionFeed/{uid}' düğümünden canlı gelir) — sadece hedeflenen kullanıcıya özel
     let mentionNotifications = [];
     let mentionFeedRef = null;
+    let commentReplyFeedRef = null;
+    let commentReplyNotifications = [];
     // Konu beğeni bildirimleri (Firebase 'topicLikeFeed/{uid}' düğümünden canlı gelir) — sadece konu sahibine özel
     let topicLikeNotifications = [];
     // Konu sahibine özel: kendi konusuna gelen cevap bildirimleri (Firebase 'topicReplyFeed/{uid}' düğümünden canlı gelir)
@@ -21749,6 +21758,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         triggerPush('commentFeed', ref.key); // uygulama kapalıyken de gerçek push gönderilsin diye Worker'ı tetikle
       } catch (e) {
         console.error('Yorum bildirimi gönderilemedi:', e);
+      }
+    }
+
+    // Bir yoruma alıntılı cevap verildiğinde, SADECE alıntılanan yorumun sahibine
+    // özel bir bildirim kaydı oluşturur (herkese giden commentFeed'den bağımsız).
+    // targetUid: replyTo.uid — orijinal yorumu yazan kullanıcı.
+    async function pushCommentReplyNotification(appId, commentId, targetUid) {
+      if (!firebaseReady || !currentUser || !targetUid) return;
+      try {
+        const app = allApps.find(a => a.id === appId);
+        const ref = await firebaseDB.ref('commentReplyFeed/' + targetUid).push({
+          appId: String(appId),
+          appName: (app && app.name) ? app.name : 'Uygulama',
+          commentId: String(commentId),
+          uid: currentUser.uid,
+          userName: ((currentUserDbName || currentUser.displayName) || 'Kullanıcı').slice(0, 40),
+          ts: Date.now()
+        });
+        // mentionFeed/topicLikeFeed ile AYNI desen: feedType sabit ('commentReplyFeed'),
+        // feedId '{hedefUid}/{pushKey}' — worker path'i buradan çözüp sadece o
+        // kullanıcının fcmTokens'ına gönderiyor (bkz. forum-push-worker.js).
+        triggerPush('commentReplyFeed', targetUid + '/' + ref.key);
+      } catch (e) {
+        console.error('Yorum cevap bildirimi gönderilemedi:', e);
       }
     }
 
@@ -22068,6 +22101,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       mentionNotifications = [];
     }
 
+    // commentReplyFeed/{uid} düğümünü canlı dinlemeye başlar — mentionFeed ile aynı desen:
+    // sadece giriş yapan kullanıcının kendi yorumlarına gelen alıntılı cevaplar.
+    function initCommentReplyNotifications() {
+      if (!firebaseReady || !currentUser || commentReplyFeedRef) return;
+      let firstSnapshot = true;
+      commentReplyFeedRef = firebaseDB.ref('commentReplyFeed/' + currentUser.uid).limitToLast(50);
+      commentReplyFeedRef.on('value', snap => {
+        const val = snap.val() || {};
+        const previousIds = new Set(commentReplyNotifications.map(r => r.id));
+        const updated = Object.entries(val)
+          .map(([id, r]) => ({ id, ...r }))
+          .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+        if (!firstSnapshot) {
+          const freshOnes = updated.filter(r => !previousIds.has(r.id));
+          freshOnes.forEach(r => {
+            if (currentUser && r.uid === currentUser.uid) return; // kendi kendine cevap
+            const title = `↩️ ${r.userName} yorumuna cevap verdi`;
+            const body = `${r.appName} içinde yorumuna cevap yazdı — okumak için tıklayınız`;
+            showBrowserNotification(title, body, null, 'cr_' + r.id, () => {
+              closeNotificationPanel();
+              goToAppComment(r.appId, r.commentId);
+            });
+          });
+        }
+        firstSnapshot = false;
+        commentReplyNotifications = updated;
+        updateNotificationUI();
+      });
+    }
+
+    function stopCommentReplyNotifications() {
+      if (commentReplyFeedRef) {
+        commentReplyFeedRef.off();
+        commentReplyFeedRef = null;
+      }
+      commentReplyNotifications = [];
+    }
+
     // topicLikeFeed/{uid} düğümünü canlı dinlemeye başlar — sadece giriş yapan kullanıcının kendi konularına gelen beğeniler
     function initTopicLikeNotifications() {
       if (!firebaseReady || !currentUser || topicLikeFeedRef) return;
@@ -22366,6 +22438,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       ratingNotifications = [];
       stopForumNotifications();
       stopMentionNotifications();
+      stopCommentReplyNotifications();
       stopTopicLikeNotifications();
       stopTopicReplyNotifications();
       stopPostLikeNotifications();
@@ -22582,6 +22655,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           try {
             if (typeof stopMentionNotifications === 'function') stopMentionNotifications();
             if (typeof initMentionNotifications === 'function') initMentionNotifications();
+            if (typeof stopCommentReplyNotifications === 'function') stopCommentReplyNotifications();
+            if (typeof initCommentReplyNotifications === 'function') initCommentReplyNotifications();
             if (typeof stopTopicLikeNotifications === 'function') stopTopicLikeNotifications();
             if (typeof initTopicLikeNotifications === 'function') initTopicLikeNotifications();
             if (typeof stopTopicReplyNotifications === 'function') stopTopicReplyNotifications();
@@ -24496,6 +24571,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try {
           if (typeof stopMentionNotifications === 'function') stopMentionNotifications();
           if (typeof initMentionNotifications === 'function') initMentionNotifications();
+          if (typeof stopCommentReplyNotifications === 'function') stopCommentReplyNotifications();
+          if (typeof initCommentReplyNotifications === 'function') initCommentReplyNotifications();
           if (typeof stopTopicLikeNotifications === 'function') stopTopicLikeNotifications();
           if (typeof initTopicLikeNotifications === 'function') initTopicLikeNotifications();
           if (typeof stopTopicReplyNotifications === 'function') stopTopicReplyNotifications();
@@ -25320,6 +25397,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           initRatingNotifications();
           initForumNotifications();
           initMentionNotifications();
+          initCommentReplyNotifications();
           initTopicLikeNotifications();
           initTopicReplyNotifications();
           initPostLikeNotifications();
@@ -25438,6 +25516,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             initRatingNotifications();
             initForumNotifications();
             initMentionNotifications();
+            initCommentReplyNotifications();
             initTopicLikeNotifications();
             initTopicReplyNotifications();
             initPostLikeNotifications();
@@ -31529,7 +31608,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // Yorum ekler (giriş yapan kullanıcının Google adı/emaili otomatik kullanılır)
-    async function submitComment(appId, text) {
+    // replyTo (opsiyonel): { commentId, uid, name, text } — alıntılanan yorum.
+    async function submitComment(appId, text, replyTo) {
       if (!firebaseReady) return false;
       if (!currentUser) {
         showToast('Yorum yapmak için giriş yapmalısın', 'error');
@@ -31537,16 +31617,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       try {
         const ref = firebaseDB.ref('comments/' + appId).push();
-        await ref.set({
+        const payload = {
           uid: currentUser.uid,
           name: ((currentUserDbName || currentUser.displayName) || 'Kullanıcı').slice(0, 40),
           email: currentUser.email || '',
           photoURL: currentUser.photoURL || '',
           text: text.slice(0, 500),
           ts: Date.now()
-        });
+        };
+        if (replyTo && replyTo.commentId) {
+          payload.replyTo = {
+            commentId: String(replyTo.commentId),
+            uid: replyTo.uid || '',
+            name: String(replyTo.name || '').slice(0, 40),
+            text: String(replyTo.text || '').slice(0, 200)
+          };
+        }
+        await ref.set(payload);
         markRateLimitTimestamp('post');
         pushCommentNotification(appId, ref.key); // herkese "yorum yazıldı" bildirimi gönder
+        // Alıntılanan yorumun sahibine (kendine cevap vermediyse) ayrıca özel bir
+        // "sana cevap verildi" bildirimi gönder — genel yorum akışından bağımsız.
+        if (payload.replyTo && payload.replyTo.uid && payload.replyTo.uid !== currentUser.uid) {
+          pushCommentReplyNotification(appId, ref.key, payload.replyTo.uid);
+        }
         await markAppAsCommented(appId); // users/{uid}/commentedApps altına yaz (cihazlar arası senkron)
         return true;
       } catch (e) {
@@ -33796,11 +33890,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
     
+    // Yorum alıntılama: "Alıntıla" butonuna basılınca hedef burada tutulur,
+    // gönderilince submitComment'e replyTo olarak geçilir, sonra sıfırlanır.
+    let commentReplyTarget = null;
+    function setCommentReplyTarget(target) {
+      commentReplyTarget = target;
+      const box = document.getElementById('commentReplyPreview');
+      const nameEl = document.getElementById('commentReplyPreviewName');
+      const textEl = document.getElementById('commentReplyPreviewText');
+      if (!box || !nameEl || !textEl) return;
+      if (target) {
+        nameEl.textContent = target.name || 'Kullanıcı';
+        textEl.textContent = target.text || '';
+        box.style.display = 'flex';
+        const input = document.getElementById('commentText');
+        if (input) input.focus();
+      } else {
+        box.style.display = 'none';
+      }
+    }
+    function clearCommentReplyTarget() { setCommentReplyTarget(null); }
+
     // Yorumları yükler ve render eder + gönderme butonunu bağlar
     async function loadCommentsUI(appId) {
       const listEl = document.getElementById('commentsList');
       listEl.innerHTML = '<div style="font-size:12px; color:var(--text-secondary);">Yorumlar yükleniyor...</div>';
-      
+      clearCommentReplyTarget(); // farklı bir uygulamanın yorumlarına geçince eski alıntı hedefi kalmasın
+
       if (!firebaseReady) {
         listEl.innerHTML = '<div style="font-size:12px; color:var(--text-secondary);">Yorumlar şu an kullanılamıyor</div>';
         return;
@@ -33808,7 +33924,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       
       const comments = await fetchComments(appId);
       renderCommentsList(listEl, comments, appId);
-      
+
+      const cancelBtn = document.getElementById('commentReplyPreviewCancel');
+      if (cancelBtn) cancelBtn.onclick = clearCommentReplyTarget;
+
       const submitBtn = document.getElementById('submitCommentBtn');
       submitBtn.onclick = async () => {
         const textInput = document.getElementById('commentText');
@@ -33818,10 +33937,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return;
         }
         submitBtn.disabled = true;
-        const ok = await submitComment(appId, text);
+        const ok = await submitComment(appId, text, commentReplyTarget);
         submitBtn.disabled = false;
         if (ok) {
           textInput.value = '';
+          clearCommentReplyTarget();
           showToast('💬 Yorumun eklendi', 'success');
           const refreshed = await fetchComments(appId);
           renderCommentsList(listEl, refreshed, appId);
@@ -33909,16 +34029,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const editBtn = canEditComment ? `<button class="commentEditBtn" data-comment-id="${escapeHtml(c.id)}" title="Yorumu düzenle" style="background:none; border:none; color:#4fa8ff; cursor:pointer; font-size:11px; padding:2px 4px; margin-left:6px;"><i class="fas fa-pen"></i></button>` : '';
         const deleteBtn = isAdmin ? `<button class="commentDeleteBtn" data-comment-id="${escapeHtml(c.id)}" title="Yorumu sil" style="background:none; border:none; color:#ff5b5b; cursor:pointer; font-size:11px; padding:2px 4px; margin-left:6px;"><i class="fas fa-trash"></i></button>` : '';
         const editedTag = c.edited ? '<span style="color:#6a6a78; font-size:10px; margin-left:4px;">(düzenlendi)</span>' : '';
+        const quoteBtn = `<button class="commentQuoteBtn" data-comment-id="${escapeHtml(c.id)}" title="Alıntıla" style="background:none; border:none; color:#00ff88; cursor:pointer; font-size:11px; padding:2px 4px; margin-left:6px;"><i class="fas fa-quote-right"></i></button>`;
+        // Bu yorum başka bir yoruma alıntılı cevapsa, üstte küçük bir "alıntı" bloğu göster —
+        // forum cevaplarındaki alıntı görünümüyle aynı dil.
+        const replyQuoteHTML = c.replyTo ? `
+          <div style="background:rgba(255,255,255,0.05); border-left:2px solid rgba(0,255,136,0.5); border-radius:6px; padding:4px 8px; margin-bottom:5px; font-size:11.5px; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+            <span style="color:#00ff88; font-weight:700;">${escapeHtml(c.replyTo.name || 'Kullanıcı')}</span>: ${escapeHtml(c.replyTo.text || '')}
+          </div>` : '';
         return `
           <div data-comment-id="${escapeHtml(c.id)}" style="background: rgba(255,255,255,0.04); border-radius: 10px; padding: 8px 10px;">
             <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px; color: var(--primary); margin-bottom:4px;">
               <span style="display:flex; align-items:center;">${photo}${safeName}</span>
-              <span style="display:flex; align-items:center; color: var(--text-secondary);">${date}${editedTag}${editBtn}${deleteBtn}</span>
+              <span style="display:flex; align-items:center; color: var(--text-secondary);">${date}${editedTag}${editBtn}${deleteBtn}${quoteBtn}</span>
             </div>
+            ${replyQuoteHTML}
             <div class="commentTextEl" style="font-size:13px; color: var(--text);">${safeText}</div>
           </div>
         `;
       }).join('');
+
+      listEl.querySelectorAll('.commentQuoteBtn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const commentId = btn.getAttribute('data-comment-id');
+          const original = comments.find(c => c.id === commentId);
+          if (!original) return;
+          setCommentReplyTarget({
+            commentId: original.id,
+            uid: original.uid,
+            name: original.name,
+            text: original.text
+          });
+        });
+      });
 
       listEl.querySelectorAll('.commentEditBtn').forEach(btn => {
         btn.addEventListener('click', () => {
