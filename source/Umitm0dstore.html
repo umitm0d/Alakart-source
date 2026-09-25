@@ -59729,13 +59729,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!tvViewElNavLvl || getComputedStyle(tvViewElNavLvl).display === 'none') return 0;
         return 1;
       }
+      // [fix: "Radyo açıkken TV İzle'ye geçince ikisi de açık kalıyor / TV
+      // İzle geri tuşuyla kapanmıyor"] KÖK NEDEN: openTv()/openRadio() birbirini
+      // kapatırken (closeRadio()/closeTv() çağrısı) o view için daha önce
+      // pushBackGuardStateFor*Level() ile history'ye eklenmiş olan "geri tuşu
+      // guard" state'i STACK'TE KALIYORDU — aşağıdaki MutationObserver'lar
+      // sadece kendi sayaçlarını (pwaTvGuardCount/pwaRadioGuardCount) 0'a
+      // çekiyor, tarayıcı geçmişindeki gerçek state'i POP ETMİYORDU. Sonuç:
+      // TV açılırken radyo kapatıldığında history'de "kullanılmamış" bir
+      // radyo-guard state fazladan birikiyor; TV kendi guard'ını da üstüne
+      // push edince kullanıcı geri tuşuna bastığında ilk basış bu boş/eski
+      // state'i tüketiyor (hiçbir şey kapanmıyormış gibi görünüyor) ve TV
+      // ekranda asılı kalabiliyor. Çözüm: view başka bir view yüzünden
+      // kapandığında (guard sayacı gerçek seviyeden fazla), üstteki fazla
+      // guard state'i history.back() ile GERÇEKTEN pop ediyoruz — bu bir
+      // popstate tetikler ama popstate(ana) kendi state.umitModalGuard
+      // içeriğine bakıp ilgili view zaten kapalı olduğundan (getTvNavLevel/
+      // getRadioNavLevel 0 döner) hiçbir kapatma dalına girmeden sessizce
+      // döner, sadece fazladan giriş temizlenmiş olur.
+      function pwaDrainGuardStates(countGetter, countSetter, targetLevel) {
+        const excess = countGetter() - targetLevel;
+        if (excess <= 0) return;
+        countSetter(targetLevel);
+        try {
+          for (let i = 0; i < excess; i++) history.back();
+        } catch (e) {}
+      }
+
       let lastTvNavLevel = getTvNavLevel();
       const tvViewElNav = document.getElementById('tvView');
       if (tvViewElNav) {
         const mo = new MutationObserver(() => {
           const level = getTvNavLevel();
           while (pwaTvGuardCount < level) pushBackGuardStateForTvLevel();
-          if (pwaTvGuardCount > level) pwaTvGuardCount = level;
+          if (pwaTvGuardCount > level) pwaDrainGuardStates(() => pwaTvGuardCount, (v) => { pwaTvGuardCount = v; }, level);
           lastTvNavLevel = level;
         });
         mo.observe(tvViewElNav, { attributes: true, attributeFilter: ['style', 'class'] });
@@ -59769,7 +59796,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const moR = new MutationObserver(() => {
           const level = getRadioNavLevel();
           while (pwaRadioGuardCount < level) pushBackGuardStateForRadioLevel();
-          if (pwaRadioGuardCount > level) pwaRadioGuardCount = level;
+          if (pwaRadioGuardCount > level) pwaDrainGuardStates(() => pwaRadioGuardCount, (v) => { pwaRadioGuardCount = v; }, level);
           lastRadioNavLevel = level;
         });
         moR.observe(radioViewElNav, { attributes: true, attributeFilter: ['style', 'class'] });
