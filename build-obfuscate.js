@@ -43,10 +43,12 @@ const studioSrcPath = path.join(path.dirname(srcPath), 'm3u-studio.html');
 // yerine gömülür.
 const tvSrcPath = path.join(path.dirname(srcPath), 'tv-izle.html');
 // Radyo da aynı yöntemle ayrı bir kaynak dosyası (source/radyo.html) olarak
-// tutulur ve __RADIO_B64__ placeholder'ının yerine gömülür. Sağ altta açılıp
-// kapanan mini-modal (bkz. ana dosyadaki #radioMiniModal) bu kaynağı gizli
-// bir iframe'de çalıştırır; radyo.html'in kendi arayüzü/kanal mantığı hiç
-// değişmez, sadece Store'un mini-kartıyla postMessage üzerinden haberleşir.
+// tutulur ve __RADIO_B64__ placeholder'ının yerine gömülür. Radyo artık TV
+// İzle ile birebir aynı mimaride TAM EKRAN bir sekme (bkz. ana dosyadaki
+// #radioView) olarak bu kaynağı bir iframe'de tam boyutuyla çalıştırır;
+// radyo.html'in kendi arayüzü/kanal mantığı hiç değişmez, sadece Store'un
+// mini-player'ıyla (tam ekrandan çıkılınca beliren küçük durum göstergesi)
+// postMessage üzerinden haberleşir.
 const radioSrcPath = path.join(path.dirname(srcPath), 'radyo.html');
 
 if (!fs.existsSync(srcPath)) {
