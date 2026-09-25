@@ -18895,8 +18895,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       opacity: 0; pointer-events: none; transition: opacity .25s ease;
     }
     #radioMiniPlayerToast.show { opacity: 1; }
+    /* [yeni özellik: "mini player açılıp kapanır olsun, kullanıcı isterse
+       küçültüp arka planda çalmaya devam etsin"] Küçültülmüş hâl: kart
+       tamamen gizlenir, yerine sadece küçük dairesel bir "bubble" (logo +
+       hafif nabız halkası) kalır. Ses/oynatma hiç etkilenmez — sadece
+       görünüm değişir. Bubble'a tıklanınca kart geri açılır. */
+    #radioMiniPlayer.collapsed #radioMiniPlayerCard { display: none; }
+    #radioMiniPlayerBubble {
+      display: none;
+      align-items: center; justify-content: center;
+      width: 52px; height: 52px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--radio-mini-primary), var(--radio-mini-secondary));
+      box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+      cursor: pointer; overflow: hidden; position: relative;
+    }
+    #radioMiniPlayer.collapsed #radioMiniPlayerBubble { display: flex; }
+    #radioMiniPlayerBubble img { width: 100%; height: 100%; object-fit: cover; display: none; }
+    #radioMiniPlayerBubble i { color: #fff; font-size: 18px; }
+    #radioMiniPlayerBubble::after {
+      content: ''; position: absolute; inset: -4px; border-radius: 50%;
+      border: 2px solid color-mix(in srgb, var(--radio-mini-primary) 60%, transparent);
+      animation: radioMiniBubblePulse 1.8s ease-out infinite;
+    }
+    #radioMiniPlayer.collapsed.paused #radioMiniPlayerBubble::after { animation: none; opacity: 0; }
+    @keyframes radioMiniBubblePulse {
+      0% { transform: scale(0.85); opacity: .9; }
+      100% { transform: scale(1.35); opacity: 0; }
+    }
+    #radioMiniPlayerCollapseBtn {
+      background: none; border: none; color: var(--text-secondary,#94a3b8);
+      font-size: 13px; cursor: pointer; padding: 4px 6px; flex-shrink: 0;
+    }
   </style>
   <div id="radioMiniPlayer">
+    <div id="radioMiniPlayerBubble" title="Mini oynatıcıyı aç">
+      <img id="radioMiniPlayerBubbleLogo" alt="">
+      <i class="fas fa-radio" id="radioMiniPlayerBubbleIcon"></i>
+    </div>
+    <div id="radioMiniPlayerCard">
     <div id="radioMiniPlayerTapArea">
       <div id="radioMiniPlayerLogoWrap">
         <img id="radioMiniPlayerLogo" alt="">
@@ -18912,6 +18948,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <button id="radioMiniPlayerPlayBtn" title="Oynat/Duraklat">
         <i class="fas fa-pause" id="radioMiniPlayerPlayIcon"></i>
       </button>
+      <button id="radioMiniPlayerCollapseBtn" title="Küçült (arka planda çalmaya devam eder)">
+        <i class="fas fa-chevron-down"></i>
+      </button>
       <button id="radioMiniPlayerCloseBtn" title="Radyoyu kapat">
         <i class="fas fa-xmark"></i>
       </button>
@@ -18920,6 +18959,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       <canvas id="radioMiniPlayerSpectrum"></canvas>
     </div>
     <div id="radioMiniPlayerToast"></div>
+    </div>
   </div>
   <div id="tvView" style="display:none; flex-direction:column; height:100vh; height:100dvh; overflow:hidden;">
     <div class="forum-toolbar" id="tvToolbar" style="flex-shrink:0;">
@@ -60491,6 +60531,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const icon = document.getElementById('radioMiniPlayerPlayIcon');
         if (icon) icon.className = radioCurrentlyPlaying ? 'fas fa-pause' : 'fas fa-play';
         if (!radioCurrentlyPlaying && typeof radioMiniClearSpectrum === 'function') radioMiniClearSpectrum();
+        const miniEl = document.getElementById('radioMiniPlayer');
+        if (miniEl) miniEl.classList.toggle('paused', !radioCurrentlyPlaying);
         const nameEl = document.getElementById('radioMiniPlayerName');
         const groupEl = document.getElementById('radioMiniPlayerGroup');
         if (nameEl) nameEl.textContent = radioCurrentName || 'Radyo';
@@ -60505,6 +60547,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           } else {
             logoImg.style.display = 'none';
             logoIcon.style.display = '';
+          }
+        }
+        // Küçültülmüş "bubble" hâli de aynı logoyu göstersin.
+        const bubbleImg = document.getElementById('radioMiniPlayerBubbleLogo');
+        const bubbleIcon = document.getElementById('radioMiniPlayerBubbleIcon');
+        if (bubbleImg && bubbleIcon) {
+          if (radioCurrentLogo) {
+            bubbleImg.src = radioCurrentLogo;
+            bubbleImg.style.display = 'block';
+            bubbleIcon.style.display = 'none';
+          } else {
+            bubbleImg.style.display = 'none';
+            bubbleIcon.style.display = '';
           }
         }
       }
@@ -60591,10 +60646,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       (function setupRadioMiniDrag() {
         const mini = document.getElementById('radioMiniPlayer');
         const tapArea = document.getElementById('radioMiniPlayerTapArea');
+        const bubble = document.getElementById('radioMiniPlayerBubble');
         if (!mini || !tapArea) return;
-        let dragging = false, moved = false;
-        let startX = 0, startY = 0, startLeft = 0, startTop = 0;
-        const DRAG_THRESHOLD = 8;
 
         function clampToViewport(left, top) {
           const rect = mini.getBoundingClientRect();
@@ -60608,65 +60661,76 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return { left: rect.left, top: rect.top };
         }
 
-        tapArea.addEventListener('pointerdown', (e) => {
-          if (e.target.closest('#radioMiniPlayerPlayBtn') || e.target.closest('#radioMiniPlayerCloseBtn') || e.target.closest('#radioMiniPlayerVoiceBtn')) return;
-          dragging = true; moved = false;
-          const pos = currentPos();
-          startLeft = pos.left; startTop = pos.top;
-          startX = e.clientX; startY = e.clientY;
-          mini.style.left = startLeft + 'px';
-          mini.style.top = startTop + 'px';
-          mini.style.right = 'auto';
-          mini.style.bottom = 'auto';
-          try { tapArea.setPointerCapture(e.pointerId); } catch (err) {}
-        });
-        tapArea.addEventListener('pointermove', (e) => {
-          if (!dragging) return;
-          const dx = e.clientX - startX;
-          const dy = e.clientY - startY;
-          if (Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD) {
-            if (!moved) { moved = true; mini.classList.add('dragging'); }
-          }
-          if (moved) {
-            const p = clampToViewport(startLeft + dx, startTop + dy);
-            mini.style.left = p.left + 'px';
-            mini.style.top = p.top + 'px';
-            // Sağ/sol sürükleme önizlemesi: belirgin yatay hareket varken
-            // hafif bir kanal-değişimi ipucu (görsel geri bildirim).
-            if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-              mini.classList.toggle('swipe-hint-left', dx < -40);
-              mini.classList.toggle('swipe-hint-right', dx > 40);
-            } else {
-              mini.classList.remove('swipe-hint-left', 'swipe-hint-right');
-            }
-          }
-        });
-        function endDrag(e) {
-          if (!dragging) return;
-          dragging = false;
-          mini.classList.remove('dragging', 'swipe-hint-left', 'swipe-hint-right');
-          try { tapArea.releasePointerCapture(e.pointerId); } catch (err) {}
-          if (moved) {
+        // [refactor: bubble (küçültülmüş hâl) de tam ekrandaki her yere
+        // sürüklenebilsin diye tapArea ile aynı sürükleme mantığı ortak bir
+        // fonksiyona alındı — enableSwipe=true olan (tapArea) sağ/sol
+        // sürtmede kanal değiştirir, bubble'da (enableSwipe=false) sadece
+        // konum değişir, kanal değişmez (yanlışlıkla kanal atlamayı önler).
+        function attachDrag(handle, onTap, enableSwipe) {
+          let dragging = false, moved = false;
+          let startX = 0, startY = 0, startLeft = 0, startTop = 0;
+          const DRAG_THRESHOLD = 8;
+          handle.addEventListener('pointerdown', (e) => {
+            if (e.target.closest('#radioMiniPlayerPlayBtn') || e.target.closest('#radioMiniPlayerCloseBtn') || e.target.closest('#radioMiniPlayerVoiceBtn') || e.target.closest('#radioMiniPlayerCollapseBtn')) return;
+            dragging = true; moved = false;
+            const pos = currentPos();
+            startLeft = pos.left; startTop = pos.top;
+            startX = e.clientX; startY = e.clientY;
+            mini.style.left = startLeft + 'px';
+            mini.style.top = startTop + 'px';
+            mini.style.right = 'auto';
+            mini.style.bottom = 'auto';
+            try { handle.setPointerCapture(e.pointerId); } catch (err) {}
+          });
+          handle.addEventListener('pointermove', (e) => {
+            if (!dragging) return;
             const dx = e.clientX - startX;
             const dy = e.clientY - startY;
-            const horizontalSwipe = Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.5;
-            if (horizontalSwipe) {
-              // [istenen özellik] Mini player üzerinde sağa/sola sürtme:
-              // radyo kanalını değiştirir (sürükleme konumu, sürtme öncesi
-              // yerine geri döner — kart yerinde kalır, sadece kanal değişir).
-              mini.style.left = startLeft + 'px';
-              mini.style.top = startTop + 'px';
-              if (dx < 0) radioSendCommand('next'); else radioSendCommand('prev');
-              radioMiniShowToast(dx < 0 ? 'Sonraki kanal ▸' : '◂ Önceki kanal');
+            if (Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD) {
+              if (!moved) { moved = true; mini.classList.add('dragging'); }
             }
-            // Dikey/karışık sürükleme ise mevcut konumda bırak (yeniden konumlandırma).
-          } else {
-            // Sürükleme olmadı → normal tık: tam ekrana dön.
-            openRadio();
+            if (moved) {
+              const p = clampToViewport(startLeft + dx, startTop + dy);
+              mini.style.left = p.left + 'px';
+              mini.style.top = p.top + 'px';
+              if (enableSwipe) {
+                if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+                  mini.classList.toggle('swipe-hint-left', dx < -40);
+                  mini.classList.toggle('swipe-hint-right', dx > 40);
+                } else {
+                  mini.classList.remove('swipe-hint-left', 'swipe-hint-right');
+                }
+              }
+            }
+          });
+          function endDrag(e) {
+            if (!dragging) return;
+            dragging = false;
+            mini.classList.remove('dragging', 'swipe-hint-left', 'swipe-hint-right');
+            try { handle.releasePointerCapture(e.pointerId); } catch (err) {}
+            if (moved) {
+              const dx = e.clientX - startX;
+              const dy = e.clientY - startY;
+              const horizontalSwipe = enableSwipe && Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.5;
+              if (horizontalSwipe) {
+                // [istenen özellik] Kart üzerinde sağa/sola sürtme: radyo
+                // kanalını değiştirir (kart yerinde kalır, sadece kanal değişir).
+                mini.style.left = startLeft + 'px';
+                mini.style.top = startTop + 'px';
+                if (dx < 0) radioMiniSendVoiceCommand('next', 'Sonraki kanal ▸'); else radioMiniSendVoiceCommand('prev', '◂ Önceki kanal');
+              }
+              // Dikey/karışık sürükleme (ya da bubble'da her sürükleme) ise
+              // mevcut konumda bırak (yeniden konumlandırma).
+            } else if (onTap) {
+              onTap();
+            }
           }
+          handle.addEventListener('pointerup', endDrag);
+          handle.addEventListener('pointercancel', endDrag);
         }
-        tapArea.addEventListener('pointerup', endDrag);
-        tapArea.addEventListener('pointercancel', endDrag);
+
+        attachDrag(tapArea, () => openRadio(), true);
+        if (bubble) attachDrag(bubble, () => mini.classList.remove('collapsed'), false);
       })();
       function radioMiniShowToast(msg) {
         const t = document.getElementById('radioMiniPlayerToast');
@@ -60680,7 +60744,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // radyo.html'in kendi sesli arama motoruna DOKUNMADAN, mini player'a
       // özel, basit bir SpeechRecognition tabanlı komut dinleyicisi:
       // "sonraki/ileri", "önceki/geri", "durdur/duraklat", "oynat/başlat/devam".
+      // [fix: "sesli komutta kanal değişmiyor"] İki gerçek kusur vardı:
+      //  1) radioSendCommand() iframe henüz hazır değilse (radioIframeReady
+      //     false, ör. mini-player'a düşüldükten hemen sonra ya da tam
+      //     durdurma sonrası) komutu SESSİZCE yutuyordu — kullanıcıya hiçbir
+      //     geri bildirim yoktu, "next" gönderildi ama iframe boştu.
+      //  2) Regex çok dardı; "değiştir", "başka kanal", "atla" gibi çok
+      //     doğal söylenişler hiçbir kalıba uymuyordu.
+      // Şimdi: iframe hazır değilse toast ile açıkça bildiriyoruz ve
+      // regex'i genişlettik.
       let radioMiniRecognition = null, radioMiniListening = false;
+      function radioMiniSendVoiceCommand(action, label) {
+        const iframe = document.getElementById('radioIframe');
+        if (!iframe || !iframe.contentWindow || !radioIframeReady) {
+          radioMiniShowToast('⚠️ Radyo henüz hazır değil, birazdan tekrar deneyin');
+          return;
+        }
+        radioSendCommand(action);
+        radioMiniShowToast(label);
+      }
       function radioMiniSetupVoice() {
         const btn = document.getElementById('radioMiniPlayerVoiceBtn');
         if (!btn) return;
@@ -60697,19 +60779,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             radioMiniRecognition.maxAlternatives = 1;
             radioMiniRecognition.onstart = () => { radioMiniListening = true; btn.classList.add('listening'); radioMiniShowToast('🎙️ Dinliyorum…'); };
             radioMiniRecognition.onend = () => { radioMiniListening = false; btn.classList.remove('listening'); };
-            radioMiniRecognition.onerror = () => { radioMiniListening = false; btn.classList.remove('listening'); };
+            radioMiniRecognition.onerror = (errEv) => {
+              radioMiniListening = false; btn.classList.remove('listening');
+              if (errEv && errEv.error === 'not-allowed') radioMiniShowToast('⚠️ Mikrofon izni gerekiyor');
+              else if (errEv && errEv.error === 'no-speech') radioMiniShowToast('Ses algılanamadı, tekrar deneyin');
+            };
             radioMiniRecognition.onresult = (ev2) => {
               const text = (ev2.results[0][0].transcript || '').toLowerCase().trim();
-              if (/(sonraki|ileri|next|geç)/.test(text)) {
-                radioSendCommand('next'); radioMiniShowToast('Sonraki kanal ▸');
-              } else if (/(önceki|geri|prev|geriye)/.test(text)) {
-                radioSendCommand('prev'); radioMiniShowToast('◂ Önceki kanal');
-              } else if (/(dur|duraklat|kapat|sustur|pause)/.test(text)) {
-                if (radioCurrentlyPlaying) { radioSendCommand('toggle'); radioCurrentlyPlaying = false; radioUpdateMiniPlayerUi(); }
-                radioMiniShowToast('Duraklatıldı');
+              if (/(sonraki|ileri|next|geç|değiştir|başka|atla|farklı)/.test(text)) {
+                radioMiniSendVoiceCommand('next', 'Sonraki kanal ▸');
+              } else if (/(önceki|geri git|geriye|prev|geri dön)/.test(text)) {
+                radioMiniSendVoiceCommand('prev', '◂ Önceki kanal');
+              } else if (/(dur|duraklat|kapat|sustur|pause|stop)/.test(text)) {
+                if (radioCurrentlyPlaying) { radioMiniSendVoiceCommand('toggle', 'Duraklatıldı'); radioCurrentlyPlaying = false; radioUpdateMiniPlayerUi(); }
+                else radioMiniShowToast('Zaten duraklatılmış');
               } else if (/(oynat|başlat|devam|aç|play)/.test(text)) {
-                if (!radioCurrentlyPlaying) { radioSendCommand('toggle'); radioCurrentlyPlaying = true; radioUpdateMiniPlayerUi(); }
-                radioMiniShowToast('Oynatılıyor');
+                if (!radioCurrentlyPlaying) { radioMiniSendVoiceCommand('toggle', 'Oynatılıyor'); radioCurrentlyPlaying = true; radioUpdateMiniPlayerUi(); }
+                else radioMiniShowToast('Zaten çalıyor');
               } else {
                 radioMiniShowToast('Anlaşılamadı: "' + text + '"');
               }
@@ -60803,7 +60889,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             overlay.innerHTML = '<i class="fas fa-spinner fa-spin" style="font-size:22px;"></i> Radyo yükleniyor...';
           }
           const mini = document.getElementById('radioMiniPlayer');
-          if (mini) mini.style.display = 'none';
+          if (mini) { mini.style.display = 'none'; mini.classList.remove('collapsed'); }
         } else if (radioLoaded) {
           // Başka bir sekmeye geçiliyor — ses arka planda çalmaya devam eder,
           // sağ altta durum göstergesi (mini-player) beliriyor.
@@ -60826,11 +60912,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         radioManuallyStopped = false;
         ensureRadioLoaded();
       });
-      // Mini-player: üstüne tıklanınca tam ekrana dön (✕ ve play/pause hariç).
-      document.getElementById('radioMiniPlayerTapArea')?.addEventListener('click', (e) => {
-        if (e.target.closest('#radioMiniPlayerPlayBtn') || e.target.closest('#radioMiniPlayerCloseBtn')) return;
-        openRadio();
-      });
+      // (Tıklama davranışı artık yukarıdaki attachDrag()'in onTap callback'i
+      // ile yönetiliyor — burada ayrı bir 'click' dinleyicisine gerek yok,
+      // olsaydı sürükleme bittiğinde openRadio() iki kez tetiklenirdi.)
       document.getElementById('radioMiniPlayerCloseBtn')?.addEventListener('click', (e) => {
         e.stopPropagation();
         closeRadio(true);
@@ -60842,6 +60926,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // mesajıyla teyit edilip gerekirse düzeltilecek.
         radioCurrentlyPlaying = !radioCurrentlyPlaying;
         radioUpdateMiniPlayerUi();
+      });
+      // ---------- Mini-player: küçült / genişlet ----------
+      // [yeni özellik: "mini player açılıp kapanır olsun, kullanıcı isterse
+      // arka planda çalmaya devam etsin"] Küçültme, oynatmayı DURDURMAZ —
+      // sadece kartı gizleyip yerine küçük bir dairesel "bubble" gösterir.
+      // Ses/iframe/analiz tamamen aynı şekilde arka planda çalışmaya devam
+      // eder; bubble'a tıklanınca kart geri açılır.
+      document.getElementById('radioMiniPlayerCollapseBtn')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        document.getElementById('radioMiniPlayer')?.classList.add('collapsed');
+      });
+      document.getElementById('radioMiniPlayerBubble')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        document.getElementById('radioMiniPlayer')?.classList.remove('collapsed');
       });
       // ---------- Tema senkronizasyonu (Store <-> TV İzle iframe) ----------
       // TV İzle, srcdoc ile ayrı bir document olarak çalıştığından kendi
