@@ -3292,6 +3292,7 @@
             <div class="sub">Süre dolunca radyo otomatik durur.</div>
             <div class="sleep-status" id="sleepSheetStatus">Kapalı<small>Bir süre seç</small></div>
             <div class="sleep-grid" id="sleepGrid">
+                <button class="sleep-opt" data-min="1" type="button">1<small>dakika</small></button>
                 <button class="sleep-opt" data-min="15" type="button">15<small>dakika</small></button>
                 <button class="sleep-opt" data-min="30" type="button">30<small>dakika</small></button>
                 <button class="sleep-opt" data-min="45" type="button">45<small>dakika</small></button>
@@ -8465,7 +8466,12 @@ getItemsPerRow() {
                 clearInterval(this.sleepTicker);
                 this.sleepEnd = null;
                 this.sleepMinutes = 0;
-                if (!minutes) { this.updateSleepLabel(); return; }
+                if (!minutes) {
+                    this.updateSleepLabel();
+                    // Zamanlayıcı kapatıldı: üst sayfaya (mini-player) haber ver.
+                    try { window.parent.postMessage({ source: 'umitradio-iframe', type: 'radio-sleep-tick', active: false }, '*'); } catch (e) {}
+                    return;
+                }
                 this.sleepMinutes = minutes;
                 this.sleepEnd = Date.now() + minutes * 60000;
                 this.sleepTimeout = setTimeout(() => {
@@ -8478,8 +8484,11 @@ getItemsPerRow() {
                     this.updateSleepLabel();
                     setTimeout(() => { this.sleepEnded = false; }, 3000);
                     this.showError('😴 Uyku zamanlayıcısı doldu, radyo durduruldu.');
+                    try { window.parent.postMessage({ source: 'umitradio-iframe', type: 'radio-sleep-done' }, '*'); } catch (e) {}
                 }, minutes * 60000);
-                this.sleepTicker = setInterval(() => this.updateSleepLabel(), 10000);
+                // Saniye hassasiyetinde geri sayım için sık aralıkla güncelle
+                // (mini-player'da "sağ altta geri sayım" bu tick'lerle çizilir).
+                this.sleepTicker = setInterval(() => this.updateSleepLabel(), 1000);
                 this.updateSleepLabel();
             }
             
@@ -8488,7 +8497,8 @@ getItemsPerRow() {
                 const btn = document.getElementById('sleepBtn');
                 const badge = document.getElementById('sleepBadge');
                 const st = document.getElementById('sleepSheetStatus');
-                const left = this.sleepEnd ? Math.max(0, Math.ceil((this.sleepEnd - Date.now()) / 60000)) : 0;
+                const leftMs = this.sleepEnd ? Math.max(0, this.sleepEnd - Date.now()) : 0;
+                const left = this.sleepEnd ? Math.max(0, Math.ceil(leftMs / 60000)) : 0;
                 if (el) el.textContent = this.sleepEnd ? (left + ' dk kaldı') : 'Kapalı';
                 if (btn) btn.classList.toggle('active', !!this.sleepEnd);
                 if (badge) badge.textContent = this.sleepEnd ? (left + 'dk') : '';
@@ -8500,6 +8510,16 @@ getItemsPerRow() {
                 document.querySelectorAll('#sleepGrid .sleep-opt').forEach(b => {
                     b.classList.toggle('selected', !!this.sleepEnd && parseInt(b.getAttribute('data-min'), 10) === this.sleepMinutes);
                 });
+                // Üst sayfadaki (Umitm0dstore) mini-player'a saniye bazlı kalan
+                // süreyi bildir; sağ alt köşede canlı geri sayım göstermek için.
+                try {
+                    window.parent.postMessage({
+                        source: 'umitradio-iframe',
+                        type: 'radio-sleep-tick',
+                        active: !!this.sleepEnd,
+                        secondsLeft: this.sleepEnd ? Math.max(0, Math.round(leftMs / 1000)) : 0
+                    }, '*');
+                } catch (e) {}
             }
             
             setupSleepTimerUI() {
@@ -9249,13 +9269,12 @@ getItemsPerRow() {
                         } catch (e) {}
                         try { window.parent.postMessage({ source: 'umitradio-iframe', type: 'radio-voice-info', text: msg }, '*'); } catch (e) {}
                     } else if (d.action === 'sleep-set') {
-                        // Uyku zamanlayıcısı: dakika sonra radyoyu durdur
-                        if (app._sleepTimer) clearTimeout(app._sleepTimer);
+                        // Uyku zamanlayıcısı: dakika sonra radyoyu durdur.
+                        // Sesli komuttan gelen ayar da ekrandaki gerçek uyku
+                        // zamanlayıcısıyla (setSleepTimer) aynı state'i kullanır,
+                        // böylece sheet/badge/mini-player hep senkron kalır.
                         const mins = Math.max(1, Number(d.minutes) || 30);
-                        app._sleepTimer = setTimeout(() => {
-                            if (app.audio) app.audio.pause();
-                            try { window.parent.postMessage({ source: 'umitradio-iframe', type: 'radio-sleep-done' }, '*'); } catch (e) {}
-                        }, mins * 60 * 1000);
+                        app.setSleepTimer(mins);
                         try { window.parent.postMessage({ source: 'umitradio-iframe', type: 'radio-voice-info', text: mins + ' dk sonra kapanacak' }, '*'); } catch (e) {}
                     } else if (d.action === 'play-by-name') {
                         // Mini-player sesli komutu: duyulan metni (alternatifler dahil)
