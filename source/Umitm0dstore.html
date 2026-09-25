@@ -30798,9 +30798,58 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Üye ID + PIN alanını kullanabilir.
     let tvQrPollInterval = null;
     let tvQrCurrentSession = null;
+    // [fix: "araç girişte dikey/yatay geçişte QR gözükmüyor/bozuk geliyor"]
+    // Rotasyonda container genişliği değişiyor ama QR eski boyutta kalıp
+    // gerilmiş/kırpık görünüyordu, ya da CSS henüz oturmadan (0 genişlik
+    // anında) çizilip boş kalıyordu. qrUrl'i saklayıp resize/orientationchange
+    // olayında YENİ session istemeden sadece görseli doğru boyutla yeniden
+    // çiziyoruz (redrawTvQr). Debounce'lu, sadece QR o an ekrandaysa çalışır.
+    let tvQrCurrentUrl = null;
+    let tvQrRedrawTimer = null;
 
     function stopTvQrPolling() {
       if (tvQrPollInterval) { clearInterval(tvQrPollInterval); tvQrPollInterval = null; }
+    }
+
+    function redrawTvQr() {
+      const canvas = document.getElementById('authGateQrCanvas');
+      const wrap = document.getElementById('authGateQrWrap');
+      if (!canvas || !wrap || !tvQrCurrentUrl) return;
+      if (wrap.style.display === 'none' || typeof QRCode === 'undefined') return;
+      canvas.innerHTML = '';
+      const isTv = document.documentElement.classList.contains('tv-device');
+      let boxSize = Math.round(canvas.getBoundingClientRect().width) || 0;
+      if (boxSize < 100) boxSize = isTv ? 180 : 152;
+      boxSize = Math.max(140, Math.min(260, boxSize));
+      new QRCode(canvas, {
+        text: tvQrCurrentUrl,
+        width: boxSize,
+        height: boxSize,
+        colorDark: '#0a0a0f',
+        colorLight: '#ffffff',
+        correctLevel: QRCode.CorrectLevel.H
+      });
+      canvas.querySelectorAll('img, canvas').forEach(el => {
+        el.style.width = '100%';
+        el.style.height = '100%';
+        el.style.imageRendering = 'pixelated';
+      });
+    }
+
+    function scheduleTvQrRedraw() {
+      if (!tvQrCurrentUrl) return;
+      clearTimeout(tvQrRedrawTimer);
+      // Rotasyon anında CSS henüz oturmamış olabilir; iki reflow turu +
+      // kısa bir gecikme ile ölçümün güvenilir olmasını bekliyoruz.
+      tvQrRedrawTimer = setTimeout(() => {
+        requestAnimationFrame(() => requestAnimationFrame(redrawTvQr));
+      }, 250);
+    }
+
+    window.addEventListener('orientationchange', scheduleTvQrRedraw);
+    window.addEventListener('resize', scheduleTvQrRedraw);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', scheduleTvQrRedraw);
     }
 
     async function startTvQrLogin() {
@@ -30858,6 +30907,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         tvQrCurrentSession = data.sessionId;
         const qrUrl = TV_AUTH_URL + '?session=' + encodeURIComponent(data.sessionId);
+        tvQrCurrentUrl = qrUrl;
         canvas.innerHTML = '';
         // TV'lerde kutu CSS ile clamp(140px, 24vh, 220px) aralığında büyüyebiliyor
         // (bkz. html.tv-device #authGateQrCanvas), ama QR görseli burada sabit
@@ -30912,6 +30962,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         tvQrPollInterval = setInterval(async () => {
           if (Date.now() > expiresAt) {
             stopTvQrPolling();
+            tvQrCurrentUrl = null;
             if (statusEl) statusEl.innerHTML = '<i class="fas fa-clock" style="color:#ff6b6b;"></i> Kodun süresi doldu';
             return;
           }
