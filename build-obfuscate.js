@@ -12,7 +12,9 @@
  *   3. ana dosyadaki __M3U_STUDIO_B64__ placeholder'ının yerine yazar.
  * Böylece M3U Studio'nun kaynağı artık düz metin olarak sitede durmuyor —
  * daha önce olduğu gibi sadece base64 ile "gizlenmiş" değil, gerçekten
- * obfuscate edilmiş oluyor.
+ * obfuscate edilmiş oluyor. TV İzle (source/tv-izle.html →
+ * __TV_IZLE_B64__) ve Radyo (source/radyo.html → __RADIO_B64__) da aynı
+ * yöntemle ayrıca işlenip kendi placeholder'larının yerine gömülür.
  *
  * Bu script GitHub Actions üzerinde (internet erişimi olan bir ortamda)
  * çalışacak şekilde tasarlandı — Claude'un sandbox'ında internet
@@ -40,6 +42,12 @@ const studioSrcPath = path.join(path.dirname(srcPath), 'm3u-studio.html');
 // (source/tv-izle.html) olarak tutulur ve __TV_IZLE_B64__ placeholder'ının
 // yerine gömülür.
 const tvSrcPath = path.join(path.dirname(srcPath), 'tv-izle.html');
+// Radyo da aynı yöntemle ayrı bir kaynak dosyası (source/radyo.html) olarak
+// tutulur ve __RADIO_B64__ placeholder'ının yerine gömülür. Sağ altta açılıp
+// kapanan mini-modal (bkz. ana dosyadaki #radioMiniModal) bu kaynağı gizli
+// bir iframe'de çalıştırır; radyo.html'in kendi arayüzü/kanal mantığı hiç
+// değişmez, sadece Store'un mini-kartıyla postMessage üzerinden haberleşir.
+const radioSrcPath = path.join(path.dirname(srcPath), 'radyo.html');
 
 if (!fs.existsSync(srcPath)) {
   console.error(`HATA: kaynak dosya bulunamadı: ${srcPath}`);
@@ -165,6 +173,22 @@ if (html.includes('__TV_IZLE_B64__')) {
   console.log(`--- TV İzle tamamlandı: ${(tvB64.length / 1024).toFixed(1)} KB (base64) ---\n`);
 } else {
   console.warn('UYARI: __TV_IZLE_B64__ placeholder\'ı kaynak dosyada bulunamadı, TV İzle enjeksiyonu atlandı.');
+}
+
+// ---- Radyo'yu ayrıca işle, obfuscate et, base64'e çevir ----
+if (html.includes('__RADIO_B64__')) {
+  if (!fs.existsSync(radioSrcPath)) {
+    console.error(`HATA: __RADIO_B64__ placeholder'ı var ama ${radioSrcPath} bulunamadı.`);
+    process.exit(1);
+  }
+  let radioHtml = fs.readFileSync(radioSrcPath, 'utf8');
+  console.log(`\n--- Radyo (${radioSrcPath}) işleniyor ---`);
+  radioHtml = processHtmlDocument(radioHtml, 'radyo');
+  const radioB64 = Buffer.from(radioHtml, 'utf8').toString('base64');
+  html = html.replace('__RADIO_B64__', radioB64);
+  console.log(`--- Radyo tamamlandı: ${(radioB64.length / 1024).toFixed(1)} KB (base64) ---\n`);
+} else {
+  console.warn('UYARI: __RADIO_B64__ placeholder\'ı kaynak dosyada bulunamadı, Radyo enjeksiyonu atlandı.');
 }
 
 // ---- Ana dosyayı işle ----
