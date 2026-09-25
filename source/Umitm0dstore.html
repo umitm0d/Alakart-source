@@ -30368,7 +30368,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           console.error('lastSeen düğümü okunamadı (izin sorunu olabilir), son görülme zamanları gösterilmeyecek:', lastSeenErr);
         }
         const entries = Object.entries(users).map(([uid, u]) => {
-          const online = !!(onlineUsersCache && onlineUsersCache[uid]);
+          // [fix: "hayalet online kullanıcı"] admin panelinde de artık ts'i
+          // bayatlamış presence kayıtları "çevrimiçi" sayılmıyor.
+          const presenceEntry = onlineUsersCache && onlineUsersCache[uid];
+          const online = !!(presenceEntry && (typeof presenceEntry.ts !== 'number' || (Date.now() - presenceEntry.ts) < PRESENCE_STALE_MS));
           const lastSeenTs = lastSeenMap[uid] || null;
           return { uid, ...u, online, lastSeenTs };
         }).sort((a, b) => {
@@ -50026,7 +50029,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const lowerQuery = q.query.toLocaleLowerCase('tr');
       const matches = allUsers
         .filter(u => !lowerQuery || u.name.toLocaleLowerCase('tr').startsWith(lowerQuery))
-        .map(u => ({ ...u, online: !!onlineUsersCache[u.uid] }))
+        .map(u => {
+          const p = onlineUsersCache[u.uid];
+          const online = !!(p && (typeof p.ts !== 'number' || (Date.now() - p.ts) < PRESENCE_STALE_MS));
+          return { ...u, online };
+        })
         .sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name, 'tr'));
       sohbetMentionMatches = matches.slice(0, 8);
       sohbetMentionSelectedIdx = 0;
@@ -55774,6 +55781,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // ---------- Presence (kimler online, kaç kişi aktif) ----------
     let presenceRef = null;
+    // [fix: "hayalet online kullanıcı"] Heartbeat aralığı ve bir presence
+    // kaydının "bayat" (stale) sayılacağı eşik. Eşik, heartbeat aralığının
+    // birkaç katı olacak şekilde geniş tutuldu ki geçici ağ gecikmeleri
+    // kullanıcıyı yanlışlıkla çevrimdışı göstermesin.
+    const PRESENCE_HEARTBEAT_MS = 45000;      // 45 sn'de bir ts tazelenir
+    const PRESENCE_STALE_MS = 3 * 60 * 1000;  // 3 dk güncellenmeyen kayıt "hayalet" sayılır
+    let presenceHeartbeatTimer = null;
     let allPresenceRef = null;
     // [fix] "Firebase dinleyicilerinin uzun oturumlarda düzgün off() edilmesi"
     // — connectedRef ('.info/connected') eskiden startPresence() içinde YEREL
@@ -55827,6 +55841,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             photoURL: safePhotoUrl(user.photoURL) || '',
             ts: Date.now()
           }).then(() => {
+            // [fix: "hayalet online kullanıcı"] onDisconnect() bazı durumlarda
+            // (uygulama zorla kapatılması, ani internet kesintisi, bazı Android
+            // arka plan kısıtlamaları) sunucuya ulaşamayabiliyor ve presence
+            // kaydı hiç silinmeden kalıyor; kullanıcı süresiz "çevrimiçi"
+            // görünmeye devam ediyordu. Çözüm: presence'taki ts alanını bağlantı
+            // canlıyken düzenli aralıklarla tazeliyoruz (heartbeat). Render
+            // tarafında (renderForumOnlineBar / renderSohbetOnlineBar vb.)
+            // ts'i belirli bir eşikten eski olan kayıtlar artık "çevrimiçi"
+            // listesinde gösterilmiyor — bkz. PRESENCE_STALE_MS.
+            if (presenceHeartbeatTimer) { clearInterval(presenceHeartbeatTimer); presenceHeartbeatTimer = null; }
+            presenceHeartbeatTimer = setInterval(() => {
+              if (!presenceRef) { clearInterval(presenceHeartbeatTimer); presenceHeartbeatTimer = null; return; }
+              presenceRef.child('ts').set(Date.now()).catch(() => {});
+            }, PRESENCE_HEARTBEAT_MS);
             // Yeniden bağlanma anında sohbet ekranı zaten açıksa (kısa bir kopma
             // sonrası) hangi kategoride olduğumuz bilgisini de hemen geri yaz —
             // aksi halde yukarıdaki set() presence düğümünü sıfırlayınca
@@ -55852,8 +55880,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           detectNewlyOnlineUsers(onlineUsersCache, newCache);
           onlineUsersCache = newCache;
           umitSchedulePresenceRender();
+          // [fix: "hayalet online kullanıcı"] Var olan bayat presence
+          // kayıtlarını (örn. onDisconnect() daha önce tetiklenememiş eski
+          // kayıtlar) veritabanından da temizle — sadece admin/moderatör
+          // yetkisi olan kullanıcının oturumunda çalışır (RTDB kuralları
+          // presence silmeyi zaten buna göre kısıtlıyor; yetkisiz oturumlarda
+          // bu istek sessizce reddedilir ve hiçbir hata göstermez).
+          umitCleanupStalePresence(newCache);
         });
       }
+    }
+
+    let __presenceCleanupInFlight = false;
+    function umitCleanupStalePresence(cache) {
+      if (__presenceCleanupInFlight) return;
+      const isPrivileged = !!(typeof currentUser !== 'undefined' && currentUser && (
+        currentUser.email === ADMIN_EMAIL ||
+        (typeof forumIsModeratorUidCached === 'function' && forumIsModeratorUidCached(currentUser.uid) === true)
+      ));
+      if (!isPrivileged) return; // normal kullanıcıların presence silme yetkisi yok, denemeye gerek yok
+      const now = Date.now();
+      const staleUids = Object.entries(cache || {})
+        .filter(([, u]) => u && typeof u.ts === 'number' && (now - u.ts) >= PRESENCE_STALE_MS)
+        .map(([uid]) => uid);
+      if (!staleUids.length) return;
+      __presenceCleanupInFlight = true;
+      Promise.all(staleUids.map(uid => firebaseDB.ref('presence/' + uid).remove().catch(() => {})))
+        .finally(() => { __presenceCleanupInFlight = false; });
     }
 
     // ---------- "Kullanıcı çevrimiçi oldu" toast'ı (sadece mobil) ----------
@@ -55913,6 +55966,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }, 2600);
     }
     async function stopPresence() {
+      if (presenceHeartbeatTimer) { clearInterval(presenceHeartbeatTimer); presenceHeartbeatTimer = null; }
       if (presenceRef) {
         const refToRemove = presenceRef;
         presenceRef = null;
@@ -55931,11 +55985,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       renderForumTopicReaders();
     }
 
+    // [fix: "hayalet online kullanıcı"] onlineUsersCache doğrudan presence
+    // node'unun aynası olduğundan, sunucuya onDisconnect() ulaşamadığı nadir
+    // durumlarda silinmemiş eski kayıtları da içerebilir. Bu yardımcı,
+    // ts'i PRESENCE_STALE_MS'den daha eski olan kayıtları eler; böylece artık
+    // var olmayan/bağlı olmayan bir kullanıcı listelerde "çevrimiçi" görünmez.
+    function getLiveOnlineEntries() {
+      const now = Date.now();
+      return Object.entries(onlineUsersCache || {}).filter(([, u]) => {
+        if (!u) return false;
+        if (typeof u.ts !== 'number') return true; // ts yoksa eski formatı kırmamak için göster
+        return (now - u.ts) < PRESENCE_STALE_MS;
+      });
+    }
+
     function renderForumOnlineBar() {
       const countEl = document.getElementById('forumOnlineCount');
       const listEl = document.getElementById('forumOnlineList');
       if (!countEl || !listEl) return;
-      const users = Object.entries(onlineUsersCache).map(([uid, u]) => ({ uid, ...u }));
+      const users = getLiveOnlineEntries().map(([uid, u]) => ({ uid, ...u }));
       countEl.textContent = `${users.length} kişi`;
       applyKeyedChunks(listEl, users.map(u => {
         const photo = safePhotoUrl(u.photoURL);
@@ -55962,7 +56030,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const countEl = document.getElementById('sohbetOnlineCount');
       const listEl = document.getElementById('sohbetOnlineList');
       if (!countEl) return;
-      const users = Object.entries(onlineUsersCache)
+      const users = getLiveOnlineEntries()
         .map(([uid, u]) => ({ uid, ...u }))
         .filter(u => u.sohbetCat === sohbetCurrentCat);
       countEl.textContent = users.length > 0 ? `${users.length} kişi burada` : 'Canlı';
@@ -55993,7 +56061,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const listEl = document.getElementById('forumTopicReadersList');
       if (!summaryEl || !countEl) return;
       if (!currentForumTopicId) { summaryEl.style.display = 'none'; return; }
-      const users = Object.entries(onlineUsersCache)
+      const users = getLiveOnlineEntries()
         .map(([uid, u]) => ({ uid, ...u }))
         .filter(u => u.forumTopicId === currentForumTopicId);
       if (users.length === 0) { summaryEl.style.display = 'none'; return; }
