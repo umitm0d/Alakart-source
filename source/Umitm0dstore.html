@@ -25449,6 +25449,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // Bu dinleyici zaten users/{uid}/name'i canlı izliyor; admin ismi
         // değiştirdiği an (Firebase 'value' olayı tetiklenince) bu değişken de
         // aynı anda tazelenir — sayfa yenilenmesi ya da yeniden giriş gerekmez.
+        // [fix: "çevrimiçi oldu toast'ı eski ismi gösteriyor"] Admin ismi panelden
+        // değiştirdiğinde (adminRenameUserEverywhere) presence/{uid}/name'e hiç
+        // dokunulmuyordu — o kayıt sadece bu kullanıcının kendi startPresence()
+        // çağrısından yazılıyor. Böylece admin isim değiştirse bile diğer
+        // üyelere "çevrimiçi oldu" toast'ında kullanıcı hâlâ eski (Auth/Google)
+        // adıyla görünmeye devam ediyordu — presenceRef zaten açıksa (kullanıcı
+        // az önce/hâlâ çevrimiçiyse) burada anında tazeliyoruz, sayfa
+        // yenilenmesi ya da yeniden giriş beklemeden.
+        if (val.name && val.name !== currentUserDbName && presenceRef) {
+          presenceRef.child('name').set(val.name.slice(0, 40)).catch(() => {});
+        }
         currentUserDbName = val.name || '';
         // DB'deki (varsa) nick/foto'yu da geçiyoruz: QR/kod ile TV girişinde Auth
         // nesnesinin displayName/photoURL'i boş olabilir (custom token bunları taşımaz),
@@ -26296,6 +26307,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // kalanı ne yaparsa yapsın, en başta banned ise appContent'i koşulsuz kapatıyoruz —
       // aşağıdaki banned dalı zaten aynı işi yapacak, bu sadece son/garanti katman.
       if (user && banned && content) content.style.display = 'none';
+      // [fix: "onaylı/giriş yapmış kullanıcıya 'Uygulamayı nereden keşfettin?'
+      // modalı takılı kalıyor"] "nereden keşfettin" overlay'i (#discoverySourceOverlay)
+      // sadece runDiscoveryStep()'in kendi finish() akışında (bir seçenek tamamlanınca)
+      // kapatılıyordu. Kullanıcı bu adımı yarıda bırakırsa (ör. Telegram'a gidip geri
+      // döndü, sekme arka plandayken oturum zaten onaylanmış geldi, ya da nadir bir yarış
+      // koşulunda "oturum yok" dalı çok kısa süreliğine tetiklenip overlay'i açtı) ekran
+      // display:block halinde kalıp üzerine biniyordu — kullanıcı zaten onaylı olsa,
+      // hatta forumda geziniyor olsa bile. Burada, gerçek bir kullanıcı + onaylı durum
+      // her render edildiğinde bu overlay'i koşulsuz kapatıyoruz: onaylı bir üyenin bu
+      // soruyu görmesi için hiçbir geçerli senaryo yok, o yüzden burada ekstra bir
+      // güvenlik ağı olarak zorla gizlemek zararsız.
+      if (user && approved) {
+        const discoveryOverlay = document.getElementById('discoverySourceOverlay');
+        if (discoveryOverlay && discoveryOverlay.style.display !== 'none') {
+          discoveryOverlay.style.display = 'none';
+        }
+      }
       const gateLoading = document.getElementById('authGateLoading');
       const gateError = document.getElementById('authGateError');
       const gateSignInBtn = document.getElementById('authGateSignInBtn');
@@ -56139,9 +56167,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       presenceConnectedRef.on('value', snap => {
         if (snap.val() === true) {
           presenceRef.onDisconnect().remove();
+          // [fix: "çevrimiçi oldu toast'ı eski/Auth ismini gösteriyor"] Burada
+          // önceden SADECE user.displayName (Google/Auth hesabındaki ad)
+          // kullanılıyordu. Admin, kullanıcının DB'deki görünen adını
+          // (users/{uid}/name) değiştirdiğinde bu presence kaydı hiç
+          // güncellenmiyordu — çünkü displayName Firebase Auth'ta ayrı bir
+          // alan ve admin panelinden değişmiyor. Sonuç: kullanıcı adını
+          // "Rukiye" yaptırsa bile diğer üyelere "çevrimiçi oldu" toast'ında
+          // hâlâ eski Auth adı (ör. "Aybüke") görünüyordu. currentUserDbName
+          // (DB'deki güncel ad, isim değiştirildiğinde anında güncellenir)
+          // artık öncelikli; DB'de henüz bir ad yoksa (yeni kayıt) Auth
+          // adına düşülür.
           presenceRef.set({
             online: true,
-            name: (user.displayName || 'Kullanıcı').slice(0, 40),
+            name: (currentUserDbName || user.displayName || 'Kullanıcı').slice(0, 40),
             photoURL: safePhotoUrl(user.photoURL) || '',
             ts: Date.now()
           }).then(() => {
