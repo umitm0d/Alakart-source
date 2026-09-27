@@ -17614,6 +17614,16 @@ body.low-perf .alarm-text {
           <i class="fas fa-power-off" id="tvStartToggleIcon"></i>
           <span id="tvStartToggleText">TV İzle ile Başla: Kapalı</span>
         </div>
+        <!-- [yeni özellik: "hoşgeldin diye karşılayan sesli komutu kapatma açma
+             seçeneği"] Açıkken giriş sonrası "Günaydın/İyi günler/İyi akşamlar/
+             İyi geceler, {isim}!" sesli karşılaması (umitSpeakWelcomeGreeting)
+             çalar; kapalıyken hiç seslendirilmez (banner görsel olarak yine
+             gösterilir). Tercih localStorage'da (umitWelcomeVoiceEnabled) kalıcı
+             tutulur — bkz. umitSpeakWelcomeGreeting içindeki okuma. -->
+        <div class="badge" id="welcomeVoiceToggle" tabindex="0" role="button" title="Açıksa girişte sesli karşılama (hoşgeldin) çalar" style="cursor:pointer; border:1px solid rgba(56,189,248,0.4); gap:8px;">
+          <i class="fas fa-volume-up" id="welcomeVoiceToggleIcon"></i>
+          <span id="welcomeVoiceToggleText">Sesli Karşılama: Açık</span>
+        </div>
         <div class="badge" id="deviceCodeBadge" tabindex="0" role="button" title="Bu cihazın aktarım kodu" style="cursor:pointer; border:1px solid rgba(79,168,255,0.4);">
           <i class="fas fa-satellite-dish"></i>
           <span id="deviceCodeBadgeText">Kod</span>
@@ -42390,6 +42400,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     });
     umitmodUpdateStartWithTvBadge();
+    // [yeni özellik: sesli karşılamayı kapatma/açma rozeti] umitSpeakWelcomeGreeting
+    // zaten 'umitWelcomeVoiceEnabled' anahtarını okuyordu (!== '0' ise açık
+    // sayılıyordu) ama bunu değiştirecek bir arayüz yoktu — burada ekleniyor.
+    function umitmodGetWelcomeVoiceEnabled() {
+      try { return localStorage.getItem('umitWelcomeVoiceEnabled') !== '0'; } catch (e) { return true; }
+    }
+    function umitmodSetWelcomeVoiceEnabled(enabled) {
+      try { localStorage.setItem('umitWelcomeVoiceEnabled', enabled ? '1' : '0'); } catch (e) {}
+    }
+    function umitmodUpdateWelcomeVoiceBadge() {
+      const badge = document.getElementById('welcomeVoiceToggle');
+      if (!badge) return;
+      const enabled = umitmodGetWelcomeVoiceEnabled();
+      const text = document.getElementById('welcomeVoiceToggleText');
+      const icon = document.getElementById('welcomeVoiceToggleIcon');
+      if (text) text.textContent = 'Sesli Karşılama: ' + (enabled ? 'Açık' : 'Kapalı');
+      if (icon) icon.className = enabled ? 'fas fa-volume-up' : 'fas fa-volume-mute';
+      if (icon) icon.style.color = enabled ? '#38bdf8' : '';
+      badge.style.borderColor = enabled ? '#38bdf8' : 'rgba(56,189,248,0.4)';
+      badge.classList.toggle('active', enabled);
+    }
+    document.getElementById('welcomeVoiceToggle')?.addEventListener('click', () => {
+      const nowEnabled = !umitmodGetWelcomeVoiceEnabled();
+      umitmodSetWelcomeVoiceEnabled(nowEnabled);
+      umitmodUpdateWelcomeVoiceBadge();
+      // Kapatılınca yarım kalmış/az önce başlamış bir karşılamayı da hemen kes.
+      if (!nowEnabled) { try { window.speechSynthesis.cancel(); } catch (e) {} }
+      if (typeof showToast === 'function') {
+        showToast(nowEnabled ? 'Sesli karşılama açıldı' : 'Sesli karşılama kapatıldı', 'success');
+      }
+    });
+    umitmodUpdateWelcomeVoiceBadge();
     function openForum() {
       if (typeof closeDm === 'function') closeDm();
       // [v255-fix3] Sohbet ekranı açıkken Foruma geçilirse Sohbet kapatılmıyordu,
@@ -46485,7 +46527,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return;
       }
       try {
-        const snap = await firebaseDB.ref('users/' + currentUser.uid + '/lastFreeLinkAt').once('value');
+        const snap = await firebaseDB.ref('users/' + currentUser.uid).child('lastFreeLinkAt').once('value');
         const lastAt = Number(snap.val() || 0);
         const now = Date.now();
         const remaining = FREE_LINK_COOLDOWN_MS - (now - lastAt);
@@ -46495,6 +46537,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             countdown.innerHTML = '<i class="fas fa-clock"></i> Sonraki linkin için ' + freeLinkFormatRemaining(remaining) + ' bekle.';
           }
           if (actionBtn) { actionBtn.disabled = true; actionBtn.style.opacity = '0.5'; }
+          // [istek: 24 saatlik sürede alınan linki ekranda göstersin] Bekleme
+          // süresi dolmadıysa, daha önce alınmış linki (varsa) modalda tekrar
+          // gösteriyoruz — kullanıcı modalı kapatıp tekrar açtığında linkini
+          // kaybetmiş gibi hissetmesin.
+          try {
+            const linkSnap = await firebaseDB.ref('users/' + currentUser.uid + '/lastFreeLink').once('value');
+            const savedLink = linkSnap.val();
+            if (savedLink && savedLink.domain && savedLink.user && savedLink.pass) {
+              const body = document.getElementById('freeLinkBody');
+              const status = document.getElementById('freeLinkStatus');
+              const domainVal = document.getElementById('freeLinkDomainVal');
+              const userVal = document.getElementById('freeLinkUserVal');
+              const passVal = document.getElementById('freeLinkPassVal');
+              const m3uVal = document.getElementById('freeLinkM3uVal');
+              if (domainVal) domainVal.textContent = savedLink.domain;
+              if (userVal) userVal.textContent = savedLink.user;
+              if (passVal) passVal.textContent = savedLink.pass;
+              if (m3uVal) m3uVal.textContent = savedLink.m3u || '';
+              if (body) body.style.display = 'block';
+              if (status) { status.textContent = 'Aktif linkin (24 saat geçerli):'; status.style.color = '#4ade80'; }
+              const openTvBtnFL = document.getElementById('freeLinkOpenTvBtn');
+              if (openTvBtnFL) {
+                openTvBtnFL.dataset.host = savedLink.domain;
+                openTvBtnFL.dataset.user = savedLink.user;
+                openTvBtnFL.dataset.pass = savedLink.pass;
+                openTvBtnFL.style.display = 'block';
+              }
+            }
+          } catch (e2) {
+            console.error('Kayıtlı ücretsiz link okunamadı:', e2);
+          }
         } else {
           if (countdown) countdown.style.display = 'none';
           if (actionBtn) { actionBtn.disabled = false; actionBtn.style.opacity = '1'; }
@@ -46576,8 +46649,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const now = Date.now();
         const m3uUrl = found.m3u;
 
+        // [istek: "Ücretsiz Link Al'dan linkimizi aldıktan sonra 24 saatlik
+        // sürede aldığımız linki ekranda göstersin"] Önceden sadece
+        // lastFreeLinkAt (zaman damgası) yazılıyordu, linkin kendisi hiçbir
+        // yerde saklanmıyordu — kullanıcı modalı kapatıp 24 saat içinde tekrar
+        // açtığında sadece geri sayım görüyor, aldığı linki bir daha
+        // göremiyordu. Artık linkin kendisi de (lastFreeLink) kaydediliyor ve
+        // refreshFreeLinkModalState() bekleme süresi dolmadıysa bu kayıtlı
+        // linki modalda tekrar gösteriyor.
         const updates = {};
-        if (!isAdminUser) updates.lastFreeLinkAt = now;
+        if (!isAdminUser) {
+          updates.lastFreeLinkAt = now;
+          updates.lastFreeLink = { domain: found.domain, user: found.user, pass: found.pass, m3u: m3uUrl };
+        }
         if (Object.keys(updates).length > 0) {
           await firebaseDB.ref('users/' + currentUser.uid).update(updates).catch(e => console.error('lastFreeLinkAt yazılamadı:', e));
         }
