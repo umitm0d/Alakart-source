@@ -19014,6 +19014,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       <div id="freeLinkBody" style="display:none;">
         <div style="background:rgba(34,197,94,0.06); border:1px solid rgba(34,197,94,0.25); border-radius:10px; padding:14px; margin-bottom:12px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
+            <span style="font-size:11px; text-transform:uppercase; letter-spacing:0.6px; color:#6ee7a0; font-weight:700;">Aktif Linkin</span>
+            <!-- [yeni özellik: canlı durum rozeti] checkFreeLinkStatus() ile
+                 doldurulur: "✓ Çalışıyor" (yeşil), "Kontrol ediliyor..."
+                 (nötr) veya "Doğrulanamadı" (turuncu, tarayıcı kısıtı
+                 nedeniyle kesin "pasif" değil, sadece "emin olunamadı"). -->
+            <span id="freeLinkLiveBadge" style="font-size:10.5px; font-weight:700; padding:4px 9px; border-radius:20px; background:rgba(255,255,255,0.06); color:#9a9aa8;">
+              <i class="fas fa-circle-notch fa-spin"></i> Kontrol ediliyor...
+            </span>
+          </div>
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
             <span style="font-size:11px; text-transform:uppercase; letter-spacing:0.6px; color:#6ee7a0; font-weight:700;">Sunucu (Domain)</span>
             <button class="freeLinkCopyBtn" data-copy-target="freeLinkDomainVal" style="background:none; border:none; color:#22c55e; font-size:13px; cursor:pointer;"><i class="fas fa-copy"></i></button>
@@ -19038,6 +19048,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       </div>
       <div id="freeLinkStatus" style="font-size:12px; min-height:16px; margin:6px 0 10px; text-align:center;"></div>
       <div id="freeLinkCountdown" style="display:none; font-size:11.5px; color:#9a9aa8; text-align:center; margin-bottom:10px;"></div>
+      <!-- [yeni özellik: geçmiş linkler] Son alınan 5 linkin salt-okunur,
+           katlanır bir listesi — kullanıcı unutup kaybettiği eski bir linke
+           (örn. hâlâ bir cihazda kayıtlıysa) tekrar bakabilsin diye. -->
+      <div id="freeLinkHistoryWrap" style="display:none; margin-bottom:10px;">
+        <div id="freeLinkHistoryToggle" style="cursor:pointer; font-size:11.5px; color:#9a9aa8; text-align:center; padding:6px; border:1px solid rgba(255,255,255,0.08); border-radius:8px;">
+          <i class="fas fa-clock-rotate-left"></i> Geçmiş Linklerin <i class="fas fa-chevron-down" id="freeLinkHistoryChevron"></i>
+        </div>
+        <div id="freeLinkHistoryList" style="display:none; max-height:220px; overflow-y:auto; font-size:11px; font-family:'SF Mono',Consolas,monospace; background:rgba(255,255,255,0.03); border-radius:8px; padding:10px; margin-top:6px;"></div>
+      </div>
       <button id="freeLinkOpenTvBtn" style="display:none; width:100%; background:#f97316; color:#1a0a00; border:none; border-radius:10px; padding:11px; font-size:13.5px; font-weight:700; cursor:pointer; margin-bottom:8px;">
         <i class="fas fa-tv"></i> TV İzle'de Aç
       </button>
@@ -46445,6 +46464,106 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return `${m} dk`;
     }
 
+    // ---- [yeni özellik] Alınan linkin canlı durumunu (aktif/pasif) rozetle
+    // gösterme. Xtream panelleri genelde player_api.php'yi CORS'a açık
+    // tutar, ama açık değilse (veya ağ hatası olursa) tarayıcıdan bunu KESİN
+    // "pasif" diye yorumlamak yanlış olur — bu yüzden o durumda "Doğrulanamadı"
+    // (nötr/turuncu) gösteriyoruz, "Pasif" (kırmızı) demiyoruz. ----
+    async function checkFreeLinkStatus(link) {
+      const badge = document.getElementById('freeLinkLiveBadge');
+      if (!badge) return;
+      if (!link || !link.domain || !link.user || !link.pass) { badge.style.display = 'none'; return; }
+      badge.style.display = 'inline-block';
+      badge.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Kontrol ediliyor...';
+      badge.style.background = 'rgba(255,255,255,0.06)';
+      badge.style.color = '#9a9aa8';
+      const apiUrl = link.domain.replace(/\/$/, '') + '/player_api.php?username=' + encodeURIComponent(link.user) + '&password=' + encodeURIComponent(link.pass);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch(apiUrl, { signal: controller.signal, cache: 'no-store' });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error('http ' + res.status);
+        const data = await res.json();
+        const info = data && data.user_info;
+        const statusTxt = (info && info.status) ? String(info.status) : '';
+        const isActive = info && (info.auth === 1 || info.auth === '1') && (!statusTxt || statusTxt.toLowerCase() === 'active');
+        if (isActive) {
+          badge.innerHTML = '<i class="fas fa-circle-check"></i> Çalışıyor';
+          badge.style.background = 'rgba(34,197,94,0.15)';
+          badge.style.color = '#4ade80';
+        } else {
+          badge.innerHTML = '<i class="fas fa-circle-xmark"></i> ' + escapeHtml(statusTxt || 'Pasif');
+          badge.style.background = 'rgba(239,68,68,0.15)';
+          badge.style.color = '#f87171';
+        }
+      } catch (e) {
+        clearTimeout(timer);
+        badge.innerHTML = '<i class="fas fa-circle-question"></i> Doğrulanamadı';
+        badge.style.background = 'rgba(245,158,11,0.15)';
+        badge.style.color = '#fbbf24';
+      }
+    }
+
+    // ---- [yeni özellik] Geçmiş linkler (son 5, salt-okunur) ----
+    function freeLinkRenderHistory(history) {
+      const wrap = document.getElementById('freeLinkHistoryWrap');
+      const list = document.getElementById('freeLinkHistoryList');
+      if (!wrap || !list) return;
+      const clean = (history || []).filter(h => h && h.domain && h.user && h.pass);
+      if (clean.length === 0) { wrap.style.display = 'none'; return; }
+      wrap.style.display = 'block';
+      list.innerHTML = clean.map(h => {
+        const d = h.at ? new Date(h.at).toLocaleString('tr-TR') : '';
+        return '<div style="padding:7px 0; border-bottom:1px solid rgba(255,255,255,0.06);">'
+          + '<div style="color:#6ee7a0; font-size:10px; margin-bottom:3px;">' + escapeHtml(d) + '</div>'
+          + '<div style="word-break:break-all; color:var(--text);">' + escapeHtml(h.domain) + ' — ' + escapeHtml(h.user) + ' / ' + escapeHtml(h.pass) + '</div>'
+          + '</div>';
+      }).join('');
+    }
+    document.getElementById('freeLinkHistoryToggle')?.addEventListener('click', () => {
+      const list = document.getElementById('freeLinkHistoryList');
+      const chevron = document.getElementById('freeLinkHistoryChevron');
+      if (!list) return;
+      const show = list.style.display === 'none';
+      list.style.display = show ? 'block' : 'none';
+      if (chevron) chevron.className = show ? 'fas fa-chevron-up' : 'fas fa-chevron-down';
+    });
+
+    // ---- [yeni özellik] Süre dolmadan (1 saat kala) "yeni linkin hazır
+    // olacak" hatırlatması. Servis çalışanı (service worker) olmadığı için
+    // sadece uygulama açıkken çalışır — arka planda değil; bu yüzden ayrıca
+    // Notification.permission izni varsa tarayıcı bildirimi, yoksa (veya
+    // reddedildiyse) uygulama içi toast ile bildiriyoruz. ----
+    let freeLinkKnownLastAt = 0;
+    function freeLinkNoteLastAt(lastAt) {
+      freeLinkKnownLastAt = Number(lastAt || 0);
+    }
+    function freeLinkFireReminderNotification() {
+      const msg = 'Yeni ücretsiz Xtream linkin yaklaşık 1 saat içinde hazır olacak!';
+      try {
+        if ('Notification' in window && Notification.permission === 'granted') {
+          new Notification('Ümit Mod', { body: msg, icon: 'https://raw.githubusercontent.com/umitmod/assets/main/icon.png' });
+          return;
+        }
+      } catch (e) {}
+      if (typeof showToast === 'function') showToast(msg, 'info');
+    }
+    function freeLinkMaybeNotifyReminder() {
+      if (!freeLinkKnownLastAt || !currentUser) return;
+      const remaining = FREE_LINK_COOLDOWN_MS - (Date.now() - freeLinkKnownLastAt);
+      if (remaining > 0 && remaining <= 60 * 60 * 1000) {
+        const shownKey = 'freeLinkReminderShown_' + currentUser.uid;
+        let shownFor = 0;
+        try { shownFor = Number(localStorage.getItem(shownKey) || 0); } catch (e) {}
+        if (shownFor !== freeLinkKnownLastAt) {
+          try { localStorage.setItem(shownKey, String(freeLinkKnownLastAt)); } catch (e) {}
+          freeLinkFireReminderNotification();
+        }
+      }
+    }
+    setInterval(freeLinkMaybeNotifyReminder, 60 * 1000);
+
     // ---- UI: tarama ilerlemesini güncelle (yüzde + görsel dolum çubuğu) ----
     function freeLinkUpdateScanUI(pct, label) {
       const fill = document.getElementById('freeLinkScanFill');
@@ -46498,6 +46617,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const openTvBtnReset = document.getElementById('freeLinkOpenTvBtn');
       if (openTvBtnReset) openTvBtnReset.style.display = 'none';
       if (modal) modal.style.display = 'flex';
+      // [yeni özellik: 1 saat kala hatırlatma] Bildirim izni bir kullanıcı
+      // etkileşimi (tıklama) içinde istenmeli — modalı açma tıklaması bu
+      // fırsatı veriyor. Kullanıcı reddederse tekrar sormuyoruz (tarayıcı
+      // zaten sormaz), bildirim yerine uygulama içi toast'a düşer.
+      try {
+        if ('Notification' in window && Notification.permission === 'default') {
+          Notification.requestPermission().catch(() => {});
+        }
+      } catch (e) {}
       refreshFreeLinkModalState();
     }
     function closeFreeLinkModal() {
@@ -46537,6 +46665,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             countdown.innerHTML = '<i class="fas fa-clock"></i> Sonraki linkin için ' + freeLinkFormatRemaining(remaining) + ' bekle.';
           }
           if (actionBtn) { actionBtn.disabled = true; actionBtn.style.opacity = '0.5'; }
+          freeLinkNoteLastAt(lastAt);
           // [istek: 24 saatlik sürede alınan linki ekranda göstersin] Bekleme
           // süresi dolmadıysa, daha önce alınmış linki (varsa) modalda tekrar
           // gösteriyoruz — kullanıcı modalı kapatıp tekrar açtığında linkini
@@ -46557,6 +46686,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               if (m3uVal) m3uVal.textContent = savedLink.m3u || '';
               if (body) body.style.display = 'block';
               if (status) { status.textContent = 'Aktif linkin (24 saat geçerli):'; status.style.color = '#4ade80'; }
+              checkFreeLinkStatus(savedLink);
               const openTvBtnFL = document.getElementById('freeLinkOpenTvBtn');
               if (openTvBtnFL) {
                 openTvBtnFL.dataset.host = savedLink.domain;
@@ -46577,6 +46707,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } else {
           if (countdown) countdown.style.display = 'none';
           if (actionBtn) { actionBtn.disabled = false; actionBtn.style.opacity = '1'; }
+        }
+        // [istek: "geçmiş linklerin kısa bir listesi"] Bekleme durumundan
+        // bağımsız olarak, geçmişi her modal açılışında tazele.
+        try {
+          const histSnap2 = await firebaseDB.ref('users/' + currentUser.uid + '/freeLinkHistory').once('value');
+          let hist2 = histSnap2.val() || [];
+          if (!Array.isArray(hist2)) hist2 = Object.keys(hist2).map(k => hist2[k]);
+          freeLinkRenderHistory(hist2);
+        } catch (e3) {
+          console.error('freeLinkHistory okunamadı:', e3);
         }
       } catch (e) {
         console.error('Ücretsiz link durumu okunamadı:', e);
@@ -46690,16 +46830,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
 
         const m3uUrl = found.m3u;
+        const grantedAt = Date.now();
+        const entry = { domain: found.domain, user: found.user, pass: found.pass, m3u: m3uUrl, at: grantedAt };
 
         // [istek: "Ücretsiz Link Al'dan linkimizi aldıktan sonra 24 saatlik
         // sürede aldığımız linki ekranda göstersin"] Linkin kendisi de
         // (lastFreeLink) ayrıca kaydediliyor ve refreshFreeLinkModalState()
         // bekleme süresi dolmadıysa bu kayıtlı linki modalda tekrar gösterir.
         // (24 saatlik damga artık yukarıda transaction ile ÖNCEDEN yazıldı.)
+        // [istek: "geçmiş linklerin kısa bir listesi"] Aynı zamanda son 5
+        // link freeLinkHistory dizisine ekleniyor.
         if (!isAdminUser) {
           await firebaseDB.ref('users/' + currentUser.uid + '/lastFreeLink')
-            .set({ domain: found.domain, user: found.user, pass: found.pass, m3u: m3uUrl })
+            .set(entry)
             .catch(e => console.error('lastFreeLink yazılamadı:', e));
+          try {
+            const histSnap = await firebaseDB.ref('users/' + currentUser.uid + '/freeLinkHistory').once('value');
+            let hist = histSnap.val() || [];
+            if (!Array.isArray(hist)) hist = Object.keys(hist).map(k => hist[k]);
+            hist.unshift(entry);
+            hist = hist.slice(0, 5);
+            await firebaseDB.ref('users/' + currentUser.uid + '/freeLinkHistory').set(hist).catch(e => console.error('freeLinkHistory yazılamadı:', e));
+            freeLinkRenderHistory(hist);
+          } catch (e) { console.error('freeLinkHistory güncellenemedi:', e); }
+          freeLinkNoteLastAt(grantedAt);
         }
 
         const domainVal = document.getElementById('freeLinkDomainVal');
@@ -46712,6 +46866,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (m3uVal) m3uVal.textContent = m3uUrl;
         if (body) body.style.display = 'block';
         if (status) { status.textContent = 'Aktif hesap bulundu!'; status.style.color = '#4ade80'; }
+        checkFreeLinkStatus(entry);
 
         // "TV İzle'de Aç" butonunu bulunan hesabın bilgileriyle doldurup göster.
         const openTvBtnFL = document.getElementById('freeLinkOpenTvBtn');
