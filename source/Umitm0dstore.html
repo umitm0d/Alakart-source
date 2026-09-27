@@ -46593,23 +46593,50 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const countdown = document.getElementById('freeLinkCountdown');
       const scanWrap = document.getElementById('freeLinkScanWrap');
       const isAdminUser = currentUser.email === ADMIN_EMAIL;
+      let freeLinkClaimRollbackVal = null; // hata olursa 24 saatlik hakkı geri almak için
 
-      // Admin dışındaki kullanıcılar için 24 saatlik bekleme, modal açıkken
-      // beklemiş olabileceğinden burada tazelenerek tekrar doğrulanır.
+      // [fix: "üye defalarca link alabiliyor"] ESKİ HATA: 24 saatlik damga
+      // (lastFreeLinkAt) sadece ~60sn'lik sahte tarama animasyonu TAMAMEN
+      // bittikten SONRA yazılıyordu. Kullanıcı animasyon bitmeden modalı
+      // kapatıp (freeLinkScanAbort ile animasyon iptal olup freeLinkScanning
+      // false'a dönüyordu) tekrar açıp "Linkimi Al"a basarsa, damga hiç
+      // yazılmadığı için bekleme kontrolü her seferinde geçiyor ve sınırsız
+      // link alınabiliyordu. Aynı şekilde aynı hesap iki cihazda/sekmede aynı
+      // anda basarsa, ikisi de "henüz beklemiyor" görüp aynı anda yeni link
+      // alabiliyordu (yarış durumu). Çözüm: damgayı animasyon başlamadan
+      // ÖNCE, atomik bir transaction ile "yaz" — transaction sadece süre
+      // gerçekten dolmuşsa (veya hiç yoksa) başarılı olur; aynı anda gelen
+      // ikinci istek/tekrar deneme artık eski değeri görüp reddedilir.
       if (!isAdminUser) {
+        let claimed = false;
+        let claimedRemaining = 0;
+        let prevLastAtForRollback = 0;
         try {
-          const snap = await firebaseDB.ref('users/' + currentUser.uid + '/lastFreeLinkAt').once('value');
-          const lastAt = Number(snap.val() || 0);
-          const now = Date.now();
-          const remaining = FREE_LINK_COOLDOWN_MS - (now - lastAt);
-          if (lastAt && remaining > 0) {
-            if (status) { status.textContent = 'Henüz sırası gelmedi: ' + freeLinkFormatRemaining(remaining) + ' bekle.'; status.style.color = '#ffb020'; }
-            if (countdown) { countdown.style.display = 'block'; countdown.innerHTML = '<i class="fas fa-clock"></i> Sonraki linkin için ' + freeLinkFormatRemaining(remaining) + ' bekle.'; }
-            if (actionBtn) { actionBtn.disabled = true; actionBtn.style.opacity = '0.5'; }
-            return;
+          const txResult = await firebaseDB.ref('users/' + currentUser.uid + '/lastFreeLinkAt').transaction(cur => {
+            const now = Date.now();
+            const lastAt = Number(cur || 0);
+            if (lastAt && (FREE_LINK_COOLDOWN_MS - (now - lastAt)) > 0) {
+              return; // dolmamış — reddet (undefined = değişiklik yok)
+            }
+            prevLastAtForRollback = lastAt;
+            return now; // süre dolmuş/hiç yok — hemen şimdi hakkını al
+          });
+          claimed = !!(txResult && txResult.committed);
+          if (claimed) freeLinkClaimRollbackVal = prevLastAtForRollback;
+          if (!claimed) {
+            const cur = Number((txResult && txResult.snapshot && txResult.snapshot.val()) || 0);
+            claimedRemaining = FREE_LINK_COOLDOWN_MS - (Date.now() - cur);
           }
         } catch (e) {
           console.error('Bekleme durumu kontrol edilemedi:', e);
+          if (status) { status.textContent = 'Bir hata oluştu, tekrar dene.'; status.style.color = '#ff6b6b'; }
+          return;
+        }
+        if (!claimed) {
+          if (status) { status.textContent = 'Henüz sırası gelmedi: ' + freeLinkFormatRemaining(claimedRemaining) + ' bekle.'; status.style.color = '#ffb020'; }
+          if (countdown) { countdown.style.display = 'block'; countdown.innerHTML = '<i class="fas fa-clock"></i> Sonraki linkin için ' + freeLinkFormatRemaining(claimedRemaining) + ' bekle.'; }
+          if (actionBtn) { actionBtn.disabled = true; actionBtn.style.opacity = '0.5'; }
+          return;
         }
       }
 
@@ -46630,7 +46657,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // Gerçek bir tarama yapılmıyor (liste zaten hazır/kurulu linkler
         // içeriyor) — kullanıcıya "hesap aranıyor" hissi vermek için ~60
         // saniyelik görsel bir ilerleme çubuğu oynatılıyor, çubuk 100'e
-        // ulaşınca listeden rastgele bir link seçilip gösteriliyor.
+        // ulaşınca listeden rastgele bir link seçilip gösteriliyor. NOT:
+        // animasyon burada iptal edilse (modal kapatılsa) bile 24 saatlik
+        // hak yukarıda ZATEN kullanıldı — kullanıcı erken kapatarak tekrar
+        // deneme hakkı kazanamaz.
         await runFakeScanAnimation(freeLinkScanAbort.signal, (pct, label) => {
           freeLinkUpdateScanUI(pct, label);
         });
@@ -46641,29 +46671,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         if (!found) {
           if (status) { status.textContent = 'Şu an aktif bir hesap bulunamadı, birazdan tekrar dene.'; status.style.color = '#ff6b6b'; }
+          // [not] Kaynak listede hiç hesap yoksa bu bir kullanıcı hatası değil —
+          // 24 saatlik hakkı burada YAKMIYORUZ, transaction'ı geri alıp
+          // butonu tekrar aktif ediyoruz ki kullanıcı az sonra tekrar deneyebilsin.
+          if (!isAdminUser && freeLinkClaimRollbackVal !== null) {
+            await firebaseDB.ref('users/' + currentUser.uid + '/lastFreeLinkAt').set(freeLinkClaimRollbackVal).catch(() => {});
+          }
+          if (countdown) countdown.style.display = 'none';
           if (actionBtn) { actionBtn.disabled = false; actionBtn.style.opacity = '1'; actionBtn.innerHTML = '<i class="fas fa-gift"></i> Linkimi Al'; }
           freeLinkScanning = false;
           return;
         }
 
-        const now = Date.now();
         const m3uUrl = found.m3u;
 
         // [istek: "Ücretsiz Link Al'dan linkimizi aldıktan sonra 24 saatlik
-        // sürede aldığımız linki ekranda göstersin"] Önceden sadece
-        // lastFreeLinkAt (zaman damgası) yazılıyordu, linkin kendisi hiçbir
-        // yerde saklanmıyordu — kullanıcı modalı kapatıp 24 saat içinde tekrar
-        // açtığında sadece geri sayım görüyor, aldığı linki bir daha
-        // göremiyordu. Artık linkin kendisi de (lastFreeLink) kaydediliyor ve
-        // refreshFreeLinkModalState() bekleme süresi dolmadıysa bu kayıtlı
-        // linki modalda tekrar gösteriyor.
-        const updates = {};
+        // sürede aldığımız linki ekranda göstersin"] Linkin kendisi de
+        // (lastFreeLink) ayrıca kaydediliyor ve refreshFreeLinkModalState()
+        // bekleme süresi dolmadıysa bu kayıtlı linki modalda tekrar gösterir.
+        // (24 saatlik damga artık yukarıda transaction ile ÖNCEDEN yazıldı.)
         if (!isAdminUser) {
-          updates.lastFreeLinkAt = now;
-          updates.lastFreeLink = { domain: found.domain, user: found.user, pass: found.pass, m3u: m3uUrl };
-        }
-        if (Object.keys(updates).length > 0) {
-          await firebaseDB.ref('users/' + currentUser.uid).update(updates).catch(e => console.error('lastFreeLinkAt yazılamadı:', e));
+          await firebaseDB.ref('users/' + currentUser.uid + '/lastFreeLink')
+            .set({ domain: found.domain, user: found.user, pass: found.pass, m3u: m3uUrl })
+            .catch(e => console.error('lastFreeLink yazılamadı:', e));
         }
 
         const domainVal = document.getElementById('freeLinkDomainVal');
@@ -46696,6 +46726,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         console.error('Ücretsiz link taraması başarısız:', e);
         if (scanWrap) scanWrap.style.display = 'none';
         if (status) { status.textContent = 'Bir hata oluştu, tekrar dene.'; status.style.color = '#ff6b6b'; }
+        // Beklenmedik bir hata (ağ vb.) olduysa da 24 saatlik hakkı geri
+        // alıyoruz — aksi halde kullanıcı hiç link göremeden 24 saat kilitli kalır.
+        if (!isAdminUser && freeLinkClaimRollbackVal !== null) {
+          await firebaseDB.ref('users/' + currentUser.uid + '/lastFreeLinkAt').set(freeLinkClaimRollbackVal).catch(() => {});
+        }
         if (actionBtn) { actionBtn.disabled = false; actionBtn.style.opacity = '1'; actionBtn.innerHTML = '<i class="fas fa-gift"></i> Linkimi Al'; }
       } finally {
         freeLinkScanning = false;
