@@ -46514,12 +46514,59 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // ---- [yeni özellik] Geçmiş linkler (son 5, salt-okunur) ----
+    // [fix: "adminde geçmiş görünüyor, üyede görünmüyor"] Sebepler: (1) geçmiş
+    // özelliği eklenmeden önce alınan link freeLinkHistory'ye hiç yazılmamıştı
+    // (sadece lastFreeLink'te vardı) → üyede liste boş kalıp gizleniyordu;
+    // (2) Firebase kuralları üye için freeLinkHistory okuma/yazmayı
+    // reddederse liste hiç gelmiyordu. Artık: Firebase + lastFreeLink +
+    // localStorage yedeği birleştirilir, boşsa bile bölüm görünür.
+    function freeLinkHistKey(uid) { return 'freeLinkHist_' + uid; }
+    function freeLinkHistSaveLocal(uid, arr) {
+      try { localStorage.setItem(freeLinkHistKey(uid), JSON.stringify((arr || []).slice(0, 5))); } catch (_) {}
+    }
+    async function freeLinkLoadHistory(uid) {
+      let all = [];
+      const fbOk = { read: false };
+      try {
+        const hs = await firebaseDB.ref('users/' + uid + '/freeLinkHistory').once('value');
+        let h = hs.val() || [];
+        if (!Array.isArray(h)) h = Object.keys(h).map(k => h[k]);
+        all = all.concat(h);
+        fbOk.read = true;
+      } catch (e) { console.error('freeLinkHistory okunamadı:', e); }
+      try {
+        const ls = JSON.parse(localStorage.getItem(freeLinkHistKey(uid)) || '[]');
+        if (Array.isArray(ls)) all = all.concat(ls);
+      } catch (_) {}
+      try {
+        const ls2 = await firebaseDB.ref('users/' + uid + '/lastFreeLink').once('value');
+        const v = ls2.val();
+        if (v && v.domain && v.user && v.pass) all.push(v);
+      } catch (_) {}
+      const seen = new Set();
+      const merged = all.filter(h => h && h.domain && h.user && h.pass).filter(h => {
+        const k = h.domain + '|' + h.user + '|' + h.pass;
+        if (seen.has(k)) return false;
+        seen.add(k); return true;
+      }).sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0)).slice(0, 5);
+      freeLinkHistSaveLocal(uid, merged);
+      // Firebase'de eksikse geri yaz (kural izin vermezse sessizce geç).
+      if (fbOk.read && merged.length) {
+        firebaseDB.ref('users/' + uid + '/freeLinkHistory').set(merged).catch(() => {});
+      }
+      return merged;
+    }
+
     function freeLinkRenderHistory(history) {
       const wrap = document.getElementById('freeLinkHistoryWrap');
       const list = document.getElementById('freeLinkHistoryList');
       if (!wrap || !list) return;
       const clean = (history || []).filter(h => h && h.domain && h.user && h.pass);
-      if (clean.length === 0) { wrap.style.display = 'none'; return; }
+      if (clean.length === 0) {
+        wrap.style.display = 'block';
+        list.innerHTML = '<div style="color:#9a9aa8; text-align:center; padding:6px;">Henüz geçmiş link yok.</div>';
+        return;
+      }
       wrap.style.display = 'block';
       // [istek] Geçmişte her kaydın M3U linki görünsün ve kopyalanabilsin
       // (M3U linki, kullanıcı adı, şifre ve sunucu için ayrı kopyala butonları).
@@ -46642,12 +46689,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (countdown) countdown.style.display = 'none';
         if (actionBtn) { actionBtn.disabled = false; actionBtn.style.opacity = '1'; }
         // Admin de geçmiş linklerini görsün (bekleme/kilit yok, sadece liste).
-        try {
-          const hs = await firebaseDB.ref('users/' + currentUser.uid + '/freeLinkHistory').once('value');
-          let h = hs.val() || [];
-          if (!Array.isArray(h)) h = Object.keys(h).map(k => h[k]);
-          freeLinkRenderHistory(h);
-        } catch (e) { console.error('freeLinkHistory okunamadı:', e); }
+        try { freeLinkRenderHistory(await freeLinkLoadHistory(currentUser.uid)); }
+        catch (e) { console.error('freeLinkHistory okunamadı:', e); }
         return;
       }
       try {
@@ -46707,10 +46750,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // [istek: "geçmiş linklerin kısa bir listesi"] Bekleme durumundan
         // bağımsız olarak, geçmişi her modal açılışında tazele.
         try {
-          const histSnap2 = await firebaseDB.ref('users/' + currentUser.uid + '/freeLinkHistory').once('value');
-          let hist2 = histSnap2.val() || [];
-          if (!Array.isArray(hist2)) hist2 = Object.keys(hist2).map(k => hist2[k]);
-          freeLinkRenderHistory(hist2);
+          freeLinkRenderHistory(await freeLinkLoadHistory(currentUser.uid));
         } catch (e3) {
           console.error('freeLinkHistory okunamadı:', e3);
         }
@@ -46849,9 +46889,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (!Array.isArray(hist)) hist = Object.keys(hist).map(k => hist[k]);
           hist.unshift(entry);
           hist = hist.slice(0, 5);
+          freeLinkHistSaveLocal(currentUser.uid, hist);
           await firebaseDB.ref('users/' + currentUser.uid + '/freeLinkHistory').set(hist).catch(e => console.error('freeLinkHistory yazılamadı:', e));
           freeLinkRenderHistory(hist);
-        } catch (e) { console.error('freeLinkHistory güncellenemedi:', e); }
+        } catch (e) {
+          console.error('freeLinkHistory güncellenemedi:', e);
+          try { freeLinkRenderHistory(await freeLinkLoadHistory(currentUser.uid)); } catch (_) {}
+        }
 
         const domainVal = document.getElementById('freeLinkDomainVal');
         const userVal = document.getElementById('freeLinkUserVal');
