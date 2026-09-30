@@ -36907,6 +36907,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         document.getElementById('sohbetEmbeddedPlayer').style.display = 'none';
       }
       liveIsWatchOpen = true;
+      try { window.umitAudioFocus && window.umitAudioFocus.enter('live'); } catch (e) {}
       // Kullanıcı istemeden (Chrome'un kendi otomatik video büyütme
       // sezgisiyle) izleme ekranı açılır açılmaz tarayıcı fullscreen'e
       // geçmiş olabilir — istenmeyen bu otomatik büyümeyi anında iptal
@@ -37048,6 +37049,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function liveCloseWatch() {
       if (!liveIsWatchOpen) return; // zaten kapalı, kilidi ikinci kez açma
       liveIsWatchOpen = false;
+      try { window.umitAudioFocus && window.umitAudioFocus.release('live'); } catch (e) {}
       // Hâlâ ekranda asılı kalmış olabilecek "buradan sohbet edebilirsiniz"
       // ipucunu da kapat — position:fixed olduğu için overlay ile kendiliğinden
       // gitmez (bkz. showSohbetChatHint / sohbetLiveBannerTap).
@@ -62456,6 +62458,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // openRadio() diğer tüm ekranları (TV/Forum/Sohbet/Studio/M3U/Futbol/
       // CS-Ümit) kapatır — openTv() ile birebir aynı desen.
       function openRadio() {
+        audioFocusEnter('radio'); // closeTv()'den ÖNCE: owner=radio olsun
         const forumViewElR = document.getElementById('forumView');
         if (forumViewElR && forumViewElR.style.display !== 'none' && typeof closeForum === 'function') closeForum();
         const sohbetViewElR = document.getElementById('sohbetView');
@@ -62540,6 +62543,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (mini) { mini.style.display = 'none'; mini.classList.remove('collapsed'); }
           document.body.classList.remove('radio-mini-collapsed');
           radioMiniUpdateSleepCountdown(false, 0);
+          audioFocusRelease('radio');
         } else if (radioLoaded) {
           // Başka bir sekmeye geçiliyor — ses arka planda çalmaya devam eder,
           // sağ altta durum göstergesi (mini-player) beliriyor.
@@ -63058,6 +63062,99 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } catch (e) {}
       }
       window.tvForceIframeFsFallback = tvForceIframeFsFallback;
+      // ═══ SES ODAĞI (Radyo / TV İzle / Canlı Yayın) ═══
+      // [özellik: "biri açıkken diğeri duraklatılsın, 3'ü için de"] Üçü aynı anda
+      // ses çıkarmasın: biri öne geçince (enter) çalan diğerleri duraklatılır ve
+      // bir kümeye (paused) yazılır; o kaynak "sesini bırakınca" (release) kümedeki
+      // kaynaklar — kullanıcı elle durdurmadıysa — otomatik devam ettirilir.
+      //  • TV: sekmeden çıkınca zaten kendini durdurur → her zaman bırakır.
+      //  • Radyo: sekme değişiminde arka planda çalmaya devam eder → sadece
+      //    tam durdurulunca (✕) bırakır.
+      //  • Canlı: mini oynatıcıya küçülünce çalmaya devam eder → sadece izleme
+      //    tamamen kapanınca bırakır.
+      // owner kontrolü: A'dan B'ye geçişte A'nın release'i, B öndeyken
+      // diğerlerini yanlışlıkla devam ettirmesin diye yok sayılır.
+      let audioFocusOwner = null;
+      const audioFocusPaused = new Set();
+      function afLiveVideo() { return document.getElementById('livePlayerVideo'); }
+      function afLiveActive() {
+        try {
+          return !!((typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen) ||
+                    (typeof liveMiniActive !== 'undefined' && liveMiniActive) ||
+                    (typeof sohbetEmbeddedActive !== 'undefined' && sohbetEmbeddedActive));
+        } catch (e) { return false; }
+      }
+      function afTvVisible() {
+        const v = document.getElementById('tvView');
+        return !!(v && v.style.display !== 'none');
+      }
+      const AF_SRC = {
+        radio: {
+          playing: () => radioLoaded && radioCurrentlyPlaying,
+          pause: () => {
+            radioSendCommand('toggle');
+            radioCurrentlyPlaying = false;
+            if (typeof radioUpdateMiniPlayerUi === 'function') radioUpdateMiniPlayerUi();
+          },
+          resume: () => {
+            if (!radioLoaded || radioManuallyStopped || radioCurrentlyPlaying) return;
+            radioSendCommand('toggle');
+            radioCurrentlyPlaying = true;
+            if (typeof radioUpdateMiniPlayerUi === 'function') radioUpdateMiniPlayerUi();
+          }
+        },
+        tv: {
+          playing: () => tvLoaded && !tvManuallyStopped && !tvAutoPaused,
+          pause: () => { tvPostToIframe('stream-pause'); tvAutoPaused = true; },
+          // TV görünür değilse devam ettirme — openTv() kendi tvAutoPaused
+          // mantığıyla zaten devam ettirir (çift komut gönderilmesin).
+          resume: () => {
+            if (!tvLoaded || tvManuallyStopped || !tvAutoPaused || !afTvVisible()) return;
+            tvPostToIframe('stream-resume');
+            tvAutoPaused = false;
+          }
+        },
+        live: {
+          playing: () => {
+            const v = afLiveVideo();
+            return afLiveActive() && !!v && !v.paused && !v.ended;
+          },
+          pause: () => { const v = afLiveVideo(); if (v) { try { v.pause(); } catch (e) {} } },
+          resume: () => {
+            const v = afLiveVideo();
+            if (!v || !afLiveActive() || !v.paused) return;
+            // Canlı yayında duraklatılan yerden değil canlı uca dön
+            try {
+              const h = (typeof liveHlsInstance !== 'undefined') ? liveHlsInstance : null;
+              if (h && typeof h.liveSyncPosition === 'number' && isFinite(h.liveSyncPosition)) v.currentTime = h.liveSyncPosition;
+            } catch (e) {}
+            if (typeof liveSafePlay === 'function') liveSafePlay(v); else { try { v.play(); } catch (e) {} }
+          }
+        }
+      };
+      function audioFocusEnter(src) {
+        if (!AF_SRC[src]) return;
+        audioFocusOwner = src;
+        // Odağı geri alan kaynak daha önce biz duraklattıysak devam ettir
+        if (audioFocusPaused.has(src)) {
+          audioFocusPaused.delete(src);
+          try { AF_SRC[src].resume(); } catch (e) {}
+        }
+        Object.keys(AF_SRC).forEach(o => {
+          if (o === src) return;
+          try {
+            if (AF_SRC[o].playing()) { AF_SRC[o].pause(); audioFocusPaused.add(o); }
+          } catch (e) {}
+        });
+      }
+      function audioFocusRelease(src) {
+        if (audioFocusOwner !== src) return;
+        audioFocusOwner = null;
+        const list = Array.from(audioFocusPaused);
+        audioFocusPaused.clear();
+        list.forEach(o => { if (o !== src) { try { AF_SRC[o].resume(); } catch (e) {} } });
+      }
+      window.umitAudioFocus = { enter: audioFocusEnter, release: audioFocusRelease };
       // [fix: "Mini player radyo ile çakışıyor, TV İzle'de mini player gözükmüyor"]
       // Kök sebep: #radioMiniPlayer üst sayfada position:fixed, sağ-alt, z-index
       // 9500; TV İzle iframe'inin İÇİNDEKİ mini player (#main.pw-mini) de aynı
@@ -63069,25 +63166,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try {
           const mini = document.getElementById('radioMiniPlayer');
           if (!mini) return;
-          if (tvOpen) {
-            mini.style.display = 'none';
-            // [özellik: "TV açılınca radyo otomatik duraklasın"] Radyo çalıyorsa
-            // duraklat (ses çakışması). 'toggle' yalnızca şu an çalıyorsa
-            // gönderilir — zaten duraklıysa yanlışlıkla başlatmaz. Otomatik
-            // devam ettirme yok; TV'den çıkınca mini karttan elle başlatılır.
-            if (radioLoaded && radioCurrentlyPlaying) {
-              radioSendCommand('toggle');
-              radioCurrentlyPlaying = false;
-              if (typeof radioUpdateMiniPlayerUi === 'function') radioUpdateMiniPlayerUi();
-            }
-            return;
-          }
+          if (tvOpen) { mini.style.display = 'none'; return; }
           const rv = document.getElementById('radioView');
           const radioOpen = rv && rv.style.display !== 'none';
           if (radioLoaded && !radioManuallyStopped && !radioOpen) mini.style.display = 'block';
         } catch (e) {}
       }
       function openTv(deferHeavyPart) {
+        audioFocusEnter('tv');
         if (typeof tvEnableMediaSession === 'function') tvEnableMediaSession();
         const forumViewEl = document.getElementById('forumView');
         if (forumViewEl && forumViewEl.style.display !== 'none' && typeof closeForum === 'function') closeForum();
@@ -63291,6 +63377,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       function closeTv(fullyStop) {
         if (typeof tvDisableMediaSession === 'function') tvDisableMediaSession();
         tvSyncRadioMini(false);
+        audioFocusRelease('tv');
         const tvViewEl = document.getElementById('tvView');
         if (tvViewEl) tvViewEl.style.display = 'none';
         // [fix: bkz. openTv() içindeki eşleşen not] TV İzle kapanınca
