@@ -27264,33 +27264,56 @@ setInterval(inject,4000);
 
 <script>
 /* [özellik: "sayfa/sekme değişince PiP olarak oynamaya devam etsin"]
-   Sistem PiP'i otomatik açar: Chrome 134+ için mediaSession 'enterpictureinpicture'
-   + autoPictureInPicture; eski sürümler için visibilitychange yedeği.
-   Kapatmak için: localStorage.umitAutoPip='0' */
+   v2: ilk sekme değişiminde açılmama düzeltmesi. Chrome'da enterpictureinpicture
+   action'ı ile visibilitychange/blur yedeği AYNI ANDA denenir, biri başarısız
+   olursa kısa aralıklarla yeniden denenir (readyState/zamanlama yüzünden ilk
+   deneme reddedilebiliyor). Hata sebebi localStorage.umitPipErr'e yazılır ve
+   sayfaya dönünce toast olarak gösterilir. Kapatmak için: Ayarlar > Otomatik PiP. */
 (function(){
   function on(){try{if(typeof appSettings==='object'&&appSettings&&appSettings.autoPip===false)return false;return localStorage.getItem('umitAutoPip')!=='0';}catch(e){return true;}}
+  var busy=false;
+  function vidEl(){return document.getElementById('vid');}
+  function canTry(v){
+    if(!v||!on()) return false;
+    if(document.pictureInPictureElement||v.paused||v.ended) return false;
+    if(!document.pictureInPictureEnabled||v.disablePictureInPicture||typeof v.requestPictureInPicture!=='function') return false;
+    var ext=document.getElementById('extplay-overlay');
+    if(ext&&getComputedStyle(ext).display!=='none') return false;
+    return true;
+  }
+  function tryPip(n){
+    var v=vidEl();
+    if(busy||!canTry(v)) return;
+    busy=true;
+    var p;
+    try{p=v.requestPictureInPicture();}catch(e){p=Promise.reject(e);}
+    p.then(function(){busy=false;try{localStorage.removeItem('umitPipErr');}catch(e){}})
+     .catch(function(err){
+       busy=false;
+       try{localStorage.setItem('umitPipErr',(err&&err.name||'Hata')+': '+(err&&err.message||'')+' (readyState='+v.readyState+')');}catch(e){}
+       if((n||0)<4) setTimeout(function(){tryPip((n||0)+1);},(n||0)===0?80:250);
+     });
+  }
   function setup(){
-    var vid=document.getElementById('vid');
-    if(!vid||vid.__autoPipSet) return;
-    vid.__autoPipSet=true;
-    try{vid.autoPictureInPicture=true;}catch(e){}
+    var v=vidEl();
+    if(!v||v.__autoPipSet) return;
+    v.__autoPipSet=true;
+    try{v.autoPictureInPicture=true;}catch(e){}
     try{
       if('mediaSession' in navigator)
-        navigator.mediaSession.setActionHandler('enterpictureinpicture',function(){
-          if(!on()||document.pictureInPictureElement) return;
-          vid.requestPictureInPicture().catch(function(){});
-        });
+        navigator.mediaSession.setActionHandler('enterpictureinpicture',function(){tryPip(0);});
     }catch(e){}
     document.addEventListener('visibilitychange',function(){
-      if(!on()||document.visibilityState!=='hidden') return;
-      if(document.pictureInPictureElement||vid.paused||vid.ended||vid.readyState<2) return;
-      if(!document.pictureInPictureEnabled||vid.disablePictureInPicture) return;
-      var ext=document.getElementById('extplay-overlay');
-      if(ext&&getComputedStyle(ext).display!=='none') return;
-      vid.requestPictureInPicture().catch(function(){});
+      if(document.visibilityState==='hidden'){ tryPip(0); return; }
+      try{
+        var er=localStorage.getItem('umitPipErr');
+        if(er&&!document.pictureInPictureElement&&typeof toast==='function'){toast('Otomatik PiP açılamadı — '+er,'warn');}
+        localStorage.removeItem('umitPipErr');
+      }catch(e){}
     });
-    vid.addEventListener('leavepictureinpicture',function(){
-      if(document.visibilityState==='hidden'&&!vid.paused) try{vid.play();}catch(e){}
+    window.addEventListener('blur',function(){ if(document.visibilityState==='hidden') tryPip(0); });
+    v.addEventListener('leavepictureinpicture',function(){
+      if(document.visibilityState==='hidden'&&!v.paused) try{v.play();}catch(e){}
     });
   }
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',setup); else setup();
