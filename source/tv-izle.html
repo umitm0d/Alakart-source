@@ -14098,7 +14098,7 @@ function loadVodStream(url){
     // paylaşımlı zincire düşebildiğinden (mpegts.js tükendiğinde) canlı
     // yayın tarafındaki aynı iyileştirmeden faydalanır.
     vodDebugLog('adım: raw .ts → mpegts.js demux deneniyor: '+proxyUrl);
-    playWithMpegts(proxyUrl, url, {needsDirect,needsStreamProxy,needsXtreamResolve,isTsExtension:true});
+    playWithMpegts(proxyUrl, url, {needsDirect,needsStreamProxy,needsXtreamResolve,isTsExtension:true,isVod:true});
     return;
   }
 
@@ -15939,9 +15939,15 @@ function playWithMpegts(streamUrl, rawUrl, opts){
     // ardışık atlama zincirini azaltıyoruz — karşılığında canlı gecikme
     // birkaç saniye daha fazla olabilir, bu IPTV için görünür atlamadan
     // daha iyi bir takas.
-    liveBufferLatencyChasing:true,
+    liveBufferLatencyChasing:!(opts&&opts.isVod),
     liveBufferLatencyMaxLatency:10.0,
     liveBufferLatencyMinRemain:2.0,
+    /* [fix: film (.ts) sarma] VOD'da canlı-kenar kovalama KAPALI (geri sarınca
+       ileri fırlatıyordu) ve geri tampon 30-60dk tutulur ki geri sarma tamponda
+       kalsın. Canlı TV'de davranış aynı. */
+    autoCleanupSourceBuffer:true,
+    autoCleanupMaxBackwardDuration:(opts&&opts.isVod)?3600:180,
+    autoCleanupMinBackwardDuration:(opts&&opts.isVod)?1800:120,
     statisticsInfoReportInterval:600
   });
   window._mts=player;
@@ -18657,6 +18663,27 @@ function vodCommitSeek(target){
   // tutmadığını (ve hangi motorla) görebilmek için debug panele kaydediyoruz.
   const engineLabel=(typeof hls!=='undefined' && hls)?'hls.js':(window._mts?'mpegts.js':'native<video>');
   vodDebugLog('SEEK isteniyor: hedef='+target.toFixed(1)+'sn (şu an='+vid.currentTime.toFixed(1)+'sn, motor='+engineLabel+', seekable='+(function(){try{const sr=vid.seekable;let s='';for(let i=0;i<sr.length;i++)s+='['+sr.start(i).toFixed(1)+'-'+sr.end(i).toFixed(1)+']';return s||'(boş)';}catch(e){return 'hata';}})()+')','info');
+  /* [fix: "sarma yapınca yeniden başlatıyor" — mpegts.js/.ts film] Bu motor ham
+     TS'te zaman→bayt indeksi olmadığından, TAMPONDA OLMAYAN bir noktaya
+     currentTime atanınca akışı baştan yükler (başa sarma). Tampon içindeki
+     sarma sorunsuz; dışındakini en yakın tampon noktasına sıkıştırıp
+     kullanıcıyı bilgilendiriyoruz (başa dönmek yerine). */
+  if(window._mts && !(typeof hls!=='undefined' && hls)){
+    try{
+      const b=vid.buffered; let inside=false, lastEnd=-1, firstStart=-1;
+      for(let i=0;i<b.length;i++){
+        if(i===0) firstStart=b.start(0);
+        lastEnd=b.end(i);
+        if(target>=b.start(i)-0.05 && target<=b.end(i)-0.3){ inside=true; break; }
+      }
+      if(!inside && lastEnd>0){
+        const clamped = target>lastEnd ? Math.max(firstStart,lastEnd-1) : Math.min(lastEnd-1,firstStart+0.2);
+        vodDebugLog('SEEK tampon dışı ('+target.toFixed(1)+'sn) → '+clamped.toFixed(1)+'sn\'ye sıkıştırıldı (mpegts.js ham TS, başa sarmayı önlemek için)','warn');
+        try{ if(typeof toast==='function') toast('Bu film canlı akış olarak geliyor: sarma sadece yüklenmiş kısımda çalışır','warn'); }catch(e){}
+        target=Math.max(0,clamped);
+      }
+    }catch(e){}
+  }
   vid.currentTime=target;
   let tries=0;
   const verify=()=>{
