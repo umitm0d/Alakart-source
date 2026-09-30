@@ -18787,6 +18787,9 @@ function vodDuration(){
    gelene kadar birden fazla fırsat tanınıyor. */
 let vodSeekVerifyToken=0;
 function vodCommitSeek(target){
+  { const _n=Date.now();
+    if(window._lastSeekTgt!=null && Math.abs(target-window._lastSeekTgt)<0.5 && _n-(window._lastSeekAt||0)<800) return;
+    window._lastSeekTgt=target; window._lastSeekAt=_n; }
   const myToken=++vodSeekVerifyToken;
   target=Math.max(0,target);
   // [istek: "sarma yapmıyor" teşhisi] Seek denemesinin gerçekte tutup
@@ -18836,6 +18839,9 @@ function vodCommitSeek(target){
   let tries=0;
   const verify=()=>{
     if(myToken!==vodSeekVerifyToken)return; // yeni bir seek başladı, bu zinciri bırak
+    if(vid.seeking && !(typeof hls!=='undefined' && hls) && !window._mts && (Date.now()-(window._lastSeekAt||0))<10000){
+      setTimeout(verify,250); return; // native: sunucu yanıtını bekle, isteği iptal edip yeniden atama
+    }
     tries++;
     if(Math.abs(vid.currentTime-target)>1.5 && tries<20){
       // [umidotivi'deki _doSeek yaklaşımı] Düz vid.currentTime ataması art
@@ -18920,6 +18926,12 @@ function scrubEnsureVid(){
   scrubVid=v;
   return v;
 }
+function scrubRelease(){
+  try{
+    if(scrubVid){ scrubVid.pause(); scrubVid.removeAttribute('src'); scrubVid.load(); scrubVid.remove(); }
+  }catch(e){}
+  scrubVid=null; scrubLastSrc=null;
+}
 function scrubApplyTxtOnlyMode(){
   const box=document.getElementById('scrubPreview');
   if(box) box.classList.add('txt-only');
@@ -18948,7 +18960,11 @@ function scrubPreviewUpdate(pct,dur){
   const leftPx=Math.max(40,Math.min(r.width-40,pct*r.width));
   box.style.left=leftPx+'px';
   if(timeEl) timeEl.textContent=fmtDur(pct*dur);
-  if(scrubBroken) return; // zaten txt-only'e düştük, canvas tarafını hiç yorma
+  /* [fix: "sarma yapınca dona dona oynuyor"] Önizleme için aynı film URL'siyle ikinci
+     bir gizli <video> açılıyordu (preload=auto): sağlayıcıya 2. bağlantı ("1/2 kişi" limiti),
+     ana videoyla bant genişliği yarışı ve sürekli iptal edilen Range istekleri (AbortError)
+     → sarmadan sonra takılma. Artık ikinci bağlantı HİÇ açılmıyor; sadece zaman etiketi. */
+  scrubApplyTxtOnlyMode(); scrubRelease(); return;
   // Kaynak değiştiyse (yeni film/bölüm) gizli video'yu yeniden ata.
   const src=vid.currentSrc||vid.src;
   if(!src){ return; }
@@ -18967,6 +18983,7 @@ function scrubPreviewUpdate(pct,dur){
   },SCRUB_THROTTLE_MS);
 }
 function scrubPreviewHide(){
+  scrubRelease();
   const box=document.getElementById('scrubPreview');
   if(box) box.style.display='none';
   scrubPendingPct=null;
@@ -19022,7 +19039,7 @@ let vodSeekState={dragging:false,pointerId:null};
     const clientX=ev.touches?ev.touches[0].clientX:ev.clientX;
     const pct=pctFromEvent(clientX);
     applyPreview(pct);
-    commitSeek(pct); // dokunulan noktaya anında atla, sürüklemeyi bekleme
+    // seek parmak kalkınca (onUp) veya debounce ile yapılır — art arda Range iptali olmasın
     ev.preventDefault();
   }
   function onMove(ev){
@@ -19035,7 +19052,7 @@ let vodSeekState={dragging:false,pointerId:null};
   }
   function onUp(ev){
     if(!vodSeekState.dragging)return;
-    vodSeekState.dragging=false;
+    vodSeekState.dragging=false; vodSeekState.lastUp=Date.now();
     bar.classList.remove('dragging');
     clearTimeout(seekbarDebounceTmr);
     const clientX=ev.changedTouches?ev.changedTouches[0].clientX:ev.clientX;
@@ -19053,6 +19070,7 @@ let vodSeekState={dragging:false,pointerId:null};
   // Basit tıklama (sürüklemeden) da doğrudan o noktaya sarsın.
   hit.addEventListener('click',(ev)=>{
     if(mediaMode==='live'||vodDuration()<=0)return;
+    if(Date.now()-(vodSeekState.lastUp||0)<600) return; // onUp zaten sardı, ikinci seek yok
     commitSeek(pctFromEvent(ev.clientX));
   });
 })();
