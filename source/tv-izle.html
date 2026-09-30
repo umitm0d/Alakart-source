@@ -14810,8 +14810,43 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     if(midRetry>0 && vid.currentTime>lastGoodTime-0.5 && !midPlaybackRecovering && vid._midStableFrom!=null && vid.currentTime-vid._midStableFrom>8) midRetry=0;
   };
   const clearMidWait=()=>{ clearTimeout(midWaitT); midWaitT=null; };
+  /* [fix: "hala aynı" — log: veri gerçek zamandan YAVAŞ geliyor (tampon 1sn
+     video için ~1.3-1.6sn'de doluyor), tarayıcı her ~3sn'de bir durup
+     kare kare takılıyor] Sunucu hızı kodla değişmez, ama kırıntı kırıntı
+     "dur-kalk" yerine: tampon boşalınca filmi duraklat, önünde yeterli
+     tampon (20sn; aynı dakikada tekrar takılırsa 40sn, en çok 60sn)
+     birikince devam ettir. Böylece sık mikro-takılma yerine seyrek ve
+     uzun beklemeler olur. 45sn'de hedef dolmasa da devam eder. */
+  let pbActive=false, pbTimer=null, pbTarget=20, pbLast=0, pbOwnPlay=false;
+  const pbAhead=()=>{ try{ const b=vid.buffered,t=vid.currentTime; for(let i=0;i<b.length;i++){ if(t>=b.start(i)-0.3 && t<=b.end(i)+0.3) return Math.max(0,b.end(i)-t);} }catch(e){} return 0; };
+  const pbStop=(doPlay)=>{
+    if(!pbActive) return;
+    pbActive=false; clearInterval(pbTimer); pbTimer=null;
+    if(doPlay){ pbOwnPlay=true; vid.play().catch(()=>{}); setTimeout(()=>{pbOwnPlay=false;},300); showSpin(false); setStatus(curPlayItem?curPlayItem.name:'','ok'); }
+  };
+  const pbStart=()=>{
+    if(pbActive||vid.seeking||vid.ended||vid.paused) return;
+    if(vid.currentTime<2) return;
+    const now=Date.now();
+    pbTarget=(now-pbLast<60000)?Math.min(60,pbTarget+20):20;
+    pbLast=now;
+    pbActive=true;
+    const t0=now;
+    vid.pause();
+    showSpin(true);
+    pbTimer=setInterval(()=>{
+      if(myAttempt!==vodDirectAttemptToken && !midPlaybackRecovering){ pbStop(false); return; }
+      if(vid.readyState===0||vid.error||vid.ended){ pbStop(false); return; }
+      const ah=pbAhead();
+      setStatus('Ön tamponlanıyor '+Math.min(ah,pbTarget).toFixed(0)+'/'+pbTarget+' sn','buf');
+      if(ah>=pbTarget || Date.now()-t0>45000) pbStop(true);
+    },500);
+  };
+  vid.addEventListener('play',()=>{ if(pbActive && !pbOwnPlay){ pbStop(false); } });
+  vid.addEventListener('emptied',()=>{ pbStop(false); });
   vid.onwaiting=()=>{
     showSpin(true);setStatus('Tamponlanıyor...','buf');
+    if(settled && !midPlaybackRecovering) pbStart();
     if(!settled||midPlaybackRecovering) return;
     clearMidWait();
     midWaitT=setTimeout(()=>{
