@@ -62746,6 +62746,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!d || d.source !== 'umitmod-tv') return;
         if (d.type === 'theme-request') tvSendTheme();
         else if (d.type === 'tvstate-request') tvSendTvState();
+        // [v5.3 cihazlar arası devam] TV İzle "şu an izlenen" bilgisini gönderir; giriş yapılmışsa
+        // users/{uid}/tvNow altına yazılır, diğer cihazlar canlı dinler (bkz. tvWatchCloudPlsLive).
+        else if (d.type === 'now-playing' && d.data && typeof d.data === 'object') {
+          try {
+            if (typeof currentUser !== 'undefined' && currentUser && currentUser.uid && typeof firebaseDB !== 'undefined' && firebaseDB) {
+              let dev = localStorage.getItem('umitmod_devid');
+              if (!dev) { dev = 'd' + Math.random().toString(36).slice(2, 10); localStorage.setItem('umitmod_devid', dev); }
+              const x = d.data;
+              firebaseDB.ref('users/' + currentUser.uid + '/tvNow').set({
+                n: String(x.n || '').slice(0, 120), u: String(x.u || '').slice(0, 1500),
+                t: Math.max(0, Math.floor(+x.t || 0)), vod: x.vod ? 1 : 0, lbl: String(x.lbl || 'Cihaz').slice(0, 24),
+                dev: dev, at: Date.now()
+              }).catch(() => {});
+            }
+          } catch (e) {}
+        }
         // [fix: "son izlenen kanal/kaldığın yerden devam sıfırlanıyor"]
         // TV İzle (about:srcdoc, kendi localStorage'ı kalıcı değil) kendi
         // "umittv_*" anahtarlarını burada periyodik olarak gönderir; biz
@@ -62849,6 +62865,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // referansı sızıp yanlış hesabın verisini dinlemeye devam edebilirdi.
       let tvCloudPlsRef = null;
       let tvCloudFlagRefs = [];
+      let tvNowRef = null;
       function tvWatchCloudPlsLive() {
         tvStopWatchingCloudPls(); // olası eski dinleyiciyi (varsa) önce kapat
         if (typeof currentUser === 'undefined' || !currentUser || !currentUser.uid) return;
@@ -62863,6 +62880,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'cloud-pls-update', data: val }, '*');
           } catch (e) {}
         });
+        // [v5.3] Diğer cihazda oynatılan yayın: kendi yazdıklarımızı (dev eşleşmesi) atla, iframe'e ilet.
+        try {
+          tvNowRef = firebaseDB.ref('users/' + currentUser.uid + '/tvNow');
+          tvNowRef.on('value', snap => {
+            const v = snap.val();
+            if (!v || typeof v !== 'object') return;
+            if (v.dev && v.dev === localStorage.getItem('umitmod_devid')) return;
+            if (!v.at || Date.now() - v.at > 6 * 3600 * 1000) return;
+            const iframe = document.getElementById('tvIframe');
+            if (!iframe || !tvIframeReady || !iframe.contentWindow) return;
+            try { iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'cloud-now-playing', data: v }, '*'); } catch (e) {}
+          });
+        } catch (e) {}
         // [yeni özellik: Listem/Favori/İzlendi/yeni-bölüm 'gördüm' işaretleri canlı senkron]
         // Başka cihazda (telefon↔TV) bir değişiklik olunca burada birleştirip iframe'e iletir.
         TV_MERGE_KEYS.forEach(key => {
@@ -62884,6 +62914,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (tvCloudPlsRef) { try { tvCloudPlsRef.off(); } catch (e) {} tvCloudPlsRef = null; }
         tvCloudFlagRefs.forEach(r => { try { r.off(); } catch (e) {} });
         tvCloudFlagRefs = [];
+        if (tvNowRef) { try { tvNowRef.off(); } catch (e) {} tvNowRef = null; }
       }
       function tvHideStoreChrome() {
         // [fix] header artık burada da gizleniyor — bkz. #tvView'in üstündeki
