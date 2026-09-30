@@ -14848,6 +14848,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
   };
   vid.onabort=()=>{ if(settled) return; advance('abort'); };
   const watchdog=setTimeout(()=>advance('zaman aşımı'),retried?VOD_DIRECT_RETRY_WATCHDOG_MS:VOD_DIRECT_WATCHDOG_MS);
+  try{ vid.preload='auto'; }catch(e){}
   vid.src=triedUrl;
   vid.load();
   if(!vid._resumePending) vid.play().catch(()=>{});
@@ -18836,6 +18837,29 @@ function vodCommitSeek(target){
     }
   }catch(e){}
   vid.currentTime=target;
+  /* [fix: "sarma yapınca donuyor, anlık sarmıyor"] Native <video>'da sarma sonrası sunucu/proxy
+     Range isteğine yanıt vermeyip donarsa (readyState<3) tarayıcı sonsuza dek bekliyordu.
+     4 sn içinde toparlanmazsa kaynak hedef saniyeden (#t=) TAZE bir bağlantıyla yeniden açılır;
+     bu yeni bir Range isteğidir, takılan eski bağlantı bırakılır. Seek başına en fazla 2 kez. */
+  if(!(typeof hls!=='undefined' && hls) && !window._mts){
+    let nRec=0;
+    const rec=()=>{
+      if(myToken!==vodSeekVerifyToken) return;
+      if(vid.paused && vid.readyState>=2) return;
+      if(vid.readyState>=3 && !vid.seeking) return;
+      if(nRec>=2) return;
+      nRec++;
+      const base=String(vid.currentSrc||vid.src||'').split('#')[0];
+      if(!base) return;
+      vodDebugLog('SEEK takıldı (rs='+vid.readyState+') → '+target.toFixed(1)+'sn\'den taze bağlantı ('+nRec+'/2)','warn');
+      const tg=target;
+      vid.addEventListener('loadedmetadata',function h(){ vid.removeEventListener('loadedmetadata',h); try{ if(Math.abs(vid.currentTime-tg)>2) vid.currentTime=tg; }catch(e){} vid.play().catch(()=>{}); },{once:true});
+      try{ vid.preload='auto'; }catch(e){}
+      vid.src=base+'#t='+tg.toFixed(1); vid.load();
+      setTimeout(rec,5000);
+    };
+    setTimeout(rec,4000);
+  }
   let tries=0;
   const verify=()=>{
     if(myToken!==vodSeekVerifyToken)return; // yeni bir seek başladı, bu zinciri bırak
