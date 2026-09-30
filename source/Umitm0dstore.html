@@ -13060,6 +13060,9 @@ body.low-perf .alarm-text {
       justify-content: center;
     }
     .forum-modal.show { display: flex; }
+    /* [fix] Video kırpma modalı, "Yeni Konu" modalıyla aynı z-index'e (100001) sahipti
+       ve DOM'da ondan ÖNCE geldiği için konu penceresinin ARKASINDA kalıyordu. */
+    #forumVideoTrimModal { z-index: 100010; }
     .forum-modal-content {
       width: 100%;
       max-width: 520px;
@@ -50188,20 +50191,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const origHtml = btn ? btn.innerHTML : '';
       if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>'; }
       const label = document.getElementById('sohbetVideoPreviewLabel');
-      showToast('Video yükleniyor...', 'info');
+      forumVideoUploadUi('progress', 0);
       try {
         const result = await forumUploadVideoToCloudinary(file, (pct) => {
+          forumVideoUploadUi('progress', pct);
           if (label) label.textContent = `Yükleniyor... %${Math.round(pct * 100)}`;
         });
-        if (!result.ok) { showToast(result.error || 'Video yüklenemedi.', 'error'); return; }
+        if (!result.ok) { forumVideoUploadUi('error', 0, result.error || 'Video yüklenemedi.'); return; }
         sohbetSelectedVideoUrl = result.url;
         const wrap = document.getElementById('sohbetVideoPreview');
         if (label) label.textContent = 'Video eklendi';
         if (wrap) wrap.style.display = 'flex';
-        showToast('Video eklendi.', 'success');
+        forumVideoUploadUi('done');
       } catch (e) {
         console.error('Sohbet videosu yüklenemedi:', e);
-        showToast('Video yüklenemedi, tekrar dene.', 'error');
+        forumVideoUploadUi('error', 0, 'Video yüklenemedi, tekrar dene.');
       } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = origHtml; }
       }
@@ -53353,7 +53357,47 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Cloudinary'nin video/upload uç noktasına imzasız yükleme yapar (profil
     // resmindeki uploadProfilePhoto ile aynı preset/altyapı, sadece resource_type
     // farklı). Aynı CLOUDINARY_CLOUD_NAME / CLOUDINARY_UPLOAD_PRESET kullanılır.
-    const FORUM_VIDEO_UPLOAD_TIMEOUT_MS = 120000;
+    const FORUM_VIDEO_UPLOAD_TIMEOUT_MS = 600000;
+    // [fix: "video yükleniyor mu belli değil"] Kalıcı ilerleme kartı: yükleme
+    // boyunca ekranda % ve çubuk gösterir; bitince/hata olunca sonucu söyler.
+    window.__forumVideoUploading = false;
+    let __vidUpCard = null, __vidUpHideTimer = null;
+    function forumVideoUploadUi(state, pct, text) {
+      clearTimeout(__vidUpHideTimer);
+      if (!__vidUpCard) {
+        __vidUpCard = document.createElement('div');
+        __vidUpCard.style.cssText = 'position:fixed; left:50%; bottom:90px; transform:translateX(-50%); width:min(92vw,380px); z-index:100020; background:#14141a; border:1px solid rgba(255,255,255,0.15); border-radius:14px; padding:12px 14px; box-shadow:0 8px 30px rgba(0,0,0,0.6); color:#fff; font-size:13px;';
+        __vidUpCard.innerHTML = '<div class="vu-text" style="display:flex; align-items:center; gap:8px; margin-bottom:8px; font-weight:600;"></div><div style="height:8px; background:rgba(255,255,255,0.12); border-radius:6px; overflow:hidden;"><div class="vu-bar" style="height:100%; width:0%; background:linear-gradient(90deg,#00ff88,#8b5cf6); transition:width .25s;"></div></div>';
+        document.body.appendChild(__vidUpCard);
+      }
+      const t = __vidUpCard.querySelector('.vu-text');
+      const bar = __vidUpCard.querySelector('.vu-bar');
+      __vidUpCard.style.display = 'block';
+      if (state === 'progress') {
+        window.__forumVideoUploading = true;
+        const n = Math.round((pct || 0) * 100);
+        bar.style.background = 'linear-gradient(90deg,#00ff88,#8b5cf6)';
+        bar.style.width = n + '%';
+        t.innerHTML = n >= 100
+          ? '<i class="fas fa-spinner fa-spin"></i> Yükleme bitti, sunucu işliyor... (bekle)'
+          : `<i class="fas fa-cloud-arrow-up"></i> Video yükleniyor... %${n}`;
+      } else if (state === 'done') {
+        window.__forumVideoUploading = false;
+        bar.style.width = '100%';
+        t.innerHTML = '<i class="fas fa-circle-check" style="color:#00ff88;"></i> Video eklendi';
+        __vidUpHideTimer = setTimeout(() => { __vidUpCard.style.display = 'none'; }, 2000);
+      } else if (state === 'error') {
+        window.__forumVideoUploading = false;
+        bar.style.width = '100%';
+        bar.style.background = '#ff6b6b';
+        t.innerHTML = '<i class="fas fa-circle-xmark" style="color:#ff6b6b;"></i> ' + escapeHtml(text || 'Video yüklenemedi');
+        __vidUpHideTimer = setTimeout(() => { __vidUpCard.style.display = 'none'; }, 4500);
+      } else {
+        window.__forumVideoUploading = false;
+        __vidUpCard.style.display = 'none';
+      }
+    }
+
     async function forumUploadVideoToCloudinary(file, onProgress) {
       const cloudNameLooksUnset = !CLOUDINARY_CLOUD_NAME || CLOUDINARY_CLOUD_NAME.indexOf('__') === 0 || CLOUDINARY_CLOUD_NAME.indexOf('CLOUDINARY') !== -1;
       const presetLooksUnset = !CLOUDINARY_UPLOAD_PRESET || CLOUDINARY_UPLOAD_PRESET.indexOf('__') === 0 || CLOUDINARY_UPLOAD_PRESET.indexOf('CLOUDINARY') !== -1;
@@ -53473,6 +53517,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           modal.classList.remove('show');
           document.removeEventListener('pointermove', onPointerMove);
           document.removeEventListener('pointerup', onPointerUp);
+          document.removeEventListener('visibilitychange', onVisPreview);
           progressWrap.style.display = 'none';
           actionsRow.style.display = 'flex';
           confirmBtn.disabled = false;
@@ -53549,11 +53594,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         hEnd.addEventListener('pointerdown', onPointerDown('end'));
         document.addEventListener('pointermove', onPointerMove);
         document.addEventListener('pointerup', onPointerUp);
+        const onVisPreview = () => {
+          if (settled || encodingNow) return;
+          if (document.hidden) video.pause(); else video.play().catch(() => {});
+        };
+        document.addEventListener('visibilitychange', onVisPreview);
 
         cancelBtn.onclick = () => cleanupAndResolve(null);
         closeBtn.onclick = () => cleanupAndResolve(null);
 
+        let encodingNow = false;
         confirmBtn.onclick = async () => {
+          // [fix] Tutamaçlara dokunulmadıysa (tam video) gerçek zamanlı yeniden
+          // kodlama gereksiz: orijinal dosyayı olduğu gibi kullan (anında, kalite kaybı yok,
+          // uygulama arka plana gidince takılma yok).
+          if (totalDur && trimStart <= 0.05 && trimEnd >= totalDur - 0.05) { cleanupAndResolve(file); return; }
+          encodingNow = true;
           confirmBtn.disabled = true;
           actionsRow.style.display = 'none';
           progressWrap.style.display = 'block';
@@ -53628,6 +53684,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const chunks = [];
           recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
 
+          const onVisEnc = () => {
+            try {
+              if (document.hidden) {
+                video.pause();
+                if (recorder.state === 'recording') recorder.pause();
+              } else {
+                if (recorder.state === 'paused') recorder.resume();
+                video.play().catch(() => {});
+              }
+            } catch (e) {}
+          };
+          document.addEventListener('visibilitychange', onVisEnc);
+
           let drawing = false;
           function drawFrame() {
             if (!drawing) return;
@@ -53645,13 +53714,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           }
 
           recorder.onstop = () => {
+            document.removeEventListener('visibilitychange', onVisEnc);
             video.pause();
             const blob = new Blob(chunks, { type: 'video/webm' });
             const base = (originalFile.name || 'video').replace(/\.[^.]+$/, '');
             const trimmedFile = new File([blob], `${base}-kirpildi.webm`, { type: 'video/webm' });
             resolve(trimmedFile);
           };
-          recorder.onerror = (e) => reject(new Error('Kayıt sırasında hata oluştu.'));
+          recorder.onerror = (e) => { document.removeEventListener('visibilitychange', onVisEnc); reject(new Error('Kayıt sırasında hata oluştu.')); };
 
           video.muted = false; // ses yakalanabilsin diye (kullanıcı zaten modalda izliyor)
           video.currentTime = start;
@@ -53702,15 +53772,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const btn = toolbarEl ? toolbarEl.querySelector('.forum-rte-btn[data-ext="video"]') : null;
       const origHtml = btn ? btn.innerHTML : '';
       if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>'; }
-      showToast('Video yükleniyor...', 'info');
+      forumVideoUploadUi('progress', 0);
       try {
         const result = await forumUploadVideoToCloudinary(file, (pct) => {
+          forumVideoUploadUi('progress', pct);
           if (btn) btn.title = `Yükleniyor... %${Math.round(pct * 100)}`;
         });
-        if (!result.ok) { showToast(result.error || 'Video yüklenemedi.', 'error'); return; }
+        if (!result.ok) { forumVideoUploadUi('error', 0, result.error || 'Video yüklenemedi.'); return; }
         forumInsertHtmlAtCursor(editable, forumWrapBlockWithRemoveBtn(forumBuildVideoEmbedHtml(result.url), 'Videoyu kaldır'));
         forumEnhanceEditorVideoPreviews(editable);
-        showToast('Video eklendi.', 'success');
+        forumVideoUploadUi('done');
+      } catch (e) {
+        forumVideoUploadUi('error', 0, 'Video yüklenemedi, tekrar dene.');
       } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = origHtml; btn.title = 'Video ekle (dosya yükle veya link yapıştır, en fazla 10 dk)'; }
       }
@@ -56173,6 +56246,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const category = document.getElementById('forumNewTopicCategory').value;
 
       if (!currentUser) { errorEl.textContent = 'Giriş yapmalısın.'; return; }
+      if (window.__forumVideoUploading) { errorEl.textContent = 'Video hâlâ yükleniyor, bitmesini bekle.'; return; }
       if (!title) { errorEl.textContent = 'Başlık boş olamaz.'; return; }
       if (title.length > 120) { errorEl.textContent = 'Başlık en fazla 120 karakter olabilir.'; return; }
       if (bodyPlainLen > 4000) { errorEl.textContent = 'Mesaj en fazla 4000 karakter olabilir.'; return; }
