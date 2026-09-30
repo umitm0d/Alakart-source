@@ -13996,6 +13996,121 @@ function vodCheckAudioCodecSupport(hlsInst){
     }catch(e){}
   }catch(e){}
 }
+/* ══ NOKTA ATIŞI TANI (ekran logu) ══
+   Film/dizi açılınca VOD Hata Kaydı paneli OTOMATİK açılır ve şunları yazar:
+   (1) konsol hataları/uyarıları panele yansıtılır, (2) <video> olayları (loadstart,
+   metadata, seeking/seeked, emptied, error…) zaman/tampon bilgisiyle loglanır —
+   sarınca başa dönme "BAŞA DÖNDÜ" satırıyla yakalanır, (3) 3sn sonra sunucuya
+   TEK TEK (bağlantı limiti dolmasın diye sırayla) Range sınaması yapılır:
+   0-31. bayt ve 50MB sonrası bayt → 206 ise sarma mümkün, 200 ise sunucu Range'i
+   yok sayıyor (sarma imkânsız), 4xx ise erişim/limit sorunu. */
+function vodDiagInstallConsoleMirror(){
+  if(console._vdlWrapped) return;
+  console._vdlWrapped=true;
+  ['error','warn'].forEach(k=>{
+    const orig=console[k];
+    console[k]=function(){
+      try{
+        if(!console._vdlBusy){
+          console._vdlBusy=1;
+          const m=[].map.call(arguments,a=>{
+            try{ return a instanceof Error?a.message:(a&&typeof a==='object'?(a.message||JSON.stringify(a)):String(a)); }catch(e){ return String(a); }
+          }).join(' ').replace(/\s+/g,' ').slice(0,260);
+          if(!/^VOD oynatma hatası/.test(m)) vodDebugLog('[console.'+k+'] '+m,k==='error'?'error':'warn');
+          console._vdlBusy=0;
+        }
+      }catch(e){ console._vdlBusy=0; }
+      return orig.apply(this,arguments);
+    };
+  });
+  window.addEventListener('error',ev=>{ try{ vodDebugLog('[window.onerror] '+(ev.message||'?')+' @'+(ev.lineno||'?'),'error'); }catch(_){} });
+  window.addEventListener('unhandledrejection',ev=>{ try{ vodDebugLog('[promise reddi] '+((ev.reason&&ev.reason.message)||ev.reason),'error'); }catch(_){} });
+}
+function vodDiagOn(){ try{ return typeof mediaMode!=='undefined' && mediaMode!=='live' && !!curPlayItem; }catch(e){ return false; } }
+function vodDiagState(){
+  let buf='';
+  try{ const b=vid.buffered; for(let i=0;i<b.length;i++) buf+='['+b.start(i).toFixed(1)+'-'+b.end(i).toFixed(1)+']'; }catch(e){}
+  let sk='';
+  try{ const b=vid.seekable; for(let i=0;i<b.length;i++) sk+='['+b.start(i).toFixed(1)+'-'+b.end(i).toFixed(1)+']'; }catch(e){}
+  const eng=(typeof hls!=='undefined'&&hls)?'hls.js':(window._mts?'mpegts.js':'native');
+  return 't='+(vid.currentTime||0).toFixed(1)+' dur='+(isFinite(vid.duration)?vid.duration.toFixed(0):String(vid.duration))+' rs='+vid.readyState+' ns='+vid.networkState+' buf='+(buf||'-')+' seekable='+(sk||'-')+' motor='+eng;
+}
+function vodDiagBindEvents(){
+  if(vid._vdlBound) return;
+  vid._vdlBound=true;
+  let lastT=0, lastWarnAt=0;
+  const on=(ev,fn)=>vid.addEventListener(ev,()=>{ if(!vodDiagOn()) return; try{fn();}catch(e){} });
+  on('timeupdate',()=>{ if(!vid.seeking) lastT=vid.currentTime; });
+  on('loadstart',()=>vodDebugLog('EVENT loadstart src='+(vid.currentSrc||'(yok)').slice(0,140),'info'));
+  on('loadedmetadata',()=>vodDebugLog('EVENT loadedmetadata '+vodDiagState(),'info'));
+  on('durationchange',()=>vodDebugLog('EVENT durationchange '+vodDiagState()));
+  on('emptied',()=>vodDebugLog('EVENT emptied — kaynak SIFIRLANDI/yeniden yükleniyor (başa dönmenin işareti) son t='+lastT.toFixed(1),'warn'));
+  on('seeking',()=>vodDebugLog('EVENT seeking '+lastT.toFixed(1)+' → '+vid.currentTime.toFixed(1)+' | '+vodDiagState(),'info'));
+  on('seeked',()=>{
+    const ct=vid.currentTime;
+    if(ct<2 && lastT>10) vodDebugLog('EVENT seeked → BAŞA DÖNDÜ (t='+ct.toFixed(1)+', önceki='+lastT.toFixed(1)+') | '+vodDiagState(),'error');
+    else vodDebugLog('EVENT seeked t='+ct.toFixed(1)+' | '+vodDiagState(),'info');
+  });
+  on('waiting',()=>{ const n=Date.now(); if(n-lastWarnAt>3000){ lastWarnAt=n; vodDebugLog('EVENT waiting '+vodDiagState(),'warn'); } });
+  on('stalled',()=>{ const n=Date.now(); if(n-lastWarnAt>3000){ lastWarnAt=n; vodDebugLog('EVENT stalled '+vodDiagState(),'warn'); } });
+  on('abort',()=>vodDebugLog('EVENT abort '+vodDiagState(),'warn'));
+  on('error',()=>vodDebugLog('EVENT error code='+(vid.error&&vid.error.code)+' msg='+((vid.error&&vid.error.message)||'').slice(0,160)+' | '+vodDiagState(),'error'));
+  on('ended',()=>vodDebugLog('EVENT ended '+vodDiagState()));
+  setInterval(()=>{ if(vodDiagOn() && !vid.paused) vodDebugLog('NABIZ '+vodDiagState()); },8000);
+}
+async function vodDiagnose(rawUrl,mySession){
+  const enc=encodeURIComponent(rawUrl);
+  const hex=b=>Array.from(b).map(x=>x.toString(16).padStart(2,'0')).join(' ');
+  const sig=b=>{
+    if(b.length>=4&&b[0]===0x1A&&b[1]===0x45&&b[2]===0xDF&&b[3]===0xA3) return 'MKV';
+    if(b.length>=8&&b[4]===0x66&&b[5]===0x74&&b[6]===0x79&&b[7]===0x70) return 'MP4';
+    if(b.length>=1&&b[0]===0x47) return 'MPEG-TS';
+    if(b.length>=1&&b[0]===0x3C) return 'HTML/XML';
+    if(b.length>=1&&b[0]===0x7B) return 'JSON';
+    return 'bilinmiyor';
+  };
+  const probe=async(label,u,range)=>{
+    const ctrl=new AbortController(); const t=setTimeout(()=>ctrl.abort(),8000);
+    try{
+      const r=await fetch(u,{headers:{Range:range},signal:ctrl.signal,cache:'no-store'});
+      let buf=new Uint8Array(0);
+      if(r.body&&r.body.getReader){ const rd=r.body.getReader(); const {value}=await rd.read(); if(value) buf=value.slice(0,64); try{rd.cancel();}catch(e){} try{ctrl.abort();}catch(e){} }
+      const ct=r.headers.get('content-type')||'?';
+      const txt=/text|json|html/i.test(ct)?(' gövde="'+new TextDecoder('utf-8',{fatal:false}).decode(buf).replace(/\s+/g,' ').slice(0,120)+'"'):'';
+      vodDebugLog('TANI['+label+'] '+range+' → HTTP '+r.status+' | ct='+ct+' | accept-ranges='+(r.headers.get('accept-ranges')||'-')+' | content-range='+(r.headers.get('content-range')||'-')+' | len='+(r.headers.get('content-length')||'-')+(r.redirected?' | yönlendirildi→'+r.url.slice(0,90):'')+' | imza='+sig(buf)+' '+hex(buf.slice(0,8))+txt,(r.status===200||r.status===206)?'info':'error');
+      return r.status;
+    }catch(e){
+      vodDebugLog('TANI['+label+'] '+range+' → HATA '+(e&&e.name==='AbortError'?'zaman aşımı(8sn)':(e&&e.message||e)),'error');
+      return null;
+    }finally{ clearTimeout(t); }
+  };
+  const targets=[['direkt',rawUrl],['resolver',XTREAM_RESOLVE_PROXY+enc],['proxy1/ank',STREAM_PROXY+enc],['proxy2',STREAM_PROXY2+enc]];
+  const verdict=[];
+  for(const [label,u] of targets){
+    if(vodPlaySessionId!==mySession) return;
+    const s0=await probe(label,u,'bytes=0-31');
+    if(s0===200||s0===206){
+      await new Promise(r=>setTimeout(r,500));
+      if(vodPlaySessionId!==mySession) return;
+      const s1=await probe(label,u,'bytes=50000000-50000031');
+      verdict.push(label+': ilk='+s0+' uzak='+s1+(s1===206?' (SARMA MÜMKÜN)':s1===200?' (Range YOK SAYILIYOR → sarma imkânsız)':''));
+    }else verdict.push(label+': ilk='+s0);
+    await new Promise(r=>setTimeout(r,600));
+  }
+  vodDebugLog('TANI ÖZET → '+verdict.join(' || '),'warn');
+}
+function vodDiagStart(url){
+  vodDiagInstallConsoleMirror();
+  vodDiagBindEvents();
+  try{ document.getElementById('vod-debug-panel').classList.add('show'); vdlUpdateCount(); }catch(e){}
+  let kind='?'; try{ kind=(curPlayItem&&curPlayItem.kind)||'?'; }catch(e){}
+  const path=(String(url).match(/\/(movie|series|live)\//i)||[])[1]||'-';
+  const ext=(String(url).match(/\.([a-z0-9]{2,4})(\?|$)/i)||[])[1]||'?';
+  let host='?'; try{ host=new URL(url).host; }catch(e){}
+  vodDebugLog('══ TANI BAŞLADI ══ tür='+kind+' mediaMode='+(typeof mediaMode!=='undefined'?mediaMode:'?')+' yol=/'+path+'/ uzantı=.'+ext+' host='+host+' sayfa='+location.protocol+' online='+navigator.onLine,'warn');
+  const my=vodPlaySessionId;
+  setTimeout(()=>{ if(vodPlaySessionId===my) vodDiagnose(url,my); },3000);
+}
 function loadVodStream(url){
   // [fix: aynı Hls-hazır-değil yarış durumu — bkz. streamLoad'daki not]
   if(typeof Hls==='undefined' && window._hlsReady && typeof window._hlsReady.then==='function'){
@@ -14083,6 +14198,7 @@ function loadVodStream(url){
   const wrapVodIfTs=(u)=>isRawTsVod?wrapRawTsAsHlsPlaylist(u):u;
 
   vodDebugLog('▶ VOD başlatılıyor: '+url,'info');
+  try{ vodDiagStart(url); }catch(e){}
   vodDebugLog('karar: isM3u8='+isM3u8+' isRawTsVod='+isRawTsVod+' needsDirect='+needsDirect+' needsStreamProxy='+needsStreamProxy+' needsXtreamResolve='+needsXtreamResolve);
 
 
