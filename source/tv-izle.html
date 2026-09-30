@@ -5503,6 +5503,9 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
                 <div class="rec-dot"></div>
                 <span id="rec-btn-lbl">Kayıt</span>
               </button>
+              <button class="ov-btn ov-secondary" id="rec-lib-btn" onclick="openRecLibrary()" title="Kayıtlarım" style="display:none;">
+                <span>Kayıtlar</span>
+              </button>
               <button class="ov-btn" onclick="doFullscreen()">
                 <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
                 <span>Tam Ekran</span>
@@ -6029,6 +6032,14 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
           <button data-v="external" onclick="asSetLivePlayer('external')">Harici (Exo/VLC/MX)</button>
         </div>
         <div class="as-hint">Harici: kanala her tıklayışta/geçişte cihazdaki oynatıcı açılır. Uygulama açılışındaki otomatik kanal açılışı etkilenmez.</div>
+      </div>
+
+      <div class="as-sec">
+        <div class="as-sec-hd"><span class="as-sec-ico">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="7"/></svg>
+        </span><span>Kayıtlarım</span></div>
+        <div class="as-seg"><button onclick="openRecLibrary()">Kayıtları Aç</button></div>
+        <div class="as-hint">Canlı yayında aldığın kayıtlar uygulamada saklanır; buradan izleyebilir, indirebilir veya silebilirsin.</div>
       </div>
 
       <div class="as-sec">
@@ -21404,6 +21415,9 @@ let recChunks = [];
 let recStartTime = 0;
 let recTimer = null;
 let recSeconds = 0;
+let recMime = 'video/webm';
+let recChName = 'Kayıt';
+let recLastDur = 0;
 
 function updRecBtn(recording){
   const btn = document.getElementById('rec-btn');
@@ -21443,9 +21457,14 @@ function startRecording(){
     }
 
     // Desteklenen codec seçimi
+    // [fix: kayıtlı yayında takılma] VP9 yazılımsal kodlanıp telefonu zorluyordu;
+    // önce donanım destekli H.264/MP4, sonra VP8, en son VP9 denenir.
     const mimeTypes = [
-      'video/webm;codecs=vp9,opus',
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+      'video/mp4;codecs=avc1,mp4a.40.2',
+      'video/mp4',
       'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9,opus',
       'video/webm',
     ];
     let chosenMime = '';
@@ -21455,25 +21474,18 @@ function startRecording(){
 
     recChunks = [];
     recSeconds = 0;
-    mediaRecorder = new MediaRecorder(stream, chosenMime ? {mimeType: chosenMime} : {});
+    mediaRecorder = new MediaRecorder(stream, Object.assign(chosenMime ? {mimeType: chosenMime} : {}, {videoBitsPerSecond: 2500000, audioBitsPerSecond: 128000}));
+    recMime = chosenMime || 'video/webm';
+    recChName = (channels[curIdx]?.name || 'Kayıt');
 
     mediaRecorder.ondataavailable = ev => {
       if(ev.data && ev.data.size > 0) recChunks.push(ev.data);
     };
 
     mediaRecorder.onstop = () => {
-      const blob = new Blob(recChunks, {type: chosenMime || 'video/webm'});
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      const chName = (channels[curIdx]?.name || 'kayit').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ\s]/g,'').trim().replace(/\s+/g,'-');
-      const ts = new Date().toISOString().slice(0,19).replace(/[T:]/g,'-');
-      a.href = url;
-      a.download = chName + '_' + ts + '.webm';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 2000);
+      const blob = new Blob(recChunks, {type: recMime});
       recChunks = [];
-      toast('Kayıt indirildi: ' + a.download,'ok');
+      recSaveToLibrary(blob, recChName, recLastDur, recMime);
     };
 
     mediaRecorder.onerror = err => {
@@ -21498,6 +21510,7 @@ function startRecording(){
 }
 
 function stopRecordingAndSave(){
+  recLastDur = recSeconds;
   if(mediaRecorder && mediaRecorder.state !== 'inactive'){
     mediaRecorder.stop();
     mediaRecorder = null;
@@ -21520,6 +21533,98 @@ function toggleRecording(){
   }
 }
 
+
+/* ══ KAYITLARIM — kayıtlar uygulama içinde (IndexedDB) saklanır, izlenir, indirilir, silinir ══ */
+function recDb(){
+  return new Promise((res,rej)=>{
+    const r=indexedDB.open('umittv-rec',1);
+    r.onupgradeneeded=()=>{ r.result.createObjectStore('recs',{keyPath:'id'}); };
+    r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error);
+  });
+}
+function recTx(mode,fn){
+  return recDb().then(db=>new Promise((res,rej)=>{
+    const t=db.transaction('recs',mode), st=t.objectStore('recs'); let out;
+    Promise.resolve(fn(st)).then(v=>{out=v;}).catch(rej);
+    t.oncomplete=()=>res(out); t.onerror=()=>rej(t.error); t.onabort=()=>rej(t.error);
+  }));
+}
+function recSaveToLibrary(blob,name,dur,mime){
+  const id='r'+Date.now();
+  const rec={id,name:name||'Kayıt',ts:Date.now(),dur:dur||0,size:blob.size,mime:mime,blob};
+  recTx('readwrite',st=>{st.put(rec);}).then(()=>{
+    toast('Kayıt kaydedildi — "Kayıtlar" bölümünden izleyebilirsin','ok');
+  }).catch(()=>{
+    // IndexedDB yazılamazsa eski davranış: dosya olarak indir
+    recDownload(rec);
+    toast('Kayıt uygulamaya kaydedilemedi, dosya olarak indiriliyor','warn');
+  });
+}
+function recExt(mime){ return /mp4/i.test(mime||'')?'mp4':'webm'; }
+function recDownload(rec){
+  const url=URL.createObjectURL(rec.blob), a=document.createElement('a');
+  const nm=String(rec.name||'kayit').replace(/[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ\s]/g,'').trim().replace(/\s+/g,'-')||'kayit';
+  a.href=url; a.download=nm+'_'+new Date(rec.ts).toISOString().slice(0,19).replace(/[T:]/g,'-')+'.'+recExt(rec.mime);
+  document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(url);a.remove();},2000);
+}
+function recFmtDur(s){ s=Math.round(s||0); const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60; return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(x).padStart(2,'0'); }
+function recFmtSize(b){ return b>=1048576?(b/1048576).toFixed(1)+' MB':Math.max(1,Math.round(b/1024))+' KB'; }
+function openRecLibrary(){
+  const old=document.getElementById('recLibOv'); if(old) old.remove();
+  const ov=document.createElement('div'); ov.id='recLibOv';
+  ov.style.cssText='position:fixed;inset:0;z-index:99998;background:var(--scrim,rgba(0,0,0,.85));display:flex;align-items:center;justify-content:center;padding:14px;';
+  const box=document.createElement('div');
+  box.style.cssText='background:var(--bg2,#130e00);color:var(--text,#fff);border:1px solid var(--bord2,rgba(251,191,36,.32));border-radius:var(--r,14px);width:100%;max-width:520px;max-height:88vh;display:flex;flex-direction:column;overflow:hidden;';
+  const bst='padding:8px 11px;border-radius:9px;border:1px solid var(--bord2,#555);background:var(--bg4,#221800);color:var(--text,#fff);font-weight:600;font-size:.76rem;cursor:pointer;';
+  box.innerHTML='<div style="padding:14px 16px 8px;display:flex;align-items:center"><b style="font-size:.95rem;flex:1">Kayıtlarım</b><button type="button" data-a="close" style="'+bst+'">Kapat</button></div><div id="recLibList" style="overflow:auto;padding:0 12px 12px;flex:1"></div>';
+  ov.appendChild(box); document.body.appendChild(ov);
+  const list=box.querySelector('#recLibList');
+  const draw=()=>recTx('readonly',st=>new Promise((ok,no)=>{const q=st.getAll();q.onsuccess=()=>ok(q.result);q.onerror=()=>no(q.error);})).then(arr=>{
+    arr.sort((a,b)=>b.ts-a.ts); list.innerHTML='';
+    if(!arr.length){ list.innerHTML='<div style="padding:26px 6px;text-align:center;color:var(--text2);font-size:.85rem">Henüz kayıt yok. Canlı yayında "Kayıt" butonuyla kayıt başlat.</div>'; return; }
+    arr.forEach(r=>{
+      const row=document.createElement('div');
+      row.style.cssText='padding:10px 4px;border-bottom:1px solid var(--bord,rgba(255,255,255,.08))';
+      const t=document.createElement('div'); t.style.cssText='font-size:.88rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'; t.textContent=r.name;
+      const m=document.createElement('div'); m.style.cssText='font-size:.72rem;color:var(--text2);margin:3px 0 8px'; m.textContent=new Date(r.ts).toLocaleString('tr-TR')+' · '+recFmtDur(r.dur)+' · '+recFmtSize(r.size);
+      const bt=document.createElement('div'); bt.style.cssText='display:flex;gap:8px';
+      const mk=(l,fn,x)=>{const b=document.createElement('button');b.type='button';b.style.cssText=bst+(x||'');b.textContent=l;b.onclick=fn;bt.appendChild(b);};
+      mk('▶ İzle',()=>recPlay(r),'background:var(--acc,#f97316);color:#000;border-color:transparent');
+      mk('İndir',()=>recDownload(r));
+      mk('Sil',()=>{ if(confirm('Bu kayıt silinsin mi?')) recTx('readwrite',st=>{st.delete(r.id);}).then(draw); });
+      row.append(t,m,bt); list.appendChild(row);
+    });
+  }).catch(()=>{ list.innerHTML='<div style="padding:20px;color:var(--red,#ef4444)">Kayıtlar okunamadı</div>'; });
+  draw();
+  box.addEventListener('click',ev=>{ if(ev.target&&ev.target.dataset&&ev.target.dataset.a==='close') ov.remove(); });
+  ov.addEventListener('click',ev=>{ if(ev.target===ov) ov.remove(); });
+}
+function recPlay(rec){
+  try{ if(vid&&!vid.paused) vid.pause(); }catch(e){}
+  const ov=document.createElement('div');
+  ov.style.cssText='position:fixed;inset:0;z-index:99999;background:#000;display:flex;flex-direction:column;';
+  const top=document.createElement('div'); top.style.cssText='display:flex;align-items:center;gap:10px;padding:10px 12px;color:#fff;font-size:.85rem';
+  const ttl=document.createElement('span'); ttl.style.cssText='flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'; ttl.textContent=rec.name;
+  const cl=document.createElement('button'); cl.type='button'; cl.textContent='✕ Kapat'; cl.style.cssText='padding:7px 12px;border-radius:9px;border:1px solid #666;background:#222;color:#fff;font-weight:600;cursor:pointer';
+  top.append(ttl,cl);
+  const v=document.createElement('video'); v.controls=true; v.playsInline=true; v.preload='auto'; v.style.cssText='flex:1;min-height:0;width:100%;background:#000';
+  const url=URL.createObjectURL(rec.blob); v.src=url;
+  // MediaRecorder WebM'lerinde süre bilgisi yok → izleme çubuğu/ileri sarma bozuk olur; süreyi zorla hesaplat.
+  if(recExt(rec.mime)==='webm'){
+    v.addEventListener('loadedmetadata',function fix(){
+      v.removeEventListener('loadedmetadata',fix);
+      if(v.duration===Infinity||isNaN(v.duration)){
+        v.currentTime=1e101;
+        v.addEventListener('timeupdate',function back(){ v.removeEventListener('timeupdate',back); v.currentTime=0; v.play().catch(()=>{}); });
+      }
+    });
+  }
+  const close=()=>{ try{v.pause();}catch(e){} URL.revokeObjectURL(url); ov.remove(); };
+  cl.onclick=close;
+  ov.append(top,v); document.body.appendChild(ov);
+  v.play().catch(()=>{});
+}
+
 /* Kayıt butonu görünürlüğünü moda göre güncelle — sadece canlı yayında */
 function updRecBtnVisibility(){
   const btn = document.getElementById('rec-btn');
@@ -21527,6 +21632,7 @@ function updRecBtnVisibility(){
   // Canlı yayın modunda ve gerçek bir kanal seçiliyken göster
   const show = mediaMode === 'live' && curIdx >= 0 && !!channels[curIdx];
   btn.style.display = show ? '' : 'none';
+  const lb=document.getElementById('rec-lib-btn'); if(lb) lb.style.display = show ? '' : 'none';
   // Kanal/mod değişince devam eden kaydı durdur
   if(!show && mediaRecorder && mediaRecorder.state !== 'inactive'){
     stopRecordingAndSave();
