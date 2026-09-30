@@ -21418,6 +21418,7 @@ let recSeconds = 0;
 let recMime = 'video/webm';
 let recChName = 'Kayıt';
 let recLastDur = 0;
+let recCleanup = null;
 
 function updRecBtn(recording){
   const btn = document.getElementById('rec-btn');
@@ -21456,6 +21457,27 @@ function startRecording(){
       return;
     }
 
+    // [fix: kayıtta takılma] Ham captureStream() tam çözünürlükte/düzensiz zaman damgasıyla
+    // encoder'a gidiyordu; telefon yetişemeyip kare atlıyordu. Videoyu sabit 24 fps ve
+    // en fazla 854 px genişliğe indirilmiş bir canvas'tan kaydediyoruz, ses orijinal akıştan gelir.
+    try{
+      if(vid.videoWidth>0 && vid.videoHeight>0){
+        const scale=Math.min(1,854/vid.videoWidth);
+        const cw=Math.max(2,Math.round(vid.videoWidth*scale/2)*2), ch=Math.max(2,Math.round(vid.videoHeight*scale/2)*2);
+        const cv=document.createElement('canvas'); cv.width=cw; cv.height=ch;
+        const cx=cv.getContext('2d',{alpha:false});
+        cx.drawImage(vid,0,0,cw,ch);
+        cx.getImageData(0,0,1,1); // CORS'lu akışta SecurityError verir → try'a düşer, ham akışa dönülür
+        const cs=cv.captureStream(24);
+        stream.getAudioTracks().forEach(t=>cs.addTrack(t));
+        let alive=true;
+        const draw=()=>{ try{ if(vid.readyState>=2) cx.drawImage(vid,0,0,cw,ch); }catch(e){} };
+        const tm=setInterval(()=>{ if(alive) draw(); },1000/24);
+        recCleanup=()=>{ alive=false; clearInterval(tm); };
+        stream=cs;
+      }
+    }catch(e){ console.warn('Canvas kayıt yolu kullanılamadı, ham akış:',e); recCleanup=null; }
+
     // Desteklenen codec seçimi
     // [fix: kayıtlı yayında takılma] VP9 yazılımsal kodlanıp telefonu zorluyordu;
     // önce donanım destekli H.264/MP4, sonra VP8, en son VP9 denenir.
@@ -21474,7 +21496,7 @@ function startRecording(){
 
     recChunks = [];
     recSeconds = 0;
-    mediaRecorder = new MediaRecorder(stream, Object.assign(chosenMime ? {mimeType: chosenMime} : {}, {videoBitsPerSecond: 2500000, audioBitsPerSecond: 128000}));
+    mediaRecorder = new MediaRecorder(stream, Object.assign(chosenMime ? {mimeType: chosenMime} : {}, {videoBitsPerSecond: 1500000, audioBitsPerSecond: 128000}));
     recMime = chosenMime || 'video/webm';
     recChName = (channels[curIdx]?.name || 'Kayıt');
 
@@ -21511,6 +21533,7 @@ function startRecording(){
 
 function stopRecordingAndSave(){
   recLastDur = recSeconds;
+  if(recCleanup){ try{recCleanup();}catch(e){} recCleanup=null; }
   if(mediaRecorder && mediaRecorder.state !== 'inactive'){
     mediaRecorder.stop();
     mediaRecorder = null;
