@@ -6039,6 +6039,10 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="7"/></svg>
         </span><span>Kayıtlarım</span></div>
         <div class="as-seg"><button onclick="openRecLibrary()">Kayıtları Aç</button></div>
+        <div class="as-seg" id="as-recmode-seg" style="margin-top:8px">
+          <button data-v="canvas" onclick="asSetRecMode('canvas')">Hafif (önerilen)</button>
+          <button data-v="raw" onclick="asSetRecMode('raw')">Doğrudan akış</button>
+        </div>
         <div class="as-hint">Canlı yayında aldığın kayıtlar uygulamada saklanır; buradan izleyebilir, indirebilir veya silebilirsin.</div>
       </div>
 
@@ -6541,6 +6545,7 @@ function openAppSettings(){
   if(swipeToggle) swipeToggle.checked=getSwipeChangeChEnabled();
   asSyncSegUI('as-netmode-seg',getNetMode());
   asSyncSegUI('as-vodplayer-seg',(appSettings&&appSettings.vodPlayer)||'internal');
+  asSyncSegUI('as-recmode-seg',(appSettings&&appSettings.recMode)||'canvas');
   try{const _vl=document.getElementById('as-vodlive-toggle'); if(_vl) _vl.checked=(appSettings.vodLiveInternal!==false);}catch(e){}
   asSyncSegUI('as-liveplayer-seg',(appSettings&&appSettings.livePlayer)||'internal');
   asSyncSegUI('as-dns-seg',getDnsProvider());
@@ -6914,6 +6919,10 @@ function asSetLivePlayer(v){
   saveAppSettings();
   asSyncSegUI('as-liveplayer-seg',v);
   toast(v==='external'?'Canlı yayınlar harici oynatıcıda açılacak':'Canlı yayınlar dahili oynatıcıda açılacak','ok');
+}
+function asSetRecMode(v){
+  appSettings.recMode=v; saveAppSettings(); asSyncSegUI('as-recmode-seg',v);
+  toast(v==='raw'?'Kayıt: doğrudan akış (tam çözünürlük)':'Kayıt: hafif mod (854 px, 24 fps)','ok');
 }
 function asSetVodLiveInternal(on){
   appSettings.vodLiveInternal=!!on;
@@ -21461,19 +21470,28 @@ function startRecording(){
     // encoder'a gidiyordu; telefon yetişemeyip kare atlıyordu. Videoyu sabit 24 fps ve
     // en fazla 854 px genişliğe indirilmiş bir canvas'tan kaydediyoruz, ses orijinal akıştan gelir.
     try{
-      if(vid.videoWidth>0 && vid.videoHeight>0){
+      if(!(appSettings&&appSettings.recMode==='raw') && vid.videoWidth>0 && vid.videoHeight>0){
         const scale=Math.min(1,854/vid.videoWidth);
         const cw=Math.max(2,Math.round(vid.videoWidth*scale/2)*2), ch=Math.max(2,Math.round(vid.videoHeight*scale/2)*2);
         const cv=document.createElement('canvas'); cv.width=cw; cv.height=ch;
         const cx=cv.getContext('2d',{alpha:false});
         cx.drawImage(vid,0,0,cw,ch);
-        cx.getImageData(0,0,1,1); // CORS'lu akışta SecurityError verir → try'a düşer, ham akışa dönülür
-        const cs=cv.captureStream(24);
+        cx.getImageData(0,0,1,1); // CORS'lu akışta SecurityError verir → ham akışa dönülür
+        // captureStream(0): kareyi biz veriyoruz (requestFrame) — canvas değişmediğinde kare kaybı/donma olmaz
+        const cs=cv.captureStream(0);
+        const vt=cs.getVideoTracks()[0];
         stream.getAudioTracks().forEach(t=>cs.addTrack(t));
-        let alive=true;
-        const draw=()=>{ try{ if(vid.readyState>=2) cx.drawImage(vid,0,0,cw,ch); }catch(e){} };
-        const tm=setInterval(()=>{ if(alive) draw(); },1000/24);
-        recCleanup=()=>{ alive=false; clearInterval(tm); };
+        let alive=true, tm=null, lastPush=0;
+        const push=()=>{ try{ cx.drawImage(vid,0,0,cw,ch); if(vt&&vt.requestFrame) vt.requestFrame(); lastPush=performance.now(); }catch(e){} };
+        if(typeof vid.requestVideoFrameCallback==='function'){
+          const loop=()=>{ if(!alive) return; push(); vid.requestVideoFrameCallback(loop); };
+          vid.requestVideoFrameCallback(loop);
+          // yayın duraksarken de akışın canlı kalması için seyrek yedek (en az ~5 kare/sn)
+          tm=setInterval(()=>{ if(alive && performance.now()-lastPush>200) push(); },200);
+        } else {
+          tm=setInterval(()=>{ if(alive) push(); },1000/24);
+        }
+        recCleanup=()=>{ alive=false; if(tm) clearInterval(tm); };
         stream=cs;
       }
     }catch(e){ console.warn('Canvas kayıt yolu kullanılamadı, ham akış:',e); recCleanup=null; }
@@ -21590,6 +21608,24 @@ function recDownload(rec){
   a.href=url; a.download=nm+'_'+new Date(rec.ts).toISOString().slice(0,19).replace(/[T:]/g,'-')+'.'+recExt(rec.mime);
   document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(url);a.remove();},2000);
 }
+function recThumb(rec){
+  return new Promise(res=>{
+    let done=false; const fin=v=>{ if(done) return; done=true; try{vv.removeAttribute('src');vv.load();}catch(e){} URL.revokeObjectURL(u); res(v); };
+    const vv=document.createElement('video'); vv.muted=true; vv.playsInline=true; vv.preload='auto';
+    const u=URL.createObjectURL(rec.blob); vv.src=u;
+    const t=setTimeout(()=>fin(null),5000);
+    vv.addEventListener('error',()=>{clearTimeout(t);fin(null);});
+    vv.addEventListener('loadeddata',()=>{ try{ vv.currentTime=Math.min(1,(isFinite(vv.duration)?vv.duration:1)*0.2); }catch(e){ clearTimeout(t); fin(null); } });
+    vv.addEventListener('seeked',()=>{
+      try{
+        const w=176,h=Math.round(176*(vv.videoHeight||9)/(vv.videoWidth||16))||99;
+        const c=document.createElement('canvas'); c.width=w; c.height=h;
+        c.getContext('2d').drawImage(vv,0,0,w,h);
+        clearTimeout(t); fin(c.toDataURL('image/jpeg',0.7));
+      }catch(e){ clearTimeout(t); fin(null); }
+    });
+  });
+}
 function recFmtDur(s){ s=Math.round(s||0); const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60; return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(x).padStart(2,'0'); }
 function recFmtSize(b){ return b>=1048576?(b/1048576).toFixed(1)+' MB':Math.max(1,Math.round(b/1024))+' KB'; }
 const REC_ICO={
@@ -21670,6 +21706,9 @@ function openRecLibrary(){
       const c=document.createElement('div'); c.className='rl-card';
       const th=document.createElement('div'); th.className='rl-th';
       th.innerHTML='<span class="rl-pl">'+recIco('play',18)+'</span><span class="rl-dur">'+recFmtDur(r.dur)+'</span>';
+      const setTh=d=>{ if(d){ th.style.backgroundImage='url('+d+')'; th.style.backgroundSize='cover'; th.style.backgroundPosition='center'; } };
+      if(r.thumb) setTh(r.thumb);
+      else recThumb(r).then(d=>{ if(!d) return; setTh(d); r.thumb=d; recTx('readwrite',st=>{st.put(r);}).catch(()=>{}); });
       const inf=document.createElement('div'); inf.className='rl-info';
       const b=document.createElement('b'); b.textContent=r.name;
       const sp=document.createElement('span'); sp.textContent=new Date(r.ts).toLocaleString('tr-TR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})+' · '+recFmtSize(r.size);
