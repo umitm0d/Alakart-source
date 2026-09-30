@@ -14743,6 +14743,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     if(myAttempt!==vodDirectAttemptToken) return;
     settled=true;
     clearTimeout(watchdog);
+    if(vid._vodRecoverAt>1){ try{vid.currentTime=vid._vodRecoverAt;}catch(e){} vid._vodRecoverAt=0; vid.play().catch(()=>{}); }
     showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');setFit(curFit);
   };
   // [istek: "başka oynatıcıda (VLC) sorunsuz akıyor ama burda dona dona
@@ -14784,53 +14785,86 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
   // yakalanıp, kaldığı saniyeden aynı kaynakla (veya gerekirse proxy
   // zinciriyle) sessizce devam ettirilmeye çalışılıyor — VLC/ExoPlayer'ın
   // ağ kesintisinde akışı koparmadan devam etmesine benzer bir davranış.
-  let midPlaybackRecovering=false;
+  /* [fix: "film oynarken kesinti oluyor" — MEDIA_ERR_NETWORK / PIPELINE_ERROR_READ:
+     FFmpegDemuxer: data source error] Sağlayıcı sunucusu uzun süren bağlantıyı
+     arada kesince tarayıcı bu hatayı veriyor. Eski kurtarma: (1) hata anında
+     TEK deneme yapıyordu, (2) bağlantıyı 0ms'de yeniden açıyordu — sunucu eski
+     bağlantıyı henüz kapatmadığı için (max_connections=1) yeni istek de
+     reddediliyordu, (3) başarısız olunca proxy zincirine düşüp filmi BAŞTAN
+     başlatıyordu. Yeni: kaldığı saniyeyi timeupdate ile sürekli saklar, artan
+     beklemelerle (1s→12s) 6 kez AYNI kaynaktan kaldığı yerden devam eder;
+     ancak hepsi bitince proxy zincirine geçer (konum korunarak). Ayrıca 10sn+
+     süren "waiting" takılmaları da aynı kurtarmayı tetikler. */
+  let midPlaybackRecovering=false, midRetry=0, lastGoodTime=0, midWaitT=null;
+  const MID_BACKOFF=[1000,2000,3500,5000,8000,12000];
+  vid.ontimeupdate=()=>{
+    if(myAttempt!==vodDirectAttemptToken && !midPlaybackRecovering) return;
+    if(!vid.seeking && vid.currentTime>0) lastGoodTime=vid.currentTime;
+    if(midRetry>0 && vid.currentTime>lastGoodTime-0.5 && !midPlaybackRecovering && vid._midStableFrom!=null && vid.currentTime-vid._midStableFrom>8) midRetry=0;
+  };
+  const clearMidWait=()=>{ clearTimeout(midWaitT); midWaitT=null; };
+  vid.onwaiting=()=>{
+    showSpin(true);setStatus('Tamponlanıyor...','buf');
+    if(!settled||midPlaybackRecovering) return;
+    clearMidWait();
+    midWaitT=setTimeout(()=>{
+      if(myAttempt!==vodDirectAttemptToken||midPlaybackRecovering) return;
+      if(vid.paused||vid.ended||vid.seeking) return;
+      if(vid.readyState>=3) return;
+      recoverMidPlayback('waiting-10s');
+    },10000);
+  };
   const recoverMidPlayback=(reason)=>{
     if(midPlaybackRecovering || myAttempt!==vodDirectAttemptToken) return;
     midPlaybackRecovering=true;
-    const resumeAt=vid.currentTime||0;
-    console.error('VOD oynatma sırasında kesinti (adım '+step+', '+reason+'), '+resumeAt.toFixed(1)+'sn\'den devam deneniyor:',vid.error);
+    clearMidWait();
+    const resumeAt=Math.max(vid.currentTime||0,lastGoodTime||0);
+    const wasPlaying=!vid.paused;
+    midRetry++;
+    console.error('VOD oynatma sırasında kesinti (adım '+step+', '+reason+', deneme '+midRetry+'/'+MID_BACKOFF.length+'), '+resumeAt.toFixed(1)+'sn\'den devam deneniyor:',vid.error);
     showSpin(true);setStatus('Bağlantı toparlanıyor...','buf');
-    const resumeToken=++vodDirectAttemptToken;
-    vid.src=triedUrl;
-    vid.load();
-    vid.oncanplay=()=>{
-      if(resumeToken!==vodDirectAttemptToken)return;
-      vid.currentTime=resumeAt;
-      vid.play().catch(()=>{});
-      showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');
-    };
-    // Bu ikinci deneme de başarısız olursa (kaynağın kendisi artık
-    // ulaşılamaz), normal proxy fallback zincirinden bir sonraki adıma geç.
-    vid.onerror=()=>{
-      if(resumeToken!==vodDirectAttemptToken)return;
-      // [fix: "streak sayacı adım 1/adım 2'ye geçmeden önce hiç
-      // tetiklenmiyordu"] recoverMidPlayback kendi ayrı bir retry yoluydu
-      // ve advance()'e hiç uğramadığından format hatası (code 3/4) burada
-      // oluşsa bile vodFormatErrorStreak'e hiç yansımıyordu — zincir buradan
-      // sonra normal proxy1→proxy2 adımlarına aynen devam edip aynı format
-      // hatasını tekrar tekrar alıyordu. Artık bu yoldaki format hatası da
-      // sayaca dahil ediliyor; eşik dolarsa yine doğrudan vodFinalFallback'e
-      // atlanıyor, dolmadıysa normal proxy zincirine (retry=true ile) devam.
-      const rc=vid.error&&vid.error.code;
-      if(rc===3||rc===4){
-        vodFormatErrorStreak++;
-        // [fix: bkz. yukarıdaki advance() içindeki aynı notu] mp4/mkv/avi
-        // gibi native oynatılabilir uzantılarda hls.js/mpegts.js'e atlamak
-        // kesin başarısızlıktır — bu durumda kalan proxy adımlarına devam.
-        const extMatch2=(originalUrl.match(/\.([a-z0-9]{2,4})(\?|$)/i)||[])[1];
-        const isNativeContainer2=extMatch2 && /^(mp4|mkv|avi|mov|m4v|webm)$/i.test(extMatch2);
-        if(vodFormatErrorStreak>=2 && !isNativeContainer2){
-          vodDebugLog('recoverMidPlayback: 2. üst üste format hatası (code:'+rc+') — mpegts.js demux motoruna atlanıyor','warn');
-          vodFinalFallback(originalUrl,vodOpts);
-          return;
-        }
-      }
+    if(midRetry>MID_BACKOFF.length){
+      // Aynı kaynak tekrar tekrar koptu — proxy zincirine geç ama KONUMU koru.
+      vid._vodRecoverAt=resumeAt;
+      vid.onerror=null;vid.onstalled=null;vid.onwaiting=null;vid.ontimeupdate=null;
       vodPlayDirectWithFallback(originalUrl,triedUrl,step,true,vodOpts);
-    };
-    vid.play().catch(()=>{});
+      return;
+    }
+    const resumeToken=++vodDirectAttemptToken;
+    const delay=MID_BACKOFF[midRetry-1];
+    setTimeout(()=>{
+      if(resumeToken!==vodDirectAttemptToken)return;
+      vid.onerror=()=>{
+        if(resumeToken!==vodDirectAttemptToken)return;
+        const rc=vid.error&&vid.error.code;
+        if(rc===3||rc===4) vodFormatErrorStreak++;
+        midPlaybackRecovering=false;
+        // myAttempt artık eski; yeni token ile devam eden kurtarma için kendi token'ımızı kullan
+        vodDirectAttemptToken=myAttempt;
+        recoverMidPlayback('retry-error:'+rc);
+      };
+      let done=false;
+      vid.onloadedmetadata=()=>{
+        if(resumeToken!==vodDirectAttemptToken)return;
+        try{ if(resumeAt>1) vid.currentTime=resumeAt; }catch(e){}
+      };
+      vid.oncanplay=()=>{
+        if(resumeToken!==vodDirectAttemptToken||done)return;
+        done=true;
+        vodDirectAttemptToken=myAttempt;       // normal izleme token'ına dön
+        midPlaybackRecovering=false;
+        vid._midStableFrom=vid.currentTime;
+        // Kurtarma sırasında kullanıcı ileri sardıysa konumu ezme
+        if(resumeAt>1 && Math.abs(vid.currentTime-resumeAt)>3){ try{vid.currentTime=resumeAt;}catch(e){} }
+        vid.play().catch(()=>{});
+        showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');
+      };
+      vid.src=triedUrl;
+      vid.load();
+      vid.play().catch(()=>{});
+    },delay);
   };
-  vid.addEventListener('playing',()=>{ midPlaybackRecovering=false; });
+  vid.addEventListener('playing',()=>{ clearMidWait(); });
   vid.onerror=()=>{
     // [player güçlendirme] MediaError.code'a göre ayrım: MEDIA_ERR_DECODE(3)
     // ve MEDIA_ERR_SRC_NOT_SUPPORTED(4) codec/container düzeyinde bir kısıt
