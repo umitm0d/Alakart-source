@@ -14450,6 +14450,20 @@ const VOD_DIRECT_RETRY_WATCHDOG_MS=16000;
       sayfanın origin'i Referer gider, sunucu reddeder; bunlar zaten
       needsStreamProxy olarak proxy'ye yönlendiriliyor.
    Ayar: localStorage 'umittv_vod_direct_first' = '0' ile kapatılabilir. */
+/* [fix: "film proxy'den açılıyor, sarma başa dönüyor" — log kanıtı: sayfa=http: ama
+   isSecureContext=true (localhost/file) olduğundan http:// film linki "mixed-content"
+   sanılıp amk proxy'sine gidiyordu; o yol Accept-Ranges/206 vermediği için <video>
+   seekable=[0-0] görüp her sarmada 0'a dönüyordu]. Gerçek mixed-content SADECE sayfa
+   https ise (ya da https bir Store içindeki srcdoc iframe ise) olur. */
+function tvPageIsHttps(){
+  try{
+    if(location.protocol==='https:') return true;
+    if(location.protocol==='about:'||location.protocol==='blob:'){
+      try{ return window.parent.location.protocol==='https:'; }catch(e){ return true; }
+    }
+    return false;
+  }catch(e){ return false; }
+}
 function vodDirectFirstOk(url){
   try{
     if(localStorage.getItem('umittv_vod_direct_first')==='0') return false;
@@ -14480,7 +14494,7 @@ function vodDirectFirstOk(url){
     // Store içine gömülü srcdoc iframe'de de (ebeveynden miras aldığı için)
     // doğru şekilde true döner, standalone http/file/app:// açılışlarda ise
     // eskisi gibi false kalır.
-    const pageHttps=(typeof location!=='undefined' && (location.protocol==='https:' || (typeof self!=='undefined' && !!self.isSecureContext)));
+    const pageHttps=tvPageIsHttps();
     // [GERİ ALINDI] Önceki denemede gömülüyken (srcdoc iframe) http: linkler
     // de doğrudan denenecek şekilde gevşetilmişti (!_tvInIframe). Bu, canlı
     // http: M3U kanallarında (ör. TRT Müzik) mixed-content'i SESSİZCE
@@ -18800,6 +18814,24 @@ function vodCommitSeek(target){
       }
     }catch(e){}
   }
+  /* [fix: proxy'den açılan native filmde seekable=[0-0]] Sunucu/proxy Range vermiyorsa
+     tarayıcı sarmayı 0'a çevirir. Sayfa https değilse aynı filmi DOĞRUDAN adresten
+     (gerçek Range destekli) yeniden açıp hedef saniyeye atlıyoruz — oturum başına 1 kez. */
+  try{
+    if(!window._mts && !(typeof hls!=='undefined'&&hls) && curPlayItem && curPlayItem.url && vid.duration>60
+       && vid._vdlDirectTried!==vodPlaySessionId && !tvPageIsHttps()){
+      const sk=vid.seekable; const skEnd=(sk&&sk.length)?sk.end(sk.length-1):0;
+      const cs=vid.currentSrc||'';
+      if(skEnd<1 && target>skEnd+5 && cs && cs!==curPlayItem.url && /^https?:/i.test(cs) && /^http:/i.test(curPlayItem.url)){
+        vid._vdlDirectTried=vodPlaySessionId;
+        vodDebugLog('SEEK: kaynak sarmaya izin vermiyor (seekable=[0-0]) → DOĞRUDAN adrese geçilip '+target.toFixed(1)+'sn\'ye atlanıyor','warn');
+        const tgt=target;
+        vid.addEventListener('loadedmetadata',function h(){ vid.removeEventListener('loadedmetadata',h); try{ vid.currentTime=tgt; }catch(e){} vid.play().catch(()=>{}); },{once:true});
+        vid.src=curPlayItem.url; vid.load();
+        return;
+      }
+    }
+  }catch(e){}
   vid.currentTime=target;
   let tries=0;
   const verify=()=>{
