@@ -64627,6 +64627,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
   var recv=isTvBox||localStorage.getItem('umitmod_remote_recv')==='1';
   var tvReady=false, queue=[], target=null, devs={}, listNames=[], lastState=null;
   var offs=[]; // dinleyici kapatıcılar
+  var offsetReady=false, offsetWatch=false, recvTok=0;
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function lbl(){ return isTvBox?'TV':(/Mobi|Android|iPhone/i.test(navigator.userAgent)?'Telefon':'Bilgisayar'); }
@@ -64674,14 +64675,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if(!okToast){ okToast=true; toast('📱 Kumanda hazır ('+lbl()+')'); }
     }).catch(function(e){ receiving=false; diag='Alıcı kaydı reddedildi: '+(e&&e.code||e); toast('⚠ Kumanda: '+diag); });
     d.onDisconnect().remove();
-    var q=base.child('cmd/'+DEV);
+    var q=base.child('cmd/'+DEV), tok=++recvTok;
     var fn=function(s){
       var c=s.val(); s.ref.remove();
       if(!c||!c.a) return;
-      if(Date.now()+offset-(c.ts||0)>20000) return; // bayat komut
+      /* [fix] TV kutularında saat çoğu zaman yanlış; sunucu saat farkı henüz okunmadan
+         karşılaştırma yapılırsa tüm komutlar "bayat" sayılıp sessizce siliniyordu.
+         Fark biliniyorsa kontrol edilir, bilinmiyorsa komut kabul edilir. */
+      if(offsetReady&&Date.now()+offset-(c.ts||0)>60000) return;
       handle(c);
     };
-    q.on('child_added',fn); recvOff=function(){ q.off('child_added',fn); };
+    /* Alıcı açılırken kuyrukta kalmış eski komutları çalıştırmadan temizle, sonra dinle */
+    q.once('value',function(snap){
+      try{ snap.forEach(function(x){ x.ref.remove(); }); }catch(e){}
+      if(tok!==recvTok||!receiving) return;
+      q.on('child_added',fn); recvOff=function(){ q.off('child_added',fn); };
+    },function(){
+      if(tok!==recvTok||!receiving) return;
+      q.on('child_added',fn); recvOff=function(){ q.off('child_added',fn); };
+    });
   }
   function stopReceiver(){
     if(!receiving) return; receiving=false;
@@ -64735,7 +64747,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     '#urPad .big{grid-column:span 2}'+
     '#urSearch{padding:0 14px 8px;display:flex;gap:8px}#urSearch input{flex:1}#urSearch button{background:#1b2230;color:#e6edf3;border:1px solid #2b3445;border-radius:10px;padding:0 12px;cursor:pointer}'+
     '#urList{flex:1;overflow:auto;padding:0 8px 12px;-webkit-overflow-scrolling:touch}'+
-    '#urList div{padding:12px 10px;border-bottom:1px solid #1a2130;font-size:14px;cursor:pointer}#urList div:active{background:#1b2230}#urList small{color:#6b7a90;margin-right:8px}'+
+    '#urList div{padding:12px 10px;border-bottom:1px solid #1a2130;font-size:14px;cursor:pointer}#urList div:active{background:#1b2230}#urList div.on{background:#16324f;border-left:3px solid #00c6ff}#urList small{color:#6b7a90;margin-right:8px}'+
     '#urStatus{padding:6px 14px;font-size:12px;color:#6b7a90;border-top:1px solid #222a36;display:flex;justify-content:space-between;gap:8px}'+
     '#urStatus label{display:flex;align-items:center;gap:6px;cursor:pointer}';
     document.head.appendChild(s);
@@ -64798,20 +64810,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     var rx=s.rx, st={ok:'✓ TV\'ye iletildi',fail:'⚠ İletilemedi',timeout:'⚠ TV İzle açılamadı/zaman aşımı'};
     if(rx) n.innerHTML+='<br><small>Son komut: '+esc(rx.a)+' — '+(st[rx.st]||esc(rx.st))+'</small>';
     if(s.err) n.innerHTML+='<br><small style="color:#ff8a80">TV hatası: '+esc(s.err)+'</small>';
+    var age=s.at?(Date.now()+offset-s.at):0;
+    if(age>30000) n.innerHTML+='<br><small style="color:#ffb74d">⚠ Durum '+Math.round(age/1000)+' sn önce güncellendi — TV açık mı?</small>';
   }
   function renderList(){
     var l=$('urList'); if(!l) return; var q=($('urQ').value||'').toLocaleLowerCase('tr'), out=[], i;
     if(!listNames.length){ l.innerHTML='<div style="color:#6b7a90;cursor:default">Liste boş. "Listeyi yenile"ye bas.</div>'; return; }
-    for(i=0;i<listNames.length&&out.length<120;i++){
+    for(i=0;i<listNames.length&&out.length<800;i++){
       if(!q||listNames[i].toLocaleLowerCase('tr').indexOf(q)>=0) out.push('<div data-i="'+i+'"><small>'+(i+1)+'</small>'+esc(listNames[i])+'</div>');
     }
     l.innerHTML=out.join('')||'<div style="color:#6b7a90;cursor:default">Sonuç yok</div>';
+    markPlaying();
+  }
+  /* TV'de şu an oynayan kanalı telefondaki listede vurgula */
+  function markPlaying(){
+    var l=$('urList'); if(!l) return;
+    var o=l.querySelector('div.on'); if(o) o.classList.remove('on');
+    var i=(lastState&&typeof lastState.i==='number')?lastState.i:-1; if(i<0) return;
+    var e=l.querySelector('div[data-i="'+i+'"]'); if(e) e.classList.add('on');
   }
   var tOffs=[];
   function watchTarget(){
     tOffs.forEach(function(f){ f(); }); tOffs=[]; lastState=null; renderNow(); if(!target||!base) return;
     var s=base.child('state/'+target), l=base.child('list/'+target);
-    var fs=function(x){ lastState=x.val(); renderNow(); }, fl=function(x){ var v=x.val(); listNames=v&&v.names?String(v.names).split('\n'):[]; renderList(); if(listNames.length) status(listNames.length+' kanal'); };
+    var fs=function(x){ lastState=x.val(); renderNow(); markPlaying(); }, fl=function(x){ var v=x.val(); listNames=v&&v.names?String(v.names).split('\n'):[]; renderList(); if(listNames.length) status(listNames.length+' kanal'); };
     s.on('value',fs); l.on('value',fl); tOffs.push(function(){ s.off('value',fs); },function(){ l.off('value',fl); });
     if(!listNames.length) send('list');
   }
@@ -64832,6 +64854,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     f.style.display=(fabWanted&&!isTvBox&&(tvViewOpen()||panel))?'block':'none';
   }
   setInterval(function(){ syncFab(); syncRecv(); guard(); },1000);
+  setInterval(function(){ var v=$('urView'); if(lastState&&v&&v.style.display==='flex') renderNow(); },5000);
   function openRemote(){ build(); $('urView').style.display='flex'; renderDevs(); if(!approved) $('urNow').innerHTML='⚠ '+esc(diag); }
   window.umitRemoteOpen=openRemote;
 
@@ -64907,7 +64930,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     /* Buton giriş yapan herkese görünür; neden çalışmadığı kumanda ekranında yazar */
     fabWanted=true; syncFab();
     diag='Onay kontrol ediliyor…';
-    db.ref('.info/serverTimeOffset').once('value').then(function(s){ offset=s.val()||0; }).catch(function(){});
+    if(!offsetWatch){ offsetWatch=true; try{ db.ref('.info/serverTimeOffset').on('value',function(s){ offset=s.val()||0; offsetReady=true; }); }catch(e){} }
     db.ref('users/'+uid+'/approved').once('value').then(function(s){
       if(uid!==u.uid) return;
       if(s.val()!==true){ diag='Hesabın onaylı üye değil (approved=true değil).'; return; }
