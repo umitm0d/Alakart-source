@@ -31126,6 +31126,111 @@ function tvKeyName(ev){
   (document.head||document.documentElement).appendChild(st);
 })();
 </script>
+<script>
+/* ══ [istek] TAM EKRAN KANAL LİSTESİ: GERİ + 2. OK ══
+   1) Tam ekranda yalnızca kanal listesi açıkken Geri tuşuna basılınca
+      tam ekrandan ÇIKILMAZ, sadece liste kapanır. (Tarayıcı/WebView Geri'yi
+      tam ekran çıkışı olarak yutuyorsa, çıkışı yakalayıp tam ekranı geri kurar.)
+      Liste kapalıyken Geri normal şekilde tam ekrandan çıkarır.
+   2) Kanal listesinde zaten oynayan kanala 2. kez OK/tık: yayın animasyonlu
+      büyüyerek tam ekran olur, ekranda sadece yayın kalır. */
+(function(){
+  if(window.__umitFsBackGuard) return; window.__umitFsBackGuard=true;
+  const root=document.documentElement;
+  const $=id=>document.getElementById(id);
+  const isFsNow=()=>!!document.fullscreenElement||!!document.webkitFullscreenElement||root.classList.contains('fs-fallback');
+  let lastIntentionalExit=0, wasReal=false;
+  const listOpenFs=()=>{ const cp=$('chpanel'); return !!cp&&cp.classList.contains('fs-open'); };
+  const intentional=()=>Date.now()-lastIntentionalExit<1500;
+
+  // Kullanıcının bilerek yaptığı çıkış (tam ekran butonu / F kısayolu) işaretlensin
+  const _df=window.doFullscreen;
+  if(typeof _df==='function'){
+    window.doFullscreen=function(){ if(isFsNow()) lastIntentionalExit=Date.now(); return _df.apply(this,arguments); };
+  }
+  const _afb=window.applyFsFallback;
+
+  function keepFullscreen(){
+    try{ if(typeof closeFsChlist==='function') closeFsChlist(); }catch(e){}
+    try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
+    try{ if(!root.classList.contains('fs-fallback') && typeof _afb==='function') _afb.call(window,true); }catch(e){}
+    try{ const a=document.activeElement; if(a&&a!==document.body) a.blur(); }catch(e){}
+    // Gerçek tam ekrana geri dönmeyi dene (Store içindeyse üst sayfadan iste)
+    try{
+      if(window.parent&&window.parent!==window) window.parent.postMessage({source:'umitmod-tv',type:'tv-request-fullscreen'},'*');
+      else { const el=$('app'); const r=el&&el.requestFullscreen&&el.requestFullscreen(); if(r&&r.catch) r.catch(()=>{}); }
+    }catch(e){}
+  }
+
+  // Store -> iframe "tam ekran bitti" bildirimi (isFs:false) geldiğinde liste açıksa tam ekranda kal
+  if(typeof _afb==='function'){
+    window.applyFsFallback=function(on){
+      if(!on && root.classList.contains('fs-fallback') && listOpenFs() && !intentional()){ keepFullscreen(); return; }
+      return _afb.apply(this,arguments);
+    };
+  }
+  // Kendi (iframe içi/standalone) gerçek Fullscreen API'den Geri ile çıkış
+  function onFsChange(){
+    const real=!!document.fullscreenElement||!!document.webkitFullscreenElement;
+    if(!real && wasReal && listOpenFs() && !intentional()) keepFullscreen();
+    wasReal=real;
+  }
+  document.addEventListener('fullscreenchange',onFsChange);
+  document.addEventListener('webkitfullscreenchange',onFsChange);
+
+  // ── 2. OK: aynı kanala tekrar basınca animasyonlu tam ekran ──
+  function umitExpandToFullscreen(){
+    if(window.__umitExpanding) return;
+    const pw=$('pw');
+    try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
+    try{ const a=document.activeElement; if(a&&a!==document.body) a.blur(); }catch(e){}
+    if(!pw){ doFullscreen(); return; }
+    const r=pw.getBoundingClientRect();
+    if(r.width<40||r.height<40){ doFullscreen(); return; }
+    window.__umitExpanding=true;
+    const oldStyle=pw.getAttribute('style');
+    const ph=document.createElement('div');
+    ph.style.cssText='flex:none;visibility:hidden;width:'+r.width+'px;height:'+r.height+'px;';
+    pw.parentNode.insertBefore(ph,pw);
+    pw.style.cssText=(oldStyle?oldStyle+';':'')+'position:fixed;left:'+r.left+'px;top:'+r.top+'px;width:'+r.width+'px;height:'+r.height+'px;margin:0;flex:none;max-width:none;max-height:none;z-index:2147483000;transition:none;';
+    void pw.offsetWidth;
+    const ease='cubic-bezier(.22,.9,.28,1)';
+    pw.style.transition=['left','top','width','height'].map(p=>p+' .42s '+ease).join(',');
+    pw.style.left='0px'; pw.style.top='0px';
+    pw.style.width=window.innerWidth+'px'; pw.style.height=window.innerHeight+'px';
+    const restore=()=>{
+      if(oldStyle) pw.setAttribute('style',oldStyle); else pw.removeAttribute('style');
+      try{ ph.remove(); }catch(e){}
+      window.__umitExpanding=false;
+      try{ if(typeof hideControls==='function') hideControls(); }catch(e){}
+    };
+    setTimeout(function(){
+      try{ if(!isFsNow()) doFullscreen(); }catch(e){}
+      let n=0; const iv=setInterval(function(){ n++; if(isFsNow()||n>25){ clearInterval(iv); setTimeout(restore,60); } },60);
+    },440);
+  }
+  window.umitExpandToFullscreen=umitExpandToFullscreen;
+
+  const chl=$('chlist');
+  function onActivate(ev){
+    if(ev.type==='keydown' && ev.key!=='Enter' && ev.key!==' ') return;
+    if(ev.repeat) return;
+    if(ev.target.closest&&ev.target.closest('.chi-act-btn,[data-fav-ri]')) return;
+    const row=ev.target.closest&&ev.target.closest('[data-ri]'); if(!row) return;
+    const ri=parseInt(row.dataset.ri,10);
+    if(typeof mediaMode==='undefined'||mediaMode!=='live') return;
+    if(ri!==curIdx||!channels[ri]||channels[ri].url==='DEMO_NONE') return;   // farklı kanal: normal akış
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    if(isFsNow()){            // zaten tam ekran: yayını yeniden başlatma, sadece listeyi kapat
+      try{ const a=document.activeElement; if(a&&a!==document.body) a.blur(); }catch(e){}
+      try{ closeMobileMenu(); }catch(e){}
+      return;
+    }
+    umitExpandToFullscreen();
+  }
+  if(chl){ chl.addEventListener('click',onActivate,true); chl.addEventListener('keydown',onActivate,true); }
+})();
+</script>
 </body>
 </html>
  
