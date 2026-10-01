@@ -4891,12 +4891,14 @@ html.tv-device.vod-skin #main:not(.pw-mini){
   width:auto!important;height:auto!important;max-width:none!important;z-index:30;background:#000;
 }
 html.tv-device.vod-skin #main:not(.pw-mini) #pw{width:100%!important;height:100%!important;}
+/* oynatıcı tam ekranken üst menü (#topbar) player üst butonlarıyla üst üste biniyordu → gizle (mini modda kalır) */
+html.tv-device.vod-full #topbar{display:none!important;}
 html.tv-device.vod-skin #ov .ov-top{padding-left:max(16px,2.5vw)!important;padding-right:max(16px,2.5vw)!important;padding-top:max(12px,2vh)!important;}
 html.tv-device.vod-skin #ov .ov-bot{padding-left:max(14px,2.5vw)!important;padding-right:max(14px,2.5vw)!important;padding-bottom:max(10px,2.5vh)!important;}
 </style>
 <script>
 /* film/dizi sekmesinde (mediaMode!=='live') CSS'in yan paneli gizleyebilmesi için html sınıfı */
-setInterval(function(){ try{ document.documentElement.classList.toggle('mm-nonlive', typeof mediaMode!=='undefined'&&mediaMode!=='live'); }catch(e){} },400);
+setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode!=='undefined'&&mediaMode!=='live'; h.classList.toggle('mm-nonlive',nl); h.classList.toggle('vod-full',nl&&!!curPlayItem&&!pipActive); }catch(e){} },300);
 </script>
 </head>
 <body>
@@ -8316,7 +8318,7 @@ function xtHttpsUpgradeUrl(u){
   }catch(e){ return null; }
 }
 const _tvInIframe=(function(){try{return window.self!==window.top;}catch(e){return true;}})();
-async function xtFetchJSON(apiUrl){
+async function xtFetchJSONNet(apiUrl){
   const isDirectDomain = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
   // [fix] about:srcdoc iframe'de location.protocol 'about:' döner — vodDirectFirstOk ile aynı
   // yöntemle (isSecureContext) ölçülüyor ki gömülüyken mixed-content doğru algılansın.
@@ -8326,29 +8328,81 @@ async function xtFetchJSON(apiUrl){
   const forceProxyFirst = isMixedContent || _tvInIframe;
   const isDirect = isDirectDomain && !forceProxyFirst;
   const attempts = isDirect
-    ? [{label:'direct',fn:()=>fetch(apiUrl,{cache:'no-store'})}, {label:'proxy1',fn:()=>fetch(STREAM_PROXY+encodeURIComponent(apiUrl))}, {label:'proxy2',fn:()=>fetch(STREAM_PROXY2+encodeURIComponent(apiUrl))}]
-    : [{label:'proxy1',fn:()=>fetch(STREAM_PROXY+encodeURIComponent(apiUrl))}, {label:'proxy2',fn:()=>fetch(STREAM_PROXY2+encodeURIComponent(apiUrl))}, {label:'direct',fn:()=>fetch(apiUrl,{cache:'no-store'})}];
+    ? [{label:'direct',fn:(s)=>fetch(apiUrl,{cache:'no-store',signal:s})}, {label:'proxy1',fn:(s)=>fetch(STREAM_PROXY+encodeURIComponent(apiUrl),{signal:s})}, {label:'proxy2',fn:(s)=>fetch(STREAM_PROXY2+encodeURIComponent(apiUrl),{signal:s})}]
+    : [{label:'proxy1',fn:(s)=>fetch(STREAM_PROXY+encodeURIComponent(apiUrl),{signal:s})}, {label:'proxy2',fn:(s)=>fetch(STREAM_PROXY2+encodeURIComponent(apiUrl),{signal:s})}, {label:'direct',fn:(s)=>fetch(apiUrl,{cache:'no-store',signal:s})}];
   // [fix: "xtLoadAll'daki tüm istekler .catch(()=>[]) ile sessizce
   // yutuluyordu, ekranda sadece genel 'Failed to fetch' görünüyordu —
   // hangi adımın/proxy'nin neden başarısız olduğu hiç görünmüyordu"]
   vodDebugLog('xtFetchJSON: '+apiUrl+' (isDirect='+isDirect+' isMixedContent='+isMixedContent+' inIframe='+_tvInIframe+')','info');
-  let lastErr=null;
-  for(const {label,fn} of attempts){
+  /* [istek: "film/dizi listeleri geç yükleniyor, paralel indirme gibi hızlı olsun"]
+     Eskiden proxy1 → proxy2 → direct SIRAYLA denenir, her biri zaman aşımsız beklenirdi: ilki
+     takılırsa liste dakikalarca gelmezdi. Şimdi ilk istek hemen, ikincisi 3 sn'de ya da ilki
+     hata verir vermez, üçüncüsü 7 sn'de PARALEL başlar; ilk başarılı yanıt kazanır, kalanlar iptal
+     edilir. Her istek en fazla 60 sn sürer. */
+  const STAG=[0,3000,7000], TMO=60000;
+  return await new Promise((resolve,reject)=>{
+    let done=false, fails=0, lastErr=null; const started=[], ctrls=[], timers=[];
+    const finish=(ok,v)=>{
+      if(done) return; done=true; timers.forEach(clearTimeout);
+      ctrls.forEach(c=>{ try{c.abort();}catch(e){} });
+      if(ok) resolve(v); else reject(v);
+    };
+    const run=(k)=>{
+      if(done||started[k]||!attempts[k]) return; started[k]=true;
+      const {label,fn}=attempts[k]; const ac=new AbortController(); ctrls.push(ac);
+      const to=setTimeout(()=>{ try{ac.abort();}catch(e){} },TMO); timers.push(to);
+      (async()=>{
+        try{
+          const r=await fn(ac.signal);
+          if(!r.ok){ vodDebugLog('xtFetchJSON['+label+']: HTTP '+r.status+' → '+apiUrl,'warn'); throw new Error('HTTP '+r.status); }
+          const j=await r.json();
+          if(done) return;
+          vodDebugLog('xtFetchJSON['+label+']: başarılı','info');
+          finish(true,j);
+        }catch(err){
+          if(done) return;
+          vodDebugLog('xtFetchJSON['+label+']: HATA '+(err&&err.message?err.message:err),'error');
+          lastErr=err; fails++;
+          if(fails>=attempts.length) finish(false,new Error(lastErr?lastErr.message:'Sunucuya ulaşılamadı'));
+          else{ for(let q=0;q<attempts.length;q++){ if(!started[q]){ run(q); break; } } }
+        }
+      })();
+    };
+    run(0);
+    for(let q=1;q<attempts.length;q++){ timers.push(setTimeout((function(qq){ return function(){ run(qq); }; })(q),STAG[q])); }
+  });
+}
+/* Büyük Xtream yanıtları için önbellek (IndexedDB + bellek): 15 dk içinde aynı liste anında açılır,
+   ağ hata verirse eski kopya kullanılır. Yenile / otomatik güncelleme window.__xtNoCache ile atlar. */
+const XTC_TTL=15*60*1000, xtcMem=new Map();
+function xtcDb(){
+  if(xtcDb.p) return xtcDb.p;
+  xtcDb.p=new Promise(res=>{
     try{
-      const r=await fn();
-      if(!r.ok){
-        vodDebugLog('xtFetchJSON['+label+']: HTTP '+r.status+' → '+apiUrl,'warn');
-        throw new Error('HTTP '+r.status);
-      }
-      const j=await r.json();
-      vodDebugLog('xtFetchJSON['+label+']: başarılı','info');
-      return j;
-    }catch(err){
-      vodDebugLog('xtFetchJSON['+label+']: HATA '+(err&&err.message?err.message:err),'error');
-      lastErr=err;
-    }
-  }
-  throw new Error(lastErr?lastErr.message:'Sunucuya ulaşılamadı');
+      const rq=indexedDB.open('umittv_xtc',1);
+      rq.onupgradeneeded=()=>{ try{rq.result.createObjectStore('c');}catch(e){} };
+      rq.onsuccess=()=>res(rq.result); rq.onerror=()=>res(null); rq.onblocked=()=>res(null);
+    }catch(e){ res(null); }
+  });
+  return xtcDb.p;
+}
+async function xtcGet(k){
+  const m=xtcMem.get(k); if(m) return m;
+  try{
+    const db=await xtcDb(); if(!db) return null;
+    return await new Promise(res=>{ try{ const r=db.transaction('c').objectStore('c').get(k); r.onsuccess=()=>{ const v=r.result||null; if(v) xtcMem.set(k,v); res(v); }; r.onerror=()=>res(null); }catch(e){ res(null); } });
+  }catch(e){ return null; }
+}
+function xtcSet(k,v){
+  const rec={at:Date.now(),v:v}; xtcMem.set(k,rec);
+  setTimeout(async()=>{ try{ const db=await xtcDb(); if(!db) return; db.transaction('c','readwrite').objectStore('c').put(rec,k); }catch(e){} },2500);
+}
+async function xtFetchJSON(apiUrl){
+  const cacheable=/[?&]action=get_(live_streams|vod_streams|series|live_categories|vod_categories|series_categories)(&|$)/.test(apiUrl);
+  if(!cacheable) return xtFetchJSONNet(apiUrl);
+  if(!window.__xtNoCache){ const c=await xtcGet(apiUrl); if(c&&Date.now()-c.at<XTC_TTL){ vodDebugLog('xtFetchJSON[önbellek]: '+apiUrl,'info'); return c.v; } }
+  try{ const j=await xtFetchJSONNet(apiUrl); xtcSet(apiUrl,j); return j; }
+  catch(e){ const c=await xtcGet(apiUrl); if(c&&c.v){ vodDebugLog('xtFetchJSON: ağ hatası, eski önbellek kullanıldı','warn'); return c.v; } throw e; }
 }
 
 /* ══ XTREAM: CANLI + FİLM + DİZİ — JSON action'larla hızlı yükleme ══
@@ -8368,18 +8422,22 @@ function xtActionUrl(host,user,pass,action,extra){
 async function xtLoadAll(xt){
   const {host,user,pass}=xt;
   // Kategori isimlerini çekip id->ad eşlemesi kuruyoruz (grup adı olarak kullanılacak)
-  const [liveCats,vodCats,seriesCats]=await Promise.all([
+  /* [istek: hızlı yükleme] kategoriler ve akış listeleri artık ARDIŞIK değil, 6 istek AYNI ANDA */
+  const [liveCats,vodCats,seriesCats,liveRaw,vodRaw,seriesRaw]=await Promise.all([
     xtFetchJSON(xtActionUrl(host,user,pass,'get_live_categories')).catch(()=>[]),
     xtFetchJSON(xtActionUrl(host,user,pass,'get_vod_categories')).catch(()=>[]),
-    xtFetchJSON(xtActionUrl(host,user,pass,'get_series_categories')).catch(()=>[])
-  ]);
-  const catName=(list,id)=>{const f=(list||[]).find(c=>String(c.category_id)===String(id));return f?f.category_name:'DİĞER';};
-
-  const [liveRaw,vodRaw,seriesRaw]=await Promise.all([
+    xtFetchJSON(xtActionUrl(host,user,pass,'get_series_categories')).catch(()=>[]),
     xtFetchJSON(xtActionUrl(host,user,pass,'get_live_streams')).catch(()=>[]),
     xtFetchJSON(xtActionUrl(host,user,pass,'get_vod_streams')).catch(()=>[]),
     xtFetchJSON(xtActionUrl(host,user,pass,'get_series')).catch(()=>[])
   ]);
+  const _cm=new WeakMap(), _EMPTY=[];
+  const catName=(list,id)=>{
+    const L=Array.isArray(list)?list:_EMPTY; let m=_cm.get(L);
+    if(!m){ m=new Map(); L.forEach(c=>{ const k=String(c.category_id); if(!m.has(k)) m.set(k,c.category_name); }); _cm.set(L,m); }
+    const v=m.get(String(id)); return v!==undefined?v:'DİĞER';
+  };
+
 
   const baseUrl=xtNormHost(host);
   // [fix: "dizi film afiş parse sorunu"] Bazı Xtream panelleri stream_icon/cover
@@ -9245,6 +9303,21 @@ function launchFallbackOrFail(failedPl, err, tried){
   if(err && err.failLog && err.failLog.length) showFetchDebugPanel((failedPl.name||'Liste')+' — tüm denemeler başarısız', err.failLog);
 }
 
+/* [istek: hızlı yükleme] EPG (XMLTV) indirmesi liste/film/dizi açılışını BEKLETMİYOR: arkada iner,
+   gelince aktif listeye uygulanır. */
+function epgLater(pl){
+  try{
+    fetchEPGMultiSource().then(function(d){
+      pl.epgData=d||{};
+      if(pls[actPl]===pl){
+        epgData=pl.epgData;
+        try{updContentTypeUI();}catch(e){}
+        try{ var ae=document.activeElement; if(!(ae&&ae.closest&&ae.closest('#chlist'))) renderCh(); }catch(e){}
+        try{ if(typeof updProg==='function') updProg(); }catch(e){}
+      }
+    }).catch(function(){});
+  }catch(e){}
+}
 async function launch(_triedPlIdxs){
   if(actPl===null||!pls[actPl])return;
   const tried = _triedPlIdxs || new Set();
@@ -9266,7 +9339,7 @@ async function launch(_triedPlIdxs){
       if(!pl.channels.length && !pl.vod.length && !pl.series.length) throw new Error('İçerik bulunamadı');
       pl.loaded=true;
       setLd(70);
-      setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPGMultiSource();}catch(x){}
+      setLdMsg('EPG yükleniyor...');epgLater(pl);
     }catch(x){ return launchFallbackOrFail(pl,x,tried); }
   }else if(pl.isLocal){
     try{
@@ -9278,7 +9351,7 @@ async function launch(_triedPlIdxs){
       if(!txt) throw new Error('Yerel dosya bulunamadı (tarayıcı hafızasından silinmiş olabilir). Lütfen dosyayı tekrar ekleyin.');
       pl.channels=parseM3U(txt);
       if(!pl.channels.length)throw new Error('Kanal bulunamadı (boş/geçersiz M3U dosyası)');
-      setLd(60);setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPGMultiSource();}catch(x){}
+      setLd(60);setLdMsg('EPG yükleniyor...');epgLater(pl);
       pl.loaded=true;
       const split=splitEmbedVodFromChannels(pl.channels);
       pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
@@ -9288,7 +9361,7 @@ async function launch(_triedPlIdxs){
       setLd(20);
       pl.channels=await fetchM3U(pl.url);
       if(!pl.channels.length)throw new Error('Kanal bulunamadı');
-      setLd(60);setLdMsg('EPG yükleniyor...');try{pl.epgData=await fetchEPGMultiSource();}catch(x){}
+      setLd(60);setLdMsg('EPG yükleniyor...');epgLater(pl);
       pl.loaded=true;
       const split=splitEmbedVodFromChannels(pl.channels);
       pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
@@ -9536,10 +9609,12 @@ async function refreshActivePl(){
   try{ if(typeof hls!=='undefined' && hls){hls.destroy();hls=null;} }catch(e){}
   try{ vid.pause(); vid.removeAttribute('src'); vid.load(); }catch(e){}
   curPlayItem=null;
+  window.__xtNoCache=true;
   try{
     await launch();
     toast('Liste yenilendi','ok');
   }finally{
+    window.__xtNoCache=false;
     if(btn)btn.classList.remove('spinning');
   }
 }
@@ -30133,7 +30208,7 @@ async function silentRefresh(manual){
   var c=acfg();
   try{
     var live,vod,series;
-    if(pl.xtream){var r=await xtLoadAll(pl.xtream);live=r.live;vod=r.vod;series=r.series;}
+    if(pl.xtream){window.__xtNoCache=true;try{var r=await xtLoadAll(pl.xtream);live=r.live;vod=r.vod;series=r.series;}finally{window.__xtNoCache=false;}}
     else{
       var ch=await fetchM3U(pl.url);var sp=splitEmbedVodFromChannels(ch);live=sp.live;vod=sp.vod;series=sp.series;
     }
