@@ -30198,6 +30198,10 @@ setTimeout(inject,1500);setTimeout(inject,5000);
       t:Math.floor(vid.currentTime||0), d:isFinite(vid.duration)?Math.floor(vid.duration):0
     };
     plInfo(o);
+    /* [istek: film/dizi kumandası] telefon hangi film/bölümün oynadığını vurgulayabilsin (update() birleştirdiği için boşken null) */
+    o.k=item?(item.kind||null):null;
+    o.sid=(item&&item.seriesId!=null)?String(item.seriesId):null;
+    o.eid=(item&&item.id!=null)?String(item.id):null;
     return o;
   }
   /* [istek: "Kumanda paneline kayıtlı listeleri de ekle, kumanda panelde listeleri değişebileyim"]
@@ -30264,7 +30268,7 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     if(!ch||(c.n&&norm(ch.name)!==c.n)){
       i=-1; for(var j=0;j<n;j++){ if(norm(channels[j].name)===c.n){ i=j; break; } }
     }
-    if(i>=0){ try{ playIdx(i); A(c.k,1); }catch(e){ A(c.k,0,'hata'); P('remote-err','play-idx: '+(e&&e.message||e)); } }
+    if(i>=0){ try{ try{ if(typeof mediaMode!=='undefined'&&mediaMode!=='live') setMediaMode('live'); }catch(_){} playIdx(i); A(c.k,1); }catch(e){ A(c.k,0,'hata'); P('remote-err','play-idx: '+(e&&e.message||e)); } }
     else{ A(c.k,0,'kanal-yok'); P('remote-err','play-idx: kanal bulunamadı · '+String(c.n||'').slice(0,60)); }
     sendState();
   }
@@ -30303,20 +30307,127 @@ setTimeout(inject,1500);setTimeout(inject,5000);
       window.launch.__rmt=true;
     }
   }catch(e){}
+  /* [istek: "Kumanda panelden sadece canlı yayınları kontrol edebiliyoruz, film ve dizileri de ekleyelim, VOD'larda olsun"]
+     Telefon kumandası artık Film/Dizi de yönetir. Büyük listeler Firebase'e komple yazılmaz; telefon
+     'vq' (arama/kategori/sayfa) ve 'sinfo' (dizi sezon-bölüm) ister, TV küçük bir sonuç paketini
+     'remote-vres' ile geri yollar. Oynatma: 'play-vod' (film) ve 'play-ep' (bölüm). */
+  var vnC=new WeakMap(), serCache={}, VPAGE=40;
+  function vnorm(s){ return String(s==null?'':s).toLocaleLowerCase('tr').replace(/ı/g,'i').replace(/ğ/g,'g').replace(/ü/g,'u').replace(/ş/g,'s').replace(/ö/g,'o').replace(/ç/g,'c').replace(/[^a-z0-9 ]+/g,' ').replace(/\s+/g,' ').trim(); }
+  function vnOf(x){ var v=vnC.get(x); if(v==null){ v=vnorm(x.name); vnC.set(x,v); } return v; }
+  function vlistOf(t){ try{ return (t==='series'?seriesList:vodList)||[]; }catch(e){ return []; } }
+  function vSafeSend(o){
+    var s=''; try{ s=JSON.stringify(o); }catch(e){ return; }
+    if(s.length>90000&&o.items){ o.items.forEach(function(x){ x.p=''; }); }
+    P('remote-vres',o);
+  }
+  function vQuery(c){
+    var t=c.t==='series'?'series':'vod', all=vlistOf(t), q=vnorm(c.q||''), g=String(c.g||'').slice(0,80), off=Math.max(0,(+c.i)|0), src=all, i, w;
+    if(g) src=src.filter(function(x){ return String(x.group||'').slice(0,80)===g; });
+    if(q){
+      var ws=q.split(' '), pre=[], rest=[];
+      for(i=0;i<src.length;i++){
+        var nn=vnOf(src[i]), ok=true;
+        for(w=0;w<ws.length;w++){ if(nn.indexOf(ws[w])<0){ ok=false; break; } }
+        if(ok) (nn.indexOf(q)===0?pre:rest).push(src[i]);
+      }
+      src=pre.concat(rest);
+    }else if(all.some(function(x){ return x.added>0; })){
+      src=src.slice().sort(function(a,b){ return (b.added||0)-(a.added||0); });
+    }
+    var o={k:c.k,kind:'q',t:t,o:off,total:src.length,items:src.slice(off,off+VPAGE).map(function(x){
+      return {id:String(x.id).slice(0,64),n:String(x.name||'').slice(0,80),y:String(x.year||'').slice(0,4),r:x.rating?String(x.rating).slice(0,4):'',p:(x.poster&&String(x.poster).length<=220)?String(x.poster):''};
+    })};
+    if(+c.v===1){
+      var seen={}, gs=[];
+      all.forEach(function(x){ var gg=String(x.group||'').slice(0,80); if(gg&&!seen[gg]){ seen[gg]=1; gs.push(gg); } });
+      o.groups=gs.slice(0,200);
+    }
+    vSafeSend(o); A(c.k,1);
+  }
+  function vFind(t,id,nm,tries,cb){
+    var l=vlistOf(t);
+    if(!l.length){ if(tries<20){ setTimeout(function(){ vFind(t,id,nm,tries+1,cb); },500); return; } cb(null,'liste-yok'); return; }
+    var i, sid=String(id==null?'':id);
+    for(i=0;i<l.length;i++){ if(String(l[i].id)===sid){ cb(l[i]); return; } }
+    if(nm){ var nn=vnorm(nm); for(i=0;i<l.length;i++){ if(vnOf(l[i])===nn){ cb(l[i]); return; } } }
+    cb(null,t==='series'?'dizi-yok':'film-yok');
+  }
+  function serSeasons(s){
+    if(s.m3uSeasons) return Promise.resolve(s.m3uSeasons);
+    var key=String(typeof actPl!=='undefined'?actPl:'')+':'+s.id;
+    if(serCache[key]) return Promise.resolve(serCache[key]);
+    var xt=null; try{ xt=curXtream; }catch(e){}
+    if(!xt||typeof xtFetchSeriesInfo!=='function') return Promise.reject(new Error('bu kaynakta bölüm bilgisi yok'));
+    return xtFetchSeriesInfo(xt,s.id).then(function(r){ serCache[key]=r.seasons; return r.seasons; });
+  }
+  function serInfoByCmd(c){
+    vFind('series',c.id,c.n,0,function(s,why){
+      if(!s){ A(c.k,0,why); P('remote-err','sinfo: '+why); return; }
+      serSeasons(s).then(function(se){
+        var out=(se||[]).filter(function(x){ return x.episodes&&x.episodes.length; }).map(function(x){
+          return {s:x.season,e:x.episodes.map(function(ep){ return [String(ep.id),ep.episode_num|0,String(ep.title||'').slice(0,60)]; })};
+        });
+        var o={k:c.k,kind:'ep',id:String(s.id).slice(0,64),name:String(s.name||'').slice(0,100),seasons:out};
+        var js=''; try{ js=JSON.stringify(o); }catch(e){}
+        if(js.length>90000) out.forEach(function(x){ x.e.forEach(function(r){ r[2]=''; }); });
+        P('remote-vres',o); A(c.k,1);
+      },function(e){ A(c.k,0,'hata'); P('remote-err','sinfo: '+(e&&e.message||e)); });
+    });
+  }
+  function playVodByCmd(c){
+    vFind('vod',c.id,c.n,0,function(it,why){
+      if(!it){ A(c.k,0,why); P('remote-err','play-vod: '+(why==='liste-yok'?'film listesi yüklenmedi':'film bulunamadı · '+String(c.n||'').slice(0,60))); sendState(); return; }
+      try{ playVod(it,true); A(c.k,1); }catch(e){ A(c.k,0,'hata'); P('remote-err','play-vod: '+(e&&e.message||e)); }
+      sendState();
+    });
+  }
+  function playEpByCmd(c){
+    vFind('series',c.id,'',0,function(s,why){
+      if(!s){ A(c.k,0,why); P('remote-err','play-ep: '+(why==='liste-yok'?'dizi listesi yüklenmedi':'dizi bulunamadı')); sendState(); return; }
+      serSeasons(s).then(function(se){
+        var ep=null;
+        (se||[]).forEach(function(sn){ (sn.episodes||[]).forEach(function(x){ if(String(x.id)===String(c.e)) ep=x; }); });
+        if(!ep){ A(c.k,0,'bolum-yok'); P('remote-err','play-ep: bölüm bulunamadı'); sendState(); return; }
+        window.__umitSeriesCtx={series:s,seasons:se};
+        try{ playEpisode(ep,s,true); A(c.k,1); }catch(e){ A(c.k,0,'hata'); P('remote-err','play-ep: '+(e&&e.message||e)); }
+        sendState();
+      },function(e){ A(c.k,0,'hata'); P('remote-err','play-ep: '+(e&&e.message||e)); });
+    });
+  }
+  /* Film/dizi oynarken Önceki/Sonraki = önceki/sonraki bölüm (canlı kanal listesi değil) */
+  function inVodNow(){ try{ return !!(curPlayItem&&mediaMode!=='live'); }catch(e){ return false; } }
+  function epStep(d){
+    var it=null; try{ it=curPlayItem; }catch(e){}
+    if(!it||it.kind!=='ep') return 'bolum-yok';
+    var os=null;
+    try{ os=(typeof openSeries!=='undefined'&&openSeries&&openSeries.seasons&&openSeries.series&&String(openSeries.series.id)===String(it.seriesId))?openSeries:window.__umitSeriesCtx; }catch(e){}
+    if(!os||!os.seasons||!os.series||String(os.series.id)!==String(it.seriesId)) return 'baglam-yok';
+    var flat=[]; os.seasons.forEach(function(s){ (s.episodes||[]).forEach(function(x){ flat.push(x); }); });
+    var i=-1; for(var k=0;k<flat.length;k++){ if(String(flat[k].id)===String(it.id)){ i=k; break; } }
+    var j=i+d; if(i<0||j<0||j>=flat.length) return 'bolum-yok';
+    try{ playEpisode(flat[j],os.series,true); }catch(e){ return 'hata'; }
+    return '';
+  }
   function run(c){
     if(!c||!c.a) return;
     if(c.k){
       if(seenK[c.k]){ A(c.k,1,'dup'); return; }
       seenK[c.k]=1; if(++seenN>200){ seenK={}; seenN=0; seenK[c.k]=1; }
     }
-    if(c.a!=='list'){ try{ toast('📱 '+c.a+(c.n?' · '+c.n:''),'ch'); }catch(e){} }
+    if(c.a!=='list'&&c.a!=='vq'&&c.a!=='sinfo'){ try{ toast('📱 '+c.a+(c.n?' · '+c.n:''),'ch'); }catch(e){} }
     if(c.a==='play-idx'){ playByCmd(c,0); return; }
     if(c.a==='pl-idx'){ plByCmd(c); return; }
+    if(c.a==='vq'){ vQuery(c); return; }
+    if(c.a==='sinfo'){ serInfoByCmd(c); return; }
+    if(c.a==='play-vod'){ playVodByCmd(c); return; }
+    if(c.a==='play-ep'){ playEpByCmd(c); return; }
     if(c.a==='list') rmtUsed=true;
     try{
       switch(c.a){
-        case 'ch+': nextCh(); break;
-        case 'ch-': prevCh(); break;
+        case 'ch+': case 'ch-':
+          if(inVodNow()){ var rr=epStep(c.a==='ch+'?1:-1); if(rr){ A(c.k,0,rr); sendState(); return; } }
+          else if(c.a==='ch+') nextCh(); else prevCh();
+          break;
         case 'play': togglePlay(); break;
         case 'mute': toggleMute(); break;
         case 'vol+': vol(0.1); break;
