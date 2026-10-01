@@ -8376,6 +8376,8 @@ async function xtFetchJSONNet(apiUrl){
 /* Büyük Xtream yanıtları için önbellek (IndexedDB + bellek): 15 dk içinde aynı liste anında açılır,
    ağ hata verirse eski kopya kullanılır. Yenile / otomatik güncelleme window.__xtNoCache ile atlar. */
 const XTC_TTL=15*60*1000, xtcMem=new Map();
+/* [perf: "TV izle otomatik açılış çok geç"] Uygulama açılışında (window.__umitFastStart) önbellekteki liste YAŞI NE OLURSA OLSUN (30 gün) anında kullanılır, güncellemesi arka planda yapılır; böylece ilk kanal ağ beklemeden açılır. */
+const XTC_STALE_MAX=30*24*3600*1000;
 function xtcDb(){
   if(xtcDb.p) return xtcDb.p;
   xtcDb.p=new Promise(res=>{
@@ -8401,7 +8403,15 @@ function xtcSet(k,v){
 async function xtFetchJSON(apiUrl){
   const cacheable=/[?&]action=get_(live_streams|vod_streams|series|live_categories|vod_categories|series_categories)(&|$)/.test(apiUrl);
   if(!cacheable) return xtFetchJSONNet(apiUrl);
-  if(!window.__xtNoCache){ const c=await xtcGet(apiUrl); if(c&&Date.now()-c.at<XTC_TTL){ vodDebugLog('xtFetchJSON[önbellek]: '+apiUrl,'info'); return c.v; } }
+  if(!window.__xtNoCache){
+    const c=await xtcGet(apiUrl);
+    if(c&&Date.now()-c.at<XTC_TTL){ vodDebugLog('xtFetchJSON[önbellek]: '+apiUrl,'info'); return c.v; }
+    if(c&&c.v&&window.__umitFastStart&&Date.now()-c.at<XTC_STALE_MAX){
+      vodDebugLog('xtFetchJSON[hızlı açılış, eski önbellek]: '+apiUrl,'info');
+      setTimeout(()=>{ xtFetchJSONNet(apiUrl).then(j=>xtcSet(apiUrl,j)).catch(()=>{}); },20000);
+      return c.v;
+    }
+  }
   try{ const j=await xtFetchJSONNet(apiUrl); xtcSet(apiUrl,j); return j; }
   catch(e){ const c=await xtcGet(apiUrl); if(c&&c.v){ vodDebugLog('xtFetchJSON: ağ hatası, eski önbellek kullanıldı','warn'); return c.v; } throw e; }
 }
@@ -9390,7 +9400,8 @@ async function launch(_triedPlIdxs){
       const lastIdx=findLastChIdx(channels);
       playIdx(lastIdx>=0?lastIdx:0);
     }
-  },350);
+    window.__umitFastStart=false;
+  },window.__umitFastStart?0:350);
 }
 
 /* ══ LİSTE İÇERİK TÜRÜNE GÖRE UI ══ — [istek: "VOD olan m3u listelerinde
@@ -9733,6 +9744,23 @@ const SHORT_LINK_RE=/^https?:\/\/(?:mth\.tc|bit\.ly|tinyurl\.com|t\.co|goo\.gl|o
 function isShortLink(url){ return SHORT_LINK_RE.test(url) || SHORT_LINK_DOMAINS.some(d=>url.includes(d)); }
 
 async function fetchM3U(url){
+  // [perf: "TV izle otomatik açılış çok geç"] Açılışta son başarılı M3U kopyası
+  // anında kullanılır (liste ağdan inene kadar beklenmez); güncel kopya arka planda iner.
+  if(window.__umitFastStart && !window.__xtNoCache){
+    try{
+      const c=await xtcGet('m3u:'+url);
+      if(c && typeof c.v==='string' && c.v.length>10 && Date.now()-c.at<XTC_STALE_MAX){
+        const chs=parseM3U(c.v);
+        if(chs.length){
+          setTimeout(()=>{ fetchM3UNet(url).catch(()=>{}); },15000);
+          return chs;
+        }
+      }
+    }catch(e){}
+  }
+  return fetchM3UNet(url);
+}
+async function fetchM3UNet(url){
   const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
   const proxyUrl = STREAM_PROXY+encodeURIComponent(url);
   const proxyUrl2 = STREAM_PROXY2+encodeURIComponent(url);
@@ -9781,6 +9809,7 @@ async function fetchM3U(url){
       if(!chs.length){ const err=new Error('Kanal bulunamadı (boş/geçersiz M3U)'); failLog.push(a.label+' -> yanıt geldi ama M3U formatında kanal içermiyor ('+text.length+' byte, ilk 80 karakter: "'+text.slice(0,80).replace(/\n/g,'\\n')+'")'); throw err; }
       if(failLog.length) console.warn('[M3U] '+failLog.length+' önceki denemede sorun oldu, şu adımdan başarıyla alındı:',a.label,failLog);
       console.log('Liste yüklendi ('+a.label+')');
+      try{ xtcSet('m3u:'+url,text); }catch(e){}
       return chs;
     }catch(err){
       lastErr=err;
@@ -18510,7 +18539,7 @@ function wrapRawTsAsHlsPlaylist(tsUrl){
 let _streamLoadDebounceTmr=null;
 function streamLoad(rawUrl){
   clearTimeout(_streamLoadDebounceTmr);
-  _streamLoadDebounceTmr=setTimeout(()=>streamLoadImmediate(rawUrl),document.documentElement.classList.contains('tv-device')?70:140);
+  _streamLoadDebounceTmr=setTimeout(()=>streamLoadImmediate(rawUrl),window.__umitFastStart?0:(document.documentElement.classList.contains('tv-device')?70:140));
 }
 function streamLoadImmediate(rawUrl){
   // [fix: "TVBox'ta yayın 'Bağlantı yeniden deneniyor'da takılı kaldı"]
@@ -22292,6 +22321,8 @@ setupMediaSession();
   const lastPlIdx=findLastPlIdx();
   if(lastPlIdx>=0){
     actPl=lastPlIdx;
+    window.__umitFastStart=true;
+    setTimeout(()=>{ window.__umitFastStart=false; },30000);
     launch().then(()=>{
       // TV Box cihazda otomatik olarak tam ekrana geç — kumanda ile
       // içeri girildiğinde kullanıcı elle "tam ekran" butonuna basmak
