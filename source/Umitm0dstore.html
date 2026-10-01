@@ -21014,6 +21014,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // eklensin diye — aksi halde ilk render tam efektlerle olup az sonra
       // low-perf'e geçiliyordu (gözle görülür bir "önce ağır, sonra hafif"
       // geçişine sebep oluyordu).
+      try { if (typeof umitTvPrewarm === 'function') umitTvPrewarm(); } catch (e) {}
       await checkDevicePerformance();
       // Statik görsel/video kaynaklarını hemen ata
       loadStaticAssets();
@@ -61839,6 +61840,37 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         btn.innerHTML = stopped ? '<i class="fas fa-play"></i>' : '<i class="fas fa-pause"></i>';
         btn.title = stopped ? 'Yayını başlat' : 'Yayını durdur';
       }
+      // [perf: "uygulama televizyonlarda çok geç açılıyor"] 2MB+ base64'ü bayt bayt JS
+      // döngüsüyle çözmek zayıf TV kutularında saniyeler sürüyordu. Yerel data: fetch ile
+      // çözüm (native, hızlı) + sonuç bir kez önbelleğe alınır. Hata olursa eski yönteme düşer.
+      function tvDecodeHtmlOnce(srcEl) {
+        if (window.__tvHtmlCache) return Promise.resolve(window.__tvHtmlCache);
+        if (window.__tvHtmlPromise) return window.__tvHtmlPromise;
+        window.__tvHtmlPromise = (async () => {
+          const b64 = srcEl.textContent.trim();
+          let html;
+          try {
+            const r = await fetch('data:application/octet-stream;base64,' + b64);
+            html = new TextDecoder('utf-8').decode(await r.arrayBuffer());
+          } catch (e) { html = b64ToUtf8Tv(b64); }
+          window.__tvHtmlCache = html;
+          return html;
+        })();
+        window.__tvHtmlPromise.catch(() => { window.__tvHtmlPromise = null; });
+        return window.__tvHtmlPromise;
+      }
+      // "TV İzle ile Başla" açıksa: splash sürerken TV HTML'ini önceden çöz + hls.js'i önceden indirmeye başla.
+      function umitTvPrewarm() {
+        try { if (typeof umitmodGetStartWithTv !== 'function' || !umitmodGetStartWithTv()) return; } catch (e) { return; }
+        try {
+          const l = document.createElement('link');
+          l.rel = 'preload'; l.as = 'script';
+          l.href = 'https://cdn.jsdelivr.net/npm/hls.js@1.7.1/dist/hls.min.js';
+          document.head.appendChild(l);
+        } catch (e) {}
+        const srcEl = document.getElementById('tvSourceB64');
+        if (srcEl) setTimeout(() => { tvDecodeHtmlOnce(srcEl).catch(() => {}); }, 0);
+      }
       function b64ToUtf8Tv(b64str) {
         const bin = atob(b64str);
         const bytes = new Uint8Array(bin.length);
@@ -61993,7 +62025,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // geç gelen bulut verisi iframe yüklenince 'cloud-storage-update' ile iletilir
         // (tvWatchCloudPlsLive zaten liste değişimlerini canlı gönderiyor).
         const tvPullP = tvPullCloudStorageIfLoggedIn();
-        await Promise.race([tvPullP, new Promise(r => setTimeout(r, 450))]);
+        await Promise.race([tvPullP, new Promise(r => setTimeout(r, 200))]);
         tvPullP.then(() => {
           const sendLate = () => {
             try {
@@ -62008,7 +62040,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }).catch(() => {});
         try {
           // [perf] 700KB+ base64 çözümü bir kez yapılır, sonraki yenile/yeniden açılışlarda önbellekten.
-          let html = window.__tvHtmlCache || (window.__tvHtmlCache = b64ToUtf8Tv(srcEl.textContent.trim()));
+          let html = await tvDecodeHtmlOnce(srcEl);
           html = tvInjectStorageSnapshot(html);
           iframe.addEventListener('load', () => {
             tvIframeReady = true;
@@ -63377,7 +63409,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         };
         if (deferHeavyPart) {
           if (typeof requestIdleCallback === 'function') {
-            requestIdleCallback(startHeavyPart, { timeout: 120 });
+            requestIdleCallback(startHeavyPart, { timeout: 20 });
           } else {
             setTimeout(startHeavyPart, 50);
           }
