@@ -29570,9 +29570,37 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     vid.muted=false; var v=Math.max(0,Math.min(1,(vid.volume||0)+dv)); vid.volume=v;
     try{ updVolIcon(v); }catch(e){}
   }
+  /* [fix: "telefondan kanal seçince TV'de kanal değişmiyor"]
+     1) Telefon listesindeki adlar 70 karaktere kesilip \n→boşluk yapılıyordu ama burada TAM ad ile
+        karşılaştırılıyordu: uzun/çok satırlı adlı kanallar hiç eşleşmeyip komut sessizce siliniyordu.
+     2) Kanal listesi henüz yüklenmemişse komut kayboluyordu; artık ~10 sn beklenip yeniden denenir.
+     3) Her komut için Store'a 'remote-ack' (başarılı/başarısız + neden) dönülür; Store ack gelene kadar
+        komutu yeniden teslim eder, aynı komut anahtarı (k) ikinci kez uygulanmaz. */
+  function norm(s){ return String(s==null?'':s).replace(/\n/g,' ').slice(0,70); }
+  var seenK={}, seenN=0;
+  function A(k,ok,why){ if(k) P('remote-ack',{k:k,ok:ok?1:0,why:why||''}); }
+  function playByCmd(c,tries){
+    var n=0; try{ n=channels.length; }catch(e){}
+    if(!n){
+      if(tries<20){ setTimeout(function(){ playByCmd(c,tries+1); },500); return; }
+      A(c.k,0,'liste-yok'); P('remote-err','play-idx: kanal listesi yüklenmedi'); return;
+    }
+    var i=+c.i, ch=channels[i];
+    if(!ch||(c.n&&norm(ch.name)!==c.n)){
+      i=-1; for(var j=0;j<n;j++){ if(norm(channels[j].name)===c.n){ i=j; break; } }
+    }
+    if(i>=0){ try{ playIdx(i); A(c.k,1); }catch(e){ A(c.k,0,'hata'); P('remote-err','play-idx: '+(e&&e.message||e)); } }
+    else{ A(c.k,0,'kanal-yok'); P('remote-err','play-idx: kanal bulunamadı · '+String(c.n||'').slice(0,60)); }
+    sendState();
+  }
   function run(c){
     if(!c||!c.a) return;
+    if(c.k){
+      if(seenK[c.k]){ A(c.k,1,'dup'); return; }
+      seenK[c.k]=1; if(++seenN>200){ seenK={}; seenN=0; seenK[c.k]=1; }
+    }
     if(c.a!=='list'){ try{ toast('📱 '+c.a+(c.n?' · '+c.n:''),'ch'); }catch(e){} }
+    if(c.a==='play-idx'){ playByCmd(c,0); return; }
     try{
       switch(c.a){
         case 'ch+': nextCh(); break;
@@ -29582,14 +29610,10 @@ setTimeout(inject,1500);setTimeout(inject,5000);
         case 'vol+': vol(0.1); break;
         case 'vol-': vol(-0.1); break;
         case 'seek': if(isFinite(vid.duration)) vid.currentTime=Math.max(0,vid.currentTime+(+c.v||0)); break;
-        case 'play-idx':
-          var i=+c.i, ch=channels[i];
-          if(!ch||ch.name!==c.n){ i=channels.findIndex(function(x){ return x.name===c.n; }); }
-          if(i>=0) playIdx(i);
-          break;
         case 'list': sendList(); break;
       }
-    }catch(e){ P('remote-err',String(c.a)+': '+(e&&e.message||e)); }
+      A(c.k,1);
+    }catch(e){ A(c.k,0,'hata'); P('remote-err',String(c.a)+': '+(e&&e.message||e)); }
     sendState();
   }
   window.addEventListener('message',function(e){
