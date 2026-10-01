@@ -13778,9 +13778,22 @@ function umitOverlayClosed(fromPopstate){
     history.back=function(){ prog.push(Date.now()+700); return origBack(); };
   }catch(e){ origBack=function(){ try{ history.go(-1); }catch(_){} }; }
 
+  let guardActive=true, lastKeyBack=0;
   function pushGuard(){
-    try{ history.pushState({umitGen:true},'',location.href); pushed=true; }catch(e){}
+    try{
+      history.pushState({umitGen:true},'',location.href); pushed=true;
+      // Chrome/WebView, kullanıcı etkileşimi OLMADAN eklenen history girdisini Geri'de ATLAR → uygulama kapanır.
+      guardActive=(navigator.userActivation? !!navigator.userActivation.isActive : true);
+    }catch(e){}
   }
+  // [fix v2] Katman etkileşimsiz (ör. sesli komut/native tetikli) açıldıysa guard etkisiz kalmış olabilir:
+  // ilk kullanıcı etkileşiminde guard'ı bir kez daha kur (fazlası sync ile sessizce tüketilir).
+  function regard(){
+    if(pushed && !guardActive && topLayer()) pushGuard();
+  }
+  ['pointerdown','touchstart','mousedown','keydown'].forEach(function(t){
+    window.addEventListener(t,regard,{capture:true,passive:true});
+  });
   function sync(){
     const L=topLayer();
     if(L && !pushed){ pushGuard(); }
@@ -13802,11 +13815,31 @@ function umitOverlayClosed(fromPopstate){
     // Gerçek Geri tuşu
     const L=topLayer();
     pushed=!!(history.state && history.state.umitGen);
+    // Aynı basış hem keydown hem native Geri olarak geldiyse ikinci katmanı kapatma
+    if(L && now-lastKeyBack<450){ try{ ev.stopImmediatePropagation(); }catch(e){} setTimeout(function(){ if(topLayer() && !pushed) pushGuard(); else sync(); },50); return; }
     if(!L) return;   // bizim kapsadığımız katman yok → eski popstate dinleyicileri (detay/VOD/oyuncu/x12/x13) çalışsın
     try{ ev.stopImmediatePropagation(); }catch(e){}
     try{ L.close(); }catch(e){}
     // Altında hâlâ katman varsa bir sonraki Geri için guard'ı yeniden kur
     setTimeout(function(){ if(topLayer() && !pushed) pushGuard(); else sync(); },50);
+  },true);
+
+  // [fix v2] Geri tuşu keydown olarak geliyorsa (GoBack/BrowserBack/XF86Back/keyCode 4/Escape/Backspace)
+  // açık katman varsa ÖNCE onu kapat, olayı yut → WebView/uygulama çıkışa gitmesin.
+  window.addEventListener('keydown',function(ev){
+    if(ev.__tvSynth && ev.__umitBackDone) return;
+    const k=ev.key, kc=ev.keyCode;
+    const ae=document.activeElement;
+    const typing=!!ae && (ae.tagName==='TEXTAREA'||ae.isContentEditable||(ae.tagName==='INPUT'&&!['button','checkbox','radio','range','color','file','submit','reset','image'].includes((ae.type||'').toLowerCase())));
+    let back = k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||kc===4||k==='Escape'||kc===27;
+    if(!back && k==='Backspace' && !typing) back=true;
+    if(!back) return;
+    const L=topLayer();
+    if(!L) return;
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    lastKeyBack=Date.now();
+    try{ L.close(); }catch(e){}
+    setTimeout(sync,40);
   },true);
 
   // Katmanların açılış/kapanışını izle (open fonksiyonlarına tek tek dokunmadan)
