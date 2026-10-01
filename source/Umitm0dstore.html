@@ -64647,20 +64647,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     try{ f.contentWindow.postMessage({source:'umitmod-store',type:'remote-cmd',data:c},'*'); rdbg('deliver OK → iframe postMessage gönderildi ('+c.a+(c.n?' · '+c.n:'')+')'); return true; }
     catch(e){ rdbg('deliver exception: '+(e&&e.message||e)); return false; }
   }
-  var pumpT=0;
-  function ack(st,c){ try{ if(base) base.child('state/'+DEV+'/rx').set({a:c.a,st:st,at:firebase.database.ServerValue.TIMESTAMP}); }catch(e){} if(st==='timeout') rdbg('ZAMAN AŞIMI: '+c.a+' — iframe tvReady olmadı (tvViewOpen='+tvViewOpen()+', frame='+(!!tvFrame())+')'); }
-  /* Kuyruktaki komutları, TV İzle açık ve iframe 'hazır' olunca (ping/yanıt el sıkışmasıyla) iletir */
+  var pumpT=0, inflight={};
+  function ack(st,c){ try{ if(base) base.child('state/'+DEV+'/rx').set({a:c.a,st:st,at:firebase.database.ServerValue.TIMESTAMP}); }catch(e){} if(st==='timeout') rdbg('ZAMAN AŞIMI: '+c.a+' — TV İzle alıcısı onay vermedi (tvViewOpen='+tvViewOpen()+', frame='+(!!tvFrame())+', tvReady='+tvReady+')'); }
+  /* [fix: "telefondan kanal değişmiyor"] Eskiden komut iframe'e BİR kez postMessage ile atılıp
+     "iletildi" sayılıyordu; alıcı henüz hazır değilse / iframe yeniden yüklenmişse komut sessizce
+     kayboluyordu. Artık iframe'den 'remote-ack' gelene kadar (en çok 6 deneme) yeniden teslim edilir. */
   function pump(){
     if(pumpT) return; var n=0;
     pumpT=setInterval(function(){
-      n++; var f=tvFrame();
-      if(!queue.length||n>60){ if(queue.length) queue.forEach(function(c){ ack('timeout',c); }); queue=[]; clearInterval(pumpT); pumpT=0; return; }
-      if(!f||!tvViewOpen()) return;
-      if(tvReady){
-        var q=queue; queue=[]; q.forEach(function(c){ ack(deliver(c)?'ok':'fail',c); });
+      n++; var f=tvFrame(), k, x, now=Date.now();
+      var pending=Object.keys(inflight).length;
+      if(!queue.length&&!pending){ clearInterval(pumpT); pumpT=0; return; }
+      if(n>90){
+        queue.forEach(function(c){ ack('timeout',c); }); queue=[];
+        Object.keys(inflight).forEach(function(kk){ ack('timeout',inflight[kk].c); delete inflight[kk]; });
         clearInterval(pumpT); pumpT=0; return;
       }
-      try{ f.contentWindow.postMessage({source:'umitmod-store',type:'remote-ping'},'*'); }catch(e){}
+      if(!f||!tvViewOpen()) return;
+      if(!tvReady){ try{ f.contentWindow.postMessage({source:'umitmod-store',type:'remote-ping'},'*'); }catch(e){} return; }
+      var q=queue; queue=[];
+      q.forEach(function(c){ if(deliver(c)){ inflight[c.k||('x'+now+Math.random())]={c:c,tries:1,at:now}; } else ack('fail',c); });
+      for(k in inflight){
+        x=inflight[k];
+        if(now-x.at<1200) continue;
+        if(x.tries>=6){ ack('timeout',x.c); delete inflight[k]; tvReady=false; continue; }
+        x.tries++; x.at=now; deliver(x.c);
+      }
     },400);
   }
   function handle(c){
@@ -64705,6 +64717,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     var fn=function(s){
       var c=s.val(); s.ref.remove();
       if(!c||!c.a){ rdbg('child_added: geçersiz komut, atlandı'); return; }
+      c.k=s.key;
       /* [fix] TV kutularında saat çoğu zaman yanlış; sunucu saat farkı henüz okunmadan
          karşılaştırma yapılırsa tüm komutlar "bayat" sayılıp sessizce siliniyordu.
          Fark biliniyorsa kontrol edilir, bilinmiyorsa komut kabul edilir. */
@@ -64723,7 +64736,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try{ snap.forEach(function(x){
         var c=x.val();
         if(!offsetReady||!c||!c.ts||Date.now()+offset-c.ts>60000){ x.ref.remove(); }
-        else{ x.ref.remove(); handle(c); }
+        else{ x.ref.remove(); c.k=x.key; handle(c); }
       }); }catch(e){}
       if(tok!==recvTok||!receiving) return;
       q.on('child_added',fn); recvOff=function(){ q.off('child_added',fn); };
@@ -64756,6 +64769,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
   window.addEventListener('message',function(ev){
     var d=ev.data; if(!d||d.source!=='umitmod-tv') return;
     if(d.type==='remote-ready'){ tvReady=true; return; } /* onay/alıcı durumundan bağımsız */
+    if(d.type==='remote-ack'&&d.data){
+      var ax=inflight[d.data.k];
+      if(ax){ delete inflight[d.data.k]; ack(d.data.ok?'ok':(d.data.why||'fail'),ax.c); }
+      return;
+    }
     if(!approved||!receiving||!base) return;
     if(d.type==='remote-state'&&d.data){
       var x=d.data; x.lbl=lbl(); x.at=firebase.database.ServerValue.TIMESTAMP;
@@ -64877,7 +64895,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     var n=$('urNow'); if(!n||!target) return; var s=lastState;
     if(!s){ n.innerHTML='Bağlandı, durum bekleniyor…'; return; }
     n.innerHTML='<b>'+esc(s.n||'—')+'</b>'+(s.p?'▶ Oynuyor':'⏸ Durdu')+' · Ses %'+(s.v|0)+(s.vod&&s.d?' · '+Math.floor(s.t/60)+'/'+Math.floor(s.d/60)+' dk':'');
-    var rx=s.rx, st={ok:'✓ TV\'ye iletildi',fail:'⚠ İletilemedi',timeout:'⚠ TV İzle açılamadı/zaman aşımı'};
+    var rx=s.rx, st={ok:'✓ TV\'ye iletildi',fail:'⚠ İletilemedi',timeout:'⚠ TV İzle açılamadı/zaman aşımı','liste-yok':'⚠ TV\'de kanal listesi yüklenmemiş','kanal-yok':'⚠ Kanal TV listesinde bulunamadı',hata:'⚠ TV komutu uygulayamadı'};
     if(rx) n.innerHTML+='<br><small>Son komut: '+esc(rx.a)+' — '+(st[rx.st]||esc(rx.st))+'</small>';
     if(s.err) n.innerHTML+='<br><small style="color:#ff8a80">TV hatası: '+esc(s.err)+'</small>';
     var age=s.at?(Date.now()+offset-s.at):0;
