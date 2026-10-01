@@ -1,6 +1,22 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script>
+/* [fix: "kumanda odağı her basışta iki kare atlıyor"] Bazı TV kumandaları/WebView'lar tek basışa
+   birbirinin aynısı 2 keydown üretiyor. Tüm işleyicilerden ÖNCE (window capture) çalışır ve
+   aynı tuşun 75 ms içindeki, repeat olmayan ikinci olayını yutar. Basılı tutma (repeat) etkilenmez. */
+(function(){
+  var last={};
+  window.addEventListener('keydown',function(ev){
+    if(ev.repeat) return;
+    var k=ev.key;
+    if(k!=='ArrowUp'&&k!=='ArrowDown'&&k!=='ArrowLeft'&&k!=='ArrowRight'&&k!=='Enter'&&k!=='Select') return;
+    var now=Date.now();
+    if(last[k]&&now-last[k]<75){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+    last[k]=now;
+  },true);
+})();
+</script>
 <meta charset="UTF-8">
 <script>
 /* [fix: "ÜmitMod Store içinde son izlenen kanal/kaldığı yerden devam
@@ -16793,7 +16809,14 @@ function closeFmtModal(){
     if(ok){
       if(typing) return;
       if(isAct){ stop(); ae.click(); return; }
-      if(card){ stop(); card.click(); return; }
+      if(card){
+        stop();
+        const cri=parseInt(card.dataset.ri,10);
+        const fsNow=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
+        // Zaten oynayan kanalın kartında 2. OK: yayın animasyonla tam ekran olsun (liste gizlenir)
+        if(!fsNow&&cri===curIdx&&typeof window.umitAnimFullscreen==='function'){ window.umitAnimFullscreen(); return; }
+        card.click(); return;
+      }
       if(ae.tagName==='BUTTON'||ae.tagName==='A'||(ae.getAttribute&&ae.getAttribute('role')==='button')||ae.classList.contains('catbtn')){
         stop();
         const wasSide=!!ae.closest('#sidebar,#mob-cats');
@@ -21832,6 +21855,7 @@ function doFullscreen(){
     }catch(e){ usedRealApi=false; }
     if(!usedRealApi) applyFsFallback(true);
   } else {
+    window.__umitFsUserExit=Date.now();
     applyFsFallback(false);
     try{
       const exit=document.exitFullscreen||document.webkitExitFullscreen||document.mozCancelFullScreen;
@@ -21858,6 +21882,74 @@ document.addEventListener('fullscreenchange',function(){
   requestAnimationFrame(remeasure);
   setTimeout(remeasure,280);
 });
+
+
+/* [fix: "Tam ekranda Geri'ye basınca sadece kanal listesi kapansın, tam ekrandan çıkmasın"]
+   Tarayıcı/WebView, tam ekrandayken Geri/Esc tuşunu çoğu zaman sayfaya ULAŞTIRMADAN kendisi
+   tam ekrandan çıkarıyor. Kanal listesi (fs-open) açıkken ya da hemen az önce kapanmışken tam
+   ekran kendiliğinden bitmişse (doFullscreen/buton ile bilinçli çıkış DEĞİLSE) listeyi kapatıp
+   tam ekrana geri dönüyoruz; gerçek API reddederse CSS fallback devreye girer. Liste kapalıyken
+   Geri eskisi gibi tam ekrandan çıkarır. */
+(function(){
+  const cp=()=>document.getElementById('chpanel');
+  const listOpen=()=>{ const c=cp(); return !!c&&c.classList.contains('fs-open'); };
+  const realFs=()=>!!(document.fullscreenElement||document.webkitFullscreenElement);
+  let lastSeen=0, prevOpen=false, wasFs=realFs();
+  function note(){ const o=listOpen(); if(o||prevOpen) lastSeen=Date.now(); prevOpen=o; }
+  try{ const c=cp(); if(c) new MutationObserver(note).observe(c,{attributes:true,attributeFilter:['class']}); }catch(_){}
+  setInterval(note,150);
+  function onChange(){
+    const now=realFs();
+    if(wasFs&&!now){
+      const userExit=Date.now()-(window.__umitFsUserExit||0)<1500;
+      if(!userExit&&(listOpen()||Date.now()-lastSeen<1000)){
+        try{ if(listOpen()&&typeof closeFsChlist==='function') closeFsChlist(); }catch(_){}
+        const el=document.getElementById('app');
+        const back=()=>{ try{ applyFsFallback(true); }catch(_){} };
+        try{
+          const req=el.requestFullscreen||el.webkitRequestFullscreen;
+          if(!req) back();
+          else{ const p=req.call(el); if(p&&p.catch) p.catch(back); else setTimeout(()=>{ if(!realFs()) back(); },250); }
+        }catch(_){ back(); }
+      }
+    }
+    wasFs=now;
+  }
+  document.addEventListener('fullscreenchange',onChange);
+  document.addEventListener('webkitfullscreenchange',onChange);
+})();
+
+/* [istek: "kanal listesinde seçili kanalda 2. kez OK'a basınca yayın animasyonla büyüyüp tam
+   ekran olsun"] FLIP animasyonu: oynatıcının eski konumu kaydedilir, doFullscreen() sonrası
+   yeni konumdan eskisine dönük transform'dan 'none'a animasyon yapılır. */
+window.umitAnimFullscreen=function(){
+  const already=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
+  if(already) return false;
+  const pw=document.getElementById('pw');
+  const first=pw?pw.getBoundingClientRect():null;
+  try{ document.getElementById('chpanel').classList.remove('open'); }catch(_){}
+  doFullscreen();
+  if(!first||!pw||!pw.animate||first.width<20) return true;
+  const t0=performance.now();
+  (function wait(){
+    const r=pw.getBoundingClientRect();
+    if(Math.abs(r.width-first.width)<8&&Math.abs(r.height-first.height)<8){
+      if(performance.now()-t0<900) requestAnimationFrame(wait);
+      return;
+    }
+    requestAnimationFrame(function(){
+      const L=pw.getBoundingClientRect();
+      if(L.width<=0||L.height<=0) return;
+      pw.style.transformOrigin='0 0';
+      const a=pw.animate([
+        {transform:'translate('+(first.left-L.left)+'px,'+(first.top-L.top)+'px) scale('+(first.width/L.width)+','+(first.height/L.height)+')'},
+        {transform:'none'}
+      ],{duration:450,easing:'cubic-bezier(.22,.8,.2,1)'});
+      a.onfinish=a.oncancel=function(){ pw.style.transformOrigin=''; };
+    });
+  })();
+  return true;
+};
 
 /* ══ EKRAN YANSITMA (CAST) ══
    İKİ KATMANLI: önce Google Cast Web Sender SDK (chrome.cast/cast.framework)
@@ -30976,7 +31068,10 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     var now=Date.now(); if(now-lastAct<350) return; lastAct=now; /* donanımın ürettiği çift OK'u yut */
     var ri=f.__ri;
     closeMobileMenu(); if(typeof closeFsChlist==='function') closeFsChlist();
-    if(ri===curIdx&&vid&&!vid.paused&&vid.readyState>=2) return; /* zaten oynuyor: yeniden yükleme yok */
+    if(ri===curIdx&&vid&&!vid.paused&&vid.readyState>=2){ /* zaten oynuyor: yeniden yükleme yok; tam ekranda değilsek animasyonla tam ekran */
+      if(!(document.fullscreenElement||document.documentElement.classList.contains('fs-fallback'))&&window.umitAnimFullscreen) window.umitAnimFullscreen();
+      return;
+    }
     playIdx(ri);
   }
   document.addEventListener('keydown',function(ev){
