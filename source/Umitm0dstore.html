@@ -3711,6 +3711,11 @@
        tam üstünde ayrı bir katmanda dalgalanan bir Türk bayrağı duruyor — bayrak
        küple birlikte dönmüyor, kendi ekseninde sallanıyor (rüzgarda dalgalanma
        hissi). Ambient yeşil/mor ışık ve tipografi önceki tasarımdan korundu. */
+    /* [hızlı TV başlangıcı] Arka planda üyelik kontrolü sürerken authGate/splash
+       (login, "kontrol ediliyor", "onaylıyor" ekranları) asla görünmesin.
+       Kontrol olumsuz çıkarsa umitFastTvAbort() bu sınıfı kaldırır. */
+    html.umit-fast-tv #authGate,
+    html.umit-fast-tv #appSplashScreen { display: none !important; }
     #appSplashScreen {
       position: fixed;
       inset: 0;
@@ -15933,6 +15938,24 @@ body.low-perf .alarm-text {
         if (earlySplash) earlySplash.style.display = 'none';
       }
     } catch (e) { /* localStorage yoksa/erişilemezse splash normal akışta kalır */ }
+    // [yeni: HIZLI TV BAŞLANGICI] "TV İzle ile Başla: Açık" + bu cihazda daha önce
+    // ONAYLI üye görülmüşse: splash/login/"kontrol ediliyor" ekranlarının HİÇBİRİ
+    // gösterilmez, uygulama doğrudan TV İzle ile açılır (bkz. DOMContentLoaded).
+    // Üyelik (onaylı/ban/kick/oturum) kontrolü arka planda, kullanıcı kumanda/dokunma
+    // ile işlem yapmadığı bir anda başlar (bkz. umitFastTvWaitIdle). Sonuç olumsuzsa
+    // renderAuthUI() -> umitFastTvAbort() TV'yi kapatıp gereken ekranı gösterir.
+    // Bildirimden gelen derin bağlantılarda (forumTopic, dmUser...) ve TV QR oturum
+    // linkinde (?session=) hızlı mod devre dışıdır.
+    try {
+      if (localStorage.getItem('umitmodStartWithTv') === '1' &&
+          localStorage.getItem('umitmodApprovedSeen') === '1' &&
+          !/[?&](forumTopic|sohbetCat|liveUpdateRequest|dmUser|appComment|session)=/.test(location.search || '')) {
+        window.__umitFastTv = true;
+        document.documentElement.classList.add('umit-fast-tv');
+        var __fsp = document.getElementById('appSplashScreen');
+        if (__fsp) __fsp.style.display = 'none';
+      }
+    } catch (e) {}
   </script>
 
   <!-- Otomatik kurulum bilgilendirme banner'ı (native kurulum istemi vermeyen tarayıcılar için) -->
@@ -20961,6 +20984,55 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // içinde değil, splash'in GERÇEKTEN tamamen kalktığı (hideAppSplashScreen'in
     // DOM'dan splash.remove() yaptığı) andan sonra tetiklenen bu promise'e bağlı —
     // splash hâlâ görünürken veya fade-out'unu sürdürürken TV İzle asla başlamaz.
+    // ---- Hızlı TV başlangıcı yardımcıları ----
+    window.__umitLastInput = Date.now();
+    // Kumanda/dokunma etkinliği (ana sayfa + same-origin TV iframe'i). TV iframe'i
+    // ayrı bir pencere olduğundan olayları ana pencereye ulaşmaz; iframe'e de bağlanır.
+    function umitFastTvHookInput() {
+      const evs = ['keydown', 'keyup', 'pointerdown', 'touchstart', 'touchmove', 'wheel', 'mousemove'];
+      const mark = () => { window.__umitLastInput = Date.now(); };
+      const hook = (w) => {
+        try {
+          if (!w || w.__umitIdleHooked) return;
+          w.__umitIdleHooked = true;
+          evs.forEach(e => w.addEventListener(e, mark, { passive: true, capture: true }));
+        } catch (e) {}
+      };
+      hook(window);
+      return () => { const f = document.getElementById('tvIframe'); if (f) { try { hook(f.contentWindow); } catch (e) {} } };
+    }
+    // Kullanıcı işlem yapmıyorken (son girişten >= idleMs) çözülür; en geç maxWait'te
+    // zorla çözülür ki üyelik/ban kontrolü sonsuza dek ertelenmesin.
+    function umitFastTvWaitIdle() {
+      const minDelay = 1500, idleMs = 2000, maxWait = 20000;
+      const hookIframe = umitFastTvHookInput();
+      return new Promise(resolve => {
+        const t0 = Date.now();
+        const iv = setInterval(() => {
+          hookIframe();
+          const now = Date.now();
+          if (now - t0 >= maxWait || (now - t0 >= minDelay && now - window.__umitLastInput >= idleMs)) {
+            clearInterval(iv);
+            resolve();
+          }
+        }, 250);
+      });
+    }
+    // Arka plan kontrolü olumsuz (oturum yok / onaysız / ban / kick / e-posta doğrulanmamış)
+    // ya da hızlı açılış başarısız: TV'yi kapat, login/ban/onay ekranının önünü aç.
+    function umitFastTvAbort() {
+      if (!window.__umitFastTv) return;
+      window.__umitFastTv = false;
+      window.__umitFastTvOpened = false;
+      document.documentElement.classList.remove('umit-fast-tv');
+      try {
+        const tv = document.getElementById('tvView');
+        if (tv && tv.style.display !== 'none' && typeof closeTv === 'function') closeTv(true);
+      } catch (e) {}
+      const c = document.getElementById('appContent');
+      if (c) c.style.display = 'none';
+    }
+    window.umitFastTvAbort = umitFastTvAbort;
     let resolveSplashGone;
     const splashGonePromise = new Promise(res => { resolveSplashGone = res; });
     function hideAppSplashScreen() {
@@ -21018,6 +21090,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       await checkDevicePerformance();
       // Statik görsel/video kaynaklarını hemen ata
       loadStaticAssets();
+      // [hızlı TV başlangıcı] Splash/login/kontrol beklenmeden anında TV İzle (iyimser
+      // açılış). Gerçek üyelik kontrolü initializeApp() içinde, kullanıcı boştayken yapılır.
+      let umitFastTvOk = false;
+      if (window.__umitFastTv) {
+        try {
+          if (typeof openTv === 'function') {
+            const c0 = document.getElementById('appContent');
+            if (c0) c0.style.display = '';
+            const sp0 = document.getElementById('appSplashScreen');
+            if (sp0) sp0.remove();
+            resolveSplashGone();
+            openTv(true);
+            window.__umitFastTvOpened = true;
+            umitFastTvOk = true;
+          } else {
+            umitFastTvAbort();
+          }
+        } catch (e) {
+          console.warn('Hızlı TV başlangıcı başarısız, normal akışa dönülüyor:', e && e.message);
+          umitFastTvAbort();
+        }
+      }
       // [perf-fix] ÖNCEDEN: `await initializeApp()` burada TAM bitene kadar
       // splash-kapatma race'i (authFirstRenderPromise vs.) hiç başlamıyordu.
       // initializeApp() içinde auth zaten en ilk satırda (initFirebase→initAuth)
@@ -21056,7 +21150,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // olarak düşürülmedi çünkü çok kısa bir üst sınır, kötü/yavaş bağlantıda
       // gerçek onay/ban bilgisi gelmeden authGate'in varsayılan haliyle (ya da hiç)
       // görünmesine yol açıp aynı soruna geri dönebilir.
-      await Promise.race([
+      if (!umitFastTvOk) await Promise.race([
         authFirstRenderPromise,
         new Promise(resolve => setTimeout(resolve, 4000))
       ]);
@@ -21069,7 +21163,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // bir garanti olarak koşulsuz kapatıyoruz ki splash kalkıp da (yavaş/kopuk
       // network yüzünden) gerçek durum hâlâ bilinmiyorsa appContent kesinlikle görünmesin.
       const contentGuard = document.getElementById('appContent');
-      if (contentGuard && authFirstRenderResolve) contentGuard.style.display = 'none';
+      if (!umitFastTvOk && contentGuard && authFirstRenderResolve) contentGuard.style.display = 'none';
       hideAppSplashScreen();
       // initializeApp()'in geri kalanı (bildirimler, install modal, fetchApps vb.)
       // splash kapandıktan sonra da arka planda bitmeye devam etsin; burada
@@ -21080,6 +21174,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     
     // Ana başlatma fonksiyonu
     async function initializeApp() {
+      // [hızlı TV başlangıcı] TV zaten açıldı: Firebase/auth (üyelik-ban kontrolü) ve
+      // diğer ağır başlangıç işleri, kullanıcı kumanda/dokunma ile işlem yapmadığı
+      // bir ana ertelenir — böylece açılışta ve kanal gezinirken arayüz kasmaz.
+      if (window.__umitFastTv && window.__umitFastTvOpened) {
+        await umitFastTvWaitIdle();
+      }
       // Firebase'i başlat (indirme sayacı + puanlama için)
       initFirebase();
       
@@ -21212,7 +21312,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // (banned/kicked/onay bekliyor gibi TV İzle'nin zaten tetiklenmeyeceği
           // durumlar hariç) bu promise pratikte anında çözülür, geciken sadece
           // QR/kod onay geçişi senaryosudur.
-          Promise.all([splashGonePromise, waitForAuthGateReallyClosed()]).then(() => openTv(true));
+          if (!window.__umitFastTvOpened) {
+            Promise.all([splashGonePromise, waitForAuthGateReallyClosed()]).then(() => openTv(true));
+          }
         } else {
           const lastTab = umitmodGetLastTab();
           if (lastTab === 'forum') openForum();
@@ -26449,6 +26551,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto, banReason, wasGhost, ghostInfo) {
+      // [hızlı TV başlangıcı] Arka plan kontrolünün sonucu: yalnızca "oturum var +
+      // onaylı + banlı/kicklı değil + e-posta doğrulanmış" ise TV açık kalır; aksi
+      // halde TV kapatılır ve aşağıdaki dal (login/onay bekliyor/ban/kick) gösterilir.
+      if (window.__umitFastTv) {
+        let fastOk = false;
+        try { fastOk = !!(user && approved && !banned && !kicked && !needsEmailVerification(user)); } catch (e) {}
+        if (!fastOk) umitFastTvAbort();
+      }
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
       // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] renderAuthUI HER
