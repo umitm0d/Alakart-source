@@ -17741,8 +17741,15 @@ function streamLoadImmediate(rawUrl){
       //   minRetryCount=3, maxRetryDelay=5000ms, baseDelay=1000ms.
       // Web ortamında: 2 deneme × ~2.2sn = en fazla ~4.4sn bekleme;
       // gerçekten yanıtsız kaynakta hızla fallback'e (proxy/mpegts) geçilir.
-      fragLoadingMaxRetry:2,
-      fragLoadingRetryDelay:100,
+      // [fix: "HLS hatası: networkError / fragLoadError (fatal)"] Xtream/IPTV
+      // canlı akışlarında segment (.ts) istekleri anlık 404/timeout/bağlantı
+      // sıfırlaması verebiliyor; 2 deneme × 100ms çok çabuk pes edip hemen
+      // fatal sayıyor, yayın proxy zincirine boşuna düşüyordu. Segment için
+      // daha sabırlı (5 deneme, artan bekleme, en fazla 4sn); manifest
+      // tarafı hızlı fallback için olduğu gibi kısa kaldı.
+      fragLoadingMaxRetry:5,
+      fragLoadingRetryDelay:300,
+      fragLoadingMaxRetryTimeout:4000,
       manifestLoadingMaxRetry:1,
       manifestLoadingRetryDelay:100,
       manifestLoadingTimeOut:2200,
@@ -17893,16 +17900,26 @@ function streamLoadImmediate(rawUrl){
          işe yaramaz (sunucu yine aynı TS'i döndürür) — bu dal atlanır. */
       if(d.type===Hls.ErrorTypes.NETWORK_ERROR && !isFormatMismatch){
         networkErrorCount++;
-        if(networkErrorCount<=1){
+        // Segment hataları geçici olabilir → 3 kez artan beklemeyle startLoad;
+        // manifest/level hataları eskisi gibi 1 deneme (hızlı fallback).
+        const _isFragErr=(d.details===Hls.ErrorDetails.FRAG_LOAD_ERROR||d.details===Hls.ErrorDetails.FRAG_LOAD_TIMEOUT);
+        if(networkErrorCount<=(_isFragErr?3:1)){
           setStatus('Bağlantı yeniden deneniyor...','buf');
-          setTimeout(()=>{ try{ if(hls) hls.startLoad(); }catch(e){} },200);
+          setTimeout(()=>{ try{ if(hls) hls.startLoad(); }catch(e){} },_isFragErr?400*networkErrorCount:200);
           return;
         }
       }
 
       if(fallbackDone)return;
       fallbackDone=true;
-      console.error('HLS hatası:',d);
+      {
+        // Kök nedeni görmek için: HTTP kodu (0 = CORS/ağ engeli, 401/403 = reddedildi,
+        // 404 = segment yok, 509/429 = bağlantı sınırı) ve hatalı URL tek satırda.
+        const _code=(d.response&&d.response.code!=null)?d.response.code:'?';
+        const _eu=(d.frag&&d.frag.url)||d.url||streamUrl;
+        try{ window.__lastHlsErr={details:d.details,code:_code,url:_eu,at:Date.now()}; }catch(_){}
+        console.error('HLS hatası:',d,'| details='+d.details+' | HTTP='+_code+' | url='+_eu);
+      }
       hls.destroy();hls=null;
 
       if(isFormatMismatch && !tsWrapTried){
