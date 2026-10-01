@@ -8430,6 +8430,7 @@ const SXE_RE=/\bS\s*(\d{1,2})\s*[\s.:xXeEbB]{0,2}\s*(?:B|E)\s*(\d{1,3})\b/i;
    yok — bu yüzden ayrı bir regex: başlığın SONUNDA "N. Bölüm"/"Bölüm N"
    arar, bulursa sezon=1 kabul edilir. */
 const BOLUM_ONLY_RE=/(\d{1,4})\s*\.?\s*Bölüm\b|\bBölüm\s*(\d{1,4})\b/i;
+const SEZON_RE=/^(.+?)\s*[-–—:]\s*(?:(\d{1,2})\s*\.\s*Sezon|Sezon\s*(\d{1,2}))(?:\s*[-–—:]\s*(.+))?$/i;
 function matchSeasonEpisode(name,group){
   const m=name.match(SXE_RE);
   if(m) return {season:parseInt(m[1],10),episode:parseInt(m[2],10)};
@@ -8439,6 +8440,14 @@ function matchSeasonEpisode(name,group){
   // listesine düşüyordu] BOLUM_ONLY_RE'ye sadece grup zaten "Dizi/Series"
   // ise güveniyoruz — "Movies" gibi açıkça film grubundaki başlıklarda
   // isimde tesadüfen geçen "Bölüm N" ifadesi artık dizi bölümü SAYILMAZ.
+  // [fix: \"Doctor Who - Sezon 1 - Rose\" gibi bölümler CANLI görünüyor]
+  // \"<Dizi> - Sezon N - <Bölüm Adı>\" kalıbında bölüm numarası YOK; sezon
+  // numarası var. Film grubunda değilse dizi bölümü sayılır, bölüm no'yu
+  // split fonksiyonu sıraya göre verir (auto:true).
+  if(!isFilmGroup(group)){
+    const z=name.replace(/\s*⭐\s*[\d.]+\s*$/,'').match(SEZON_RE);
+    if(z) return {season:parseInt(z[2]||z[3],10),episode:0,auto:true,seriesName:z[1].trim(),title:(z[4]||'').trim()};
+  }
   if(!isDiziGroup(group)) return null;
   const b=name.match(BOLUM_ONLY_RE);
   if(b) return {season:1,episode:parseInt(b[1]||b[2],10)};
@@ -8454,7 +8463,7 @@ function splitEmbedVodFromChannels(chs){
       // dizi bölümü: "NCIS: Los Angeles - S1 B01 ⭐ 7.5" -> seri adı + rating ayrıştır
       // "Altı Üstü İstanbul – 1. Bölüm" gibi BOLUM_ONLY_RE eşleşmelerinde de
       // aynı şekilde "– N. Bölüm" kısmı isimden çıkarılır.
-      const stripped=c.name
+      const stripped=se.auto?se.seriesName:c.name
         .replace(/⭐\s*[\d.]+\s*$/,'')
         .replace(SXE_RE,'')
         .replace(BOLUM_ONLY_RE,'')
@@ -8476,9 +8485,10 @@ function splitEmbedVodFromChannels(chs){
       const s=seriesMap.get(key);
       if(!s.poster && c.logo) s.poster=c.logo;
       if(!s.seasons.has(se.season)) s.seasons.set(se.season,[]);
+      if(se.auto) se.episode=s.seasons.get(se.season).length+1;
       s.seasons.get(se.season).push({
         id:'m3u_ep_'+i,
-        title:'Bölüm '+se.episode,
+        title:se.auto&&se.title?se.title:'Bölüm '+se.episode,
         episode_num:se.episode,
         season:se.season,
         url:c.url
@@ -27808,7 +27818,7 @@ setInterval(inject,4000);
     busy=true;
     var p;
     try{p=v.requestPictureInPicture();}catch(e){p=Promise.reject(e);}
-    p.then(function(){busy=false;try{localStorage.removeItem('umitPipErr');}catch(e){}})
+    p.then(function(){busy=false;window.__autoPipActive=true;try{localStorage.removeItem('umitPipErr');}catch(e){}})
      .catch(function(err){
        busy=false;
        try{localStorage.setItem('umitPipErr',(err&&err.name||'Hata')+': '+(err&&err.message||'')+' (readyState='+v.readyState+')');}catch(e){}
@@ -27825,16 +27835,34 @@ setInterval(inject,4000);
       if('mediaSession' in navigator)
         navigator.mediaSession.setActionHandler('enterpictureinpicture',function(){tryPip(0);});
     }catch(e){}
+    // [istek: \"sekmeden değiştirip geri dönünce PiP'ten çıksın, otomatik
+    // kendi playerımızda oynasın\"] Sayfa gizlenince (otomatik) PiP'e geçilmiş
+    // olabilir; geri dönüldüğünde (visible/focus/pageshow) PiP açıksa kapatıp
+    // videoyu sayfadaki oynatıcıda devam ettiriyoruz.
+    var leftPage=false;
+    function backFromPip(){
+      if(!leftPage&&!window.__autoPipActive) return;
+      var pe=document.pictureInPictureElement;
+      if(!pe){ leftPage=false; return; }
+      leftPage=false; window.__autoPipActive=false;
+      var wasPlaying=!v.paused;
+      Promise.resolve().then(function(){return document.exitPictureInPicture();}).catch(function(){})
+        .then(function(){ if(wasPlaying&&v.paused) try{v.play();}catch(e){} });
+    }
     document.addEventListener('visibilitychange',function(){
-      if(document.visibilityState==='hidden'){ tryPip(0); return; }
+      if(document.visibilityState==='hidden'){ leftPage=true; tryPip(0); return; }
+      backFromPip();
       try{
         var er=localStorage.getItem('umitPipErr');
         if(er&&!window.__pipErrShown&&!document.pictureInPictureElement&&typeof toast==='function'){window.__pipErrShown=1;toast('Otomatik PiP açılamadı — '+er+' | Store handler: '+(localStorage.getItem('umitPipFired')||'HİÇ TETİKLENMEDİ')+' | Store PiP: '+(localStorage.getItem('umitPipTop')||'-'),'warn');}
         localStorage.removeItem('umitPipErr');
       }catch(e){}
     });
-    window.addEventListener('blur',function(){ if(document.visibilityState==='hidden') tryPip(0); });
+    window.addEventListener('blur',function(){ if(document.visibilityState==='hidden'){ leftPage=true; tryPip(0); } });
+    window.addEventListener('focus',backFromPip);
+    window.addEventListener('pageshow',backFromPip);
     v.addEventListener('leavepictureinpicture',function(){
+      window.__autoPipActive=false;
       if(document.visibilityState==='hidden'&&!v.paused) try{v.play();}catch(e){}
     });
   }
