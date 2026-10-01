@@ -15518,6 +15518,7 @@ async function vodProbeSource(rawUrl){
     if(b.length>=1&&b[0]===0x47) return 'MPEG-TS (0x47)';
     if(b.length>=1&&b[0]===0x3C) return 'HTML/XML (hata sayfası olabilir)';
     if(b.length>=1&&b[0]===0x7B) return 'JSON (hata yanıtı olabilir)';
+    if(b.length>=7&&b[0]===0x23&&b[1]===0x45&&b[2]===0x58&&b[3]===0x54&&b[4]===0x4D&&b[5]===0x33&&b[6]===0x55) return 'HLS/M3U8 playlist (#EXTM3U)';
     return 'bilinmeyen imza';
   };
   const targets=[
@@ -15546,6 +15547,7 @@ async function vodProbeSource(rawUrl){
       const sg=sig(buf);
       res.status=r.status; res.ct=ct; res.sig=sg;
       res.ok=(r.status===200||r.status===206) && !/HTML|JSON/.test(sg);
+      res.hls=/HLS\/M3U8/.test(sg)||/mpegurl/i.test(ct);
       const isText=/text|json|html/i.test(ct);
       const body=isText?(' | gövde="'+new TextDecoder('utf-8',{fatal:false}).decode(buf).replace(/\s+/g,' ').slice(0,200)+'"'):'';
       vodDebugLog('TANI['+label+']: HTTP '+r.status+' | Content-Type='+ct+' | imza='+sg+' | ilk baytlar='+hex(buf.slice(0,16))+body, res.ok?'info':'warn');
@@ -15555,6 +15557,32 @@ async function vodProbeSource(rawUrl){
     return res;
   };
   return Promise.all(targets.map(one));
+}
+function vodPlayHlsFromProbe(hlsUrl,originalUrl,vodOpts){
+  try{ if(hls){hls.destroy();} }catch(e){}
+  hls=null;
+  try{ vid.pause();vid.removeAttribute('src');vid.load(); }catch(e){}
+  showSpin(true); setStatus('HLS ile bağlanıyor...','buf');
+  const h=new Hls({enableWorker:true,maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:30,
+    xhrSetup:function(xhr){xhr.withCredentials=false;}});
+  hls=h;
+  let settled=false;
+  h.on(Hls.Events.MANIFEST_PARSED,()=>{
+    settled=true;
+    try{resetVsQualityOnLoad();}catch(e){}
+    if(!vid._resumePending)vid.play().catch(()=>{});
+    showSpin(false);setStatus(curPlayItem?curPlayItem.name:'','ok');try{setFit(curFit);}catch(e){}
+  });
+  h.on(Hls.Events.ERROR,(_,d)=>{
+    if(!d.fatal)return;
+    vodDebugLog('probe-HLS FATAL: type='+d.type+' details='+d.details,'error');
+    if(settled && d.type===Hls.ErrorTypes.NETWORK_ERROR){ try{h.startLoad();}catch(e){} return; }
+    if(settled && d.type===Hls.ErrorTypes.MEDIA_ERROR){ try{h.recoverMediaError();}catch(e){} return; }
+    try{h.destroy();}catch(e){} if(hls===h)hls=null;
+    vodFinalFallback(originalUrl,vodOpts);
+  });
+  setTimeout(()=>{ if(!settled && hls===h){ try{h.destroy();}catch(e){} hls=null; vodFinalFallback(originalUrl,vodOpts); } },12000);
+  try{ h.attachMedia(vid); h.loadSource(hlsUrl); }catch(e){ vodFinalFallback(originalUrl,vodOpts); }
 }
 function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
   if(step===0 && !retried){ vodFormatErrorStreak=0; vodProbeRan=false; }
@@ -15643,6 +15671,15 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
           const okT=pr.find(r=>r.ok);
           if(okT){
             vodDebugLog('TANI sonucu: ['+okT.label+'] geçerli yanıt veriyor → native oynatma bu yolla deneniyor','info');
+            // [fix: "Xtream linkli yayınlar gömülüyken oynatılmıyor"] Log kanıtı: resolver
+            // HTTP 200 + application/vnd.apple.mpegurl (#EXTM3U) dönüyor, yani yanıt bir HLS
+            // PLAYLIST'i. Bunu native <video>'ya vermek Chrome/WebView'da her zaman code:4
+            // (format hatası) veriyordu. HLS yanıtı hls.js ile oynatılır.
+            if(okT.hls && typeof Hls!=='undefined' && Hls.isSupported()){
+              vodDebugLog('TANI: yanıt HLS playlist → hls.js ile oynatılıyor','info');
+              vodPlayHlsFromProbe(okT.url,originalUrl,vodOpts);
+              return;
+            }
             vodPlayDirectWithFallback(originalUrl,okT.url,3,false,vodOpts);
             return;
           }
