@@ -62345,6 +62345,88 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } catch (e) {}
         return out;
       }
+      // [fix: "düşük performans modunda TV İzle yükleme ekranında logo titriyor"]
+      // Yükleme ekranındaki (logo + halka + "Liste doğrudan yükleniyor...") sürekli
+      // animasyonlar (glow/titreşim/dönme) düşük performanslı cihazlarda kare
+      // atlayıp logoyu titretiyordu. TV İzle kaynağı build'de ayrı gömüldüğünden
+      // seçicilerine bağımlı olmadan, srcdoc'a küçük bir betik eklenir: düşük
+      // performans/TV modunda yükleme katmanını metninden bulur ve içindeki
+      // (ilerleme çubuğu hariç) tüm sonsuz animasyon/filtre/gölge titreşimlerini durdurur.
+      function tvInjectLiteLoaderFix(html) {
+        try {
+          const code = '(' + function () {
+            function isLite() {
+              try {
+                var pd = parent.document;
+                return pd.body.classList.contains('low-perf') || pd.documentElement.classList.contains('tv-device');
+              } catch (e) { return false; }
+            }
+            var t0 = Date.now(), pending = false;
+            function isBar(el) {
+              var r = el.getBoundingClientRect();
+              return r.height <= 10 || /bar|prog|fill|track/i.test((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''));
+            }
+            function findOverlay() {
+              var w = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+              var n;
+              while ((n = w.nextNode())) {
+                var tx = (n.nodeValue || '').toLocaleLowerCase('tr-TR');
+                if (tx.indexOf('yükleniyor') < 0) continue;
+                var el = n.parentElement;
+                while (el && el !== document.body) {
+                  var cs = getComputedStyle(el), r = el.getBoundingClientRect();
+                  if ((cs.position === 'fixed' || cs.position === 'absolute') && r.width >= innerWidth * 0.9 && r.height >= innerHeight * 0.6) return el;
+                  el = el.parentElement;
+                }
+                return n.parentElement && n.parentElement.parentElement;
+              }
+              return null;
+            }
+            function calm() {
+              pending = false;
+              if (!isLite()) return;
+              var ov = findOverlay();
+              if (!ov) return;
+              var list = [ov].concat(Array.prototype.slice.call(ov.querySelectorAll('*')));
+              for (var i = 0; i < list.length; i++) {
+                var el = list[i];
+                if (el.dataset && el.dataset.umitCalm === '1') continue;
+                var cs = getComputedStyle(el);
+                var animated = cs.animationName && cs.animationName !== 'none';
+                var heavy = (cs.filter && cs.filter !== 'none') || (cs.backdropFilter && cs.backdropFilter !== 'none');
+                if (!animated && !heavy) continue;
+                if (el.dataset) el.dataset.umitCalm = '1';
+                if (animated && !isBar(el)) el.style.setProperty('animation', 'none', 'important');
+                if (heavy) { el.style.setProperty('filter', 'none', 'important'); el.style.setProperty('backdrop-filter', 'none', 'important'); }
+                el.style.setProperty('will-change', 'auto', 'important');
+                el.style.setProperty('transition', 'none', 'important');
+              }
+              // Logo katmanını sabit/pürüzsüz çiz (yeniden boyama titremesini engelle)
+              var imgs = ov.querySelectorAll('img, canvas, svg');
+              for (var j = 0; j < imgs.length; j++) {
+                imgs[j].style.setProperty('backface-visibility', 'hidden', 'important');
+                imgs[j].style.setProperty('image-rendering', 'auto', 'important');
+              }
+            }
+            function schedule() {
+              if (pending || Date.now() - t0 > 30000) return;
+              pending = true;
+              setTimeout(calm, 200);
+            }
+            function start() {
+              schedule();
+              try { new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] }); } catch (e) {}
+              var iv = setInterval(function () { if (Date.now() - t0 > 30000) clearInterval(iv); else schedule(); }, 1000);
+            }
+            if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+          }.toString() + ')();';
+          const tag = '\x3cscript>' + code + '\x3c/script>';
+          if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + tag);
+          return tag + html;
+        } catch (e) {
+          return html;
+        }
+      }
       function tvInjectStorageSnapshot(html) {
         try {
           const snap = JSON.stringify(tvCollectPersistedStorage());
@@ -62463,6 +62545,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // [perf] 700KB+ base64 çözümü bir kez yapılır, sonraki yenile/yeniden açılışlarda önbellekten.
           let html = await tvDecodeHtmlOnce(srcEl);
           html = tvInjectStorageSnapshot(html);
+          html = tvInjectLiteLoaderFix(html);
           iframe.addEventListener('load', () => {
             tvIframeReady = true;
             if (overlay) overlay.style.display = 'none';
