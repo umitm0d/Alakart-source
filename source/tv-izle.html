@@ -10,7 +10,8 @@
   window.addEventListener('keydown',function(ev){
     if(ev.repeat) return;
     var k=ev.key;
-    if(k!=='ArrowUp'&&k!=='ArrowDown'&&k!=='ArrowLeft'&&k!=='ArrowRight'&&k!=='Enter'&&k!=='Select') return;
+    if(k!=='ArrowUp'&&k!=='ArrowDown'&&k!=='ArrowLeft'&&k!=='ArrowRight'&&k!=='Enter'&&k!=='Select'&&
+       k!=='ChannelUp'&&k!=='ChannelDown'&&k!=='MediaTrackNext'&&k!=='MediaTrackPrevious') return;
     var now=Date.now();
     if(last[k]&&now-last[k]<75){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
     last[k]=now;
@@ -19421,8 +19422,41 @@ function updVolIcon(v){
   if(ghp) ghp.setAttribute('d',d);
 }
 function toggleMute(){vid.muted=!vid.muted;updVolIcon(vid.muted?0:vid.volume);}
-function nextCh(){let n=curIdx+1;if(n>=channels.length)n=0;playIdx(n);}
-function prevCh(){let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
+/* [fix: "kumandayla kanal değiştirirken 1. kanaldan 3. kanala atlıyor"]
+   KÖK NEDEN (2 ayrı mekanizma):
+   (a) Ana keydown işleyicisi ArrowUp/ArrowDown için ev.repeat'e HİÇ bakmıyordu. TV kumandaları
+       (IR/BT → Android input → WebView) normal bir basışta bile ~100-500 ms sonra otomatik
+       tekrar (repeat=true) olayı üretebiliyor; her biri ayrı bir nextCh() çağırıyor → 1→3.
+       Baştaki 75 ms'lik tekrar filtresi repeat olaylarını bilerek geçiriyordu.
+   (b) Aynı basış birden fazla yoldan gelebiliyor (kumanda keydown + Store 'store-key' iletimi +
+       MediaSession 'nexttrack' + ChannelUp/MediaTrackNext). Her yol kendi nextCh()'ini çağırıyordu.
+   ÇÖZÜM: (1) __zapKeyOk(ev): tuş kaynaklı geçişte repeat olayları ilk 600 ms yutulur (tek basış =
+   tek kanal), gerçek basılı tutmada 350 ms'de bir ilerler; 250 ms içindeki ikinci "yeni basış"
+   çift olay sayılır. (2) nextCh/prevCh içinde yol-bağımsız asgari aralık (ZAP_MIN_GAP). */
+var ZAP_MIN_GAP=250, ZAP_HOLD_DELAY=600, ZAP_HOLD_STEP=350;
+var __zk={down:0,last:0,zap:0};
+function __zapKeyOk(ev){
+  const n=Date.now();
+  const fresh=!ev||!ev.repeat||(n-__zk.last>700); // olay akışında boşluk = tuş bırakılıp yeniden basıldı
+  __zk.last=n;
+  if(fresh){
+    __zk.down=n;
+    if(n-__zk.zap<ZAP_MIN_GAP) return false;      // çift olay
+    __zk.zap=n; return true;
+  }
+  if(n-__zk.down<ZAP_HOLD_DELAY) return false;     // basış sonrası gelen sahte repeat'ler
+  if(n-__zk.zap<ZAP_HOLD_STEP) return false;       // basılı tutma hızı
+  __zk.zap=n; return true;
+}
+window.__zapKeyOk=__zapKeyOk;
+var __zapLast=0;
+function __zapGate(){
+  const n=Date.now();
+  if(n-__zapLast<ZAP_MIN_GAP) return false;
+  __zapLast=n; return true;
+}
+function nextCh(){if(!__zapGate())return;let n=curIdx+1;if(n>=channels.length)n=0;playIdx(n);}
+function prevCh(){if(!__zapGate())return;let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
 
 /* ══ MEDIA SESSION (araç konsolu / Bluetooth AVRCP / kulaklık / kilit
    ekranı medya tuşları) ══
@@ -21439,8 +21473,8 @@ document.addEventListener('keydown',ev=>{
     // ters... tek basışta yukarı sonraki kanala, aşağı önceki kanala
     // geçsin"] Önceden ArrowUp→prevCh() ve ArrowDown→nextCh() idi (ters).
     // Artık ArrowUp sonraki kanala, ArrowDown önceki kanala geçiyor.
-    case'ArrowUp':ev.preventDefault();nextCh();break;
-    case'ArrowDown':ev.preventDefault();prevCh();break;
+    case'ArrowUp':ev.preventDefault();if(__zapKeyOk(ev))nextCh();break;
+    case'ArrowDown':ev.preventDefault();if(__zapKeyOk(ev))prevCh();break;
     case'ArrowLeft':
       ev.preventDefault();
       // [fix: "Sesi dinliyorum modali açıkken sol tuşa basinca kapansın
@@ -29081,7 +29115,7 @@ document.addEventListener('keydown',function(ev){
   if(chk==='ChannelUp'||chk==='ChannelDown'){
     block(ev);
     var nowC=Date.now();
-    if(live()&&(ev.repeat||nowC-(window.__tvxChT||0)>=120)){
+    if(live()&&window.__zapKeyOk(ev)){
       window.__tvxChT=nowC;
       try{ if(chk==='ChannelUp')nextCh(); else prevCh(); }catch(e){}
     }
@@ -29102,15 +29136,15 @@ document.addEventListener('keydown',function(ev){
         if(vod()){block(ev);seekPress(-1,ev.repeat);return;}
         break;
       case 'MediaTrackNext':
-        if(live()){block(ev);try{nextCh();}catch(e){}return;}
+        if(live()){block(ev);try{if(window.__zapKeyOk(ev))nextCh();}catch(e){}return;}
         if(vod()){block(ev);seekPress(1,ev.repeat);return;}
         break;
       case 'MediaTrackPrevious':
-        if(live()){block(ev);try{prevCh();}catch(e){}return;}
+        if(live()){block(ev);try{if(window.__zapKeyOk(ev))prevCh();}catch(e){}return;}
         if(vod()){block(ev);seekPress(-1,ev.repeat);return;}
         break;
-      case 'ChannelUp':block(ev);if(live()){try{nextCh();}catch(e){}}return;
-      case 'ChannelDown':block(ev);if(live()){try{prevCh();}catch(e){}}return;
+      case 'ChannelUp':block(ev);if(live()&&window.__zapKeyOk(ev)){try{nextCh();}catch(e){}}return;
+      case 'ChannelDown':block(ev);if(live()&&window.__zapKeyOk(ev)){try{prevCh();}catch(e){}}return;
     }
   }
 
