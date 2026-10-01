@@ -64649,21 +64649,42 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     deliver(c);
   }
+  var receiving=false, recvOff=null, okToast=false;
+  function toast(t){
+    var e=document.createElement('div');
+    e.style.cssText='position:fixed;right:16px;top:16px;z-index:10100;background:#0d1117;color:#e6edf3;border:1px solid #2b3445;border-radius:12px;padding:10px 14px;font-size:14px;box-shadow:0 6px 18px rgba(0,0,0,.5)';
+    e.textContent=t; document.body.appendChild(e); setTimeout(function(){ e.remove(); },5000);
+  }
   function startReceiver(){
+    if(receiving||!base) return; receiving=true;
     var d=base.child('devs/'+DEV);
-    d.set({lbl:lbl(),at:firebase.database.ServerValue.TIMESTAMP}); d.onDisconnect().remove();
+    d.set({lbl:lbl(),at:firebase.database.ServerValue.TIMESTAMP}).then(function(){
+      if(!okToast){ okToast=true; toast('📱 Kumanda hazır ('+lbl()+')'); }
+    }).catch(function(e){ receiving=false; diag='Alıcı kaydı reddedildi: '+(e&&e.code||e); toast('⚠ Kumanda: '+diag); });
+    d.onDisconnect().remove();
     var q=base.child('cmd/'+DEV);
-    on(q,'child_added',function(s){
+    var fn=function(s){
       var c=s.val(); s.ref.remove();
       if(!c||!c.a) return;
       if(Date.now()+offset-(c.ts||0)>20000) return; // bayat komut
       handle(c);
-    });
+    };
+    q.on('child_added',fn); recvOff=function(){ q.off('child_added',fn); };
   }
-  function stopReceiver(){ try{ base.child('devs/'+DEV).remove(); }catch(e){} }
+  function stopReceiver(){
+    if(!receiving) return; receiving=false;
+    if(recvOff){ recvOff(); recvOff=null; }
+    try{ base.child('devs/'+DEV).remove(); }catch(e){}
+  }
+  /* Alıcı olma koşulu: TV kutusu, elle işaretlenmiş cihaz VEYA TV İzle açık olan herhangi bir cihaz */
+  function syncRecv(){
+    if(!approved||!base) return;
+    var want=recv||isTvBox||tvViewOpen();
+    if(want&&!receiving) startReceiver(); else if(!want&&receiving) stopReceiver();
+  }
 
   window.addEventListener('message',function(ev){
-    var d=ev.data; if(!d||d.source!=='umitmod-tv'||!approved||!recv||!base) return;
+    var d=ev.data; if(!d||d.source!=='umitmod-tv'||!approved||!receiving||!base) return;
     if(d.type==='remote-ready'){
       tvReady=true; var q=queue; queue=[]; q.forEach(function(c){ deliver(c); });
     }else if(d.type==='remote-state'&&d.data){
@@ -64746,10 +64767,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     $('urQ').oninput=renderList;
     $('urDev').onchange=function(){ pick($('urDev').value); };
     $('urList').onclick=function(e){ var r=e.target.closest('div[data-i]'); if(!r) return; send('play-idx',{i:+r.dataset.i,n:listNames[+r.dataset.i]}); };
-    var rc=$('urRecv'); rc.checked=recv; rc.onchange=function(){ recv=rc.checked; localStorage.setItem('umitmod_remote_recv',recv?'1':'0'); detach(); watchAll(); if(recv) startReceiver(); else stopReceiver(); status(recv?'Bu cihaz artık alıcı':'Alıcılık kapatıldı'); };
+    var rc=$('urRecv'); rc.checked=recv; rc.onchange=function(){ recv=rc.checked; localStorage.setItem('umitmod_remote_recv',recv?'1':'0'); syncRecv(); status(recv?'Bu cihaz artık alıcı':'Alıcılık kapatıldı'); };
   }
   function renderDevs(){
-    var s=$('urDev'); if(!s) return; var ids=Object.keys(devs).filter(function(k){ return k!==DEV||recv; });
+    var s=$('urDev'); if(!s) return; var ids=Object.keys(devs).filter(function(k){ return k!==DEV; });
     s.innerHTML=ids.length?ids.map(function(k){ return '<option value="'+esc(k)+'">'+esc(devs[k].lbl||'Cihaz')+(k===DEV?' (bu cihaz)':'')+'</option>'; }).join(''):'<option value="">Alıcı yok</option>';
     if(!target||!devs[target]) target=ids[0]||null;
     if(target) s.value=target;
@@ -64793,17 +64814,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     var v=$('urView'), panel=v&&v.style.display==='flex';
     f.style.display=(fabWanted&&!isTvBox&&(tvViewOpen()||panel))?'block':'none';
   }
-  setInterval(syncFab,600);
+  setInterval(function(){ syncFab(); syncRecv(); },600);
   function openRemote(){ build(); $('urView').style.display='flex'; renderDevs(); if(!approved) $('urNow').innerHTML='⚠ '+esc(diag); }
   window.umitRemoteOpen=openRemote;
 
   /* ───────── oturum / onay takibi ───────── */
   var diag='Başlatılıyor…';
   function init(u){
-    detach(); tOffs.forEach(function(f){ f(); }); tOffs=[]; approved=false; uid=null; base=null;
+    stopReceiver(); detach(); tOffs.forEach(function(f){ f(); }); tOffs=[]; approved=false; uid=null; base=null;
     fabWanted=false; syncFab();
     if(!u){ diag='Giriş yapılmamış'; return; }
+    /* TV girişi (PIN / QR) özel token ile yapılır → Google sağlayıcısı olmaz.
+       Böyle oturumlar otomatik alıcı olur; kullanıcı elle kapattıysa ('0') dokunulmaz. */
+    try{
+      if(!isTvBox&&localStorage.getItem('umitmod_remote_recv')===null&&(!u.providerData||u.providerData.length===0)){
+        recv=true; localStorage.setItem('umitmod_remote_recv','1');
+      }
+    }catch(e){}
     db=firebase.database(); uid=u.uid; build();
+    var rcb=$('urRecv'); if(rcb) rcb.checked=recv;
     /* Buton giriş yapan herkese görünür; neden çalışmadığı kumanda ekranında yazar */
     fabWanted=true; syncFab();
     diag='Onay kontrol ediliyor…';
@@ -64812,7 +64841,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if(uid!==u.uid) return;
       if(s.val()!==true){ diag='Hesabın onaylı üye değil (approved=true değil).'; return; }
       approved=true; diag='Hazır'; base=db.ref('users/'+uid+'/remote');
-      watchAll(); if(recv) startReceiver();
+      watchAll(); syncRecv();
       base.child('devs').once('value').catch(function(e){ diag='Firebase kuralı reddetti: '+(e&&e.code||e)+' — rules dosyasını yayınladın mı?'; renderDevs(); });
     }).catch(function(e){ diag='Onay okunamadı: '+(e&&e.code||e); });
   }
