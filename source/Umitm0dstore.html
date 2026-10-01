@@ -32097,9 +32097,51 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return res.json().catch(() => null);
     }
 
+    let deviceLimitKeyHandler = null;
     function hideDeviceLimitGate() {
+      if (deviceLimitKeyHandler) {
+        window.removeEventListener('keydown', deviceLimitKeyHandler, true);
+        deviceLimitKeyHandler = null;
+      }
       const el = document.getElementById('deviceLimitGate');
       if (el) el.remove();
+    }
+
+    // [istek: "Cihaz sınırı aşıldı modalına kumanda d-pad desteği"] Modal açıkken ↑↓←→ butonlar
+    // arasında gezinir, OK/Enter odaktaki butona basar (Kaldır / Çıkış yap). Tuşlar window
+    // capture'da yakalanıp başka dinleyicilere (Store D-pad ızgarası, TV rölesi) gitmesi engellenir.
+    function installDeviceLimitDpad(gate) {
+      const KC = { 19: 'ArrowUp', 20: 'ArrowDown', 21: 'ArrowLeft', 22: 'ArrowRight', 23: 'Enter', 66: 'Enter', 13: 'Enter' };
+      let lastKey = '', lastAt = 0;
+      const items = () => Array.from(gate.querySelectorAll('button')).filter(b => !b.disabled && b.offsetParent !== null);
+      const focusBtn = (b) => { if (!b) return; try { b.focus({ preventScroll: false }); b.scrollIntoView({ block: 'nearest' }); } catch (e) {} };
+      deviceLimitKeyHandler = function (ev) {
+        if (!document.body.contains(gate)) return;
+        let k = ev.key;
+        if ((!k || k === 'Unidentified' || k === 'Dead') && KC[ev.keyCode]) k = KC[ev.keyCode];
+        const isNav = k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight';
+        const isOk = k === 'Enter' || k === 'Select' || k === 'OK' || ev.keyCode === 23 || ev.keyCode === 66;
+        const isBack = k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || k === 'Backspace' || ev.keyCode === 4;
+        if (!isNav && !isOk && !isBack) return;
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        // Aynı basışın çift gelmesine (gerçek tuş + gamepad kopyası) karşı kısa süreli filtre
+        const now = performance.now();
+        if (!ev.repeat && k === lastKey && now - lastAt < 90) return;
+        lastKey = k; lastAt = now;
+        const list = items(); if (!list.length) return;
+        const ae = document.activeElement;
+        let i = list.indexOf(ae);
+        if (isBack) { focusBtn(list[list.length - 1]); return; } // Geri: "Çıkış yap" butonuna götür
+        if (isOk) { if (i < 0) { focusBtn(list[0]); return; } list[i].click(); return; }
+        if (i < 0) { focusBtn(list[0]); return; }
+        if (k === 'ArrowDown' || k === 'ArrowRight') i = Math.min(list.length - 1, i + 1);
+        else i = Math.max(0, i - 1);
+        focusBtn(list[i]);
+      };
+      window.addEventListener('keydown', deviceLimitKeyHandler, true);
+      // İlk odak: ilk "Kaldır" butonu
+      setTimeout(() => { const l = items(); if (l.length && !gate.contains(document.activeElement)) focusBtn(l[0]); }, 60);
+      setTimeout(() => { const l = items(); if (l.length && !gate.contains(document.activeElement)) focusBtn(l[0]); }, 400);
     }
 
     function showDeviceLimitGate(user, currentDeviceId, devices, maxDevices) {
@@ -32124,6 +32166,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <button id="deviceLimitSignOutBtn" style="margin-top:10px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:9px 16px; font-size:12.5px; cursor:pointer;">Çıkış yap</button>
         </div>`;
       document.body.appendChild(gate);
+      // Kumanda odak halkası (TV'de hangi butonun seçili olduğu net görünsün)
+      const gateStyle = document.createElement('style');
+      gateStyle.textContent = '#deviceLimitGate button:focus{outline:3px solid #fff !important; outline-offset:2px; box-shadow:0 0 0 5px rgba(255,107,107,0.55); transform:scale(1.05);}';
+      gate.appendChild(gateStyle);
+      installDeviceLimitDpad(gate);
       gate.querySelectorAll('.deviceLimitRemoveBtn').forEach(btn => {
         btn.addEventListener('click', async () => {
           btn.disabled = true;
@@ -32138,11 +32185,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               showToast((result && result.error) || 'Cihaz kaldırılamadı', 'error');
               btn.disabled = false;
               btn.textContent = 'Kaldır';
+              try { btn.focus(); } catch (e2) {}
             }
           } catch (e) {
             showToast('Cihaz kaldırılamadı', 'error');
             btn.disabled = false;
             btn.textContent = 'Kaldır';
+            try { btn.focus(); } catch (e2) {}
           }
         });
       });
@@ -57257,6 +57306,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // dinleyicisi.
         target.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true }));
       }
+
+      /* [fix: "kanal listesinde kumanda ikişer ikişer atlıyor"] KÖK NEDEN: Philips/Android TV
+         kumandaları aynı d-pad basışını HEM gerçek klavye keydown'u HEM Gamepad API düğmesi
+         olarak bildirir. Gamepad köprüsü ikinci (sentetik) bir ok tuşu üretip aynı basışı
+         iki kez işletiyordu. Artık gerçek (isTrusted) bir ok/OK tuşu görüldüğünde aynı tuşun
+         gamepad kopyası bastırılır; kumanda klavye olarak çalıştığı sürece köprü devreye girmez. */
+      const realKeyAt = {};
+      let realKeySeen = 0;
+      window.addEventListener('keydown', (e) => {
+        if (!e.isTrusted) return;
+        const k = e.key;
+        if (k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight' || k === 'Enter' || k === 'Escape') {
+          realKeyAt[k] = performance.now(); realKeySeen++;
+        }
+      }, true);
+      const _gpFireKeyRaw = gpFireKey;
+      gpFireKey = function (key) {
+        const now = performance.now();
+        // Gerçek tuş zaten geldiyse ya da kumanda daha önce klavye olarak çalıştıysa köprüyü atla.
+        if (realKeySeen >= 1 && now - (realKeyAt[key] || 0) < 1500) return;
+        if (realKeySeen >= 2 && now - (realKeyAt._last || 0) < 8000) return;
+        // Gamepad olayı gerçek keydown'dan birkaç ms ÖNCE gelebilir: kısa bekle, gerçek tuş gelirse iptal.
+        const t0 = now;
+        setTimeout(() => {
+          if ((realKeyAt[key] || 0) >= t0 - 150) return;
+          _gpFireKeyRaw(key);
+        }, 70);
+      };
+      window.addEventListener('keydown', (e) => { if (e.isTrusted) realKeyAt._last = performance.now(); }, true);
 
       function pollGamepads() {
         const pads = (navigator.getGamepads && navigator.getGamepads()) || [];
