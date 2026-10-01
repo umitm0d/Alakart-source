@@ -3471,6 +3471,14 @@ html.vod-skin #umitMediaBtnBar{display:none!important;}
   outline:3px solid var(--acc3,#fbbf24);outline-offset:2px;
   box-shadow:0 0 0 5px rgba(251,191,36,.22);
 }
+#chpanel .chi:focus,#chpanel .chi:focus-visible,
+#sidebar .catbtn:focus,#sidebar .catbtn:focus-visible,#mob-cats .catbtn:focus,
+#chpanel-toolbar button:focus,#chpanel-toolbar button:focus-visible,
+#srch:focus,#srchMic:focus,#sidebar input:focus,#fsQuickPlMenu button:focus,#chpanel .chi-act-btn:focus{
+  outline:3px solid var(--acc3,#fbbf24)!important;outline-offset:-2px;
+  box-shadow:0 0 0 4px rgba(251,191,36,.28)!important;position:relative;z-index:3;
+}
+#chpanel .chi{ }
 #fmt-modal .fmt-close:focus,#fmt-modal .fmt-close:focus-visible{background:rgba(255,255,255,.08);border-radius:var(--r2,12px);}
 
 /* ══ HARİCİ OYNATICI DEVİR OVERLAY'İ ══
@@ -16105,6 +16113,278 @@ function closeFmtModal(){
   },true);
 })();
 
+
+/* ══ KANAL PANELİ KUMANDA DENETLEYİCİSİ ══
+   [fix: "Tam ekranda kanal listesinde kumanda ile kanala odak gidiyor ama OK
+   tuşu kanalı açmıyor; kategori / ızgara-liste butonu / arama kutusuna
+   kumanda ile odaklanılmıyor; sesli komut modalı ve kanal listesi açıkken
+   Geri tuşu kapatmıyor"]
+   Kök sebepler:
+   1) Genel d-pad ızgara betiği yalnızca html.tv-device varken çalışıyordu;
+      sınıf yoksa panel içinde yön tuşları hiçbir şey yapmıyordu.
+   2) Betik her odaklanabilir öğeyi (kartların içindeki kalem/klasör/EPG/kalp
+      butonları dahil) ızgaraya katıyordu; odak kartın yerine bu küçük
+      butonlara düşüyor, OK de kanal yerine o butonu çalıştırıyordu.
+   3) Sanal liste kart node'larını geri dönüştürdüğünden kaydırınca odak
+      başka kanala kayıyordu.
+   4) Geri tuşu: arama kutusundayken yok sayılıyor, GoBack/keyCode 4
+      gönderen kumandalar hiç tanınmıyor, sesli komut modalı kapanmıyordu.
+   Çözüm: panel açıkken odak panel içindeyse tuşlar CAPTURE aşamasında bu
+   denetleyiciye gider: kartlar arası gezinme indeks tabanlı (sanal listeye
+   uygun), diğer öğeler (kategori, ızgara/liste butonu, arama) konumsal. */
+(function(){
+  if(window.__chpNavInit) return; window.__chpNavInit=true;
+  const NONCARD_SEL='#sidebar button,#sidebar [tabindex]:not([tabindex="-1"]),#sidebar input,'
+    +'#mob-cats button,#mob-cats [tabindex]:not([tabindex="-1"]),#mob-cats input,'
+    +'#chpanel-search input,#chpanel-search button,#srchHist [tabindex]:not([tabindex="-1"]),#srchHist button,'
+    +'#chpanel-toolbar button,#fsQuickPlMenu button,#fsQuickPlMenu [tabindex]:not([tabindex="-1"])';
+  const FLIP_SEL='#chFlipEpgPane button,#chFlipEpgPane [tabindex]:not([tabindex="-1"])';
+  const BLOCK_IDS=['genPromptModal','catPickModal','chinfo-modal','resumeDelModal','libSearchModal','folderBrowserModal',
+    'wtwModal','detailModal','progReminderModal','appSettingsModal','catManageModal','childModeModal','actorModal','vdl-pw-ov','fmt-modal'];
+  function $(id){ return document.getElementById(id); }
+  function shown(el){
+    if(!el) return false;
+    const cs=getComputedStyle(el);
+    if(cs.display==='none'||cs.visibility==='hidden') return false;
+    return el.classList.contains('show')||cs.display!=='none';
+  }
+  function modalOpen(){
+    for(const id of BLOCK_IDS){
+      const el=$(id); if(!el) continue;
+      if(id==='actorModal'||id==='fmt-modal'||id==='progReminderModal'||id==='appSettingsModal'||id==='catManageModal'||id==='childModeModal'||id==='genPromptModal'||id==='catPickModal'||id==='chinfo-modal'||id==='folderBrowserModal'||id==='libSearchModal'||id==='resumeDelModal'){
+        if(el.classList.contains('show')) return true;
+      } else if(shown(el)) return true;
+    }
+    return false;
+  }
+  function rectOk(el){
+    const r=el.getBoundingClientRect();
+    if(r.width<=0||r.height<=0) return null;
+    const cs=getComputedStyle(el);
+    if(cs.visibility==='hidden'||cs.display==='none') return null;
+    return r;
+  }
+  function onScreen(r){ return r.right>0 && r.left<innerWidth && r.bottom>0 && r.top<innerHeight; }
+  function panelOpen(){
+    const cp=$('chpanel'); return !!cp&&(cp.classList.contains('fs-open')||cp.classList.contains('open'));
+  }
+  function inPanel(el){
+    if(!el||el===document.body) return false;
+    return !!(el.closest&&el.closest('#chpanel,#sidebar,#mob-cats'));
+  }
+  function isOk(ev){
+    return ev.key==='Enter'||ev.key==='Select'||ev.key==='OK'||ev.code==='NumpadEnter'||ev.keyCode===13||ev.keyCode===23||ev.keyCode===66;
+  }
+  function isBackKey(ev,typing){
+    const k=ev.key;
+    if(k==='Escape'||k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back') return true;
+    if(ev.keyCode===4||ev.keyCode===27) return true;
+    if(k==='Backspace'&&!typing) return true;
+    return false;
+  }
+  function cardOf(el){ return el&&el.closest?el.closest('#chlist .chi'):null; }
+  function listCols(){ try{ return Math.max(1,chVirtState.cols||1); }catch(_){ return 1; } }
+  function posOfRi(ri){
+    try{ for(let i=0;i<filtered.length;i++){ if(filtered[i].__ri===ri) return i; } }catch(_){}
+    return -1;
+  }
+  // Sanal listede pos sırasındaki kartı görünür/renderlı hale getirip odaklar.
+  function focusCardAt(pos){
+    try{
+      if(!filtered.length) return false;
+      pos=Math.max(0,Math.min(filtered.length-1,pos));
+      const list=$('chlist'); if(!list) return false;
+      const cols=listCols();
+      const rowH=((chVirtState&&chVirtState.rowH)||CH_LIST_ROW_H)+CH_ROW_GAP;
+      const top=Math.floor(pos/cols)*rowH, viewH=list.clientHeight||400;
+      if(top<list.scrollTop) list.scrollTop=top;
+      else if(top+rowH>list.scrollTop+viewH) list.scrollTop=top+rowH-viewH;
+      if(typeof chVirtRenderNow==='function') chVirtRenderNow();
+      const el=$('ci'+filtered[pos].__ri);
+      if(!el) return false;
+      el.focus({preventScroll:true});
+      try{ chArrowCursor=pos; }catch(_){}
+      return document.activeElement===el;
+    }catch(_){ return false; }
+  }
+  window.__chpFocusPlaying=function(){
+    try{
+      if(mediaMode!=='live'||!filtered.length) return false;
+      let pos=posOfRi(curIdx); if(pos<0) pos=0;
+      return focusCardAt(pos);
+    }catch(_){ return false; }
+  };
+  function nonCards(){
+    const flipped=$('chFlipWrap')&&$('chFlipWrap').classList.contains('flipped');
+    const out=[]; const nodes=document.querySelectorAll(flipped?FLIP_SEL:NONCARD_SEL);
+    nodes.forEach(n=>{ if(n.disabled) return; const r=rectOk(n); if(r&&onScreen(r)) out.push(n); });
+    return out;
+  }
+  function visibleCards(){
+    const list=$('chlist'); if(!list) return [];
+    const lr=list.getBoundingClientRect(); const out=[];
+    list.querySelectorAll('.chi').forEach(c=>{
+      if(c.style.display==='none') return;
+      const r=rectOk(c); if(!r) return;
+      const cy=r.top+r.height/2;
+      if(cy>=lr.top&&cy<=lr.bottom) out.push(c);
+    });
+    return out;
+  }
+  function spatial(from,dir,cands){
+    const r=from.getBoundingClientRect();
+    const cx=r.left+r.width/2, cy=r.top+r.height/2;
+    let best=null,bs=Infinity;
+    for(const c of cands){
+      if(c===from||from.contains(c)||c.contains(from)) continue;
+      const rc=c.getBoundingClientRect();
+      const dx=rc.left+rc.width/2-cx, dy=rc.top+rc.height/2-cy;
+      let prim,perp;
+      if(dir==='ArrowRight'){ if(dx<=4) continue; prim=dx; perp=Math.abs(dy); }
+      else if(dir==='ArrowLeft'){ if(dx>=-4) continue; prim=-dx; perp=Math.abs(dy); }
+      else if(dir==='ArrowDown'){ if(dy<=4) continue; prim=dy; perp=Math.abs(dx); }
+      else { if(dy>=-4) continue; prim=-dy; perp=Math.abs(dx); }
+      const sc=prim+perp*2.5;
+      if(sc<bs){ bs=sc; best=c; }
+    }
+    return best;
+  }
+  function focusEl(el){
+    try{ el.focus({preventScroll:true}); el.scrollIntoView({block:'nearest',inline:'nearest'}); }catch(_){}
+  }
+  function actBtns(card){
+    return Array.prototype.filter.call(card.querySelectorAll('.chi-act-btn:not(.chi-drag-h)'),b=>!!rectOk(b));
+  }
+  function moveFromCard(card,dir,fromAct){
+    const ri=parseInt(card.dataset.ri,10);
+    const pos=posOfRi(ri); if(pos<0) return false;
+    const cols=listCols(), n=filtered.length, col=pos%cols;
+    if(dir==='ArrowDown'){
+      const np=pos+cols;
+      if(np<n) return focusCardAt(np);
+      const lastRowStart=Math.floor((n-1)/cols)*cols;
+      if(pos<lastRowStart) return focusCardAt(n-1);
+      return true; // listenin sonu: yerinde kal
+    }
+    if(dir==='ArrowUp'){
+      const np=pos-cols;
+      if(np>=0) return focusCardAt(np);
+      return false; // üst bölgeye (arama/araç çubuğu) çık
+    }
+    if(dir==='ArrowRight'){
+      if(col<cols-1&&pos+1<n) return focusCardAt(pos+1);
+      const ab=actBtns(card); if(ab.length){ focusEl(ab[0]); return true; }
+      return true;
+    }
+    if(dir==='ArrowLeft'){
+      if(col>0) return focusCardAt(pos-1);
+      return false; // kategorilere git
+    }
+    return false;
+  }
+  function onKey(ev){
+    const k=ev.key;
+    const arrow=(k==='ArrowUp'||k==='ArrowDown'||k==='ArrowLeft'||k==='ArrowRight');
+    const ok=isOk(ev);
+    const ae=document.activeElement;
+    const typing=!!ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable);
+    if(ev.ctrlKey||ev.altKey||ev.metaKey) return;
+    const back=isBackKey(ev,typing);
+    if(!arrow&&!ok&&!back) return;
+    // 1) GERİ: sesli komut modalı (her durumda en üstte)
+    if(back){
+      const vlm=$('voice-listen-modal');
+      if(vlm&&vlm.classList.contains('show')){
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        try{ voiceCloseListenModal(); }catch(_){ try{ voiceSetListeningUI(false); }catch(__){} }
+        return;
+      }
+      if(modalOpen()) return; // üstteki modal kendi Geri davranışına sahip
+      if(typeof mediaMode!=='undefined'&&mediaMode==='live'&&panelOpen()){
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        const fw=$('chFlipWrap');
+        if(fw&&fw.classList.contains('flipped')&&typeof closeChFlipEpg==='function'){ closeChFlipEpg(); return; }
+        const qm=$('fsQuickPlMenu');
+        if(qm&&qm.style.display!=='none'&&typeof closeFsQuickPlMenu==='function'&&shown(qm)){ closeFsQuickPlMenu(); return; }
+        const cp=$('chpanel');
+        try{ if(ae&&ae!==document.body&&inPanel(ae)) ae.blur(); }catch(_){}
+        if(cp.classList.contains('fs-open')&&typeof closeFsChlist==='function') closeFsChlist();
+        else if(typeof closeMobileMenu==='function') closeMobileMenu();
+        try{ if(inPanel(document.activeElement)) document.activeElement.blur(); }catch(_){}
+        return;
+      }
+      return;
+    }
+    // 2) Gezinme / onay: yalnızca canlı TV, odak panel içindeyken
+    if(typeof mediaMode==='undefined'||mediaMode!=='live') return;
+    if(!inPanel(ae)) return;
+    if(modalOpen()) return;
+    const ar=ae.getBoundingClientRect();
+    if(!onScreen(ar)||(ar.width<=0&&ar.height<=0)) return; // kapalı panelde kalmış odak
+    const stop=()=>{ ev.preventDefault(); ev.stopImmediatePropagation(); };
+    const card=cardOf(ae);
+    const isAct=!!(ae.classList&&ae.classList.contains('chi-act-btn'));
+    // --- OK / Enter ---
+    if(ok){
+      if(typing) return; // klavye/IME davranışı native kalsın
+      if(isAct){ stop(); ae.click(); return; }
+      if(card){ stop(); card.click(); return; }
+      if(ae.tagName==='BUTTON'||ae.tagName==='A'||(ae.getAttribute&&ae.getAttribute('role')==='button')||ae.classList.contains('catbtn')){
+        stop();
+        const wasSide=!!ae.closest('#sidebar,#mob-cats');
+        ae.click();
+        if(wasSide){
+          // kategori seçimi sidebar'ı yeniden çizer → odak kaybolmasın
+          setTimeout(function(){
+            const a=document.activeElement;
+            if(a&&a!==document.body&&document.contains(a)&&inPanel(a)) return;
+            const t=document.querySelector('#sidebar .catbtn.on')||document.querySelector('#mob-cats .on,#mob-cats .catbtn')||document.querySelector('#sidebar .catbtn');
+            if(t) focusEl(t);
+          },60);
+        }
+        return;
+      }
+      return;
+    }
+    // --- Yön tuşları ---
+    if(typing&&(k==='ArrowLeft'||k==='ArrowRight')) return; // imleç hareketi
+    if(isAct){
+      stop();
+      const c=cardOf(ae); if(!c) return;
+      const ab=actBtns(c), i=ab.indexOf(ae);
+      if(k==='ArrowRight'){ if(i<ab.length-1) focusEl(ab[i+1]); return; }
+      if(k==='ArrowLeft'){ if(i>0) focusEl(ab[i-1]); else c.focus({preventScroll:true}); return; }
+      const pos=posOfRi(parseInt(c.dataset.ri,10));
+      if(pos>=0) focusCardAt(pos+(k==='ArrowDown'?listCols():-listCols()));
+      return;
+    }
+    if(card){
+      stop();
+      if(moveFromCard(card,k)) return;
+      const t=spatial(card,k,nonCards());
+      if(t) focusEl(t);
+      return;
+    }
+    // Kart olmayan öğe (kategori, ızgara/liste, arama, ...)
+    const flipped=$('chFlipWrap')&&$('chFlipWrap').classList.contains('flipped');
+    const cands=nonCards();
+    if(!flipped) visibleCards().forEach(c=>cands.push(c));
+    const t=spatial(ae,k,cands);
+    stop();
+    if(!t){
+      // Aşağıda kart yoksa ama liste doluysa ilk görünür karta in
+      if(k==='ArrowDown'&&!flipped){ const vc=visibleCards(); if(vc.length) focusEl(vc[0]); }
+      return;
+    }
+    if(t.classList&&t.classList.contains('chi')){
+      const pos=posOfRi(parseInt(t.dataset.ri,10));
+      if(pos>=0&&focusCardAt(pos)) return;
+    }
+    focusEl(t);
+  }
+  document.addEventListener('keydown',onKey,true);
+})();
+
 /* Kanal listesi ("Canlı TV" paneli) bilgilendirme modalı — sadece ilk
    kez panel açıldığında ve kullanıcı "Bir daha gösterme" işaretlemediği
    sürece gösterilir. onLiveTabClick panel her açıldığında bunu çağırır;
@@ -19211,8 +19491,11 @@ document.addEventListener('touchend',(ev)=>{
       // kalmasın.
       if(document.activeElement && document.getElementById('chpanel')?.contains(document.activeElement)) return;
       const curCatBtn=document.querySelector('#sidebar .catbtn.on')||document.querySelector('#sidebar .catbtn');
+      // [fix: kumanda] Önce oynayan kanalın kartına odak (OK ile direkt açılır,
+      // yön tuşları listede gezer); kart yoksa kategoriye.
+      if(typeof window.__chpFocusPlaying==='function' && window.__chpFocusPlaying()) return;
       const firstCard=document.querySelector('#chlist [data-ri]');
-      const target=curCatBtn||firstCard;
+      const target=firstCard||curCatBtn;
       if(target) target.focus();
     },220);
     // [fix: "Sol tuşa basınca kanal listesi bozuk ve kanal seçilmiyor"]
