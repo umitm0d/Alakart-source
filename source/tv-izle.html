@@ -15,7 +15,7 @@
     /* olay ZAMANI (ev.timeStamp): ana iş parçacığı kanal açarken takılsa bile (sıraya girmiş ikinci olay)
        işleme anına değil gerçek basış zamanına bakılır */
     var now=(typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now();
-    if(last[k]&&now-last[k]<75){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+    if(last[k]&&now-last[k]<120){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
     last[k]=now;
   },true);
 })();
@@ -16570,6 +16570,22 @@ function closeFmtModal(){
     try{ for(let i=0;i<filtered.length;i++){ if(filtered[i].__ri===ri) return i; } }catch(_){}
     return -1;
   }
+  /* [fix] Havuz (pool) düğümleri geri dönüştürüldüğünden gizli/eski düğümler aynı id'yi (ci<ri>) taşıyabiliyordu;
+     getElementById yanlış (gizli) düğümü bulup focus() başarısız oluyor → tuş "işlevsiz" kalıyor/odak atlıyordu. */
+  function chCardEl(ri){
+    try{
+      const pool=chVirtState.pool||[];
+      for(let i=0;i<pool.length;i++){ const n=pool[i]; if(n.style.display!=='none'&&n.dataset.ri===String(ri)) return n; }
+    }catch(_){}
+    return null;
+  }
+  let lastCardRi=-1, lastZone='', lastSideEl=null;
+  document.addEventListener('focusin',function(e){
+    const t=e.target; if(!t||!t.closest) return;
+    const c=t.closest('#chlist .chi');
+    if(c){ lastZone='card'; const r=parseInt(c.dataset.ri,10); if(!isNaN(r)) lastCardRi=r; return; }
+    if(t.closest('#sidebar,#mob-cats')){ lastZone='side'; lastSideEl=t; }
+  },true);
   function focusCardAt(pos){
     try{
       if(!filtered.length) return false;
@@ -16578,13 +16594,20 @@ function closeFmtModal(){
       const cols=listCols();
       const rowH=((chVirtState&&chVirtState.rowH)||CH_LIST_ROW_H)+CH_ROW_GAP;
       const top=Math.floor(pos/cols)*rowH, viewH=list.clientHeight||400;
+      const before=list.scrollTop;
       if(top<list.scrollTop) list.scrollTop=top;
       else if(top+rowH>list.scrollTop+viewH) list.scrollTop=top+rowH-viewH;
-      if(typeof chVirtRenderNow==='function') chVirtRenderNow();
-      const el=$('ci'+filtered[pos].__ri);
+      const ri=filtered[pos].__ri;
+      let el=chCardEl(ri);
+      /* Sadece kaydırma değiştiyse ya da kart DOM'da yoksa yeniden çiz — her tuşta tüm havuzu doldurmak TV'de takılma yaratıyordu */
+      if(list.scrollTop!==before||!el){
+        if(typeof chVirtRenderNow==='function') chVirtRenderNow();
+        el=chCardEl(ri);
+      }
       if(!el) return false;
       el.focus({preventScroll:true});
       try{ chArrowCursor=pos; }catch(_){}
+      lastCardRi=ri; lastZone='card';
       return document.activeElement===el;
     }catch(_){ return false; }
   }
@@ -16777,6 +16800,107 @@ function closeFmtModal(){
   }
   function inTopbar(el){ return !!el&&!!(el.closest&&el.closest('#topbar')); }
 
+  /* ───────── Canlı panel: bölge bazlı, deterministik gezinme ─────────
+     Kartlar: ↑↓ 1 kanal (atlama yok), ←→ sütun. Bölgeler arası geçişler (kenar çubuğu · arama · araç satırı · kartlar)
+     konuma bakıp "en yakın" tahmin etmek yerine açık kurallarla yapılır. */
+  function byLeft(a,b){ const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect(); return (ra.left+ra.width/2)-(rb.left+rb.width/2); }
+  function byTop(a,b){ const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect(); return (ra.top-rb.top)||(ra.left-rb.left); }
+  function sideItems2(){
+    const out=[]; ['sidebar','mob-cats'].forEach(function(id){ focusables($(id)).forEach(function(e){ out.push(e); }); });
+    return out.sort(byTop);
+  }
+  function searchItems2(){ return focusables($('chpanel-search')).sort(byLeft); }
+  function toolItems2(){ return focusables($('chpanel-toolbar')).sort(byLeft); }
+  function nearestX(list,ref){
+    if(!list.length) return null;
+    const rr=ref.getBoundingClientRect(), cx=rr.left+rr.width/2; let best=null,bd=Infinity;
+    list.forEach(function(e){ const r=e.getBoundingClientRect(); const d=Math.abs(r.left+r.width/2-cx); if(d<bd){ bd=d; best=e; } });
+    return best;
+  }
+  function entryCardPos(ref){
+    const vc=visibleChCards(); if(!vc.length) return -1;
+    let c=null;
+    if(ref){
+      const tops=vc.map(function(x){ return x.getBoundingClientRect().top; });
+      const mn=Math.min.apply(null,tops);
+      c=nearestX(vc.filter(function(x){ return Math.abs(x.getBoundingClientRect().top-mn)<6; }),ref);
+    }else{
+      c=vc.find(function(x){ return parseInt(x.dataset.ri,10)===lastCardRi; })||vc.find(function(x){ return x.classList.contains('on'); })||vc[0];
+    }
+    return c?posOfRi(parseInt(c.dataset.ri,10)):-1;
+  }
+  function toCardFrom(ref){
+    let pos=entryCardPos(ref);
+    if(pos<0) pos=posOfRi(lastCardRi);
+    if(pos<0) pos=posOfRi(curIdx);
+    if(pos<0) pos=0;
+    return focusCardAt(pos);
+  }
+  function sideEntry(){
+    const items=sideItems2(); if(!items.length) return null;
+    return (lastSideEl&&items.indexOf(lastSideEl)>=0&&lastSideEl)||document.querySelector('#sidebar .catbtn.on')||document.querySelector('#mob-cats .on')||items[0];
+  }
+  function restorePanelFocus(){
+    if(lastZone==='side'&&lastSideEl&&usable(lastSideEl)){ focusEl(lastSideEl); return; }
+    let pos=lastCardRi>=0?posOfRi(lastCardRi):-1;
+    if(pos<0) pos=posOfRi(curIdx);
+    if(pos<0) pos=0;
+    if(filtered.length&&focusCardAt(pos)) return;
+    const t=sideEntry()||document.querySelector('#sidebar .catbtn'); if(t) focusEl(t);
+  }
+  /* true: tuş işlendi (çağıran devam etmez) */
+  function navLive(ae,card,k,nonCard){
+    const inSide=!!(ae.closest&&ae.closest('#sidebar,#mob-cats'));
+    const inSearch=!!(ae.closest&&ae.closest('#chpanel-search'));
+    const inTool=!!(ae.closest&&ae.closest('#chpanel-toolbar'))&&toolItems2().indexOf(ae)>=0;
+    if(card){
+      const pos=posOfRi(parseInt(card.dataset.ri,10)); if(pos<0) return false;
+      const cols=listCols(), n=filtered.length, col=pos%cols;
+      if(k==='ArrowDown'){ if(pos+1<n) focusCardAt(pos+1); return true; }
+      if(k==='ArrowUp'){
+        if(pos>0){ focusCardAt(pos-1); return true; }
+        const hdr=toolItems2().concat(searchItems2());
+        const t=spatial(card,k,hdr.length?hdr:nonCard); if(t) focusEl(t);
+        return true;
+      }
+      if(k==='ArrowRight'){
+        if(col<cols-1&&pos+1<n){ focusCardAt(pos+1); return true; }
+        const ab=actBtns(card); if(ab.length) focusEl(ab[0]);
+        return true;
+      }
+      if(k==='ArrowLeft'){
+        if(col>0){ focusCardAt(pos-1); return true; }
+        const se=sideEntry(); if(se) focusEl(se);
+        return true;
+      }
+      return false;
+    }
+    if(inSide){
+      const items=sideItems2(), i=items.indexOf(ae);
+      if(k==='ArrowDown'){ if(i>=0&&i<items.length-1) focusEl(items[i+1]); return true; }
+      if(k==='ArrowUp'){ if(i>0) focusEl(items[i-1]); return true; }
+      if(k==='ArrowRight'){ toCardFrom(null); return true; }
+      if(k==='ArrowLeft') return true;
+      return false;
+    }
+    if(inSearch){
+      const items=searchItems2(), i=items.indexOf(ae);
+      if(k==='ArrowDown'){ const t=nearestX(toolItems2(),ae); if(t) focusEl(t); else toCardFrom(ae); return true; }
+      if(k==='ArrowRight'){ if(i>=0&&i<items.length-1) focusEl(items[i+1]); return true; }
+      if(k==='ArrowLeft'){ if(i>0) focusEl(items[i-1]); else { const se=sideEntry(); if(se) focusEl(se); } return true; }
+      return false; /* ArrowUp: genel (üst çubuk) */
+    }
+    if(inTool){
+      const items=toolItems2(), i=items.indexOf(ae);
+      if(k==='ArrowRight'){ if(i<items.length-1) focusEl(items[i+1]); return true; }
+      if(k==='ArrowLeft'){ if(i>0) focusEl(items[i-1]); else { const se=sideEntry(); if(se) focusEl(se); } return true; }
+      if(k==='ArrowDown'){ toCardFrom(ae); return true; }
+      if(k==='ArrowUp'){ const t=nearestX(searchItems2(),ae); if(t) focusEl(t); return true; }
+      return false;
+    }
+    return false;
+  }
+
   function liveCtx(ev,ae,typing,back,ok,stop){
     const k=ev.key;
     if(back){
@@ -16794,19 +16918,19 @@ function closeFmtModal(){
       }
       return;
     }
-    if(!(inPanel(ae)||inTopbar(ae))){
-      // [fix: tam ekran kanal listesi açıkken odak panelin DIŞINDA (body/iframe) kalınca
-      // ok tuşları kanal değiştiriyor, kategori/kanal seçilemiyordu] Panel açıksa ok/OK
-      // ile odağı panele al (aktif kategori > aktif kanal > ilk görünür kart).
-      if(panelOpen()&&!typing&&(k==='ArrowUp'||k==='ArrowDown'||k==='ArrowLeft'||k==='ArrowRight'||ok)){
-        stop();
-        const t=document.querySelector('#sidebar .catbtn.on')||document.querySelector('#chpanel .chi.on')||visibleChCards()[0]||document.querySelector('#sidebar .catbtn');
-        if(t) focusEl(t);
+    const arrowK=(k==='ArrowUp'||k==='ArrowDown'||k==='ArrowLeft'||k==='ArrowRight');
+    {
+      /* [fix: odak kaybı → kategoriye zıplama/tuşun yutulması] Odak panelin dışında, ekran dışı ya da gizlenmiş/geri dönüştürülmüş
+         bir düğümde kaldıysa: panel açıksa SON kart/kenar çubuğu konumuna geri dön (eskiden hep kategoriye atlıyor ya da tuşu
+         sessizce bırakıp oynatıcıya (kanal değiştirme/sarma) veriyordu). */
+      const insideNow=inPanel(ae)||inTopbar(ae);
+      const ar0=(ae&&ae!==document.body)?ae.getBoundingClientRect():null;
+      const lostNow=!insideNow||!ar0||!onScreen(ar0)||(ar0.width<=0&&ar0.height<=0);
+      if(lostNow){
+        if(panelOpen()&&!typing&&(arrowK||ok)){ stop(); restorePanelFocus(); }
+        return;
       }
-      return;
     }
-    const ar=ae.getBoundingClientRect();
-    if(!onScreen(ar)||(ar.width<=0&&ar.height<=0)) return; // kapalı panelde kalmış odak
     const card=cardOf(ae);
     const isAct=!!(ae.classList&&ae.classList.contains('chi-act-btn'));
     if(ok){
@@ -16835,7 +16959,17 @@ function closeFmtModal(){
       }
       return;
     }
-    if(typing&&(k==='ArrowLeft'||k==='ArrowRight')) return;
+    if(typing&&(k==='ArrowLeft'||k==='ArrowRight')){
+      /* Metin alanında imleç henüz kenarda değilse native davran; kenardaysa alanın dışına çıkılabilsin */
+      let atEdge=true;
+      try{
+        const ss=ae.selectionStart, se=ae.selectionEnd;
+        if(ss!=null&&se!=null){
+          atEdge=(ss===se)&&(k==='ArrowLeft'?ss===0:ss===ae.value.length);
+        }
+      }catch(_){}
+      if(!atEdge) return;
+    }
     if(isAct){
       stop();
       const c=cardOf(ae); if(!c) return;
@@ -16843,7 +16977,7 @@ function closeFmtModal(){
       if(k==='ArrowRight'){ if(i<ab.length-1) focusEl(ab[i+1]); return; }
       if(k==='ArrowLeft'){ if(i>0) focusEl(ab[i-1]); else c.focus({preventScroll:true}); return; }
       const pos=posOfRi(parseInt(c.dataset.ri,10));
-      if(pos>=0) focusCardAt(pos+(k==='ArrowDown'?listCols():-listCols()));
+      if(pos>=0) focusCardAt(pos+(k==='ArrowDown'?1:-1));
       return;
     }
     stop();
@@ -16859,8 +16993,8 @@ function closeFmtModal(){
       focusables($('fsQuickPlMenu')).forEach(function(e){ nonCard.push(e); });
     }
     focusables($('topbar')).forEach(function(e){ nonCard.push(e); });
+    if(!flipped&&navLive(ae,card,k,nonCard)) return;
     if(card){
-      if(moveFromChCard(card,k)) return;
       const t=spatial(card,k,nonCard); if(t) focusEl(t);
       return;
     }
@@ -31173,6 +31307,7 @@ setTimeout(inject,1500);setTimeout(inject,5000);
   }
   document.addEventListener('keydown',function(ev){
     try{
+      if(window.__chpNavInit) return; /* [fix: odak atlama/takılma] Tek yetkili gezinme motoru = KUMANDA DENETLEYİCİSİ (onKey). Bu eski imleç-tabanlı motor onunla çakışıp farklı adım/odak modeli uyguluyordu. */
       if(typeof mediaMode==='undefined'||mediaMode!=='live'||!panelOpen()) return;
       var k=ev.key; if(k!=='ArrowUp'&&k!=='ArrowDown'&&k!=='ArrowLeft'&&k!=='ArrowRight'&&k!=='Enter') return;
       if(modalOpen()) return;
