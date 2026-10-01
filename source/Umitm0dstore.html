@@ -61988,15 +61988,42 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const overlay = document.getElementById('tvLoadingOverlay');
         const srcEl = document.getElementById('tvSourceB64');
         if (!iframe || !srcEl) return;
-        await tvPullCloudStorageIfLoggedIn();
+        // [fix: "TV İzle otomatik çok geç yükleniyor"] Eskiden srcdoc, Firebase bulut
+        // çekimi (2.5sn'ye kadar) bitmeden atanmıyordu. Artık en fazla 450ms beklenir;
+        // geç gelen bulut verisi iframe yüklenince 'cloud-storage-update' ile iletilir
+        // (tvWatchCloudPlsLive zaten liste değişimlerini canlı gönderiyor).
+        const tvPullP = tvPullCloudStorageIfLoggedIn();
+        await Promise.race([tvPullP, new Promise(r => setTimeout(r, 450))]);
+        tvPullP.then(() => {
+          const sendLate = () => {
+            try {
+              TV_MERGE_KEYS.forEach(k => {
+                const v = localStorage.getItem(k);
+                if (v && iframe.contentWindow) iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'cloud-storage-update', key: k, data: v }, '*');
+              });
+            } catch (e) {}
+          };
+          if (tvIframeReady) sendLate();
+          else iframe.addEventListener('load', () => setTimeout(sendLate, 400), { once: true });
+        }).catch(() => {});
         try {
-          let html = b64ToUtf8Tv(srcEl.textContent.trim());
+          // [perf] 700KB+ base64 çözümü bir kez yapılır, sonraki yenile/yeniden açılışlarda önbellekten.
+          let html = window.__tvHtmlCache || (window.__tvHtmlCache = b64ToUtf8Tv(srcEl.textContent.trim()));
           html = tvInjectStorageSnapshot(html);
           iframe.addEventListener('load', () => {
             tvIframeReady = true;
             if (overlay) overlay.style.display = 'none';
             tvSendTheme();
             tvSendTvState();
+            // [perf] TV kutusu / düşük performans / TV girişi: iframe'i hafif moda al
+            // (backdrop-filter, gölge, animasyon kapanır → kanal listesi açıkken kasma azalır).
+            try {
+              if (document.documentElement.classList.contains('tv-device') ||
+                  document.documentElement.classList.contains('umit-tvlogin') ||
+                  document.body.classList.contains('low-perf')) {
+                iframe.contentWindow.postMessage({ source: 'umitmod-store', type: 'umit-lite' }, '*');
+              }
+            } catch (e) {}
             // TVBox D-pad: aynı sebeple (bkz. ensureStudioLoaded), TV İzle
             // iframe'ine de yüklenince otomatik focus veriyoruz.
             iframe.focus();
@@ -63350,7 +63377,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         };
         if (deferHeavyPart) {
           if (typeof requestIdleCallback === 'function') {
-            requestIdleCallback(startHeavyPart, { timeout: 800 });
+            requestIdleCallback(startHeavyPart, { timeout: 120 });
           } else {
             setTimeout(startHeavyPart, 50);
           }
@@ -63568,6 +63595,51 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         tvSendLoadAndLaunch({ kind: 'xtream', name: name || '', host: host, user: user, pass: pass });
       }
       window.openXtreamInTv = openXtreamInTv;
+    })();
+  </script>
+
+  <script>
+    /* [fix: TV İzle gömülüyken kumanda (D-pad) iframe'e ulaşmıyor] KÖK NEDEN: iframe İÇİNDEKİ
+       element.focus() üst sayfadaki odağı iframe elementine taşımıyor; odak body'de/Store'da
+       kalınca ok/OK tuşları iframe'e hiç gitmiyor, Store'un genel D-pad ızgarası devralıyor
+       ("Kapat/Debug'a odak yok", "tam ekran kanal listesinde kategori/kanal seçilmiyor").
+       1) iframe 'focus-me' isterse odak iframe'e verilir.
+       2) Odak iframe DIŞINDAYKEN gelen ok/OK/kanal tuşları 'store-key' ile iframe'e aktarılır
+          (Geri/Escape hariç — onları Store'un kendi geri mantığı yönetir). Üst çubuktaki
+          butonlarda (geri/durdur/yenile) odak varsa sadece Aşağı tuşu içeriğe geçirir. */
+    (function () {
+      var RELAY = { ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Select: 13, ' ': 32, PageUp: 33, PageDown: 34, ChannelUp: 166, ChannelDown: 167 };
+      var KC = { 19: 'ArrowUp', 20: 'ArrowDown', 21: 'ArrowLeft', 22: 'ArrowRight', 23: 'Enter', 66: 'Enter' };
+      function tvOpen() { var v = document.getElementById('tvView'); return !!v && v.style.display !== 'none'; }
+      function frame() { var f = document.getElementById('tvIframe'); return (f && f.contentWindow) ? f : null; }
+      function focusFrame(f) { try { f.focus(); } catch (e) {} try { f.contentWindow.focus(); } catch (e) {} }
+      document.addEventListener('keydown', function (e) {
+        if (e.__tvRelayed || !tvOpen()) return;
+        var f = frame(); if (!f) return;
+        var key = e.key;
+        if ((!key || key === 'Unidentified') && KC[e.keyCode]) key = KC[e.keyCode];
+        if (!RELAY[key]) return;
+        var ae = document.activeElement;
+        if (ae === f) return;
+        var tag = ae && ae.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || (ae && ae.isContentEditable)) return;
+        var tb = document.getElementById('tvToolbar');
+        if (ae && tb && tb.contains(ae) && key !== 'ArrowDown') return; // toolbar'da normal gezinme
+        // Store'un kendi açık katmanı (giriş, bildirim, lightbox vb.) odaktaysa karışma
+        var tvView = document.getElementById('tvView');
+        if (ae && ae !== document.body && ae !== document.documentElement && tvView && !tvView.contains(ae)) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        focusFrame(f);
+        try {
+          f.contentWindow.postMessage({ source: 'umitmod-store', type: 'store-key', key: key, keyCode: e.keyCode || RELAY[key], repeat: !!e.repeat }, '*');
+        } catch (err) {}
+      }, true);
+      window.addEventListener('message', function (ev) {
+        var d = ev.data;
+        if (!d || d.source !== 'umitmod-tv' || d.type !== 'focus-me') return;
+        if (!tvOpen()) return;
+        var f = frame(); if (f) focusFrame(f);
+      });
     })();
   </script>
 
@@ -65347,7 +65419,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     var v=$('urView'), panel=v&&v.style.display==='flex';
     f.style.display=(fabWanted&&!isTvBox&&(tvViewOpen()||panel))?'block':'none';
   }
-  setInterval(function(){ syncFab(); syncRecv(); guard(); syncRemoteStream(); },1000);
+  setInterval(function(){ syncFab(); syncRecv(); guard(); syncRemoteStream(); },2500);
   setInterval(function(){ var v=$('urView'); if(lastState&&v&&v.style.display==='flex') renderNow(); },5000);
   function openRemote(){ build(); $('urView').style.display='flex'; renderDevs(); if(!approved) $('urNow').innerHTML=nowBox('Kumanda kullanılamıyor',esc(diag)); syncRemoteStream(); }
   window.umitRemoteOpen=openRemote;
@@ -65435,7 +65507,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     if(tvLogin){
       tvCss(); window.umitTvWantAutoFullscreen=true;
       try{ if(localStorage.getItem('umitmodStartWithTv')===null) localStorage.setItem('umitmodStartWithTv','1'); }catch(e){}
-      if(!autoOpened){ autoOpened=true; setTimeout(function(){ try{ if(!tvViewOpen()&&typeof window.openTv==='function') window.openTv(true); }catch(e){} },1800); }
+      if(!autoOpened){ autoOpened=true; setTimeout(function(){ try{ if(!tvViewOpen()&&typeof window.openTv==='function') window.openTv(true); }catch(e){} },600); }
     }
     db=firebase.database(); uid=u.uid; build();
     var rcb=$('urRecv'); if(rcb) rcb.checked=recv;
