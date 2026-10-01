@@ -60996,6 +60996,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // Forum/DM açık değilse TV İzle'yi bir kademe geri al (aynı desen).
         // TV İzle tek kademeli olduğu için doğrudan mağazaya döner.
         const tvLevel = getTvNavLevel();
+        if (tvLevel === 1 && window.__tvVoiceBusy && window.__tvVoiceBusy(900)) {
+          // [istek] Sesli komut açıkken (ya da hemen kapanırken) Geri: TV İzle'den ÇIKMA, sadece sesli komutu kapat.
+          pushDebugLog('info', 'popstate(ana): sesli komut açık, TV İzle kapatılmıyor');
+          try { window.tvStopIframeVoice && window.tvStopIframeVoice(); } catch (e) {}
+          try { history.pushState({ umitModalGuard: true, tvLevel: pwaTvGuardCount }, ''); } catch (e) {}
+          return;
+        }
         if (tvLevel === 1 && typeof closeTv === 'function') {
           pushDebugLog('info', "popstate(ana): TV İzle'den mağazaya dönülüyor");
           // [fix: "geri tuşuna basınca çıkış yapılıyor ama arkada hâlâ
@@ -62926,12 +62933,52 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } catch (e) {}
       }
       window.tvSendTvState = tvSendTvState;
+      /* [istek: "sesli komut açıkken Geri tuşu tam ekrandan/TV İzle'den çıkmasın, sadece sesli komutu kapatsın"]
+         TV İzle iframe'i sesli komut durumunu 'voice-state' ile bildirir. Açıkken: (1) gerçek tam ekranda Esc
+         tuşu tarayıcıdan kilitlenir (Keyboard Lock; destekleyen Chromium WebView/Chrome'da tam ekran çıkışını
+         engeller), (2) üst sayfaya düşen Geri/Esc tuşu yalnızca sesli komutu durdurur, (3) popstate (donanım
+         Geri) TV'yi kapatmaz, (4) tarayıcı yine de tam ekrandan çıkardıysa tam ekran geri istenir. */
+      window.__tvVoiceOn = false; window.__tvVoiceT = 0;
+      window.__tvVoiceBusy = function (ms) { return !!window.__tvVoiceOn || (Date.now() - (window.__tvVoiceT || 0)) < (ms || 1200); };
+      function tvViewVisibleForVoice() { const v = document.getElementById('tvView'); return !!v && getComputedStyle(v).display !== 'none'; }
+      function tvStopIframeVoice() {
+        try { const f = document.getElementById('tvIframe'); f && f.contentWindow && f.contentWindow.postMessage({ source: 'umitmod-store', type: 'voice-stop' }, '*'); } catch (e) {}
+      }
+      window.tvStopIframeVoice = tvStopIframeVoice;
+      window.addEventListener('keydown', function (ev) {
+        if (!window.__tvVoiceOn || !tvViewVisibleForVoice()) return;
+        const k = ev.key;
+        if (k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || k === 'Backspace' || ev.keyCode === 4) {
+          const a = document.activeElement;
+          if (k === 'Backspace' && a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.isContentEditable)) return;
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          tvStopIframeVoice();
+        }
+      }, true);
+      document.addEventListener('fullscreenchange', function () {
+        if (document.fullscreenElement || !window.__tvVoiceBusy(1200) || !tvViewVisibleForVoice()) return;
+        tvStopIframeVoice();
+        try {
+          const el = document.documentElement;
+          const r = el.requestFullscreen ? el.requestFullscreen() : (el.webkitRequestFullscreen ? el.webkitRequestFullscreen() : null);
+          if (r && typeof r.catch === 'function') r.catch(() => { try { tvForceIframeFsFallback(); } catch (e) {} });
+        } catch (e) {}
+      });
       // TV iframe'i ilk yüklendiğinde parent'tan tema/tv-durumu isteyebilir
       window.addEventListener('message', function(ev) {
         const d = ev.data;
         if (!d || d.source !== 'umitmod-tv') return;
         if (d.type === 'theme-request') tvSendTheme();
         else if (d.type === 'tvstate-request') tvSendTvState();
+        else if (d.type === 'voice-state') {
+          window.__tvVoiceOn = !!d.on; window.__tvVoiceT = Date.now();
+          try {
+            if (navigator.keyboard) {
+              if (d.on && (document.fullscreenElement || document.webkitFullscreenElement)) navigator.keyboard.lock(['Escape']).catch(() => {});
+              else if (!d.on && navigator.keyboard.unlock) navigator.keyboard.unlock();
+            }
+          } catch (e) {}
+        }
         // [istek] TV İzle, tam ekranda Geri ile liste kapatılırken tarayıcının tam ekrandan çıkmasını telafi etmek için tam ekranı yeniden ister
         else if (d.type === 'tv-request-fullscreen') {
           try {
