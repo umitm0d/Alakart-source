@@ -63631,30 +63631,66 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
   </script>
 
   <script>
-    /* [fix v2: TV İzle gömülüyken kumanda (D-pad) — ekranın GÖRÜNEN HER yerinde çalışsın]
-       KÖK NEDEN 1: Tam ekranda / toolbar gizliyken / modal kapanınca Store'un üst sayfasında odak
-       iframe ELEMENTİNİN dışında bir yerde kalıyordu (body, ya da TV İzle'nin ARKASINDA kalmış
-       görünmez bir Store öğesi: bildirim zili, forum proxy textarea'sı vb.). Eski röle, odak
-       "tvView dışında bir öğedeyse" Store'un katmanı sanıp tuşu bırakıyordu → ok/OK iframe'e
-       hiç gitmiyor, kanal listesi/kenar çubuğu kumandaya cevap vermiyordu.
-       ÇÖZÜM:
-       1) Röle: odaktaki öğe tvView dışındaysa, ekranda GERÇEKTEN üstte mi (elementFromPoint)
-          diye bakılır; TV İzle'nin arkasında kalmışsa (görünmüyorsa) tuş yine iframe'e aktarılır.
-       2) Odak bekçisi: tam ekran değişimi, pencere odağı, sekme görünürlüğü, ekrana dokunma/tıklama
-          ve 1,5 sn'lik yoklama ile odak kaybolursa iframe'e geri verilir.
+    /* [fix v3: TV İzle gömülüyken kumanda (D-pad) — ekranın GÖRÜNEN HER yerinde çalışsın]
+       KÖK NEDENLER (v2'de kalan boşluklar):
+       1) "Odak zaten iframe'de" sanılıp (ae === iframe) tuş bırakılıyordu. Ama tuş ÜST sayfada
+          tetiklendiyse, tuş iframe'in içine ulaşmamış demektir (tam ekran geçişinden sonra iç
+          belge klavye odağını kaybeder) → kanal listesi/kenar çubuğu kumandaya cevap vermiyordu.
+       2) "Store'un görünen katmanı" kontrolü, odaktaki öğenin merkez noktasına bakıyordu: ekranda
+          görünen KÜÇÜK bir Store öğesi (yüzen buton, zil, rozet, bant vb.) odağı tutarsa kumanda
+          tamamen ölüyordu. Artık sadece gerçekten büyük bir katman/modal içindeki odak Store'a
+          bırakılır; küçük yüzen öğelerde tuşlar TV'ye aktarılır.
+       3) Dinleyici document'taydı; window capture ile ÖNCE çalışır (Store'un diğer yakalayıcılarından
+          önce). Tuş listesi genişletildi (rakamlar, medya, renkli tuşlar, menü/bilgi).
+       4) Odak bekçisi: tam ekran, pencere odağı, görünürlük, boyut/yön değişimi, iframe load,
+          focusin (odak Store'un boş bir noktasına düşerse), dokunma/tıklama/fare hareketi ve
+          1 sn'lik yoklama ile odak iframe'e geri verilir.
        Geri/Escape hariç — onları Store'un kendi geri mantığı yönetir. Üst çubukta (geri/durdur/
-       yenile) odak varsa sadece Aşağı tuşu içeriğe geçirir. */
+       yenile) görünür bir odak varsa sadece Aşağı tuşu içeriğe geçirir. */
     (function () {
-      var RELAY = { ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Select: 13, ' ': 32, PageUp: 33, PageDown: 34, ChannelUp: 166, ChannelDown: 167 };
+      if (window.__tvRelayV3) return;
+      window.__tvRelayV3 = true;
+      var RELAY = {
+        ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, Enter: 13, Select: 13, OK: 13, ' ': 32,
+        PageUp: 33, PageDown: 34, ChannelUp: 166, ChannelDown: 167,
+        '0': 48, '1': 49, '2': 50, '3': 51, '4': 52, '5': 53, '6': 54, '7': 55, '8': 56, '9': 57,
+        MediaPlayPause: 179, MediaPlay: 415, MediaPause: 179, MediaStop: 178,
+        MediaTrackNext: 176, MediaTrackPrevious: 177, MediaFastForward: 228, MediaRewind: 227,
+        Info: 457, ContextMenu: 93, Menu: 82,
+        ColorF0Red: 403, ColorF1Green: 404, ColorF2Yellow: 405, ColorF3Blue: 406
+      };
       var KC = { 19: 'ArrowUp', 20: 'ArrowDown', 21: 'ArrowLeft', 22: 'ArrowRight', 23: 'Enter', 66: 'Enter' };
-      function tvOpen() { var v = document.getElementById('tvView'); return !!v && v.style.display !== 'none'; }
-      function frame() { var f = document.getElementById('tvIframe'); return (f && f.contentWindow) ? f : null; }
+      var OVERLAY_RE = /modal|overlay|dialog|lightbox|popup|sheet|drawer|backdrop|notif|lb-|viewer/i;
+
+      function byId(id) { return document.getElementById(id); }
+      function tvEl() { return byId('tvView'); }
+      function tvOpen() {
+        var v = tvEl();
+        if (!v || v.style.display === 'none') return false;
+        try { return v.getClientRects().length > 0; } catch (e) { return true; }
+      }
+      function frame() { var f = byId('tvIframe'); return (f && f.contentWindow) ? f : null; }
       function focusFrame(f) { try { f.focus(); } catch (e) {} try { f.contentWindow.focus(); } catch (e) {} }
       function isBlank(ae) { return !ae || ae === document.body || ae === document.documentElement; }
+      function isTyping(ae) {
+        if (!ae) return false;
+        var t = ae.tagName;
+        if (t === 'TEXTAREA' || ae.isContentEditable) return true;
+        if (t !== 'INPUT') return false;
+        return ['button', 'checkbox', 'radio', 'range', 'color', 'file', 'submit', 'reset', 'image']
+          .indexOf((ae.type || '').toLowerCase()) < 0;
+      }
+      function visible(el) {
+        try {
+          if (!el) return false;
+          var r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        } catch (e) { return false; }
+      }
       // Odaktaki Store öğesi tvView'in ARKASINDA mı kalmış (ekranda görünmüyor mu)?
       function hiddenBehindTv(el) {
         try {
-          var tv = document.getElementById('tvView');
+          var tv = tvEl();
           if (!el || !tv) return true;
           var r = el.getBoundingClientRect();
           if (!r.width || !r.height) return true; // gizli / display:none
@@ -63665,28 +63701,59 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           return top === tv || tv.contains(top);
         } catch (e) { return true; }
       }
-      // Odak Store'un gerçekten görünen bir katmanında mı (giriş, bildirim, lightbox vb.)?
-      function storeLayerOwnsFocus(ae) {
-        var tv = document.getElementById('tvView');
+      // Odaktaki öğe, ekranın önemli bir kısmını kaplayan GERÇEK bir Store katmanında mı
+      // (giriş, bildirim paneli, lightbox, modal vb.)?  Küçük yüzen öğeler sayılmaz.
+      function bigLayerOf(el) {
+        var tv = tvEl(), vw = window.innerWidth, vh = window.innerHeight;
+        for (var n = el, i = 0; n && n !== document.body && n !== document.documentElement && i < 30; n = n.parentElement, i++) {
+          if (tv && (n === tv || n.contains(tv))) continue; // ortak sarmalayıcı: katman değil
+          var cs; try { cs = getComputedStyle(n); } catch (e) { continue; }
+          var role = (n.getAttribute && n.getAttribute('role')) || '';
+          var modal = role === 'dialog' || role === 'alertdialog' || (n.getAttribute && n.getAttribute('aria-modal') === 'true');
+          if (cs.position !== 'fixed' && cs.position !== 'absolute' && !modal) continue;
+          if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+          var r = n.getBoundingClientRect();
+          var w = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+          var h = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+          var frac = (w * h) / ((vw * vh) || 1);
+          var cls = (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '');
+          if (frac >= 0.25 || (modal && frac > 0.02) || (frac >= 0.08 && OVERLAY_RE.test(cls))) return n;
+        }
+        return null;
+      }
+      function layerOwnsFocus(ae) {
+        var tv = tvEl();
         if (isBlank(ae)) return false;
         if (tv && tv.contains(ae)) return false;
-        return !hiddenBehindTv(ae);
+        if (hiddenBehindTv(ae)) return false;
+        return !!bigLayerOf(ae);
       }
-      document.addEventListener('keydown', function (e) {
-        if (e.__tvRelayed || !tvOpen()) return;
-        var f = frame(); if (!f) return;
+      function inVisibleToolbar(ae) {
+        var tb = byId('tvToolbar');
+        return !!(ae && tb && tb.contains(ae) && visible(ae));
+      }
+      function normKey(e) {
         var key = e.key;
-        if ((!key || key === 'Unidentified') && KC[e.keyCode]) key = KC[e.keyCode];
-        if (!RELAY[key]) return;
+        if ((!key || key === 'Unidentified' || key === 'Dead') && KC[e.keyCode]) key = KC[e.keyCode];
+        return key;
+      }
+
+      // ---- Tuş rölesi (window capture: Store'un tüm diğer yakalayıcılarından önce) ----
+      window.addEventListener('keydown', function (e) {
+        if (e.__tvRelayed || e.__tvSynth || !tvOpen()) return;
+        if (e.ctrlKey || e.altKey || e.metaKey) return;
+        var f = frame(); if (!f) return;
+        var key = normKey(e);
+        if (!key || !Object.prototype.hasOwnProperty.call(RELAY, key)) return;
         var ae = document.activeElement;
-        if (ae === f) return; // odak zaten iframe'de: tuş doğrudan oraya gidiyor
-        if (storeLayerOwnsFocus(ae)) return; // Store'un kendi görünen katmanı
-        var tag = ae && ae.tagName;
-        if ((tag === 'INPUT' || tag === 'TEXTAREA' || (ae && ae.isContentEditable)) && !isBlank(ae) && !hiddenBehindTv(ae)) return;
-        var tb = document.getElementById('tvToolbar');
-        if (ae && tb && tb.contains(ae) && key !== 'ArrowDown') return; // toolbar'da normal gezinme
+        // NOT: ae === f olsa bile tuş ÜST sayfaya geldiyse iframe iç belgesi odakta değildir → aktar.
+        var tbFocused = inVisibleToolbar(ae);
+        if (tbFocused && key !== 'ArrowDown') return; // toolbar'da normal gezinme
+        if (layerOwnsFocus(ae)) return;               // Store'un kendi büyük katmanı
+        if (isTyping(ae) && !hiddenBehindTv(ae)) return; // görünen yazı alanı
+        e.__tvRelayed = true;
         e.preventDefault(); e.stopImmediatePropagation();
-        if (ae && !isBlank(ae) && ae.blur && !(tb && tb.contains(ae))) { try { ae.blur(); } catch (err) {} }
+        if (ae && !isBlank(ae) && ae !== f && !tbFocused && ae.blur) { try { ae.blur(); } catch (err) {} }
         focusFrame(f);
         try {
           f.contentWindow.postMessage({ source: 'umitmod-store', type: 'store-key', key: key, keyCode: e.keyCode || RELAY[key], repeat: !!e.repeat }, '*');
@@ -63698,33 +63765,61 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!tvOpen()) return;
         var f = frame(); if (!f) return;
         var ae = document.activeElement;
-        if (ae === f) return;
-        var tb = document.getElementById('tvToolbar');
-        if (ae && tb && tb.contains(ae)) return; // kullanıcı üst çubukta gezinirken çalma
-        if (storeLayerOwnsFocus(ae)) return;
-        var tag = ae && ae.tagName;
-        if ((tag === 'INPUT' || tag === 'TEXTAREA' || (ae && ae.isContentEditable)) && !isBlank(ae) && !hiddenBehindTv(ae)) return;
-        focusFrame(f);
+        if (inVisibleToolbar(ae)) return; // kullanıcı üst çubukta gezinirken çalma
+        if (layerOwnsFocus(ae)) return;
+        if (isTyping(ae) && !hiddenBehindTv(ae)) return;
+        if (ae !== f) { focusFrame(f); return; }
+        // Üst sayfada odak iframe elementinde ama iç belge odağı kaybetmiş olabilir
+        try { if (f.contentDocument && !f.contentDocument.hasFocus()) f.contentWindow.focus(); } catch (e) {}
       }
       function ensureSoon() { setTimeout(ensureFocus, 40); setTimeout(ensureFocus, 300); setTimeout(ensureFocus, 900); }
-      ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (n) { document.addEventListener(n, ensureSoon); });
+      ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (n) {
+        document.addEventListener(n, ensureSoon);
+        var f0 = byId('tvIframe');
+        try { if (f0 && f0.contentDocument) f0.contentDocument.addEventListener(n, ensureSoon); } catch (e) {}
+      });
       window.addEventListener('focus', ensureSoon);
+      window.addEventListener('pageshow', ensureSoon);
       document.addEventListener('visibilitychange', function () { if (!document.hidden) ensureSoon(); });
       window.addEventListener('resize', function () { setTimeout(ensureFocus, 200); });
       window.addEventListener('orientationchange', ensureSoon);
+      (function () {
+        var tf = byId('tvIframe');
+        if (tf) tf.addEventListener('load', function () {
+          ensureSoon();
+          try {
+            if (tf.contentDocument) ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (n) { tf.contentDocument.addEventListener(n, ensureSoon); });
+          } catch (e) {}
+        });
+      })();
       // Ekranın görünen herhangi bir yerine dokunma/tıklama (iframe dışındaki boşluklar dahil)
       ['pointerup', 'touchend', 'click'].forEach(function (n) {
         document.addEventListener(n, function (e) {
           if (!tvOpen()) return;
-          var tv = document.getElementById('tvView'), tb = document.getElementById('tvToolbar');
+          var tv = tvEl(), tb = byId('tvToolbar');
           if (!tv || !tv.contains(e.target)) return;
           if (tb && tb.contains(e.target)) return;
           setTimeout(ensureFocus, 0);
         }, true);
       });
+      // Hava faresi / fare imleci kumandaları: hareket edince odağı geri ver (seyrek)
+      var lastMove = 0;
+      ['pointermove', 'mousemove'].forEach(function (n) {
+        document.addEventListener(n, function () {
+          var now = Date.now(); if (now - lastMove < 500) return; lastMove = now;
+          if (tvOpen()) setTimeout(ensureFocus, 0);
+        }, true);
+      });
       // Odak bir yere düşüp "boşta" kalırsa (blur → body) geri al
       document.addEventListener('focusout', function (e) { if (tvOpen() && !e.relatedTarget) setTimeout(ensureFocus, 60); }, true);
-      setInterval(ensureFocus, 1500);
+      // Odak Store'un TV'nin arkasındaki / küçük yüzen bir öğesine kayarsa geri al
+      document.addEventListener('focusin', function (e) {
+        if (!tvOpen()) return;
+        var t = e.target, tv = tvEl();
+        if (!t || (tv && tv.contains(t))) return;
+        setTimeout(ensureFocus, 120);
+      }, true);
+      setInterval(ensureFocus, 1000);
 
       window.addEventListener('message', function (ev) {
         var d = ev.data;
