@@ -4823,7 +4823,7 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
         <div><div class="ilbl" style="margin-bottom:5px">Liste Adı (Opsiyonel)</div><input class="inp" id="local-nm" placeholder="Boş bırakılırsa dosya adı kullanılır"></div>
         <div>
           <div class="ilbl" style="margin-bottom:5px">M3U / M3U8 / TXT Dosyası</div>
-          <input type="file" id="local-file-input" accept=".m3u,.m3u8,.txt,audio/x-mpegurl,application/x-mpegurl,application/vnd.apple.mpegurl" style="display:none;" onchange="handleLocalM3uFile(this.files&&this.files[0])">
+          <input type="file" id="local-file-input" accept="*/*" style="display:none;" onchange="handleLocalM3uFile(this.files&&this.files[0])">
           <button class="btn-sec" style="width:100%;justify-content:center;" onclick="document.getElementById('local-file-input').click()">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" style="vertical-align:-2px;margin-right:5px"><path d="M19.35 10.04A7.49 7.49 0 0012 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 000 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM14 13v4h-4v-4H7l5-5 5 5h-3z"/></svg>
             Cihazdan Dosya Seç
@@ -8284,16 +8284,69 @@ function delPl(ev,i){ev.stopPropagation();const rm=pls[i];if(rm&&rm.isLocal&&rm.
    amaçlı kontrol edilir — reddetmek için değil, çünkü bazı IPTV
    sağlayıcıları listeyi .txt olarak dağıtıyor ve içerik geçerli M3U ise
    uzantı önemli değildir. */
+/* [istek: "Cihazdan yükle: json, txt, m3u, m3u8 eklenebilsin"] Android dosya
+   seçicisi accept içindeki MIME/uzantı karışımında bazı dosyaları seçilemez
+   bırakıyordu → input accept filtresi kaldırıldı (tüm dosyalar), doğrulama içerikten yapılır.
+   Dosya türüne bakmadan içerik koklanır:
+   • JSON (dizi, {channels|list|items|streams|data:[...]}, veya {ad:url}) → #EXTM3U'ya çevrilir
+   • Düz URL satırları (başlıksız .txt) → #EXTM3U'ya çevrilir
+   • Zaten #EXTM3U ise olduğu gibi bırakılır. */
+function localNormalizeToM3u(raw){
+  let t=String(raw||'').replace(/^\uFEFF/,'');
+  const head=t.trimStart();
+  if(/#EXTM3U|#EXTINF/i.test(head.slice(0,4000))) return t;
+  const q=v=>String(v==null?'':v).replace(/"/g,"'").replace(/[\r\n]+/g,' ').trim();
+  const pick=(o,keys)=>{ for(const k of keys){ if(o[k]!=null && o[k]!=='' && typeof o[k]!=='object') return o[k]; } return ''; };
+  const line=(name,url,logo,group)=>{
+    url=q(url); if(!/^(https?|rtmp|rtsp|udp|rtp|mms):\/\//i.test(url)) return '';
+    return '#EXTINF:-1 tvg-logo="'+q(logo)+'" group-title="'+q(group)+'",'+(q(name)||url)+'\n'+url+'\n';
+  };
+  if(head[0]==='[' || head[0]==='{'){
+    try{
+      let j=JSON.parse(head), arr=null;
+      if(Array.isArray(j)) arr=j;
+      else if(j && typeof j==='object'){
+        for(const k of ['channels','list','items','streams','data','playlist','result','results','tracks']){ if(Array.isArray(j[k])){ arr=j[k]; break; } }
+        if(!arr){
+          // {"Kanal Adı":"http://..."} biçimi
+          const ent=Object.entries(j).filter(([k,v])=>typeof v==='string' && /^[a-z]+:\/\//i.test(v));
+          if(ent.length) arr=ent.map(([k,v])=>({name:k,url:v}));
+        }
+      }
+      if(arr){
+        let out='#EXTM3U\n';
+        arr.forEach(o=>{
+          if(typeof o==='string'){ out+=line('',o,'',''); return; }
+          if(!o||typeof o!=='object') return;
+          out+=line(
+            pick(o,['name','title','channel','channel_name','label','tvg_name','tvgName']),
+            pick(o,['url','link','stream','stream_url','streamUrl','src','source','m3u8','file','uri','href']),
+            pick(o,['logo','tvg_logo','tvgLogo','icon','image','img','poster','thumbnail','stream_icon']),
+            pick(o,['group','group_title','groupTitle','category','category_name','cat','genre'])
+          );
+        });
+        if(out!=='#EXTM3U\n') return out;
+      }
+    }catch(e){}
+  }
+  // başlıksız düz URL listesi
+  const urls=t.split(/\r?\n/).map(x=>x.trim()).filter(x=>/^(https?|rtmp|rtsp|udp|rtp):\/\//i.test(x));
+  if(urls.length){
+    let out='#EXTM3U\n'; urls.forEach((u,i)=>{ out+=line('Kanal '+(i+1),u,'',''); });
+    return out;
+  }
+  return t;
+}
 function handleLocalM3uFile(file){
   const statusEl=document.getElementById('local-file-status');
   const nameEl=document.getElementById('local-file-name');
   if(!file)return;
   nameEl.textContent=file.name+' · '+formatFileSize(file.size);
   const ext=(file.name.split('.').pop()||'').toLowerCase();
-  if(!['m3u','m3u8','txt'].includes(ext)){
+  if(!['m3u','m3u8','txt','json'].includes(ext)){
     statusEl.style.display='block';
     statusEl.style.color='#f59e0b';
-    statusEl.textContent='Uyarı: beklenmeyen uzantı (.m3u, .m3u8 veya .txt bekleniyor) — içerik geçerli M3U ise yine denenecek.';
+    statusEl.textContent='Uyarı: beklenmeyen uzantı (.m3u, .m3u8, .txt veya .json bekleniyor) — içerik geçerli M3U ise yine denenecek.';
   }else{
     statusEl.style.display='none';
   }
@@ -8304,7 +8357,7 @@ function handleLocalM3uFile(file){
     statusEl.textContent='Dosya okunamadı. Lütfen tekrar deneyin.';
   };
   reader.onload=function(){
-    const text=String(reader.result||'');
+    const text=localNormalizeToM3u(String(reader.result||''));
     let chs=[];
     try{ chs=parseM3U(text); }catch(e){ chs=[]; }
     if(!chs.length){
@@ -8314,7 +8367,7 @@ function handleLocalM3uFile(file){
       return;
     }
     const nmInput=document.getElementById('local-nm').value.trim();
-    const baseName=file.name.replace(/\.(m3u8?|txt)$/i,'');
+    const baseName=file.name.replace(/\.(m3u8?|txt|json)$/i,'');
     const localId='loc'+Date.now()+'_'+Math.random().toString(36).slice(2,8);
     const saved=saveLocalM3uContent(localId,text);
     const pl={
