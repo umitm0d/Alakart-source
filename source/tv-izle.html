@@ -29535,12 +29535,31 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     try{ item=(typeof curPlayItem!=='undefined'&&curPlayItem)?curPlayItem:null; }catch(e){}
     var live=true; try{ live=(typeof mediaMode==='undefined')||mediaMode==='live'; }catch(e){}
     var nm=(item&&item.name)?item.name:(c?c.name:'');
-    return {
+    var o={
       n:String(nm||'').slice(0,100), i:(live&&!item&&c)?curIdx:-1, p:vid.paused?0:1,
       v:Math.round((vid.muted?0:vid.volume)*100), m:vid.muted?1:0,
       vod:(typeof mediaMode!=='undefined'&&mediaMode!=='live')?1:0,
       t:Math.floor(vid.currentTime||0), d:isFinite(vid.duration)?Math.floor(vid.duration):0
     };
+    plInfo(o);
+    return o;
+  }
+  /* [istek: "Kumanda paneline kayıtlı listeleri de ekle, kumanda panelde listeleri değişebileyim"]
+     Kayıtlı liste adları (pl, satır sonu ile ayrılmış) ve aktif liste sırası (pa) duruma eklenir. Adlar her
+     5 sn'lik durum paketinde tekrar tekrar yazılmasın diye yalnızca değişince (ve ~1 dk'da bir
+     güvence olarak) gönderilir; Firebase state/{dev} update() ile birleştirdiği için telefon her zaman
+     son adları görür. Liste sayısı 2'nin altındaysa pl boş gider (telefonda seçici gizlenir). */
+  var plSig='', plCnt=0;
+  function plNames(){
+    try{ if(typeof pls==='undefined'||!pls||pls.length<2) return []; }catch(e){ return []; }
+    return pls.map(function(p,i){ return String((p&&p.name)||('Liste '+(i+1))).replace(/\n/g,' ').slice(0,40); });
+  }
+  function plInfo(o){
+    try{
+      o.pa=(typeof actPl==='number'&&actPl>=0)?actPl:-1;
+      var nm=plNames(), sig=nm.join('\n');
+      if(sig!==plSig||(++plCnt%12)===0){ plSig=sig; o.pl=sig.slice(0,3000); }
+    }catch(e){}
   }
   var stT=0;
   function sendState(){ clearTimeout(stT); stT=setTimeout(function(){ try{ P('remote-state',state()); }catch(e){} },250); }
@@ -29593,6 +29612,41 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     else{ A(c.k,0,'kanal-yok'); P('remote-err','play-idx: kanal bulunamadı · '+String(c.n||'').slice(0,60)); }
     sendState();
   }
+  /* [istek: kumandadan liste değiştirme] Telefondaki liste çipine basılınca 'pl-idx' gelir: aynı
+     TV İzle'deki hızlı liste menüsü fonksiyonu (selectFsQuickPl) çağrılır. Liste yüklenince (launch
+     sarmalayıcısı) yeni kanal listesi telefona kendiliğinden gönderilir. */
+  var rmtUsed=false;
+  function plByCmd(c){
+    rmtUsed=true;
+    var all=null, i=+c.i;
+    try{ all=(typeof pls!=='undefined')?pls:null; }catch(e){}
+    if(!all||!all.length||typeof selectFsQuickPl!=='function'){ A(c.k,0,'liste-yok'); P('remote-err','pl-idx: kayıtlı liste yok'); return; }
+    var nm=plNames();
+    if(!all[i]||(c.n&&nm[i]!==norm(c.n).slice(0,40))){
+      var j=nm.indexOf(norm(c.n).slice(0,40)); i=j;
+    }
+    if(i<0||!all[i]){ A(c.k,0,'liste-yok'); P('remote-err','pl-idx: liste bulunamadı · '+String(c.n||'').slice(0,60)); return; }
+    if(i===actPl){ A(c.k,1); sendState(); return; }
+    var done=function(ok,e){
+      A(c.k,ok,ok?'':'hata');
+      if(!ok) P('remote-err','pl-idx: '+(e&&e.message||e));
+      else if(!(window.launch&&window.launch.__rmt)) sendList();
+      sendState();
+    };
+    try{ Promise.resolve(selectFsQuickPl(i)).then(function(){ done(1); },function(e){ done(0,e); }); }
+    catch(e){ done(0,e); }
+  }
+  try{
+    var _ln=window.launch;
+    if(typeof _ln==='function'&&!_ln.__rmt){
+      window.launch=function(){
+        var r=_ln.apply(this,arguments);
+        try{ Promise.resolve(r).then(function(){ if(rmtUsed){ sendList(); } sendState(); },function(){}); }catch(e){}
+        return r;
+      };
+      window.launch.__rmt=true;
+    }
+  }catch(e){}
   function run(c){
     if(!c||!c.a) return;
     if(c.k){
@@ -29601,6 +29655,8 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     }
     if(c.a!=='list'){ try{ toast('📱 '+c.a+(c.n?' · '+c.n:''),'ch'); }catch(e){} }
     if(c.a==='play-idx'){ playByCmd(c,0); return; }
+    if(c.a==='pl-idx'){ plByCmd(c); return; }
+    if(c.a==='list') rmtUsed=true;
     try{
       switch(c.a){
         case 'ch+': nextCh(); break;
