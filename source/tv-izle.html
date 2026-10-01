@@ -2382,6 +2382,8 @@ html.tv-device #pw.shov #umitMediaBtnBar{opacity:1;pointer-events:auto;}
 .vcard-poster-inner{width:100%;height:100%;}
 .vcard:hover .vcard-poster{border-color:var(--bord2);transform:translateY(-2px);}
 .vcard-poster img{width:100%;height:100%;object-fit:cover;display:block;}
+.vcard-poster img[data-fallback]{opacity:0;transition:opacity .18s ease;}
+.vcard-poster img[data-fallback].ld{opacity:1;}
 .vcard img{-webkit-touch-callout:none;-webkit-user-drag:none;user-select:none;pointer-events:none;}
 .vcard-noposter{width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:var(--text3);}
 .vcard-noposter svg{width:34px;height:34px;}
@@ -10920,7 +10922,8 @@ function chVirtRenderNow(forceMeasure){
 
   const viewH=list.clientHeight||400;
   const scrollTop=list.scrollTop;
-  const bufferRows=3;
+  const bufferRows=4;
+  const goingUp=scrollTop<vcLastScrollTop; vcLastScrollTop=scrollTop;
   const startRow=Math.max(0,Math.floor(scrollTop/rowH)-bufferRows);
   const endRow=Math.min(totalRows,Math.ceil((scrollTop+viewH)/rowH)+bufferRows);
   const startIdx=startRow*cols;
@@ -11444,9 +11447,11 @@ function vcFillPoolCard(d,item,isVod,showTypeBadge){
   if(vcLastPoster.get(d)!==item.poster){
     vcLastPoster.set(d,item.poster);
     if(item.poster){
-      els.posterInner.innerHTML=`<img src="${e(item.poster)}" loading="lazy" decoding="async" draggable="false" data-fallback="1">`;
+      els.posterInner.innerHTML=`<img src="${e(item.poster)}" loading="eager" decoding="async" draggable="false" data-fallback="1">`;
       const img=els.posterInner.querySelector('img[data-fallback]');
       if(img){
+        if(img.complete&&img.naturalWidth>0)img.classList.add('ld');
+        else img.addEventListener('load',function(){this.classList.add('ld');},{once:true});
         img.addEventListener('error',function(){
           this.remove();
           const ph=document.createElement('div');
@@ -11662,6 +11667,27 @@ function scheduleVodVirtRender(){
   vodVirtState.raf=requestAnimationFrame(()=>{vodVirtState.raf=null;vodVirtRenderNow();});
 }
 
+/* [fix: "afişler geç yükleniyor"] Görünür satırların ilerisindeki afişleri arka planda
+   (en fazla 6 eşzamanlı) önceden indirir; tarayıcı HTTP önbelleğine girdiği için kart
+   ekrana geldiğinde afiş anında çizilir. Kuyruk her kaydırmada yenilenir (eski satırlar atılır). */
+const vcPreloaded=new Set(); let vcPreQ=[], vcPreBusy=0;
+function vcPrePump(){
+  while(vcPreBusy<6&&vcPreQ.length){
+    const u=vcPreQ.shift(); if(vcPreloaded.has(u)) continue;
+    if(vcPreloaded.size>4000) vcPreloaded.clear();
+    vcPreloaded.add(u); vcPreBusy++;
+    const im=new Image(); im.decoding='async';
+    im.onload=im.onerror=function(){vcPreBusy--;vcPrePump();};
+    im.src=u;
+  }
+}
+function vcPrefetchRows(list,cols,fromRow,toRow){
+  vcPreQ=[];
+  const a=Math.max(0,fromRow*cols), b=Math.min(list.length,toRow*cols);
+  for(let i=a;i<b;i++){const u=list[i]&&list[i].poster; if(u&&!vcPreloaded.has(u)) vcPreQ.push(u);}
+  vcPrePump();
+}
+let vcLastScrollTop=0;
 const VOD_ROW_GAP=14, VOD_TITLE_AREA_H=54; // .vcard-title + .vcard-meta + gap için yaklaşık ekstra yükseklik
 
 function vodVirtRenderNow(forceMeasure){
@@ -11712,6 +11738,8 @@ function vodVirtRenderNow(forceMeasure){
     const itIsVod = vodVirtState.mixed ? !!it._isVod : vodVirtState.isVod;
     vcFillPoolCard(card,it,itIsVod,vodVirtState.mixed);
   }
+  if(goingUp) vcPrefetchRows(list,cols,startRow-10,startRow);
+  else vcPrefetchRows(list,cols,endRow,endRow+10);
 }
 document.getElementById('vodgrid-wrap').addEventListener('scroll',()=>scheduleVodVirtRender(),{passive:true});
 /* [fix: "Klasör basınca kategori modalı çıkmıyor"] #chlist'teki (satır
