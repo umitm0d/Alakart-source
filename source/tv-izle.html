@@ -12,7 +12,9 @@
     var k=ev.key;
     if(k!=='ArrowUp'&&k!=='ArrowDown'&&k!=='ArrowLeft'&&k!=='ArrowRight'&&k!=='Enter'&&k!=='Select'&&
        k!=='ChannelUp'&&k!=='ChannelDown'&&k!=='MediaTrackNext'&&k!=='MediaTrackPrevious') return;
-    var now=Date.now();
+    /* olay ZAMANI (ev.timeStamp): ana iş parçacığı kanal açarken takılsa bile (sıraya girmiş ikinci olay)
+       işleme anına değil gerçek basış zamanına bakılır */
+    var now=(typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now();
     if(last[k]&&now-last[k]<75){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
     last[k]=now;
   },true);
@@ -19433,30 +19435,46 @@ function toggleMute(){vid.muted=!vid.muted;updVolIcon(vid.muted?0:vid.volume);}
    ÇÖZÜM: (1) __zapKeyOk(ev): tuş kaynaklı geçişte repeat olayları ilk 600 ms yutulur (tek basış =
    tek kanal), gerçek basılı tutmada 350 ms'de bir ilerler; 250 ms içindeki ikinci "yeni basış"
    çift olay sayılır. (2) nextCh/prevCh içinde yol-bağımsız asgari aralık (ZAP_MIN_GAP). */
-var ZAP_MIN_GAP=250, ZAP_HOLD_DELAY=600, ZAP_HOLD_STEP=350;
-var __zk={down:0,last:0,zap:0};
+/* [fix v2: "kumandayla geçişte 1. kanaldan 3. kanala atlıyor" — KALAN KÖK NEDEN]
+   Önceki kapılar süreyi Date.now() ile, yani olayın İŞLENDİĞİ anda ölçüyordu. nextCh()→playIdx()→streamLoad()
+   ana iş parçacığını yüzlerce ms bloke edebildiği için, kumandanın aynı basıştan ürettiği 2. olay (çift keydown
+   ya da otomatik tekrar) kuyrukta bekliyor, 1. geçiş bitince işleniyor ve süre farkı ZAP_MIN_GAP'i AŞMIŞ
+   görünüp ikinci kez geçiş yapıyordu (1→2→3). Ayrıca 700 ms'lik "tuş bırakıldı" tespiti de aynı takılmayla
+   yanlış tetikleniyordu. ÇÖZÜM:
+   (1) Tüm tuş kapıları olayın gerçek zamanına (ev.timeStamp) göre karar verir; işleme gecikmesi etkilemez.
+   (2) Aynı olay nesnesi (birden çok dinleyiciden geçse de) en fazla BİR kez geçiş yapar.
+   (3) Geçiş bittikten sonra ZAP_MIN_GAP boyunca (bitiş anından ölçülür) yol-bağımsız yeni geçiş kabul edilmez;
+       takılma süresince kuyruğa girmiş kopya olaylar böylece düşer.
+   (4) Basılı tutma gecikmesi 900 ms'ye, adım 400 ms'ye çıkarıldı: uzun/yavaş bırakılan tek basış artık
+       otomatik tekrar sayılıp ikinci geçişi üretmez. */
+var ZAP_MIN_GAP=250, ZAP_HOLD_DELAY=900, ZAP_HOLD_STEP=400, ZAP_STREAM_GAP=700;
+var __zk={t0:0,lastEv:0,zapTs:-1e9,seen:(typeof WeakSet==='function'?new WeakSet():null)};
 function __zapKeyOk(ev){
-  const n=Date.now();
-  const fresh=!ev||!ev.repeat||(n-__zk.last>700); // olay akışında boşluk = tuş bırakılıp yeniden basıldı
-  __zk.last=n;
+  if(!ev) return true;                       // olaysız çağrılar nextCh/prevCh içindeki __zapGate'e güvenir
+  if(__zk.seen){ if(__zk.seen.has(ev)) return false; __zk.seen.add(ev); }
+  const ts=(typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now();
+  const gap=ts-__zk.lastEv; __zk.lastEv=ts;
+  // yeni basış: tekrar (repeat) olmayan olay YA DA olay akışında uzun boşluk (tuş bırakılıp yeniden basıldı)
+  const fresh=!ev.repeat||gap>ZAP_STREAM_GAP;
   if(fresh){
-    __zk.down=n;
-    if(n-__zk.zap<ZAP_MIN_GAP) return false;      // çift olay
-    __zk.zap=n; return true;
+    __zk.t0=ts;
+    if(ts-__zk.zapTs<ZAP_MIN_GAP) return false;   // çift olay
+    __zk.zapTs=ts; return true;
   }
-  if(n-__zk.down<ZAP_HOLD_DELAY) return false;     // basış sonrası gelen sahte repeat'ler
-  if(n-__zk.zap<ZAP_HOLD_STEP) return false;       // basılı tutma hızı
-  __zk.zap=n; return true;
+  if(ts-__zk.t0<ZAP_HOLD_DELAY) return false;      // basış sonrası gelen sahte repeat'ler
+  if(ts-__zk.zapTs<ZAP_HOLD_STEP) return false;    // basılı tutma hızı
+  __zk.zapTs=ts; return true;
 }
 window.__zapKeyOk=__zapKeyOk;
-var __zapLast=0;
+var __zapLast=0, __zapEnd=0;
 function __zapGate(){
   const n=Date.now();
-  if(n-__zapLast<ZAP_MIN_GAP) return false;
+  if(n-__zapLast<ZAP_MIN_GAP||n-__zapEnd<ZAP_MIN_GAP) return false;
   __zapLast=n; return true;
 }
-function nextCh(){if(!__zapGate())return;let n=curIdx+1;if(n>=channels.length)n=0;playIdx(n);}
-function prevCh(){if(!__zapGate())return;let n=curIdx-1;if(n<0)n=channels.length-1;playIdx(n);}
+function __zapDone(){ __zapEnd=Date.now(); }
+function nextCh(){if(!__zapGate())return;let n=curIdx+1;if(n>=channels.length)n=0;try{playIdx(n);}finally{__zapDone();}}
+function prevCh(){if(!__zapGate())return;let n=curIdx-1;if(n<0)n=channels.length-1;try{playIdx(n);}finally{__zapDone();}}
 
 /* ══ MEDIA SESSION (araç konsolu / Bluetooth AVRCP / kulaklık / kilit
    ekranı medya tuşları) ══
@@ -19787,7 +19805,17 @@ function voiceHandleCommand(rawText){
 }
 
 let voiceMutedByListen=false;
+/* Sesli komut şu an açık mı / az önce mi kapandı? (Geri tuşunun tarayıcı tarafından tam ekran çıkışı olarak
+   yutulduğu durumlarda tam ekranı geri kurmak ve çift-basış tam ekranı engellemek için kullanılır.) */
+function voiceBusy(ms){ return !!voiceListening || (Date.now()-(window.__voiceLastT||0))<(ms||1500); }
+window.voiceBusy=voiceBusy;
 function voiceSetListeningUI(on){
+  window.__voiceLastT=Date.now();
+  // Gerçek tam ekranda Esc/Geri tuşunu tarayıcıdan almayı dene (destekleyen Chromium'larda tam ekran çıkışını önler)
+  try{
+    if(on){ if(document.fullscreenElement&&navigator.keyboard&&navigator.keyboard.lock) navigator.keyboard.lock(['Escape']).catch(()=>{}); }
+    else if(navigator.keyboard&&navigator.keyboard.unlock){ navigator.keyboard.unlock(); }
+  }catch(e){}
   voiceListening=on;
   const btn=document.getElementById('voiceCmdBtn');
   if(btn) btn.classList.toggle('voice-listening',on);
@@ -21280,7 +21308,13 @@ document.addEventListener('keydown',ev=>{
      (cpVisibleForDp && document.getElementById('chpanel')?.contains(dpadFocusCheckEl)) ||
      document.getElementById('sidebar')?.contains(dpadFocusCheckEl));
   /* [fix] kanal listesi açıkken çift yön tuşu tam ekranı tetiklemesin (liste içinde gezinirken ikinci basış başka iş yapıyordu) */
-  if(!dpadFocusInPanel && !cpVisibleForDp && !ev.repeat && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key)){
+  /* [fix: "sağ tuşa basınca sesli komut açılsın, sadece tam ekrandan çıkmasın"] Canlı yayında SAĞ ok = sesli komut.
+     Aynı tuşa 2. basış (ör. dinlemeyi kapatmak için) "çift basış = tam ekran aç/kapat" sayılıp tam ekrandan
+     çıkarıyordu. Artık canlıda sağ ok ve sesli komut açıkken/hemen kapandıktan sonra hiçbir yön tuşu çift-basış
+     sayılmaz; sayaç da sıfırlanır. */
+  const dpadVoiceGuard=(typeof voiceBusy==='function'&&voiceBusy(1500))||(ev.key==='ArrowRight'&&mediaMode==='live');
+  if(dpadVoiceGuard&&['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key)){ dpadLastKey=null; dpadLastTime=0; }
+  if(!dpadVoiceGuard && !dpadFocusInPanel && !cpVisibleForDp && !ev.repeat && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key)){
     const nowDp=Date.now();
     if(dpadLastKey===ev.key && (nowDp-dpadLastTime)<1200){
       ev.preventDefault();
@@ -21310,6 +21344,12 @@ document.addEventListener('keydown',ev=>{
   // elemanda mı" sorusuna bakıyor — hangi cihazda olursa olsun aynı
   // tutarlı davranışı sağlıyor.
   if(ev.key==='Escape'||ev.key==='Backspace'){
+    // [istek: "sesli komut açıkken geri tuşu tam ekrandan çıkmasın, sesli komutu kapatsın"]
+    if(voiceListening){
+      ev.preventDefault();
+      try{ voiceCloseListenModal(); }catch(e){}
+      return;
+    }
     // [istek: görseldeki Kategori Yönetimi/Çocuk Modu alt modalları]
     // Bunlar appSettingsModal'ın ÜSTÜNDE (z-index 361) açılıyor, bu
     // yüzden appSettingsModal kontrolünden önce ele alınmaları gerekir
@@ -21553,6 +21593,7 @@ document.addEventListener('keydown',ev=>{
       // mediaMode!=='live' bloğu zaten ayrı ele alıyor) ve kanal listesi
       // gibi panellerde farklı davranış korunuyor.
       if(mediaMode==='live'){
+        if(ev.repeat) break;   // basılı tutma: sesli komut aç/kapa titremesi olmasın
         toggleVoiceCommand();
       } else {
         navCat(1);
@@ -21929,15 +21970,18 @@ document.addEventListener('fullscreenchange',function(){
   const listOpen=()=>{ const c=cp(); return !!c&&c.classList.contains('fs-open'); };
   const realFs=()=>!!(document.fullscreenElement||document.webkitFullscreenElement);
   let lastSeen=0, prevOpen=false, wasFs=realFs();
-  function note(){ const o=listOpen(); if(o||prevOpen) lastSeen=Date.now(); prevOpen=o; }
+  const voiceOn=()=>{ try{ return typeof voiceBusy==='function'&&voiceBusy(1200); }catch(_){ return false; } };
+  function note(){ const o=listOpen()||voiceOn(); if(o||prevOpen) lastSeen=Date.now(); prevOpen=o; }
   try{ const c=cp(); if(c) new MutationObserver(note).observe(c,{attributes:true,attributeFilter:['class']}); }catch(_){}
   setInterval(note,150);
   function onChange(){
     const now=realFs();
     if(wasFs&&!now){
       const userExit=Date.now()-(window.__umitFsUserExit||0)<1500;
-      if(!userExit&&(listOpen()||Date.now()-lastSeen<1000)){
+      if(!userExit&&(listOpen()||voiceOn()||Date.now()-lastSeen<1000)){
         try{ if(listOpen()&&typeof closeFsChlist==='function') closeFsChlist(); }catch(_){}
+        // [istek] Sesli komut açıkken Geri tam ekrandan çıkarsa: sesli komutu kapat, tam ekranı geri kur
+        try{ if(voiceListening) voiceCloseListenModal(); }catch(_){}
         const el=document.getElementById('app');
         const back=()=>{ try{ applyFsFallback(true); }catch(_){} };
         try{
@@ -31312,7 +31356,8 @@ function tvKeyName(ev){
   const $=id=>document.getElementById(id);
   const isFsNow=()=>!!document.fullscreenElement||!!document.webkitFullscreenElement||root.classList.contains('fs-fallback');
   let lastIntentionalExit=0, wasReal=false;
-  const listOpenFs=()=>{ const cp=$('chpanel'); return !!cp&&cp.classList.contains('fs-open'); };
+  const voiceHold=()=>{ try{ return typeof voiceBusy==='function'&&voiceBusy(1200); }catch(e){ return false; } };
+  const listOpenFs=()=>{ const cp=$('chpanel'); return (!!cp&&cp.classList.contains('fs-open'))||voiceHold(); };
   const intentional=()=>Date.now()-lastIntentionalExit<1500;
 
   // Kullanıcının bilerek yaptığı çıkış (tam ekran butonu / F kısayolu) işaretlensin
@@ -31323,6 +31368,7 @@ function tvKeyName(ev){
   const _afb=window.applyFsFallback;
 
   function keepFullscreen(){
+    try{ if(typeof voiceListening!=='undefined'&&voiceListening) voiceCloseListenModal(); }catch(e){}
     try{ if(typeof closeFsChlist==='function') closeFsChlist(); }catch(e){}
     try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
     try{ if(!root.classList.contains('fs-fallback') && typeof _afb==='function') _afb.call(window,true); }catch(e){}
