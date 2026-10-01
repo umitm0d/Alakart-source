@@ -13696,6 +13696,136 @@ function umitOverlayClosed(fromPopstate){
     if(!fromPopstate){ try{history.back();}catch(e){} }
   }
 }
+/* ══ MERKEZİ GERİ TUŞU YÖNETİCİSİ ══
+   [fix: "Tvbox cihazlarda sesli komut veya sidebar açıkken geri tuşuna basınca
+   modalları kapatsın, direkt çıkıyor uygulamadan — bir modal açıksa geri
+   tuşunun ilk görevi modali kapatmak olsun"]
+   Kök sebep: yukarıdaki umitOverlayOpened() guard'ı sadece detay modalı,
+   oynatıcı ve birkaç modal için history girdisi ekliyordu. Sesli komut
+   modalı (#voice-listen-modal), sesli komut listesi, kanal listesi / sidebar
+   (#chpanel .open/.fs-open), Ayarlar, format modalı, bölüm listesi vb. için
+   history'de "geri gidilecek" bir girdi YOKTU. TVBox/AppCreator24 WebView'ında
+   donanım Geri tuşu çoğu zaman sayfaya keydown olarak hiç ulaşmaz; WebView
+   history'yi geri alamayınca uygulamayı kapatıyordu.
+   Çözüm: bu katmanlardan HERHANGİ biri açılınca (MutationObserver ile
+   izlenir, tek tek open fonksiyonlarına dokunmaya gerek yok) 1 adet guard
+   girdisi push edilir. Geri (popstate) gelince EN ÜSTTEKİ açık katman
+   kapatılır; altında hâlâ katman varsa guard yeniden kurulur, yani her Geri
+   basışı tek katman kapatır. Katman X/dokunma/kumanda ile kapanırsa guard
+   sessizce tüketilir (bir sonraki Geri boşa düşmesin). Bu dinleyici diğer
+   tüm popstate dinleyicilerinden ÖNCE çalışır ve olayı sahiplenirse onları
+   durdurur — böylece örn. sesli komut modalı + VOD oynatıcı birlikte
+   açıkken Geri yalnızca sesli komut modalını kapatır, oynatıcıyı değil. */
+(function(){
+  if(window.__umitBackMgr) return; window.__umitBackMgr=true;
+  const $=id=>document.getElementById(id);
+  const has=(id,c)=>{ const e=$(id); return !!e && e.classList.contains(c); };
+  const call=(n,a)=>{ try{ if(typeof window[n]==='function') return window[n](a); }catch(e){} };
+  // Ekranda gerçekten görünür mü (display/visibility/opacity + boyut)
+  function shown(id){
+    const e=$(id); if(!e) return false;
+    const cs=getComputedStyle(e);
+    if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity)===0) return false;
+    const r=e.getBoundingClientRect();
+    return r.width>0&&r.height>0&&r.right>0&&r.left<innerWidth&&r.bottom>0&&r.top<innerHeight;
+  }
+  // EN ÜSTTEN en alta doğru sıralı katmanlar
+  const LAYERS=[
+    {id:'tvxQM',            open:()=>has('tvxQM','show'),             close:()=>{ try{ if(typeof TVX!=='undefined'&&TVX.closeMenu) TVX.closeMenu(); }catch(e){} }},
+    {id:'voice-listen-modal',open:()=>has('voice-listen-modal','show'),close:()=>{ try{ voiceCloseListenModal(); }catch(e){ try{ voiceSetListeningUI(false); }catch(_){} } }},
+    {id:'vdl-pw-ov',        open:()=>!!$('vdl-pw-ov'),               close:()=>{ const c=$('vdl-pw-cancel'); if(c) c.click(); else { const o=$('vdl-pw-ov'); if(o) o.remove(); } }},
+    {id:'vod-debug-panel',  open:()=>has('vod-debug-panel','show'),   close:()=>call('toggleVodDebugPanel')},
+    {id:'fmt-modal',        open:()=>has('fmt-modal','show'),         close:()=>call('closeFmtModal')},
+    {id:'dmTrailerFrameWrap',open:()=>!!$('dmTrailerFrameWrap'),      close:()=>call('closeDmTrailer',true)},
+    {id:'progReminderModal',open:()=>has('progReminderModal','show'), close:()=>call('dismissProgReminder')},
+    {id:'catPickModal',     open:()=>shown('catPickModal'),           close:()=>call('closeCatPickModal')},
+    {id:'genPromptModal',   open:()=>shown('genPromptModal'),         close:()=>call('closeGenPrompt')},
+    {id:'chinfo-modal',     open:()=>shown('chinfo-modal'),           close:()=>call('closeChInfoModal')},
+    {id:'resumeDelModal',   open:()=>shown('resumeDelModal'),         close:()=>call('closeResumeDelModal')},
+    {id:'libSearchModal',   open:()=>shown('libSearchModal'),         close:()=>call('closeLibSearchModal')},
+    {id:'folderBrowserModal',open:()=>shown('folderBrowserModal'),    close:()=>call('closeFolderBrowser')},
+    {id:'catManageModal',   open:()=>has('catManageModal','show'),    close:()=>call('closeCatManageModal')},
+    {id:'childModeModal',   open:()=>has('childModeModal','show'),    close:()=>call('closeChildModeModal')},
+    {id:'appSettingsModal', open:()=>has('appSettingsModal','show'),  close:()=>call('closeAppSettings')},
+    {id:'epmModal',         open:()=>has('epmModal','open'),          close:()=>call('closeEpisodesModal')},
+    {id:'vodSettingsPanel', open:()=>has('vodSettingsPanel','open'),  close:()=>call('closeVodSettings')},
+    {id:'wtwModal',         open:()=>{ const e=$('wtwModal'); return !!e&&e.style.display==='flex'; }, close:()=>call('closeWhatToWatch')},
+    {id:'voiceInfoPanel',   open:()=>has('voiceInfoPanel','show'),    close:()=>call('toggleVoiceInfo')},
+    {id:'fsQuickPlMenu',    open:()=>{ const e=$('fsQuickPlMenu'); return !!e&&e.style.display==='block'; }, close:()=>call('closeFsQuickPlMenu')},
+    {id:'chFlipWrap',       open:()=>has('chFlipWrap','flipped'),     close:()=>call('closeChFlipEpg')},
+    // Kanal listesi / sidebar (tam ekran listesi veya mobil/TV paneli)
+    {id:'chpanel',          open:()=>has('chpanel','open')||has('chpanel','fs-open'),
+                            close:()=>{ try{ const a=document.activeElement; if(a&&a!==document.body&&$('chpanel')&&$('chpanel').contains(a)) a.blur(); }catch(e){}
+                                        call('closeMobileMenu'); if(has('chpanel','fs-open')) call('closeFsChlist'); }}
+  ];
+  function topLayer(){
+    for(const L of LAYERS){ try{ if(L.open()) return L; }catch(e){} }
+    return null;
+  }
+  // Bu yöneticinin DIŞINDA kalan ve kendi guard'ını yöneten katmanlar (detay, oynatıcı, oyuncu, x12/x13)
+  function otherOpen(){
+    try{ if(typeof umitAnyOverlayOpen==='function' && umitAnyOverlayOpen()) return true; }catch(e){}
+    try{ if(typeof actorModalOpen==='function' && actorModalOpen()) return true; }catch(e){}
+    return !!document.querySelector('.x12-modal.show,.x13-modal.show');
+  }
+
+  let pushed=false;
+  const silent=[], prog=[];   // history.back() çağrılarının son kullanma zamanları
+  let origBack=null;
+  try{
+    origBack=history.back.bind(history);
+    // Eski kodun programatik history.back() çağrıları (X ile kapatma) gerçek Geri tuşundan ayırt edilsin
+    history.back=function(){ prog.push(Date.now()+700); return origBack(); };
+  }catch(e){ origBack=function(){ try{ history.go(-1); }catch(_){} }; }
+
+  function pushGuard(){
+    try{ history.pushState({umitGen:true},'',location.href); pushed=true; }catch(e){}
+  }
+  function sync(){
+    const L=topLayer();
+    if(L && !pushed){ pushGuard(); }
+    else if(!L && pushed){
+      pushed=false;
+      // Katman Geri dışında (X, dokunma, kumanda OK) kapandı → guard hâlâ bizimse sessizce tüket
+      try{
+        if(history.state && history.state.umitGen){ silent.push(Date.now()+700); origBack(); }
+      }catch(e){}
+    }
+  }
+
+  window.addEventListener('popstate',function(ev){
+    const now=Date.now();
+    while(silent.length && silent[0]<now) silent.shift();
+    if(silent.length){ silent.shift(); try{ ev.stopImmediatePropagation(); }catch(e){} return; }   // kendi sessiz tüketimimiz
+    while(prog.length && prog[0]<now) prog.shift();
+    if(prog.length){ prog.shift(); return; }   // eski kodun history.back()'i → onlara bırak
+    // Gerçek Geri tuşu
+    const L=topLayer();
+    pushed=!!(history.state && history.state.umitGen);
+    if(!L) return;   // bizim kapsadığımız katman yok → eski popstate dinleyicileri (detay/VOD/oyuncu/x12/x13) çalışsın
+    try{ ev.stopImmediatePropagation(); }catch(e){}
+    try{ L.close(); }catch(e){}
+    // Altında hâlâ katman varsa bir sonraki Geri için guard'ı yeniden kur
+    setTimeout(function(){ if(topLayer() && !pushed) pushGuard(); else sync(); },50);
+  },true);
+
+  // Katmanların açılış/kapanışını izle (open fonksiyonlarına tek tek dokunmadan)
+  let t=0;
+  function soon(){ if(t) return; t=setTimeout(function(){ t=0; sync(); },30); }
+  function watch(){
+    if(!window.MutationObserver) return;
+    const mo=new MutationObserver(soon);
+    LAYERS.forEach(function(L){
+      const e=$(L.id); if(e) mo.observe(e,{attributes:true,attributeFilter:['class','style']});
+    });
+    // Sonradan oluşturulan katmanlar (şifre penceresi, fragman vb.)
+    new MutationObserver(soon).observe(document.body,{childList:true});
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',watch); else watch();
+  setInterval(sync,400);   // güvence: gözlemcinin kaçırdığı (iç içe oluşturulan) katmanlar için
+  window.__umitBackSync=sync;
+})();
+
 window.addEventListener('popstate',function(){
   if(actorSkipPop){ actorSkipPop=false; return; }
   if(actorModalOpen()){ closeActorModal(true); return; }
