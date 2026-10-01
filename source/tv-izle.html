@@ -3465,6 +3465,13 @@ html.vod-skin #umitMediaBtnBar{display:none!important;}
   padding:9px;cursor:pointer;width:100%;margin-top:2px;opacity:.85;
 }
 .fmt-close:active{opacity:1;}
+/* [fix: "Desteklenmeyen format modali kumanda ile kullanılmıyor"] Modal
+   butonlarına D-pad ile gelindiğinde hangi butonda olunduğu net görünsün. */
+#fmt-modal .fmt-card button:focus,#fmt-modal .fmt-card button:focus-visible{
+  outline:3px solid var(--acc3,#fbbf24);outline-offset:2px;
+  box-shadow:0 0 0 5px rgba(251,191,36,.22);
+}
+#fmt-modal .fmt-close:focus,#fmt-modal .fmt-close:focus-visible{background:rgba(255,255,255,.08);border-radius:var(--r2,12px);}
 
 /* ══ HARİCİ OYNATICI DEVİR OVERLAY'İ ══
    [özellik: "harici playerda açılınca uygulamada yayın harici playerda
@@ -14068,6 +14075,7 @@ function closeDetailModal(fromPopstate){
 }
 
 function playVod(item,skipResumePrompt){
+  closeFmtModal(); // [istek] başka bir yayın açılıyorsa "Desteklenmeyen Format" modalı kapansın
   vid._resumeSeekTok=(vid._resumeSeekTok||0)+1; vid._pendingResumeSeek=null;
   vsClearExtSubs();
   setFit('contain'); // [fix: "video zoom şeklinde açılıyor"] önceki içerikten kalma Kırp/Doldur modu yeni VOD'a taşınmasın
@@ -16000,10 +16008,102 @@ function showExternalPlayerHint(url,reason){
     }
   }
   m.classList.add('show');
+  // [fix: kumanda] Odak modalın ilk butonuna ("Cihazda Aç") alınır; böylece
+  // Enter hemen çalışır, ok tuşları modal içinde gezinir.
+  setTimeout(function(){
+    try{
+      if(!m.classList.contains('show')) return;
+      const b=m.querySelector('.fmt-btn'); if(b) b.focus({preventScroll:true});
+    }catch(_){}
+  },60);
 }
 function closeFmtModal(){
-  document.getElementById('fmt-modal')?.classList.remove('show');
+  const m=document.getElementById('fmt-modal');
+  if(!m) return;
+  const wasOpen=m.classList.contains('show');
+  m.classList.remove('show');
+  // Odak gizlenen modalda takılı kalmasın (genel kumanda mantığı odaksız
+  // durumda kanal değiştirme/oynat-durdur yapar).
+  try{ if(wasOpen && m.contains(document.activeElement)) document.activeElement.blur(); }catch(_){}
 }
+/* [fix: "Desteklenmeyen format modali kumanda ile kullanılmıyor"]
+   Kök sebep: genel keydown yakalayıcı bu modalı hiç tanımıyordu — ok
+   tuşları arkadaki yayının kanalını değiştiriyor/sarıyor, Enter oynat-
+   durdur yapıp (preventDefault) butonun click'ini iptal ediyor, Geri tuşu
+   modalı kapatmıyordu. Bu yakalayıcı CAPTURE aşamasında çalışır ve modal
+   (ya da üstündeki Hata Kaydı paneli / şifre penceresi) açıkken tuşları
+   yalnızca o katmana yönlendirir; genel handler'a hiç ulaştırmaz. */
+(function(){
+  function vis(b){ return !!b && b.offsetParent!==null && !b.disabled; }
+  function items(root,sel){ return root ? Array.prototype.filter.call(root.querySelectorAll(sel||'button'),vis) : []; }
+  function move(list,delta){
+    if(!list.length) return;
+    let i=list.indexOf(document.activeElement);
+    i = i<0 ? (delta>0?0:list.length-1) : (i+delta+list.length)%list.length;
+    try{ list[i].focus({preventScroll:true}); }catch(_){}
+  }
+  document.addEventListener('keydown',function(ev){
+    const m=document.getElementById('fmt-modal');
+    if(!m||!m.classList.contains('show')) return;
+    const k=ev.key;
+    if(k==='Tab'||ev.ctrlKey||ev.altKey||ev.metaKey) return;
+    const ae=document.activeElement;
+    const inInput=!!ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA');
+    const pw=document.getElementById('vdl-pw-ov');
+    const dbg=document.getElementById('vod-debug-panel');
+    const dbgOpen=!!dbg&&dbg.classList.contains('show');
+    const stop=function(){ ev.preventDefault(); ev.stopImmediatePropagation(); };
+    const isBack=(k==='Escape'||k==='GoBack'||k==='BrowserBack'||(k==='Backspace'&&!inInput));
+    // Katman seçimi: şifre penceresi > hata kaydı paneli > format modalı
+    if(pw){
+      if(isBack){ stop(); const c=pw.querySelector('#vdl-pw-cancel'); if(c) c.click(); return; }
+      const list=items(pw,'input,button');
+      if(k==='ArrowUp'||k==='ArrowDown'){ stop(); move(list,k==='ArrowDown'?1:-1); return; }
+      if(inInput) return; // yazı/Enter/Backspace input'a kalsın
+      if(k==='ArrowLeft'||k==='ArrowRight'){ stop(); move(list,k==='ArrowRight'?1:-1); return; }
+      if(k==='Enter'||k===' '){ stop(); if(ae&&ae.tagName==='BUTTON') ae.click(); return; }
+      stop(); return;
+    }
+    if(inInput) return;
+    if(dbgOpen){
+      if(isBack){ stop(); toggleVodDebugPanel(); return; }
+      if(k==='ArrowUp'||k==='ArrowDown'){
+        stop(); const b=document.getElementById('vod-debug-body');
+        if(b) b.scrollBy(0,k==='ArrowDown'?90:-90); return;
+      }
+      if(k==='ArrowLeft'||k==='ArrowRight'){
+        stop(); move(items(document.getElementById('vod-debug-hdr')),k==='ArrowRight'?1:-1); return;
+      }
+      if(k==='Enter'||k===' '){
+        stop();
+        if(ae&&ae.tagName==='BUTTON'&&dbg.contains(ae)) ae.click();
+        else { const first=items(document.getElementById('vod-debug-hdr'))[0]; if(first) first.focus({preventScroll:true}); }
+        return;
+      }
+      stop(); return;
+    }
+    // Format modalı
+    if(isBack){ stop(); closeFmtModal(); return; }
+    const list=items(m.querySelector('.fmt-card'));
+    if(k==='ArrowUp'||k==='ArrowLeft'){ stop(); move(list,-1); return; }
+    if(k==='ArrowDown'||k==='ArrowRight'){ stop(); move(list,1); return; }
+    if(k==='Enter'||k===' '){
+      stop();
+      if(ae&&list.indexOf(ae)>=0) ae.click();
+      else if(list[0]) list[0].focus({preventScroll:true});
+      return;
+    }
+    stop(); // diğer tuşlar (m, f, vb.) arkadaki oynatıcıya gitmesin
+  },true);
+  /* [istek: "başka bir yayın oynuyorsa modal otomatik kapansın"] Video
+     gerçekten oynamaya başladığında (ör. 35sn sonra açılan yayın ya da başka
+     kanal) bu uyarı artık geçersizdir. 'playing' olayı baloncuklanmaz;
+     bu yüzden capture aşamasında document üzerinden dinlenir. */
+  document.addEventListener('playing',function(ev){
+    const t=ev.target;
+    if(t && t.id==='vid') closeFmtModal();
+  },true);
+})();
 
 /* Kanal listesi ("Canlı TV" paneli) bilgilendirme modalı — sadece ilk
    kez panel açıldığında ve kullanıcı "Bir daha gösterme" işaretlemediği
@@ -21352,6 +21452,7 @@ function showChTransition(ch){
 
 function playIdx(idx){
   if(idx<0||idx>=channels.length)return;
+  closeFmtModal(); // [istek] başka bir yayın açılıyorsa "Desteklenmeyen Format" modalı kapansın
   curPlayItem=null; // canlı yayına dönünce VOD ilerleme takibi durur
   setFit('contain'); // [fix: "video zoom şeklinde açılıyor"] VOD/önceki kanaldan kalma Kırp/Doldur modu yeni kanala taşınmasın
   // Mini-player hâlâ aktifse (normalde setMediaMode('live') zaten
