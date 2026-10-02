@@ -3715,7 +3715,9 @@
        (login, "kontrol ediliyor", "onaylıyor" ekranları) asla görünmesin.
        Kontrol olumsuz çıkarsa umitFastTvAbort() bu sınıfı kaldırır. */
     html.umit-fast-tv #authGate,
-    html.umit-fast-tv #appSplashScreen { display: none !important; }
+    html.umit-fast-tv #appSplashScreen,
+    html.umit-fast-tv-pending #authGate,
+    html.umit-fast-tv-pending #appSplashScreen { display: none !important; }
     #appSplashScreen {
       position: fixed;
       inset: 0;
@@ -14197,6 +14199,22 @@ body.low-perf .alarm-text {
       }
     }
 
+    /* [v5-3] Login ekranı en geniş TV'den en dar telefona kadar tüm ekranı kaplar ve
+       normal arayüz katmanlarının (z-index < 9999000) üstünde kalır; splash/bakım overlay'i
+       (>= 9999998) hâlâ üstte. Dar/kısa ekranlarda içerik taşarsa gate kendi içinde kayar. */
+    #authGate {
+      position: fixed !important;
+      top: 0 !important; right: 0 !important; bottom: 0 !important; left: 0 !important;
+      width: 100% !important;
+      max-width: none !important;
+      height: 100vh !important;
+      height: 100dvh !important;
+      margin: 0 !important;
+      box-sizing: border-box !important;
+      z-index: 9999000 !important;
+    }
+    html.tv-device #authGate { width: 100vw !important; height: 100vh !important; }
+
     /* ==================== TVBOX / ANDROID TV OPTİMİZASYONU (v3 — tek merkezli modern tasarım) ====================
        <html> öğesine sayfa daha ilk boyanmadan (bkz. <head> içindeki erken tespit script'i)
        'tv-device' sınıfı ekleniyor. TV login ekranı (authGate) burada SIFIRDAN, gerçek
@@ -16000,6 +16018,44 @@ body.low-perf .alarm-text {
         var __fsp = document.getElementById('appSplashScreen');
         if (__fsp) __fsp.style.display = 'none';
       }
+      // [v5-4] localStorage ve çerez de boşsa: IndexedDB'deki yedek bayrağa bak. IndexedDB async
+      // olduğu için bu sürede (en fazla 1.5sn) login/splash geçici gizlenir; bayrak varsa hızlı TV
+      // açılır, yoksa/zaman aşımında gizleme kalkar ve normal akış (login) devam eder.
+      try {
+        var __deep2 = /[?&](forumTopic|sohbetCat|liveUpdateRequest|dmUser|appComment|session)=/.test(location.search || '');
+        window.__umitFastTvPending = null;
+        if (__wantTv && !__seen && !__deep2 && typeof indexedDB !== 'undefined') {
+          document.documentElement.classList.add('umit-fast-tv-pending');
+          window.__umitFastTvPending = new Promise(function (resolve) {
+            var done = false;
+            var fin = function (ok) {
+              if (done) return; done = true;
+              document.documentElement.classList.remove('umit-fast-tv-pending');
+              if (ok) {
+                window.__umitFastTv = true;
+                document.documentElement.classList.add('umit-fast-tv');
+                var sp = document.getElementById('appSplashScreen'); if (sp) sp.style.display = 'none';
+                try { localStorage.setItem('umitmodApprovedSeen', '1'); } catch (e) {}
+              }
+              resolve(ok);
+            };
+            setTimeout(function () { fin(false); }, 1500);
+            try {
+              var rq = indexedDB.open('umit_flags', 1);
+              rq.onupgradeneeded = function () { try { rq.result.createObjectStore('kv'); } catch (e) {} };
+              rq.onsuccess = function () {
+                try {
+                  var db = rq.result;
+                  var g = db.transaction('kv', 'readonly').objectStore('kv').get('approvedSeen');
+                  g.onsuccess = function () { try { db.close(); } catch (e) {} fin(g.result === 1); };
+                  g.onerror = function () { fin(false); };
+                } catch (e) { fin(false); }
+              };
+              rq.onerror = function () { fin(false); };
+            } catch (e) { fin(false); }
+          });
+        }
+      } catch (e) {}
     } catch (e) {}
     // [teşhis: "TV login hâlâ çıkıyor"] İlk açılışta, uygulama hiçbir şeyi değiştirmeden ÖNCE
     // localStorage'ın durumu (yalnızca anahtar ADLARI ve uzunlukları — değerler/token YOK)
@@ -16013,7 +16069,7 @@ body.low-perf .alarm-text {
         t: Date.now(), count: __n,
         flags: 'StartWithTv=' + __g('umitmodStartWithTv') + ' ApprovedSeen=' + __g('umitmodApprovedSeen') +
                ' AuthBackup=' + __g('umitmodAuthBackup') + ' firebaseAuthUser=' + (__fb || 'yok') +
-               ' fastTv=' + (window.__umitFastTv ? 'EVET' : 'HAYIR') +
+               ' fastTv=' + (window.__umitFastTv ? 'EVET' : 'HAYIR') + ' idbPending=' + (window.__umitFastTvPending ? 'EVET' : 'HAYIR') + ' cookieSeen=' + (typeof __ckSeen !== 'undefined' && __ckSeen ? 'EVET' : 'HAYIR') +
                ' tvDevice=' + (document.documentElement.classList.contains('tv-device') ? 'EVET' : 'HAYIR') +
                ' indexedDB=' + (typeof indexedDB !== 'undefined' ? 'var' : 'yok'),
         keys: __ks.join(',').slice(0, 500)
@@ -21118,6 +21174,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     // Arka plan kontrolü olumsuz (oturum yok / onaysız / ban / kick / e-posta doğrulanmamış)
     // ya da hızlı açılış başarısız: TV'yi kapat, login/ban/onay ekranının önünü aç.
+    // [v5-3] Login/ban/kick/onay-bekliyor ekranı açılırken TV İzle, Radyo, canlı yayın ve tüm
+    // audio/video öğelerini TAM durdurur (bakım ekranındaki __maintenanceStopMedia ile aynı yöntem).
+    // Geç yüklenen iframe/akış sesi için 0.7sn ve 2.5sn sonra, gate hâlâ görünürse tekrarlanır.
+    function umitStopMediaBehindGate() {
+      const run = () => { try { if (typeof __maintenanceStopMedia === 'function') __maintenanceStopMedia(); } catch (e) {} };
+      run();
+      [700, 2500].forEach(ms => setTimeout(() => {
+        try {
+          const g = document.getElementById('authGate');
+          if (!g || document.documentElement.classList.contains('umit-fast-tv')) return;
+          if (getComputedStyle(g).display !== 'none' && !g.classList.contains('authGateClosed')) run();
+        } catch (e) {}
+      }, ms));
+    }
+    window.umitStopMediaBehindGate = umitStopMediaBehindGate;
+    function umitFlagIdbSetSeen() {
+      try {
+        const rq = indexedDB.open('umit_flags', 1);
+        rq.onupgradeneeded = () => { try { rq.result.createObjectStore('kv'); } catch (e) {} };
+        rq.onsuccess = () => {
+          try {
+            const db = rq.result;
+            const tx = db.transaction('kv', 'readwrite');
+            tx.objectStore('kv').put(1, 'approvedSeen');
+            tx.oncomplete = () => { try { db.close(); } catch (e) {} };
+          } catch (e) {}
+        };
+      } catch (e) {}
+    }
     function umitFastTvAbort() {
       if (!window.__umitFastTv) return;
       window.__umitFastTv = false;
@@ -21129,6 +21214,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } catch (e) {}
       const c = document.getElementById('appContent');
       if (c) c.style.display = 'none';
+      umitStopMediaBehindGate();
     }
     window.umitFastTvAbort = umitFastTvAbort;
     let resolveSplashGone;
@@ -21188,6 +21274,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // [hızlı TV başlangıcı] Splash/login/kontrol beklenmeden anında TV İzle (iyimser
       // açılış). Gerçek üyelik kontrolü initializeApp() içinde, kullanıcı boştayken yapılır.
       let umitFastTvOk = false;
+      if (window.__umitFastTvPending) { try { await window.__umitFastTvPending; } catch (e) {} }
       if (window.__umitFastTv) {
         try {
           if (typeof openTv === 'function') {
@@ -26716,6 +26803,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           umitFastTvAbort();
         }
       }
+      try {
+        if (!(user && approved && !banned && !kicked) && !window.__umitFastTv) umitStopMediaBehindGate();
+      } catch (e) {}
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
       // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] renderAuthUI HER
@@ -26918,6 +27008,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // ekranı) bağımsız — approved===true olan HER render bu bayrağı garantilesin.
         try { localStorage.setItem('umitmodApprovedSeen', '1'); } catch (e) {}
         try { document.cookie = 'umitmodApprovedSeen=1; max-age=31536000; path=/; SameSite=Lax'; } catch (e) {}
+        try { umitFlagIdbSetSeen(); } catch (e) {}
         if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         // "Onaylandın, hoşgeldin ..." ekranı: profil foto/nick DB'den (dbName/dbPhoto) ya da
         // Auth nesnesinden (user.displayName/user.photoURL) — hangisi doluysa ondan kurulur.
