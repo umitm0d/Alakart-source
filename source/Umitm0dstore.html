@@ -29123,6 +29123,41 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       unlockBodyScroll();
     }
 
+    // [fix: bakıma girince TV İzle/Radyo sesi kesilmiyordu] Bakım overlay'i
+    // görünür olduğu anda TV İzle ve Radyo TAM durdurulur (iframe'ler sıfırlanır,
+    // mini-player'lar kapanır, kalan tüm audio/video'lar susturulur). Fonksiyon
+    // idempotent: bakım sürerken her saniye tekrar çağrılsa da, açık bir şey
+    // yoksa hiçbir şey yapmaz; böylece kullanıcı bakım sırasında bir şekilde
+    // TV/Radyo'yu tekrar başlatsa bile ses hemen kesilir.
+    function __maintenanceStopMedia() {
+      try {
+        const isLoadedFrame = (id) => {
+          const f = document.getElementById(id);
+          if (!f) return false;
+          const src = f.getAttribute('src') || '';
+          const sd = f.getAttribute('srcdoc') || '';
+          return !!sd || (src && src !== 'about:blank');
+        };
+        const tvView = document.getElementById('tvView');
+        if ((isLoadedFrame('tvIframe') || (tvView && tvView.style.display !== 'none')) && typeof window.closeTv === 'function') {
+          window.closeTv(true);
+        }
+        const radioView = document.getElementById('radioView');
+        const radioMini = document.getElementById('radioMiniPlayer');
+        if ((isLoadedFrame('radioIframe') || (radioView && radioView.style.display !== 'none') ||
+             (radioMini && radioMini.style.display !== 'none' && radioMini.style.display !== '')) && typeof window.closeRadio === 'function') {
+          window.closeRadio(true);
+        }
+        if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') liveCloseWatch();
+        // Son güvence: sayfadaki ve (aynı origin) iframe'lerdeki tüm medya öğelerini sustur.
+        const silence = (doc) => {
+          try { doc.querySelectorAll('audio,video').forEach(m => { try { if (!m.paused) m.pause(); m.muted = true; } catch (e) {} }); } catch (e) {}
+        };
+        silence(document);
+        document.querySelectorAll('iframe').forEach(f => { try { if (f.contentDocument) silence(f.contentDocument); } catch (e) {} });
+      } catch (e) { try { dlog('Bakımda medya durdurulamadı:', e); } catch (_) {} }
+    }
+
     function showCapacityMaintenanceScreen() {
       capacityMaintenanceScreenActive = true;
       const overlay = document.getElementById('maintenanceOverlay');
@@ -29134,6 +29169,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const etaEl = document.getElementById('maintenanceEta');
       if (etaEl) etaEl.textContent = 'Lütfen bekle, kontrol etmeye devam ediyoruz...';
       overlay.style.display = 'flex';
+      __maintenanceStopMedia();
       // Overlay fixed+inset:0 olsa da altındaki body scroll edilebilir kalırsa
       // kullanıcı sayfayı kaydırıp arkadaki gerçek arayüzü (filtreler, nav bar)
       // görebiliyordu. Body'yi de kilitleyerek overlay'i gerçek anlamda
@@ -29204,6 +29240,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (etaEl) etaEl.textContent = 'Tahmini bitiş: ' + new Date(val.endsAt).toLocaleString('tr-TR');
 
       overlay.style.display = 'flex';
+      __maintenanceStopMedia();
       // bkz. showCapacityMaintenanceScreen içindeki açıklama: overlay fixed
       // olsa da body scroll edilebilir kaldığı sürece arkadaki gerçek arayüz
       // sayfa kaydırılınca görünür oluyordu (ekran görüntüsünde bildirilen
@@ -29219,6 +29256,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           __maintenanceUnlockScroll();
           return;
         }
+        __maintenanceStopMedia(); // bakım sürerken TV/Radyo tekrar açılırsa sesi kes
         const totalSeconds = Math.floor(remaining / 1000);
         const h = Math.floor(totalSeconds / 3600);
         const m = Math.floor((totalSeconds % 3600) / 60);
