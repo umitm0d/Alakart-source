@@ -4080,13 +4080,21 @@
       background: var(--card);
       border: 1px solid rgba(var(--surface-rgb), 0.14);
       border-radius: 16px;
-      box-shadow: 0 20px 50px rgba(var(--surface-rgb-inv), 0.5);
-      backdrop-filter: blur(20px);
+      /* [perf] header zaten backdrop-filter kullanıyor; panelde iç içe blur +
+         büyük gölge mobilde kasma yapıyordu. Blur kaldırıldı, gölge hafifletildi. */
+      box-shadow: 0 6px 18px rgba(0,0,0,0.35);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      transform: translateZ(0);
     }
     .header-more-panel.show {
       display: flex;
-      animation: headerMorePanelIn 0.18s ease-out;
+      will-change: opacity, transform;
+      animation: headerMorePanelIn 0.12s ease-out;
     }
+    body.low-perf .header-more-panel.show { animation: none; will-change: auto; }
     @keyframes headerMorePanelIn {
       from { opacity: 0; transform: translateY(-6px) scale(0.98); }
       to { opacity: 1; transform: translateY(0) scale(1); }
@@ -61677,6 +61685,59 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       [0, 400, 1500, 3500, 7000].forEach(t => setTimeout(pwaEnsureTvRadioGuards, t));
 
       // ------------------------------------------------------------------------
+      // CS-ÜMİT / M3U LİSTELERİ NAVİGASYONU (mağaza -> sekme)
+      // ------------------------------------------------------------------------
+      // [fix] "CS-Ümit sekmesindeyken geri tuşu uygulamadan çıkıyor" — bu iki
+      // sekme hiçbir guard/popstate mekanizmasına dahil değildi. TV İzle ile
+      // aynı desen: sekme açıkken tek bir guard girişi tutulur, geri tuşu
+      // sekmeyi kapatıp Store'a döner.
+      const PWA_TAB_VIEW_IDS = ['csRepoView', 'm3uListView'];
+      let pwaTabGuardCount = 0;
+      function getTabViewNavLevel() {
+        for (const id of PWA_TAB_VIEW_IDS) {
+          const el = document.getElementById(id);
+          if (el && getComputedStyle(el).display !== 'none') return 1;
+        }
+        return 0;
+      }
+      function pushBackGuardStateForTabLevel() {
+        pwaTabGuardCount++;
+        try {
+          history.pushState({ umitModalGuard: true, tabLevel: pwaTabGuardCount }, '');
+        } catch (e) { pwaTabGuardCount--; }
+      }
+      function pwaTabViewSync() {
+        const level = getTabViewNavLevel();
+        while (pwaTabGuardCount < level) pushBackGuardStateForTabLevel();
+        if (pwaTabGuardCount > level) {
+          // Sekme geri tuşu dışında (başka sekme/menü) kapandı: fazla girişi
+          // popstate(ana) yanlış yorumlamasın diye senkronizasyon bayrağıyla tüket.
+          const excess = pwaTabGuardCount - level;
+          pwaTabGuardCount = level;
+          try {
+            pwaSyncingNavHistory = true;
+            pwaSyncingNavHistoryRemaining = excess;
+            if (pwaSyncingNavHistoryTimer) clearTimeout(pwaSyncingNavHistoryTimer);
+            pwaSyncingNavHistoryTimer = setTimeout(() => {
+              pwaSyncingNavHistory = false;
+              pwaSyncingNavHistoryRemaining = 0;
+              pwaSyncingNavHistoryTimer = null;
+            }, 1200);
+            history.go(-excess);
+          } catch (e) { pwaSyncingNavHistory = false; pwaSyncingNavHistoryRemaining = 0; }
+        }
+      }
+      PWA_TAB_VIEW_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        new MutationObserver(pwaTabViewSync).observe(el, { attributes: true, attributeFilter: ['style', 'class'] });
+      });
+      // Son sekme olarak CS-Ümit/M3U açılışta otomatik geri yüklenirse guard'ı garanti et.
+      [0, 400, 1500, 3500].forEach(t => setTimeout(() => {
+        try { if (!pwaSyncingNavHistory && getTabViewNavLevel() === 1 && pwaTabGuardCount < 1) pushBackGuardStateForTabLevel(); } catch (e) {}
+      }, t));
+
+      // ------------------------------------------------------------------------
       // RADYO NAVİGASYONU (mağaza -> Radyo tam ekran)
       // ------------------------------------------------------------------------
       // TV İzle ile birebir aynı desen (tek kademeli, 0/1): geri tuşuyla tam
@@ -61938,6 +61999,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // olmadan) çağrılıyor — kullanıcı ✕'e basmadıkça geri tuşu radyoyu
         // TAM durdurmaz, sadece tam ekrandan mini-player'a düşürür (ses arka
         // planda çalmaya devam eder). Bu, kullanıcının onayladığı davranış.
+        // CS-Ümit / M3U Listeleri açıksa: geri tuşu Store'a dönsün (uygulamadan çıkmasın).
+        if (getTabViewNavLevel() === 1) {
+          pushDebugLog('info', 'popstate(ana): CS-Ümit/M3U sekmesinden mağazaya dönülüyor');
+          pwaTabGuardCount = Math.max(0, pwaTabGuardCount - 1);
+          if (typeof openStoreHome === 'function') openStoreHome();
+          else {
+            if (typeof closeCsRepo === 'function') closeCsRepo();
+            if (typeof closeM3uList === 'function') closeM3uList();
+          }
+          pwaEnsureRootSentinel();
+          return;
+        }
         const radioLevel = getRadioNavLevel();
         if (radioLevel === 1 && typeof closeRadio === 'function') {
           pushDebugLog('info', "popstate(ana): Radyo tam ekrandan mini-player'a dönülüyor");
@@ -62075,12 +62148,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // değişiklik olmadan tüketiliyor, birikince de birkaç basıştan sonra
         // gerçek çıkışa düşülüyordu. Diğer sekmelerle (forum/DM/sohbet/TV)
         // birebir aynı desene getirildi.
-        const total = pwaForumGuardCount + pwaDmGuardCount + pwaSohbetGuardCount + pwaTvGuardCount + pwaRadioGuardCount;
+        const total = pwaForumGuardCount + pwaDmGuardCount + pwaSohbetGuardCount + pwaTvGuardCount + pwaRadioGuardCount + pwaTabGuardCount;
         pwaForumGuardCount = 0;
         pwaDmGuardCount = 0;
         pwaSohbetGuardCount = 0;
         pwaTvGuardCount = 0;
         pwaRadioGuardCount = 0;
+        pwaTabGuardCount = 0;
         lastForumNavLevel = 0;
         lastDmNavLevel = 0;
         lastSohbetNavLevel = 0;
