@@ -4148,7 +4148,14 @@
                 if (!this.keySoundEnabled) return;
                 
                 try {
-                    const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                    // [fix: TVBox'ta radyo sessiz] Eskiden her D-pad tuşunda YENİ bir AudioContext
+                    // açılıp hiç kapatılmıyordu; TVBox'ta birkaç tuştan sonra ses çıkışı tükeniyor
+                    // ve radyo akışı sessiz kalıyordu. Artık tek, paylaşımlı bir context kullanılır.
+                    if (!this._keySoundCtx || this._keySoundCtx.state === 'closed') {
+                        this._keySoundCtx = new (window.AudioContext || window.webkitAudioContext)();
+                    }
+                    const audioContext = this._keySoundCtx;
+                    if (audioContext.state === 'suspended') { audioContext.resume().catch(() => {}); }
                     const oscillator = audioContext.createOscillator();
                     const gainNode = audioContext.createGain();
                     
@@ -5323,6 +5330,23 @@
                 // Initialize Web Audio API when audio starts playing
             }
             
+            _wireAnalyser() {
+                const ctx = this.audioContext;
+                if (!ctx || !this.analyser || this._mediaSrcNode) return;
+                if (ctx.state === 'suspended') {
+                    ctx.resume().then(() => this._wireAnalyser()).catch(() => {});
+                    return;
+                }
+                if (ctx.state !== 'running') return;
+                try {
+                    this._mediaSrcNode = ctx.createMediaElementSource(this.audio);
+                    this._mediaSrcNode.connect(this.analyser);
+                    this.analyser.connect(ctx.destination);
+                } catch (e) {
+                    console.warn('Analyser bağlanamadı (ses doğrudan çalmaya devam eder):', e);
+                }
+            }
+            
             setupAudioContext() {
                 if (!this.audioContext) {
                     try {
@@ -5342,17 +5366,12 @@
                         const bufferLength = this.analyser.frequencyBinCount;
                         this.dataArray = new Uint8Array(bufferLength);
                         
-                        // Connect audio element to analyser
-                        // Note: createMediaElementSource can only be called once per audio element
-                        try {
-                            const source = this.audioContext.createMediaElementSource(this.audio);
-                            source.connect(this.analyser);
-                            this.analyser.connect(this.audioContext.destination);
-                        } catch (e) {
-                            // If source already exists, just connect analyser to destination
-                            this.audio.connect(this.analyser);
-                            this.analyser.connect(this.audioContext.destination);
-                        }
+                        // [fix: TVBox'ta radyo sessiz] createMediaElementSource() çağrıldığı anda ses
+                        // artık AudioContext'ten geçer; context 'suspended' ise (TVBox WebView'lerinde
+                        // sık) yayın çalışıyor görünür ama SES ÇIKMAZ. Bu yüzden akışı yalnızca context
+                        // gerçekten 'running' ise bağlıyoruz; değilse ses doğrudan <audio>'dan çalmaya
+                        // devam eder (spektrum sonraki 'play'de tekrar denenir).
+                        this._wireAnalyser();
                         
                         // Ensure canvas has dimensions before starting animation
                         if (this.playerSpectrumCanvas) {
@@ -5384,8 +5403,9 @@
                 } else {
                     // Resume audio context if suspended (required by some browsers)
                     if (this.audioContext.state === 'suspended') {
-                        this.audioContext.resume();
+                        this.audioContext.resume().then(() => this._wireAnalyser()).catch(() => {});
                     }
+                    this._wireAnalyser();
                     // Ensure canvas has dimensions
                     if (this.playerSpectrumCanvas && (this.playerSpectrumCanvas.width === 0 || this.playerSpectrumCanvas.height === 0)) {
                         const wrapper = this.playerSpectrumCanvas.parentElement;
@@ -8632,8 +8652,10 @@ getItemsPerRow() {
                 this.clearLoadingTimeout();
                 this.hideLoadingState();
                 
-                // Save current volume
-                const currentVolume = this.audio.volume;
+                // Save current volume (kanal geçişi sırasında ses 0/0.3'teyken okunup kalıcı
+                // kısılmasın diye hedef ses slider'dan alınır)
+                const sliderVol = this.volumeSlider ? parseFloat(this.volumeSlider.value) / 100 : NaN;
+                const currentVolume = (isFinite(sliderVol) && sliderVol > 0) ? sliderVol : this.audio.volume;
                 
                 // Stop current audio with fade out for smoother transition
                 if (this.audio && this.isPlaying) {
