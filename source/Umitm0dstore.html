@@ -61510,6 +61510,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         mo.observe(tvViewElNav, { attributes: true, attributeFilter: ['style', 'class'] });
       }
 
+      // [fix: "TV İzle ile Başla" — açılışta otomatik açılan TV'de geri tuşu] Hızlı/otomatik açılışta
+      // TV, bu observer kurulmadan ya da stil değişimi gözlenmeden açılmış olabilir; o durumda guard
+      // hiç eklenmiyor ve geri tuşu doğrudan uygulamadan çıkıyordu. Kurulum anında ve açılıştan sonra
+      // birkaç kez, TV/Radyo açıkken üstteki history girişi guard değilse guard eklenir.
+      function pwaEnsureTvRadioGuards() {
+        try {
+          if (pwaSyncingNavHistory) return;
+          const st = history.state || {};
+          const tvLv = getTvNavLevel();
+          if (tvLv === 1 && pwaTvGuardCount < 1) { pushBackGuardStateForTvLevel(); }
+          else if (tvLv === 1 && !st.umitModalGuard) { pwaTvGuardCount = Math.max(0, pwaTvGuardCount - 1); pushBackGuardStateForTvLevel(); }
+        } catch (e) {}
+      }
+      // Mağazaya dönüldüğünde üstte kök sentinel yoksa yeniden kur (sonraki geri tuşu çıkış onayına düşsün).
+      function pwaEnsureRootSentinel() {
+        setTimeout(() => {
+          try {
+            if (pwaSyncingNavHistory) return;
+            const st = history.state || {};
+            if (!st.umitRootSentinel && !st.umitModalGuard) history.pushState({ umitRootSentinel: true }, '');
+          } catch (e) {}
+        }, 450);
+      }
+      // (pwaSyncingNavHistory daha aşağıda let ile tanımlı → ilk çağrı da zamanlayıcıyla, TDZ'ye düşmesin)
+      [0, 400, 1500, 3500, 7000].forEach(t => setTimeout(pwaEnsureTvRadioGuards, t));
+
       // ------------------------------------------------------------------------
       // RADYO NAVİGASYONU (mağaza -> Radyo tam ekran)
       // ------------------------------------------------------------------------
@@ -61756,9 +61782,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // dönüyor. fullyStop=true ile iframe içindeki video/ses/HLS akışı
           // postMessage'a güvenmeden anında sonlandırılır (bkz. closeTv
           // tanımındaki ayrıntılı açıklama).
+          // [fix: "TV İzle ile Başla açıkken geri tuşu uygulamayı kapatıyor"] Bu popstate zaten TV'nin
+          // guard girişini tüketti; sayacı burada düşmezsek openStoreHome() -> pwaSyncNavHistoryToStore()
+          // (ve guard MutationObserver'ı) FAZLADAN history.go(-1)/back() yapıp kök sentinel'i de
+          // tüketiyordu → mağazaya dönünce geçmiş boşalıyor, sonraki geri tuşu uygulamayı kapatıyordu.
+          pwaTvGuardCount = Math.max(0, pwaTvGuardCount - 1);
           closeTv(true);
           if (typeof openStoreHome === 'function') openStoreHome();
           lastTvNavLevel = 0;
+          pwaEnsureRootSentinel();
           return;
         }
         // Forum/DM/TV açık değilse Radyo'yu bir kademe geri al (aynı desen).
@@ -61769,9 +61801,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const radioLevel = getRadioNavLevel();
         if (radioLevel === 1 && typeof closeRadio === 'function') {
           pushDebugLog('info', "popstate(ana): Radyo tam ekrandan mini-player'a dönülüyor");
+          pwaRadioGuardCount = Math.max(0, pwaRadioGuardCount - 1); // TV ile aynı gerekçe: tüketilen guard sayaçtan düşülür
           closeRadio();
           if (typeof openStoreHome === 'function') openStoreHome();
           lastRadioNavLevel = 0;
+          pwaEnsureRootSentinel();
           return;
         }
         // Modal/forum/DM/TV/Radyo açık değilse sohbet zincirini (özet -> canlı -> sohbet)
