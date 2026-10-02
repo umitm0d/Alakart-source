@@ -5494,6 +5494,15 @@
                         // Ignore resize errors, continue with current dimensions
                     }
                     
+                    // [perf: TVBox] Hafif modda spektrum ~30fps (her 2. kare atlanır)
+                    if (window.__umitLiteRadio) {
+                        const _t = performance.now();
+                        if (this._liteSpecT && _t - this._liteSpecT < 33) {
+                            this.playerSpectrumAnimationId = requestAnimationFrame(draw);
+                            return;
+                        }
+                        this._liteSpecT = _t;
+                    }
                     this.analyser.getByteFrequencyData(this.dataArray);
 
                     // [store mini-player köprüsü] Spektrum verisinin küçük bir
@@ -6997,66 +7006,80 @@
             }
             
             handleCategoryNavigation(e) {
+    const items = Array.from(document.querySelectorAll('.category-item'));
+    const cur = this.selectedCategoryIndex;
+    // [fix: kumanda ile kategoriden kanal kartlarına geçilemiyordu] Kategoriler flex-wrap ile
+    // çok satırlı; Yukarı/Aşağı eski kodda sadece index±1 yapıyor, satır değiştirmiyor ve
+    // kanal kartlarına çıkış yolu yoktu. Artık gerçek konuma göre bir üst/alt satırdaki en
+    // yakın kategoriye gidilir; alt satır yoksa kanal kartlarına, üst satır yoksa aramaya geçilir.
+    const rowMove = (dir) => {
+        const c = items[cur]; if (!c) return -1;
+        const cr = c.getBoundingClientRect();
+        const cx = cr.left + cr.width / 2, cy = cr.top + cr.height / 2;
+        let best = -1, bestScore = Infinity;
+        items.forEach((it, i) => {
+            if (i === cur) return;
+            const r = it.getBoundingClientRect();
+            const iy = r.top + r.height / 2;
+            const dy = (iy - cy) * dir;
+            if (dy < cr.height / 2) return; // aynı satır veya ters yön
+            const dx = Math.abs((r.left + r.width / 2) - cx);
+            const score = dy * 4 + dx;
+            if (score < bestScore) { bestScore = score; best = i; }
+        });
+        return best;
+    };
     switch(e.key) {
-        case 'ArrowUp':
+        case 'ArrowUp': {
             this.playKeySound();
-            // Aynı sütunda bir üstteki karta geç
-            const categoriesPerRow = this.getCategoriesPerRow();
-            if (this.selectedCategoryIndex >= categoriesPerRow) {
-                this.selectedCategoryIndex--;
-                this.updateSelectedCategory();
-                this.scrollToSelectedCategory();
-            }
-            break;
-            
-        case 'ArrowDown':
-            this.playKeySound();
-            // Aynı sütunda bir alttaki karta geç
-            const categoryItems = document.querySelectorAll('.category-item');
-            if (this.selectedCategoryIndex < categoryItems.length - 1) {
-                this.selectedCategoryIndex++;
-                this.updateSelectedCategory();
-                this.scrollToSelectedCategory();
-            }
-            break;
-            
-        case 'ArrowRight':
-            this.playKeySound();
-            // Yatay geçiş - sağdaki karta
-            const totalCategories = document.querySelectorAll('.category-item').length;
-            const catPerRow = this.getCategoriesPerRow();
-            
-            // Son sütunda değilse sağa geç
-            if ((this.selectedCategoryIndex % catPerRow) < catPerRow - 1 && 
-                this.selectedCategoryIndex < totalCategories - 1) {
-                this.selectedCategoryIndex++;
-                this.updateSelectedCategory();
-                this.scrollToSelectedCategory();
-            }
-            break;
-            
-        case 'ArrowLeft':
-            this.playKeySound();
-            // Yatay geçiş - soldaki karta
-            const catRow = this.getCategoriesPerRow();
-            
-            // İlk sütunda değilse sola geç
-            if ((this.selectedCategoryIndex % catRow) > 0) {
-                this.selectedCategoryIndex--;
+            const up = rowMove(-1);
+            if (up >= 0) {
+                this.selectedCategoryIndex = up;
                 this.updateSelectedCategory();
                 this.scrollToSelectedCategory();
             } else {
-                // İlk sütundaysa ve sola basılırsa arama kutusuna geç
                 this.currentFocusMode = 'search';
                 this.updateFocusMode();
             }
             break;
-            
+        }
+        case 'ArrowDown': {
+            this.playKeySound();
+            const down = rowMove(1);
+            if (down >= 0) {
+                this.selectedCategoryIndex = down;
+                this.updateSelectedCategory();
+                this.scrollToSelectedCategory();
+            } else {
+                this.focusChannelsFromCategories();
+            }
+            break;
+        }
+        case 'ArrowRight':
+            this.playKeySound();
+            if (cur < items.length - 1) {
+                this.selectedCategoryIndex++;
+                this.updateSelectedCategory();
+                this.scrollToSelectedCategory();
+            } else {
+                this.focusChannelsFromCategories();
+            }
+            break;
+        case 'ArrowLeft':
+            this.playKeySound();
+            if (cur > 0) {
+                this.selectedCategoryIndex--;
+                this.updateSelectedCategory();
+                this.scrollToSelectedCategory();
+            } else {
+                this.currentFocusMode = 'search';
+                this.updateFocusMode();
+            }
+            break;
         case 'Enter':
             this.playKeySound();
             this.activateSelectedCategory();
             break;
-            
         case 'Escape':
         case 'Backspace':
             this.playKeySound();
@@ -7065,6 +7088,17 @@
             }
             break;
     }
+}
+
+// Kategorilerden kanal kartlarına geç (ilk kartı seç)
+focusChannelsFromCategories() {
+    const chs = document.querySelectorAll('.channel-item');
+    if (!chs.length) return;
+    document.querySelectorAll('.category-item').forEach(el => el.classList.remove('focused'));
+    this.selectedChannelIndex = Math.max(0, Math.min(this.selectedChannelIndex < 0 ? 0 : this.selectedChannelIndex, chs.length - 1));
+    this.currentFocusMode = 'channels';
+    this.updateFocusMode();
+    this.scrollToSelectedChannel();
 }
 
 // Kanal navigasyonu - GÜNCELLENMİŞ
@@ -7078,7 +7112,7 @@ handleChannelNavigation(e) {
                 this.selectedChannelIndex -= channelsPerRow;
                 this.updateSelectedChannel();
                 this.scrollToSelectedChannel();
-            } else if (this.selectedChannelIndex === 0) {
+            } else {
                 // İlk satırın ilk kanalından kategorilere geç
                 this.selectedChannelIndex = -1;
                 this.currentFocusMode = 'categories';
@@ -7343,19 +7377,15 @@ getItemsPerRow() {
             
             // Her satırdaki kanal sayısını hesapla
             getItemsPerRow() {
-                const container = document.querySelector('.channels-list');
-                if (!container) return 3;
-                
-                if (this.viewMode === 'compact') {
-                    const itemWidth = 140; // Compact view için ortalama genişlik
-                    return Math.floor(container.clientWidth / itemWidth) || 3;
-                } else if (this.viewMode === 'grid') {
-                    const itemWidth = 180; // Grid view için ortalama genişlik
-                    return Math.floor(container.clientWidth / itemWidth) || 3;
-                } else {
-                    // Normal view için her satırda 1 kanal
-                    return 1;
+                const items = document.querySelectorAll('.channel-item');
+                if (!items.length) return 1;
+                const top0 = items[0].offsetTop;
+                let n = 0;
+                for (let i = 0; i < items.length; i++) {
+                    if (Math.abs(items[i].offsetTop - top0) > 4) break;
+                    n++;
                 }
+                return n || 1;
             }
             
             // Focus mode'u güncelle
@@ -7421,7 +7451,7 @@ getItemsPerRow() {
                 if (categoryItems[this.selectedCategoryIndex]) {
                     const selectedElement = categoryItems[this.selectedCategoryIndex];
                     selectedElement.scrollIntoView({
-                        behavior: 'smooth',
+                        behavior: document.documentElement.classList.contains('umit-lite') ? 'auto' : 'smooth',
                         block: 'center',
                         inline: 'center'
                     });
@@ -7433,7 +7463,7 @@ getItemsPerRow() {
                 if (channelItems[this.selectedChannelIndex]) {
                     const selectedElement = channelItems[this.selectedChannelIndex];
                     selectedElement.scrollIntoView({
-                        behavior: 'smooth',
+                        behavior: document.documentElement.classList.contains('umit-lite') ? 'auto' : 'smooth',
                         block: 'center'
                     });
                 }
@@ -7446,14 +7476,16 @@ getItemsPerRow() {
                                     categoryItems[this.selectedCategoryIndex].textContent.trim();
                     categoryItems[this.selectedCategoryIndex].click();
                     
-                    // Kanal seçimini sıfırla ve kanallar moduna geç
-                    setTimeout(() => {
+                    // Kanal seçimini sıfırla ve kanallar moduna geç (render senkron; zayıf TVBox'ta
+                    // 300ms beklemek yerine hemen, ardından bir kez daha doğrula)
+                    const goChannels = () => {
                         this.selectedChannelIndex = 0;
                         this.currentFocusMode = 'channels';
                         this.updateFocusMode();
-                        this.updateSelectedChannel();
                         this.scrollToSelectedChannel();
-                    }, 300);
+                    };
+                    goChannels();
+                    setTimeout(goChannels, 160);
                 }
             }
             
@@ -9388,6 +9420,31 @@ getItemsPerRow() {
         function askFocus() {
             try { window.focus(); } catch (_) {}
             if (embedded) { try { window.parent.postMessage({ source: 'umitmod-radio', type: 'focus-me' }, '*'); } catch (_) {} }
+        }
+
+        // [perf: "Radyo sekmesinde TVBox'ta UI çok kasıyor"] TV İzle ile aynı hafif mod: gömülüyken
+        // dokunmatiksiz cihaz (TV kutusu) / ≤4 çekirdek / ≤2GB RAM / Store'un tv-device sınıfı varsa
+        // blur, backdrop-filter, gölge, animasyon ve geçişler kapatılır; spektrum ~30fps'e iner;
+        // kart listesi ayrı çizim bağlamına alınır. Odak göstergesi (outline) korunur.
+        if (embedded) {
+            try {
+                var noTouch = !('ontouchstart' in window) && !(navigator.maxTouchPoints > 0);
+                var weak = (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) || (navigator.deviceMemory && navigator.deviceMemory <= 2);
+                var tvDev = false; try { tvDev = window.parent.document.documentElement.classList.contains('tv-device'); } catch (_) {}
+                if (noTouch || weak || tvDev) {
+                    window.__umitLiteRadio = true;
+                    document.documentElement.classList.add('umit-lite');
+                    var st = document.createElement('style'); st.id = 'umitLiteRadioCss';
+                    st.textContent =
+                        'html.umit-lite *,html.umit-lite *::before,html.umit-lite *::after{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:none!important;text-shadow:none!important;transition:none!important;animation-duration:.01s!important;animation-iteration-count:1!important}' +
+                        'html.umit-lite [style*="blur("],html.umit-lite .channel-logo,html.umit-lite .category-item{filter:none!important}' +
+                        'html.umit-lite .channel-item{contain:layout style paint}' +
+                        'html.umit-lite .channels-list{overscroll-behavior:contain;scroll-behavior:auto!important}' +
+                        'html.umit-lite .category-item.focused,html.umit-lite .category-item.selected,html.umit-lite .channel-item.focused,html.umit-lite .channel-item.selected{outline:3px solid var(--primary-color,#6366f1)!important;outline-offset:-3px!important;transform:none!important}' +
+                        'html.umit-lite .category-item:hover,html.umit-lite .channel-item:hover{transform:none!important}';
+                    (document.head || document.documentElement).appendChild(st);
+                }
+            } catch (_) {}
         }
         window.radioAskParentFocus = askFocus;
         window.addEventListener('load', function () { setTimeout(askFocus, 60); });
