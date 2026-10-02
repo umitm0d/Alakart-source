@@ -63367,6 +63367,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (document.visibilityState === 'visible' && tvMediaSessionActive) {
           tvEnableMediaSession(true);
         }
+        // Uygulamaya dönünce TV İzle sekmesi açıksa PiP'ten çık → kendi oynatıcısına dön
+        if (document.visibilityState === 'visible') {
+          try {
+            const tv = document.getElementById('tvView');
+            if (tv && tv.style.display !== 'none') { tvPipHeld = true; tvPipBack(); }
+          } catch (e) {}
+        }
       });
       // Aynı sebep ve desen: bkz. M3U Studio'daki studioSendTvState. TV İzle
       // içindeki kanal listesi ok tuşlarıyla geziliyordu ama ayarlar/diğer
@@ -63854,6 +63861,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       function openTv(deferHeavyPart) {
         audioFocusEnter('tv');
         if (typeof tvEnableMediaSession === 'function') tvEnableMediaSession();
+        tvPipBack(); // PiP'teyse çık: yayın TV İzle'nin kendi oynatıcısında devam eder
         const forumViewEl = document.getElementById('forumView');
         if (forumViewEl && forumViewEl.style.display !== 'none' && typeof closeForum === 'function') closeForum();
         const sohbetViewEl = document.getElementById('sohbetView');
@@ -64053,7 +64061,82 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       //                      tarayıcı seviyesinde KESİN olarak sonlandırır.
       //                      tvLoaded=false yapılır ki TV'ye tekrar girilince
       //                      ensureTvLoaded() sıfırdan yeniden yüklesin.
+      // [özellik: "TV izlerken sekme/uygulama değişince yayın PiP olarak devam etsin,
+      // geri dönünce kendi oynatıcısına dönsün"]
+      // Store içinde başka sekmeye geçmek (nav'a tıklama) GERÇEK bir kullanıcı jestidir;
+      // bu yüzden closeTv() içinden requestPictureInPicture() sorunsuz çalışır (aynı origin
+      // srcdoc iframe jesti miras alır). Yayın durdurulmak yerine PiP'e alınır; PiP açılamazsa
+      // eski davranışa (stream-pause) düşülür. TV sekmesine dönülünce openTv() PiP'ten çıkarır.
+      let tvPipHeld = false;
+      function tvPipSupported(v) {
+        return !!(v && document.pictureInPictureEnabled !== false && typeof v.requestPictureInPicture === 'function' && !v.disablePictureInPicture);
+      }
+      function tvPipOnLeave() {
+        try {
+          if (localStorage.getItem('umitAutoPip') === '0') return false;
+          const v = tvFindPlayingVideo();
+          if (!v || v.paused || v.ended || v.readyState < 2 || !tvPipSupported(v)) return false;
+          const d = v.ownerDocument;
+          if (d.pictureInPictureElement === v) { tvPipHeld = true; return true; }
+          tvPipHeld = true;
+          v.requestPictureInPicture().catch(() => {
+            // PiP reddedildi → eski davranış: yayını duraklat
+            tvPipHeld = false;
+            const tv = document.getElementById('tvView');
+            if (tv && tv.style.display === 'none' && tvLoaded && !tvManuallyStopped) {
+              tvPostToIframe('stream-pause');
+              tvAutoPaused = true;
+              tvUpdateStopBtn();
+            }
+          });
+          return true;
+        } catch (e) { tvPipHeld = false; return false; }
+      }
+      function tvPipBack() {
+        if (!tvPipHeld) return;
+        tvPipHeld = false;
+        try {
+          const v = tvFindPlayingVideo();
+          const d = v && v.ownerDocument;
+          const wasPlaying = !!(v && !v.paused);
+          if (d && d.pictureInPictureElement) {
+            Promise.resolve(d.exitPictureInPicture()).catch(() => {}).then(() => {
+              try { if (v && wasPlaying && v.paused) v.play().catch(() => {}); } catch (e) {}
+            });
+          }
+          try { if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {}); } catch (e) {}
+        } catch (e) {}
+      }
+      // Kullanıcı PiP penceresini kapatırsa (X) ve TV sekmesi gizliyse yayını durdur — arkada boşuna çalmasın.
+      (function () {
+        document.addEventListener('leavepictureinpicture', function (ev) { onLeave(ev); }, true);
+        function onLeave() {
+          if (!tvPipHeld) return;
+          setTimeout(function () {
+            try {
+              const tv = document.getElementById('tvView');
+              const hidden = !tv || tv.style.display === 'none';
+              const v = tvFindPlayingVideo();
+              if (hidden && tvPipHeld && v && !(v.ownerDocument.pictureInPictureElement)) {
+                // Sayfa görünürse (kullanıcı uygulamada) PiP'ten kapatıldı → durdur; gizliyse (uygulama dışı) bırak
+                tvPipHeld = false;
+                if (!document.hidden && tvLoaded && !tvManuallyStopped) {
+                  tvPostToIframe('stream-pause'); tvAutoPaused = true; tvUpdateStopBtn();
+                }
+              }
+            } catch (e) {}
+          }, 120);
+        }
+        // iframe içindeki video 'leavepictureinpicture' olayı üst belgeye taşmaz; videoya doğrudan bağla
+        setInterval(function () {
+          try {
+            const v = tvFindPlayingVideo();
+            if (v && !v.__umitPipLeave) { v.__umitPipLeave = true; v.addEventListener('leavepictureinpicture', onLeave); }
+          } catch (e) {}
+        }, 2000);
+      })();
       function closeTv(fullyStop) {
+        const __tvKeepsFocus = (audioFocusOwner === 'tv' || audioFocusOwner == null); // radyo/canlı yayın odağı aldıysa PiP yok
         if (typeof tvDisableMediaSession === 'function') tvDisableMediaSession();
         tvSyncRadioMini(false);
         audioFocusRelease('tv');
@@ -64123,11 +64206,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             overlay.innerHTML = '<i class="fas fa-spinner fa-spin" style="font-size:22px;"></i> TV İzle yükleniyor...';
           }
         } else if (tvLoaded && !tvManuallyStopped) {
-          // Başka bir sekmeye geçilirken yayın hâlâ açıksa (kullanıcı manuel
-          // durdurmamışsa) otomatik olarak durdur — arkada boşuna veri/pil
-          // harcamasın. TV sekmesine dönülünce openTv() otomatik devam ettirir.
-          tvPostToIframe('stream-pause');
-          tvAutoPaused = true;
+          // Başka bir sekmeye geçilirken yayın hâlâ açıksa: önce PiP'e almayı dene
+          // (yayın küçük pencerede devam eder, TV sekmesine dönünce kendi oynatıcısına döner).
+          // PiP olmuyorsa/başka kaynak ses odağını aldıysa eski davranış: duraklat.
+          if (!(__tvKeepsFocus && tvPipOnLeave())) {
+            tvPostToIframe('stream-pause');
+            tvAutoPaused = true;
+          }
         }
         // openTv()'de durdurulan Store arka plan işlerini (bkz.
         // umitPauseBackgroundForTv) normale döndür.
