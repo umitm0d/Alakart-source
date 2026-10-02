@@ -11238,25 +11238,38 @@ function chVirtRenderNow(forceMeasure){
   const endIdx=Math.min(filtered.length,endRow*cols);
   const needed=endIdx-startIdx;
 
+  /* [perf: "kanal listesinde kumanda ile gezinirken kasıyor / tepki vermiyor"]
+     KÖK NEDEN: eskiden kanal i -> pool[i-startIdx] (kayan pencere) kullanıyordu. Liste bir satır kayınca
+     HER düğüm başka bir kanala kayıyor, imzalar (sig) değişiyor ve ~30-60 düğümün tamamı (textContent, img.src,
+     classList...) yeniden yazılıyordu; imza koruması kaydırma sırasında hiç işe yaramıyordu.
+     ÇÖZÜM: sabit slot — kanal i her zaman pool[i % P] düğümünü kullanır. Bir satır kayınca sadece yeni görünen
+     satır (cols adet düğüm) doldurulur, geri kalan düğümlere hiç dokunulmaz. */
+  const fullRows=Math.ceil(viewH/rowH)+2*bufferRows+2;
+  const wantP=Math.min(filtered.length,Math.max(needed,fullRows*cols));
   // Havuzu gerektiği kadar büyüt (sadece ilk sefer / ekran büyüdüğünde çalışır)
-  while(chVirtState.pool.length<needed){
+  while(chVirtState.pool.length<wantP){
     const row=chCreatePoolRow();
     spacer.appendChild(row);
     chVirtState.pool.push(row);
   }
-  // Fazla node varsa (liste küçüldüyse) gizle
-  for(let p=needed;p<chVirtState.pool.length;p++){
-    chVirtState.pool[p].style.display='none';
-  }
+  const pool=chVirtState.pool, P=pool.length;
+  const used=new Uint8Array(P);
+  const isListView=chViewEff()==='list';
+  chVirtState.rendSt=scrollTop;
   for(let i=startIdx;i<endIdx;i++){
-    const posInPool=i-startIdx;
-    const row=chVirtState.pool[posInPool];
+    const slot=i%P; used[slot]=1;
+    const row=pool[slot];
     const r=Math.floor(i/cols), c=i%cols;
-    row.style.display='';
-    row.style.top=(r*rowH)+'px';
-    if(chViewEff()==='list'){ row.style.left=''; }
-    else{ row.style.left=(c*(chVirtState.cardW+chVirtState.gap))+'px'; }
+    if(row.style.display!=='') row.style.display='';
+    const tp=(r*rowH)+'px';
+    if(row.style.top!==tp) row.style.top=tp;
+    const lf=isListView?'':((c*(chVirtState.cardW+chVirtState.gap))+'px');
+    if(row.style.left!==lf) row.style.left=lf;
     chFillPoolRow(row,filtered[i],i);
+  }
+  // Pencere dışında kalan (veya liste küçüldüyse fazla) düğümleri gizle
+  for(let p=0;p<P;p++){
+    if(!used[p] && pool[p].style.display!=='none') pool[p].style.display='none';
   }
 }
 function chRowHtmlAt(ch,ri,posIdx){ /* geriye dönük uyumluluk için tutulan yardımcı — artık kullanılmıyor */ }
@@ -11305,7 +11318,11 @@ function confirmDeleteCurUserCat(){
 /* Tıklama/klavye olaylarını satır başına değil, liste konteynerinde tek
    dinleyiciyle (event delegation) yakalıyoruz — binlerce satırda binlerce
    listener oluşturmamak için. */
-document.getElementById('chlist').addEventListener('scroll',()=>scheduleChVirtRender(),{passive:true});
+document.getElementById('chlist').addEventListener('scroll',function(){
+  /* [perf] focusCardAt() kaydırmayı zaten eşzamanlı çizdi (rendSt = o anki scrollTop) — aynı konum için 2. kez çizme */
+  if(this.scrollTop===chVirtState.rendSt) return;
+  scheduleChVirtRender();
+},{passive:true});
 /* [fix: "TVBox kumanda ile liste isimlerinin sağındaki kalem/klasör/
    EPG/favori butonlarına basınca tepki vermiyor"] Kök sebep 1: aşağıdaki
    keydown handler, odak bu 4 aksiyon butonundan birinin ÜZERİNDEYKEN
@@ -16520,9 +16537,27 @@ function closeFmtModal(){
   function $(id){ return document.getElementById(id); }
   function onScreen(r){ return r.right>0 && r.left<innerWidth && r.bottom>0 && r.top<innerHeight; }
   // Gerçekten görünür/etkileşilebilir mi (display/visibility/opacity zinciri)
-  function usable(el,ignoreOpacity){
+  /* [perf] Aynı focusables() çağrısındaki kardeş öğeler aynı ataları paylaşır; her öğe için 40 atanın
+     getComputedStyle'ını tekrar okumak yerine ata zincirinin sonucu önbelleğe alınır. */
+  function chainOk(el,ignoreOpacity,cache){
+    const path=[]; let res=true, n=el;
+    for(let i=0;n&&n!==document.documentElement&&i<40;n=n.parentElement,i++){
+      if(cache.has(n)){ res=cache.get(n); break; }
+      path.push(n);
+    }
+    for(let j=path.length-1;j>=0;j--){
+      if(res){
+        const cs=getComputedStyle(path[j]);
+        if(cs.display==='none'||cs.visibility==='hidden'||(!ignoreOpacity&&parseFloat(cs.opacity)===0)) res=false;
+      }
+      cache.set(path[j],res);
+    }
+    return res;
+  }
+  function usable(el,ignoreOpacity,cache){
     if(!el||!el.isConnected) return false;
     const r=el.getBoundingClientRect(); if(r.width<=0||r.height<=0) return false;
+    if(cache) return chainOk(el,ignoreOpacity,cache);
     for(let n=el,i=0;n&&n!==document.documentElement&&i<40;n=n.parentElement,i++){
       const cs=getComputedStyle(n);
       if(cs.display==='none'||cs.visibility==='hidden') return false;
@@ -16533,11 +16568,11 @@ function closeFmtModal(){
   function focusables(root,opt){
     opt=opt||{};
     if(!root) return [];
-    const out=[];
+    const out=[], ucache=new Map();
     root.querySelectorAll(FOCUS_SEL).forEach(function(el){
       if(el.classList.contains('chi-drag-h')) return;
       if(opt.exclude&&el.closest(opt.exclude)) return;
-      if(usable(el,opt.ignoreOpacity)) out.push(el);
+      if(usable(el,opt.ignoreOpacity,ucache)) out.push(el);
     });
     return out;
   }
@@ -16585,7 +16620,11 @@ function closeFmtModal(){
   function cardOf(el){ return el&&el.closest?el.closest('#chlist .chi'):null; }
   function listCols(){ try{ return Math.max(1,chVirtState.cols||1); }catch(_){ return 1; } }
   function posOfRi(ri){
-    try{ for(let i=0;i<filtered.length;i++){ if(filtered[i].__ri===ri) return i; } }catch(_){}
+    try{
+      /* [perf] binlerce kanalda her tuşta baştan tarama yerine önce son imleç konumuna bak */
+      if(typeof chArrowCursor!=='undefined'&&chArrowCursor>=0){ const f0=filtered[chArrowCursor]; if(f0&&f0.__ri===ri) return chArrowCursor; }
+      for(let i=0;i<filtered.length;i++){ if(filtered[i].__ri===ri) return i; }
+    }catch(_){}
     return -1;
   }
   /* [fix] Havuz (pool) düğümleri geri dönüştürüldüğünden gizli/eski düğümler aynı id'yi (ci<ri>) taşıyabiliyordu;
@@ -16825,7 +16864,10 @@ function closeFmtModal(){
   function byTop(a,b){ const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect(); return (ra.top-rb.top)||(ra.left-rb.left); }
   function sideItems2(){
     const out=[]; ['sidebar','mob-cats'].forEach(function(id){ focusables($(id)).forEach(function(e){ out.push(e); }); });
-    return out.sort(byTop);
+    /* [perf] rect'ler bir kez okunur (eskiden sıralama karşılaştırması başına 2 getBoundingClientRect) */
+    const ks=out.map(function(e){ const r=e.getBoundingClientRect(); return {e:e,t:r.top,l:r.left}; });
+    ks.sort(function(a,b){ return (a.t-b.t)||(a.l-b.l); });
+    return ks.map(function(x){ return x.e; });
   }
   function searchItems2(){ return focusables($('chpanel-search')).sort(byLeft); }
   function toolItems2(){ return focusables($('chpanel-toolbar')).sort(byLeft); }
@@ -16878,7 +16920,7 @@ function closeFmtModal(){
       if(k==='ArrowUp'){
         if(pos>0){ focusCardAt(pos-1); return true; }
         const hdr=toolItems2().concat(searchItems2());
-        const t=spatial(card,k,hdr.length?hdr:nonCard); if(t) focusEl(t);
+        const t=spatial(card,k,hdr.length?hdr:nonCard()); if(t) focusEl(t);
         return true;
       }
       if(k==='ArrowRight'){
@@ -17000,23 +17042,42 @@ function closeFmtModal(){
     }
     stop();
     const flipped=$('chFlipWrap')&&$('chFlipWrap').classList.contains('flipped');
-    const nonCard=[];
-    if(flipped){
-      focusables($('chFlipEpgPane')).forEach(function(e){ nonCard.push(e); });
-    }else{
-      focusables($('sidebar')).forEach(function(e){ nonCard.push(e); });
-      focusables($('mob-cats')).forEach(function(e){ nonCard.push(e); });
-      focusables($('chpanel-search')).forEach(function(e){ nonCard.push(e); });
-      focusables($('chpanel-toolbar')).forEach(function(e){ nonCard.push(e); });
-      focusables($('fsQuickPlMenu')).forEach(function(e){ nonCard.push(e); });
+    /* [perf: "kanal listesinde ok tuşu gecikiyor"] Kart üzerinde ↑↓←→ ile 1 kanal gezinmesi (en sık yol) için
+       sidebar/arama/araç çubuğu/üst çubuktaki TÜM düğümleri her tuşta tarayıp stil okumak gereksizdi. Bu yol
+       navLive()'in kart dalıyla birebir aynı sonucu verir; sadece pahalı hazırlığı atlar. */
+    if(card&&!flipped){
+      const fp=posOfRi(parseInt(card.dataset.ri,10));
+      if(fp>=0){
+        const fcols=listCols(), fn=filtered.length, fcol=fp%fcols;
+        if(k==='ArrowDown'){ if(fp+1<fn) focusCardAt(fp+1); return; }
+        if(k==='ArrowUp'&&fp>0){ focusCardAt(fp-1); return; }
+        if(k==='ArrowRight'&&fcol<fcols-1&&fp+1<fn){ focusCardAt(fp+1); return; }
+        if(k==='ArrowLeft'&&fcol>0){ focusCardAt(fp-1); return; }
+      }
     }
-    focusables($('topbar')).forEach(function(e){ nonCard.push(e); });
+    /* nonCard artık tembel: sadece gerçekten gerektiğinde (bölge geçişi / kenar durumları) hesaplanır */
+    let __ncCache=null;
+    const nonCard=function(){
+      if(__ncCache) return __ncCache;
+      const out=[];
+      if(flipped){
+        focusables($('chFlipEpgPane')).forEach(function(e){ out.push(e); });
+      }else{
+        focusables($('sidebar')).forEach(function(e){ out.push(e); });
+        focusables($('mob-cats')).forEach(function(e){ out.push(e); });
+        focusables($('chpanel-search')).forEach(function(e){ out.push(e); });
+        focusables($('chpanel-toolbar')).forEach(function(e){ out.push(e); });
+        focusables($('fsQuickPlMenu')).forEach(function(e){ out.push(e); });
+      }
+      focusables($('topbar')).forEach(function(e){ out.push(e); });
+      return (__ncCache=out);
+    };
     if(!flipped&&navLive(ae,card,k,nonCard)) return;
     if(card){
-      const t=spatial(card,k,nonCard); if(t) focusEl(t);
+      const t=spatial(card,k,nonCard()); if(t) focusEl(t);
       return;
     }
-    const cands=nonCard.slice();
+    const cands=nonCard().slice();
     if(!flipped) visibleChCards().forEach(function(c){ cands.push(c); });
     const t=spatial(ae,k,cands);
     if(!t){
