@@ -16023,7 +16023,13 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
       if (__ckSeen && !__lsSeen) { try { localStorage.setItem('umitmodApprovedSeen', '1'); } catch (e) {} }
       var __seen = __lsSeen || __ckSeen ||
                    (__isTvDev && !!localStorage.getItem('umitmodAuthBackup'));
-      if (__wantTv && __seen &&
+      // [v5-7 güvenlik] Bu cihazda daha önce ban/kick/onay iptali görüldüyse ("umitmodRevoked",
+      // bkz. umitRevokedMark) hızlı TV açılışı KAPALI: oturum yedeği ya da bayrak durmuş olsa bile
+      // TV, doğrulama bitmeden açılmaz; normal akış (kapı açık + doğrulama) çalışır.
+      var __rev = false;
+      try { __rev = localStorage.getItem('umitmodRevoked') === '1' || /(?:^|;\s*)umitmodRevoked=1(?:;|$)/.test(document.cookie || ''); } catch (e) {}
+      window.__umitRevoked = __rev;
+      if (__wantTv && __seen && !__rev &&
           !/[?&](forumTopic|sohbetCat|liveUpdateRequest|dmUser|appComment|session)=/.test(location.search || '')) {
         window.__umitFastTv = true;
         document.documentElement.classList.add('umit-fast-tv');
@@ -16036,7 +16042,7 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
       try {
         var __deep2 = /[?&](forumTopic|sohbetCat|liveUpdateRequest|dmUser|appComment|session)=/.test(location.search || '');
         window.__umitFastTvPending = null;
-        if (__wantTv && !__seen && !__deep2 && typeof indexedDB !== 'undefined') {
+        if (__wantTv && !__seen && !__rev && !__deep2 && typeof indexedDB !== 'undefined') {
           document.documentElement.classList.add('umit-fast-tv-pending');
           window.__umitFastTvPending = new Promise(function (resolve) {
             var done = false;
@@ -21201,6 +21207,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }, ms));
     }
     window.umitStopMediaBehindGate = umitStopMediaBehindGate;
+    // [v5-7 güvenlik] Ban/kick/onay iptali tespit edilince cihaza "iptal" işareti yazılır; bir sonraki
+    // açılışta hızlı TV yolu devreye girmez (bkz. açılış script'i). Onaylı render gelince işaret silinir.
+    // Not: bu istemci tarafı bir ek katmandır; gerçek erişim kontrolü RTDB kuralları/Worker'lardadır.
+    function umitRevokedIsSet() {
+      try {
+        return localStorage.getItem('umitmodRevoked') === '1' ||
+               /(?:^|;\s*)umitmodRevoked=1(?:;|$)/.test(document.cookie || '');
+      } catch (e) { return false; }
+    }
+    function umitRevokedMark(on) {
+      try {
+        const isSet = umitRevokedIsSet();
+        if (on) {
+          if (isSet) return;
+          try { localStorage.setItem('umitmodRevoked', '1'); } catch (e) {}
+          try { document.cookie = 'umitmodRevoked=1; max-age=31536000; path=/; SameSite=Lax'; } catch (e) {}
+          try { localStorage.removeItem('umitmodApprovedSeen'); } catch (e) {}
+          try { document.cookie = 'umitmodApprovedSeen=; max-age=0; path=/; SameSite=Lax'; } catch (e) {}
+          try {
+            const rq = indexedDB.open('umit_flags', 1);
+            rq.onupgradeneeded = () => { try { rq.result.createObjectStore('kv'); } catch (e) {} };
+            rq.onsuccess = () => {
+              try {
+                const db = rq.result;
+                const tx = db.transaction('kv', 'readwrite');
+                tx.objectStore('kv').delete('approvedSeen');
+                tx.oncomplete = () => { try { db.close(); } catch (e) {} };
+              } catch (e) {}
+            };
+          } catch (e) {}
+        } else {
+          if (!isSet) return;
+          try { localStorage.removeItem('umitmodRevoked'); } catch (e) {}
+          try { document.cookie = 'umitmodRevoked=; max-age=0; path=/; SameSite=Lax'; } catch (e) {}
+        }
+      } catch (e) {}
+    }
+    window.umitRevokedMark = umitRevokedMark;
     function umitFlagIdbSetSeen() {
       try {
         const rq = indexedDB.open('umit_flags', 1);
@@ -26830,6 +26874,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // [hızlı TV başlangıcı] Arka plan kontrolünün sonucu: yalnızca "oturum var +
       // onaylı + banlı/kicklı değil + e-posta doğrulanmış" ise TV açık kalır; aksi
       // halde TV kapatılır ve aşağıdaki dal (login/onay bekliyor/ban/kick) gösterilir.
+      // [v5-7 güvenlik] Sunucudan gelen kesin sonuç: ban/kick/onay iptali -> iptal işareti; onaylı -> sil.
+      try {
+        if (user) {
+          if (banned || kicked) umitRevokedMark(true);
+          else if (approved) umitRevokedMark(false);
+          else if (!needsEmailVerification(user)) umitRevokedMark(true);
+        }
+      } catch (e) {}
       if (window.__umitFastTv) {
         let fastOk = false;
         try { fastOk = !!(user && approved && !banned && !kicked && !needsEmailVerification(user)); } catch (e) {}
