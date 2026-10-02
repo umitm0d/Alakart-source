@@ -15649,6 +15649,13 @@ body.low-perf .alarm-text {
     .dm-msg-file i { font-size: 18px; color: var(--text-secondary); flex-shrink: 0; }
     .dm-msg-file-name { font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+    /* CS-Ümit: kumanda (D-pad) odak halkası — kartlardaki ve üst çubuktaki butonlar */
+    html.tv-device #csRepoView button:focus,
+    #csRepoView button:focus-visible {
+      outline: 3px solid #ffb020 !important;
+      outline-offset: 2px;
+    }
+
     /* ===== CS-Ümit modern dil seçici ===== */
     /* CS-Ümit repo kartlarındaki CloudStream logosu — mağaza logosundaki
        dönen/parlayan halka ile aynı görsel dilde: sürekli dönen gradient
@@ -46444,6 +46451,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           });
         }
       }
+      const __csFocusSnap = csRepoCaptureFocus();
       container.innerHTML = csRepoCache.map((item, csRepoIdx) => {
         const csRepoNumber = csRepoIdx + 1;
         const safeName = escapeHtml(item.name || 'Repo');
@@ -46497,6 +46505,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             </div>
           </div>`;
       }).join('');
+      csRepoRestoreFocus(__csFocusSnap);
     }
 
     // "Kontrol Et": repo.json'un gerçekten erişilebilir olup olmadığını
@@ -46711,6 +46720,137 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('csRepoAddModal')?.addEventListener('click', function(e) {
       if (e.target === this) this.style.display = 'none';
     });
+
+    // ---- CS-Ümit: kumanda (D-pad) desteği ----
+    // Liste her yeniden çizildiğinde (Firebase güncellemesi, "Kontrol Et", "Bozuk")
+    // innerHTML değiştiği için odaklı buton DOM'dan kopuyor ve kumanda odağı kayboluyordu.
+    // Burada odaklı butonun (kart id + buton türü) kimliği saklanıp çizimden sonra
+    // aynı butona geri veriliyor.
+    var csRepoLastFocus = null;
+    const CS_REPO_BTN_CLASSES = ['cs-repo-transfer-btn', 'cs-repo-check-btn', 'cs-repo-copy-btn', 'cs-repo-report-btn', 'cs-repo-admin-delete-btn'];
+    function csRepoDescribeFocus(el) {
+      if (!el || !el.closest) return null;
+      const card = el.closest('.cs-repo-item');
+      if (!card) return null;
+      const cls = CS_REPO_BTN_CLASSES.find(c => el.classList.contains(c));
+      return cls ? { id: card.getAttribute('data-id'), cls: cls } : null;
+    }
+    function csRepoCaptureFocus() {
+      const container = document.getElementById('csRepoItems');
+      const a = document.activeElement;
+      if (container && a && container.contains(a)) return csRepoDescribeFocus(a);
+      if ((!a || a === document.body) && csRepoLastFocus) return csRepoLastFocus;
+      return null;
+    }
+    function csRepoRestoreFocus(snap) {
+      if (!snap) return;
+      const container = document.getElementById('csRepoItems');
+      const view = document.getElementById('csRepoView');
+      if (!container || !view || view.style.display === 'none') return;
+      const a = document.activeElement;
+      if (a && a !== document.body) return; // kullanıcı başka yerde, odağı çalma
+      let card = null;
+      container.querySelectorAll('.cs-repo-item').forEach(c => { if (c.getAttribute('data-id') === snap.id) card = c; });
+      if (!card) return;
+      let btn = card.querySelector('.' + snap.cls);
+      if (!btn || btn.disabled) btn = card.querySelector('button:not([disabled])');
+      if (btn) { try { btn.focus({ preventScroll: true }); } catch (e) { btn.focus(); } }
+    }
+    document.getElementById('csRepoItems')?.addEventListener('focusin', (e) => {
+      const d = csRepoDescribeFocus(e.target);
+      if (d) csRepoLastFocus = d;
+    });
+
+    // Genel sayfa D-pad ızgarası (dosya sonu) indeks tabanlı çalışıyor ve kartlardaki
+    // wrap'li buton satırlarında (CS'ye Aktar / Kontrol Et / Link / Bozuk / Sil) doğru
+    // butona gitmiyordu. CS-Ümit açıkken, odak ekranın içindeyse yön tuşları burada
+    // KONUMA göre (geometrik) işlenir; ekranın dışına çıkış (üstteki menüye) genel
+    // sisteme bırakılır. Modal/dil seçici açıkken karışmaz (onlar genel modal sisteminde).
+    (function csRepoInstallDpad() {
+      const KC = { 19: 'ArrowUp', 20: 'ArrowDown', 21: 'ArrowLeft', 22: 'ArrowRight' };
+      const SEL = 'button:not([disabled]), a[href], input:not([type="hidden"]):not([type="file"]):not([disabled]), [tabindex]:not([tabindex="-1"])';
+      function openView() {
+        const v = document.getElementById('csRepoView');
+        return (v && v.style.display !== 'none') ? v : null;
+      }
+      function overlayOpen() {
+        const ids = ['csRepoAddModal', 'csLangSheet'];
+        for (let i = 0; i < ids.length; i++) {
+          const el = document.getElementById(ids[i]);
+          if (el && getComputedStyle(el).display !== 'none') return true;
+        }
+        return !!document.querySelector('.perf-modal.show, .forum-modal.show, .detail-modal.show, .description-modal.show, .header-more-panel.show');
+      }
+      function listItems(view) {
+        return Array.prototype.slice.call(view.querySelectorAll(SEL)).filter(el => {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) return false;
+          const cs = getComputedStyle(el);
+          return cs.visibility !== 'hidden' && cs.display !== 'none';
+        });
+      }
+      function pick(cur, list, key) {
+        const c = cur.getBoundingClientRect();
+        const cx = c.left + c.width / 2, cy = c.top + c.height / 2;
+        const horizontal = key === 'ArrowLeft' || key === 'ArrowRight';
+        const cands = [];
+        list.forEach(el => {
+          if (el === cur) return;
+          const r = el.getBoundingClientRect();
+          const x = r.left + r.width / 2, y = r.top + r.height / 2;
+          const sameRow = r.top < c.bottom - 2 && r.bottom > c.top + 2;
+          if (horizontal) {
+            if (!sameRow) return;
+            const d = key === 'ArrowRight' ? x - cx : cx - x;
+            if (d > 2) cands.push({ el: el, d: d, dx: 0 });
+          } else {
+            if (sameRow) return;
+            const d = key === 'ArrowDown' ? y - cy : cy - y;
+            if (d > 4) cands.push({ el: el, d: d, dx: Math.abs(x - cx) });
+          }
+        });
+        if (!cands.length) return null;
+        if (horizontal) { cands.sort((a, b) => a.d - b.d); return cands[0].el; }
+        const minD = Math.min.apply(null, cands.map(o => o.d));
+        const band = cands.filter(o => o.d <= minD + 24);
+        band.sort((a, b) => a.dx - b.dx);
+        return band[0].el;
+      }
+      window.addEventListener('keydown', function (e) {
+        const view = openView();
+        if (!view || overlayOpen()) return;
+        let key = e.key;
+        if (key === 'Up' || key === 'Down' || key === 'Left' || key === 'Right') key = 'Arrow' + key;
+        if (!/^Arrow(Up|Down|Left|Right)$/.test(key || '') && KC[e.keyCode]) key = KC[e.keyCode];
+        const active = document.activeElement;
+        const inView = !!(active && active !== document.body && view.contains(active));
+        // DPAD_CENTER (23) bazı kutularda Enter olarak gelmez: butona tıklat.
+        if ((e.keyCode === 23 || e.keyCode === 66) && e.key !== 'Enter' && inView && active.tagName === 'BUTTON') {
+          e.preventDefault(); e.stopImmediatePropagation(); active.click(); return;
+        }
+        if (!/^Arrow(Up|Down|Left|Right)$/.test(key || '')) return;
+        const list = listItems(view);
+        if (!list.length) return;
+        if (!active || active === document.body) {
+          // Odak kaybolmuşsa (yeniden çizim vb.) ekrandaki ilk karta/butona ver.
+          const first = view.querySelector('.cs-repo-item button:not([disabled])') || list[0];
+          e.preventDefault(); e.stopImmediatePropagation();
+          try { first.focus({ preventScroll: true }); } catch (err) { first.focus(); }
+          first.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          return;
+        }
+        if (!inView) return; // ekran dışındaysa (üst menü) genel sistem yönetsin
+        const target = pick(active, list, key);
+        if (!target) {
+          // Sol/sağ kenarda dışarı kaçma; yukarı/aşağı kenarda genel sisteme bırak.
+          if (key === 'ArrowLeft' || key === 'ArrowRight') { e.preventDefault(); e.stopImmediatePropagation(); }
+          return;
+        }
+        e.preventDefault(); e.stopImmediatePropagation();
+        try { target.focus({ preventScroll: true }); } catch (err) { target.focus(); }
+        target.scrollIntoView({ block: target.closest('.forum-toolbar') ? 'nearest' : 'center', inline: 'nearest' });
+      }, true);
+    })();
 
     // ---- CS-Ümit: hızlı erişim butonları (Hazır Repoları Yükle / Tüm
     // Linkleri Kontrol Et / Yedekle / Yedeği Geri Yükle) — üst barda,
@@ -58124,7 +58264,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // saymıyordu: ok tuşları arka plandaki sayfa ızgarasına kaçıyor, içindeki
       // tema satırlarına hiç odaklanılamıyordu — kullanıcıya "panel açılmıyor"
       // gibi görünüyordu.
-      const ID_MODALS = ['forumRankInfoModal', 'onboardingModal', 'installGuideModal', 'downloadProgressModal', 'installPromptModal', 'liveSummaryLowPerfModal', 'qrDownloadModal', 'deviceCodeModal', 'authGate', 'discoverySourceOverlay', 'forceNicknameOverlay', 'liveManagePanel', 'dmMediaGalleryModal', 'themePickerModal', 'freeLinkModal', 'adminPanel'];
+      const ID_MODALS = ['forumRankInfoModal', 'onboardingModal', 'installGuideModal', 'downloadProgressModal', 'installPromptModal', 'liveSummaryLowPerfModal', 'qrDownloadModal', 'deviceCodeModal', 'authGate', 'discoverySourceOverlay', 'forceNicknameOverlay', 'liveManagePanel', 'dmMediaGalleryModal', 'themePickerModal', 'freeLinkModal', 'adminPanel', 'csRepoAddModal', 'csLangSheet'];
       const FOCUSABLE_SEL = 'button:not([disabled]), a[href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
       const FIXED_OVERLAY_IDS = ['authGate', 'discoverySourceOverlay', 'forceNicknameOverlay'];
 
