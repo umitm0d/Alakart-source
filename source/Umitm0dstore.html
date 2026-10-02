@@ -33594,7 +33594,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const probe = await probeRangeSupport(url, signal);
         totalBytes = probe.totalBytes;
 
-        if (probe.supported && probe.totalBytes >= APK_PARALLEL_MIN_BYTES) {
+        if (!isAndroidWebView && probe.supported && probe.totalBytes >= APK_PARALLEL_MIN_BYTES) {
           try {
             blob = await downloadParallelWithResume(url, probe.totalBytes, signal, onProgress);
           } catch (parallelErr) {
@@ -33633,34 +33633,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // saveBlobAndFallback HER ZAMAN çağrılır ve orada kullanıcıya açıkça
         // görünen bir "APK indirildi, kurmak için dokun" kartı gösterilir.
         // Yani otomatik açma çalışmasa bile kullanıcı asla sonuçsuz kalmaz.
-        const shareOpened = await tryShareOpenInstall(blob, appName);
-        if (shareOpened) {
-          // [fix] "Paketin ayrıştırılmasında bir sorun oluştu" hatası:
-          // Burada daha önce share() başarılı olsa BİLE saveBlobAndFallback
-          // çağrılıyordu — bu, AYNI blob'u ikinci kez <a download> ile diske
-          // yazdırıyordu. Chrome'un paylaşım sayfası kendi tarafında dosyayı
-          // hâlâ işlerken (native share target'a kopyalarken) bu ikinci
-          // eşzamanlı yazma, dosya sisteminde çakışan/yarışan bir write'a yol
-          // açıp APK'nın bozuk (ayrıştırılamaz) kaydedilmesine sebep
-          // olabiliyordu — kullanıcının dosya listesinde görülen ikili/mükerrer
-          // ".apk (1).apk" dosyaları da bu çift-indirmenin izidir. share()
-          // zaten kullanıcıya bir kurulum yolu sundu (chooser açıldı), bu
-          // yüzden burada ikinci bir yazma YAPILMAMALI.
-          showToast(`✅ ${appName} paylaşım ekranına gönderildi`, 'success');
-          return;
-        }
-
-        if (isAndroidWebView) {
-          const intentTried = tryIntentInstall(url, appName);
-          if (intentTried) {
-            setTimeout(() => {
-              if (document.hidden) return; // Android kurulum ekranını açtı, sayfa arkada kaldı
-              saveBlobAndFallback(blob, appName);
-            }, 700);
-            return;
-          }
-        }
-        saveBlobAndFallback(blob, appName);
+        // [v4-6] Otomatik share/intent/blob-indirme YOK (App24'te çökme sebebi).
+        // İndirme bitince kullanıcıya "İndirildi" + "Kur" kartı gösterilir; share()
+        // kullanıcı dokunuşuyla (Kur butonu) çağrılır.
+        showToast(`✅ ${appName} indirildi`, 'success');
+        showApkReadyCard(blob, appName, url);
+        return;
       } catch (error) {
         closeDownloadProgressModal();
         if (downloadProgressCancelledByUser) {
@@ -33688,32 +33666,86 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // görünürse), TV kutusu gerçekten intent:// desteklemiyor demektir —
         // o zaman ESKİDEN OLDUĞU GİBİ Browsehere'e düşülür, hiçbir şey
         // kırılmıyor, sadece bir şans daha eklenmiş oluyor.
+        // [v4-6] intent:// iframe denemeleri kaldırıldı; düz http(s) indirme.
         const isTvDevice = document.documentElement.classList.contains('tv-device');
         if (isTvDevice) {
-          const intentTried = tryIntentInstall(url, appName);
-          if (intentTried) {
-            setTimeout(() => {
-              if (document.hidden) return; // paket yükleyici açıldı, Browsehere'e hiç gerek yok
-              try { window.open(url, '_blank'); } catch (e) {}
-              showToast(`${appName} Browsehere ile açılıyor...`, 'success');
-            }, 700);
-            return;
-          }
           try { window.open(url, '_blank'); } catch (e) {}
           showToast(`${appName} Browsehere ile açılıyor...`, 'success');
           return;
         }
-        // fetch başarısız oldu (CORS/ağ hatası) — sessizce eski akışa düş:
-        // isAndroidWebView ise doğrudan intent dene, değilse <a download>.
-        if (isAndroidWebView && tryIntentInstall(url, appName)) {
-          setTimeout(() => {
-            if (document.hidden) return;
-            legacyDownloadFallback(url, appName);
-          }, 700);
-          return;
-        }
         legacyDownloadFallback(url, appName);
       }
+    }
+
+    // ---- [v4-6] İndirildi + Kur kartı ----
+    let pendingApk = null;
+    function closeApkReadyCard() {
+      const m = document.getElementById('apkReadyModal');
+      if (m) m.remove();
+      pendingApk = null; // blob'u bellekten bırak
+    }
+    function showApkReadyCard(blob, appName, url) {
+      closeApkReadyCard();
+      pendingApk = { blob, appName, url };
+      const mb = (blob.size / (1024 * 1024)).toFixed(1);
+      const m = document.createElement('div');
+      m.id = 'apkReadyModal';
+      m.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.78);padding:16px;';
+      const box = document.createElement('div');
+      box.style.cssText = 'background:#1a1d24;color:#fff;border-radius:16px;padding:24px;max-width:380px;width:100%;text-align:center;border:1px solid rgba(0,255,136,.35);font-family:inherit;';
+      const title = document.createElement('div');
+      title.style.cssText = 'font-size:40px;margin-bottom:6px;';
+      title.textContent = '✅';
+      const h = document.createElement('div');
+      h.style.cssText = 'font-size:18px;font-weight:700;margin-bottom:6px;word-break:break-word;';
+      h.textContent = appName + ' indirildi';
+      const sub = document.createElement('div');
+      sub.style.cssText = 'font-size:13px;opacity:.7;margin-bottom:18px;';
+      sub.textContent = mb + ' MB • Kur\'a basınca açılan menüden "Paket yükleyici"yi seç';
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:10px;';
+      const mk = (id, txt, bg, fg) => {
+        const b = document.createElement('button');
+        b.id = id; b.type = 'button'; b.tabIndex = 0; b.textContent = txt;
+        b.style.cssText = 'flex:1;padding:14px 10px;border:none;border-radius:10px;font-size:16px;font-weight:700;cursor:pointer;background:' + bg + ';color:' + fg + ';';
+        return b;
+      };
+      const closeBtn = mk('apkReadyCloseBtn', 'Kapat', '#2c313c', '#fff');
+      const installBtn = mk('apkReadyInstallBtn', 'Kur', '#00ff88', '#000');
+      row.appendChild(closeBtn); row.appendChild(installBtn);
+      box.appendChild(title); box.appendChild(h); box.appendChild(sub); box.appendChild(row);
+      m.appendChild(box);
+      closeBtn.addEventListener('click', closeApkReadyCard);
+      installBtn.addEventListener('click', installPendingApk);
+      m.addEventListener('keydown', (ev) => {
+        if (ev.key === 'ArrowLeft') { closeBtn.focus(); ev.preventDefault(); }
+        else if (ev.key === 'ArrowRight') { installBtn.focus(); ev.preventDefault(); }
+      });
+      document.body.appendChild(m);
+      setTimeout(() => { try { installBtn.focus(); } catch (e) {} }, 60);
+    }
+    async function installPendingApk() {
+      if (!pendingApk) return;
+      const { blob, appName, url } = pendingApk;
+      // 1) Web Share API (Kur butonuna dokunuş = geçerli kullanıcı jesti)
+      try {
+        if (navigator.share && navigator.canShare) {
+          const file = new File([blob], apkFileName(appName), { type: 'application/vnd.android.package-archive' });
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: appName });
+            return;
+          }
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') return; // kullanıcı menüyü kapattı
+      }
+      // 2) Share yoksa: WebView'de blob: indirme YOK (çökertiyor) -> düz URL indirme;
+      //    normal tarayıcıda blob kaydı.
+      const ua = (navigator.userAgent || '').toLowerCase();
+      const isWV = ua.includes('okhttp') || (ua.includes('android') && ua.includes('wv'));
+      if (isWV) legacyDownloadFallback(url, appName);
+      else saveBlobAndFallback(blob, appName);
+      closeApkReadyCard();
     }
 
     // fetch ile indirilen Blob'u kullanıcının cihazına (İndirilenler klasörüne)
