@@ -62609,7 +62609,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           let html = await tvDecodeHtmlOnce(srcEl);
           html = tvInjectStorageSnapshot(html);
           html = tvInjectLiteLoaderFix(html);
-          iframe.addEventListener('load', () => {
+          // [fix: "TV İzle yükleniyor diyor, ses var görüntü yok, uzun süre sonra görüntü geliyor"]
+          // KÖK NEDEN: "yükleniyor" katmanı (opak, iframe'in üstünde) ve tvIframeReady yalnızca iframe'in
+          // 'load' olayında kaldırılıyordu. 'load', belgenin TÜM alt kaynakları (kanal logoları, fontlar,
+          // harici script/CSS, görseller) bitene kadar gelmez; yavaş/yanıt vermeyen bir kaynak dakikalarca
+          // bekletebilir. Oynatıcı ise sayfa betikleri çalışır çalışmaz kendi başına yayını başlattığı için
+          // SES geliyor, görüntü ise opak katmanın ARKASINDA kalıyordu. ÇÖZÜM: hazır-rutini artık
+          // belge ayrıştırması bitince (readyState interactive/complete, 'load'u beklemeden) bir kez çalışır;
+          // 'load' sadece yedek olarak aynı rutini (idempotent) tekrar tetikler.
+          let tvReadyDone = false;
+          let tvReadyPoll = null;
+          const tvOnIframeReady = () => {
+            if (tvReadyDone) return;
+            tvReadyDone = true;
+            if (tvReadyPoll) { clearInterval(tvReadyPoll); tvReadyPoll = null; }
             tvIframeReady = true;
             if (overlay) overlay.style.display = 'none';
             tvSendTheme();
@@ -62639,8 +62652,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             // listesi dinleyicisini başlatıyoruz — daha erken başlatılırsa
             // (iframe henüz load olmadan) gelen ilk postMessage kaybolabilirdi.
             tvWatchCloudPlsLive();
+          };
+          iframe.addEventListener('load', () => {
+            if (tvReadyDone) { try { tvSendTheme(); } catch (e) {} return; }
+            tvOnIframeReady();
           }, { once: true });
           iframe.srcdoc = html;
+          // srcdoc atandıktan sonra belge ayrıştırması bitince (load'u beklemeden) hazır say.
+          // Eski about:blank belgesini yanlışlıkla "hazır" saymamak için srcdoc içeriğine özgü
+          // bir işaret (#app) aranır ve scriptlerin oturması için kısa bir pay bırakılır.
+          const tvPollStart = Date.now();
+          tvReadyPoll = setInterval(() => {
+            if (tvReadyDone) { clearInterval(tvReadyPoll); tvReadyPoll = null; return; }
+            try {
+              const d = iframe.contentDocument;
+              if (d && d.readyState !== 'loading' && d.getElementById('app') && d.querySelector('video')) {
+                clearInterval(tvReadyPoll); tvReadyPoll = null;
+                setTimeout(tvOnIframeReady, 150);
+                return;
+              }
+            } catch (e) {}
+            if (Date.now() - tvPollStart > 60000) { clearInterval(tvReadyPoll); tvReadyPoll = null; }
+          }, 100);
         } catch (e) {
           console.error('TV İzle yüklenemedi:', e);
           if (overlay) overlay.innerHTML = '<i class="fas fa-triangle-exclamation"></i> TV İzle yüklenemedi.';
