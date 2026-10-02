@@ -39455,12 +39455,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       let doc;
       try { doc = iframe.contentDocument; } catch (e) { return null; } // cross-origin ihtimaline karşı güvenlik ağı
       if (!doc) return null;
-      const candidates = ['#tvPlayerVideo', '#player', '#video', 'video'];
+      // [fix: PiP] TV İzle'nin asıl oynatıcısı <video id="vid">; eskiden ilk 'video' etiketi seçiliyordu
+      // (başka/gizli bir video olabilir). Önce #vid, sonra oynayan herhangi bir video.
+      const main = doc.getElementById('vid');
+      if (main && main.tagName === 'VIDEO') return main;
+      const candidates = ['#tvPlayerVideo', '#player', '#video'];
       for (const sel of candidates) {
         const el = doc.querySelector(sel);
         if (el && el.tagName === 'VIDEO') return el;
       }
-      return null;
+      const all = Array.from(doc.querySelectorAll('video'));
+      return all.find(v => !v.paused && !v.ended) || all[0] || null;
     }
     function tvTryEnterNativePip() {
       const tvViewEl = document.getElementById('tvView');
@@ -64133,13 +64138,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try {
           if (localStorage.getItem('umitAutoPip') === '0') return false;
           const v = tvFindPlayingVideo();
-          if (!v || v.paused || v.ended || v.readyState < 2 || !tvPipSupported(v)) return false;
+          if (!v || v.paused || v.ended || v.readyState < 2) return false;
+          if (!tvPipSupported(v)) {
+            try { if (typeof showToast === 'function') showToast('Bu cihaz/tarayıcı PiP desteklemiyor (WebView olabilir)', 'error'); } catch (eS) {}
+            return false;
+          }
           const d = v.ownerDocument;
           if (d.pictureInPictureElement === v) { tvPipHeld = true; return true; }
           tvPipHeld = true;
-          v.requestPictureInPicture().catch(() => {
+          v.requestPictureInPicture().catch((err) => {
             // PiP reddedildi → eski davranış: yayını duraklat
             tvPipHeld = false;
+            try {
+              const msg = 'PiP açılamadı: ' + (err && err.name || 'Hata') + (err && err.message ? ' – ' + err.message : '');
+              dlog('[TV PIP] ' + msg);
+              if (typeof showToast === 'function') showToast(msg, 'error');
+            } catch (eT) {}
             const tv = document.getElementById('tvView');
             if (tv && tv.style.display === 'none' && tvLoaded && !tvManuallyStopped) {
               tvPostToIframe('stream-pause');
@@ -64195,6 +64209,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       })();
       function closeTv(fullyStop) {
         const __tvKeepsFocus = (audioFocusOwner === 'tv' || audioFocusOwner == null); // radyo/canlı yayın odağı aldıysa PiP yok
+        // [fix: "PiP hala olmuyor"] PiP isteği, kullanıcı jestinin (tıklama) AYNI senkron adımında ve
+        // görünüm gizlenmeden / tam ekrandan çıkılmadan / medya oturumu kapanmadan ÖNCE yapılmalı.
+        // Eskiden bu çağrı fonksiyonun sonunda (view display:none + exitFullscreen sonrası) yapıldığı için
+        // tarayıcı isteği reddediyordu.
+        let __tvPipTried = false;
+        if (!fullyStop && __tvKeepsFocus && tvLoaded && !tvManuallyStopped) __tvPipTried = tvPipOnLeave();
         if (typeof tvDisableMediaSession === 'function') tvDisableMediaSession();
         tvSyncRadioMini(false);
         audioFocusRelease('tv');
@@ -64267,7 +64287,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // Başka bir sekmeye geçilirken yayın hâlâ açıksa: önce PiP'e almayı dene
           // (yayın küçük pencerede devam eder, TV sekmesine dönünce kendi oynatıcısına döner).
           // PiP olmuyorsa/başka kaynak ses odağını aldıysa eski davranış: duraklat.
-          if (!(__tvKeepsFocus && tvPipOnLeave())) {
+          if (!__tvPipTried) {
             tvPostToIframe('stream-pause');
             tvAutoPaused = true;
           }
