@@ -5193,6 +5193,78 @@ html.tv-device.vod-skin #ov .ov-bot{padding-left:max(14px,2.5vw)!important;paddi
 /* film/dizi sekmesinde (mediaMode!=='live') CSS'in yan paneli gizleyebilmesi için html sınıfı */
 setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode!=='undefined'&&mediaMode!=='live'; h.classList.toggle('mm-nonlive',nl); h.classList.toggle('vod-full',nl&&!!curPlayItem&&!pipActive); }catch(e){} },2000);
 </script>
+<script id="umit-fs-sticky">
+/* [fix: "Tam ekranda kanal listesini kapatıp 1 sn normal ekranı gösterip tekrar tam ekrana geçiyor, UI kasıyor"]
+   KÖK SEBEP: Tarayıcı/WebView Geri/Esc ile GERÇEK tam ekrandan çıkınca CSS (:fullscreen kuralları) bir anda
+   normal yerleşime dönüyordu (üst menü, kategori, kanal listesi normal modda göründü + liste yeniden ölçülüp
+   çizildi), tam ekrana geri dönüş ise ancak ~1 sn sonra (yeniden istek / fallback) gerçekleşiyordu. Üstelik
+   3 ayrı koruma aynı anda listeyi kapatıp requestFullscreen çağırıyordu.
+   ÇÖZÜM: Bu betik fullscreenchange'i CAPTURE aşamasında, diğer tüm dinleyicilerden önce yakalar. Çıkış
+   istemsizse (liste/menü/sesli komut açıkken Geri) AYNI ANDA, çizimden önce html.fs-fallback eklenir: yerleşim
+   hiç değişmez, normal ekran bir kare bile görünmez. Sonra tam ekrana sessizce geri dönülmeye çalışılır
+   (olmazsa CSS tam ekranı zaten yerinde kalır). Kullanıcının bilinçli çıkışı (buton/F/liste kapalıyken Geri)
+   eskisi gibi normal ekrana döndürür. */
+(function(){
+  if(window.__umitFsSticky) return; window.__umitFsSticky=true;
+  var r=document.documentElement;
+  var wasReal=false, lastListT=0, ownFb=false, prevOpen=false;
+  function real(){ return !!(document.fullscreenElement||document.webkitFullscreenElement); }
+  function listOpen(){ var c=document.getElementById('chpanel'); return !!c&&c.classList.contains('fs-open'); }
+  function voiceOn(){ try{ return typeof voiceBusy==='function'&&voiceBusy(1200); }catch(e){ return false; } }
+  function layerOn(){ try{ return !!(window.__umitUiLayerOpen&&window.__umitUiLayerOpen())||(Date.now()-(window.__umitLayerSeenT||0)<700); }catch(e){ return false; } }
+  function noteList(){ var o=listOpen(); if(o||prevOpen) lastListT=Date.now(); prevOpen=o; }
+  function reenter(){
+    if(real()) return;
+    try{
+      if(window.parent&&window.parent!==window){
+        window.parent.postMessage({source:'umitmod-tv',type:'tv-request-fullscreen'},'*'); return;
+      }
+      var el=document.getElementById('app'); var q=el&&(el.requestFullscreen||el.webkitRequestFullscreen);
+      if(q){ var p=q.call(el); if(p&&p.catch) p.catch(function(){}); }
+    }catch(e){}
+  }
+  function onChange(){
+    var now=real();
+    if(wasReal&&!now){
+      var userExit=Date.now()-(window.__umitFsUserExit||0)<1500;
+      noteList();
+      var keep=!userExit&&(listOpen()||voiceOn()||layerOn()||Date.now()-lastListT<1500);
+      if(keep){
+        window.__umitFsKeepAt=Date.now();
+        /* 1) yerleşimi tam ekranda tut — senkron, çizimden önce */
+        if(!r.classList.contains('fs-fallback')){ r.classList.add('fs-fallback'); ownFb=true; }
+        r.classList.remove('fs-exit');
+        /* 2) listeyi / katmanı kapat */
+        try{ if(listOpen()&&typeof closeFsChlist==='function') closeFsChlist(); }catch(e){}
+        try{ if(window.__umitUiLayerOpen&&window.__umitUiLayerOpen()&&window.__umitCloseTopLayer) window.__umitCloseTopLayer(); }catch(e){}
+        try{ if(typeof voiceListening!=='undefined'&&voiceListening&&typeof recentBack==='function'&&recentBack(1500)) voiceCloseListenModal(); }catch(e){}
+        try{ if(typeof syncSidebarFsVisibility==='function') syncSidebarFsVisibility(); }catch(e){}
+        try{ if(typeof syncMobCatsVisibility==='function') syncMobCatsVisibility(); }catch(e){}
+        /* 3) gerçek tam ekrana sessizce dön (reddedilirse CSS tam ekranı zaten yerinde) */
+        setTimeout(reenter,150);
+      } else if(ownFb&&r.classList.contains('fs-fallback')){
+        /* bilinçli çıkış: bizim eklediğimiz fallback'i kaldır → normal ekran */
+        ownFb=false; r.classList.remove('fs-fallback');
+        try{ if(typeof syncSidebarFsVisibility==='function') syncSidebarFsVisibility(); }catch(e){}
+      }
+    }
+    wasReal=now;
+  }
+  wasReal=real();
+  document.addEventListener('fullscreenchange',onChange,true);
+  document.addEventListener('webkitfullscreenchange',onChange,true);
+  /* liste açık/kapalı geçmişini izle (Geri liste kapanırken tam ekran çıkışıyla yarışabiliyor) */
+  window.addEventListener('keydown',noteList,true);
+  document.addEventListener('DOMContentLoaded',function(){
+    try{
+      var c=document.getElementById('chpanel');
+      if(c) new MutationObserver(noteList).observe(c,{attributes:true,attributeFilter:['class']});
+      new MutationObserver(function(){ if(!r.classList.contains('fs-fallback')) ownFb=false; })
+        .observe(r,{attributes:true,attributeFilter:['class']});
+    }catch(e){}
+  });
+})();
+</script>
 </head>
 <body>
 
@@ -22905,7 +22977,7 @@ document.addEventListener('fullscreenchange',function(){
     const now=realFs();
     if(wasFs&&!now){
       const userExit=Date.now()-(window.__umitFsUserExit||0)<1500;
-      if(!userExit&&(listOpen()||voiceOn()||uiLayer()||Date.now()-lastSeen<1000)){
+      if(!userExit&&!(Date.now()-(window.__umitFsKeepAt||0)<2000)&&(listOpen()||voiceOn()||uiLayer()||Date.now()-lastSeen<1000)){
         try{ if(listOpen()&&typeof closeFsChlist==='function') closeFsChlist(); }catch(_){}
         try{ if(window.__umitUiLayerOpen&&window.__umitUiLayerOpen()&&window.__umitCloseTopLayer) window.__umitCloseTopLayer(); }catch(_){}
         // [istek] Sesli komut açıkken Geri tam ekrandan çıkarsa: sesli komutu kapat, tam ekranı geri kur
@@ -32718,7 +32790,7 @@ function tvKeyName(ev){
   // Kendi (iframe içi/standalone) gerçek Fullscreen API'den Geri ile çıkış
   function onFsChange(){
     const real=!!document.fullscreenElement||!!document.webkitFullscreenElement;
-    if(!real && wasReal && listOpenFs() && !intentional()) keepFullscreen();
+    if(!real && wasReal && !(Date.now()-(window.__umitFsKeepAt||0)<2000) && listOpenFs() && !intentional()) keepFullscreen();
     wasReal=real;
   }
   document.addEventListener('fullscreenchange',onFsChange);
