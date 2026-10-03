@@ -58580,6 +58580,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       /* ---- 1) Gamepad (fiziksel d-pad) -> klavye köprüsü ---- */
       const GP_REPEAT_DELAY = 380;
       const GP_REPEAT_RATE  = 130;
+      const GP_STUCK_MS     = 2500; // [fix v5] kumanda/eksen takılı kalırsa (drift) sonsuz otomatik tekrar üretme
       const gpHeld = {};
 
       function modalListenerHandlesEnter(el) {
@@ -58654,6 +58655,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           Object.keys(pressed).forEach(key => {
             if (pressed[key]) {
               if (!st[key]) { st[key] = now; gpFireKey(key); }
+              else if (now - st[key] > GP_STUCK_MS) { /* takılı tuş: tekrar etme, bırakılınca sıfırlanır */ }
               else if (now - st[key] > GP_REPEAT_DELAY && (!st[key + '_r'] || now - st[key + '_r'] > GP_REPEAT_RATE)) {
                 gpFireKey(key); st[key + '_r'] = now;
               }
@@ -58800,6 +58802,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         rows.sort((a, b) => a.top - b.top);
         rows.forEach(row => row.items.sort((a, b) => a.x - b.x));
         return rows;
+      }
+
+      /* [fix v5] Odaktaki gerçek öğe (önbellekteki) ızgarada yoksa konuma göre en yakın komşuya git. */
+      function spatialPickFrom(from, key, grid) {
+        const r = from.getBoundingClientRect();
+        const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        let best = null, bs = Infinity;
+        grid.forEach(row => row.items.forEach(it => {
+          const c = it.el;
+          if (!c || c === from || !c.isConnected || from.contains(c) || c.contains(from)) return;
+          const rc = c.getBoundingClientRect();
+          if (rc.width === 0 && rc.height === 0) return;
+          const dx = rc.left + rc.width / 2 - cx, dy = rc.top + rc.height / 2 - cy;
+          let prim, perp;
+          if (key === 'ArrowRight')      { if (dx <= 4)  return; prim = dx;  perp = Math.abs(dy); }
+          else if (key === 'ArrowLeft')  { if (dx >= -4) return; prim = -dx; perp = Math.abs(dy); }
+          else if (key === 'ArrowDown')  { if (dy <= 4)  return; prim = dy;  perp = Math.abs(dx); }
+          else                           { if (dy >= -4) return; prim = -dy; perp = Math.abs(dx); }
+          const sc = prim + perp * 2.5;
+          if (sc < bs) { bs = sc; best = c; }
+        }));
+        return best;
       }
 
       function closeModal(modal) {
@@ -59055,6 +59079,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!document.documentElement.classList.contains('tv-device')) return;
         if (getActiveModal()) return; // modal açıkken üstteki 2) numaralı blok devrede
 
+        /* [fix v5: "odak kendi kendine aşağı kayıyor"] KÖK NEDEN (1): UI takılırken (ızgara hesabı/yeniden çizim)
+           basılı tutulan tuşun otomatik tekrar (repeat) olayları kuyrukta birikiyor; kullanıcı tuşu bıraktıktan SONRA
+           da işlenip odağı birkaç adım daha kaydırıyordu. Olayın gerçek zamanı (e.timeStamp) >250 ms eskiyse atılır;
+           repeat adımları da en az 80 ms aralıklı işlenir. */
+        if (e.repeat) {
+          const nowR = performance.now();
+          const lagR = (typeof e.timeStamp === 'number' && e.timeStamp > 0) ? (nowR - e.timeStamp) : 0;
+          if (lagR > 250 || (nowR - (window.__umitDpadLastMove || 0)) < 80) { e.preventDefault(); return; }
+        }
+
         const active = document.activeElement;
         // Çok satırlı yazma alanları (TEXTAREA, contenteditable): tüm ok
         // tuşları satır içi imleç hareketi için input'a bırakılır. İSTİSNA:
@@ -59087,7 +59121,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           !['button', 'checkbox', 'radio', 'range', 'color', 'file', 'submit'].includes(active.type);
         if (isSingleLineTextInput && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
 
-        const grid = getPageGrid();
+        let grid = getPageGrid();
         if (!grid.length) return;
 
         // Yüzen butonlardan (top balonu / yukarı çık) ızgaraya dönüş: son gezilen öğeye.
@@ -59124,8 +59158,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // odaklan — scroll ile aşağı kaymış sayfalarda görünmeyen bir
         // öğeye zıplamak kafa karıştırıcı olur.
         let ri = -1, ci = -1;
-        grid.forEach((row, r) => row.items.forEach((it, c) => { if (it.el === active) { ri = r; ci = c; } }));
-        if (ri === -1 && umitLastGridFocus && umitLastGridFocus.isConnected && umitLastGridFocus !== active &&
+        const __findActive = () => { ri = -1; ci = -1; grid.forEach((row, r) => row.items.forEach((it, c) => { if (it.el === active) { ri = r; ci = c; } })); };
+        __findActive();
+        /* [fix v5: "bir yerde sabit kalıyor, başka butona geçince kaldığı yere geri dönüyor"] KÖK NEDEN (2): odaktaki
+           GERÇEK ve görünür öğe ızgarada yoksa (eskimiş önbellek, ızgara dışı buton) kod bunu "odak kayıp" sayıp
+           her ok tuşunda odağı SON ızgara öğesine geri atıyordu. Şimdi önce ızgara yeniden hesaplanır; hâlâ yoksa
+           konuma göre en yakın komşuya gidilir; geri atma yalnızca odak gerçekten kaybolduysa (body/DOM'dan düşmüş) olur. */
+        const __activeReal = !!active && active !== document.body && active.isConnected &&
+          !(active.matches && active.matches(UMIT_FLOAT_SEL)) && isElementVisible(active);
+        if (ri === -1 && __activeReal) {
+          pageGridDirty = true; grid = getPageGrid(); __findActive();
+          if (ri === -1) {
+            const sp = spatialPickFrom(active, e.key, grid);
+            e.preventDefault();
+            if (sp) {
+              window.__umitDpadScrollUntil = performance.now() + 450;
+              window.__umitDpadLastMove = performance.now();
+              sp.focus();
+              sp.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+            }
+            return;
+          }
+        }
+        if (ri === -1 && !__activeReal && umitLastGridFocus && umitLastGridFocus.isConnected && umitLastGridFocus !== active &&
             grid.some(rw => rw.items.some(it => it.el === umitLastGridFocus))) {
           e.preventDefault();
           umitLastGridFocus.focus({ preventScroll: true });
@@ -59168,7 +59223,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         else if (e.key === 'ArrowDown' && ri < grid.length - 1) target = grid[ri + 1].items[Math.min(ci, grid[ri + 1].items.length - 1)].el;
         else if (e.key === 'ArrowUp' && ri > 0) target = grid[ri - 1].items[Math.min(ci, grid[ri - 1].items.length - 1)].el;
         if (!target) return;
+        if (!target.isConnected) { pageGridDirty = true; e.preventDefault(); return; } // eskimiş önbellek: DOM'dan düşmüş hedefe gitme
         window.__umitDpadScrollUntil = performance.now() + 450;
+        window.__umitDpadLastMove = performance.now();
         e.preventDefault();
         target.focus();
         // TV proxy textarea'larında (forum mesaj kutuları) focus() hemen
