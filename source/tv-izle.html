@@ -16918,9 +16918,9 @@ function closeFmtModal(){
       const cols=listCols(), n=filtered.length, col=pos%cols;
       if(k==='ArrowDown'){ if(pos+1<n) focusCardAt(pos+1); return true; }
       if(k==='ArrowUp'){
-        if(pos>0){ focusCardAt(pos-1); return true; }
+        if(pos>0&&(cols<2||pos>=cols)){ focusCardAt(pos-1); return true; }
         const hdr=toolItems2().concat(searchItems2());
-        const t=spatial(card,k,hdr.length?hdr:nonCard()); if(t) focusEl(t);
+        const t=spatial(card,k,hdr.length?hdr:nonCard())||spatial(card,k,nonCard()); if(t) focusEl(t);
         return true;
       }
       if(k==='ArrowRight'){
@@ -17050,7 +17050,7 @@ function closeFmtModal(){
       if(fp>=0){
         const fcols=listCols(), fn=filtered.length, fcol=fp%fcols;
         if(k==='ArrowDown'){ if(fp+1<fn) focusCardAt(fp+1); return; }
-        if(k==='ArrowUp'&&fp>0){ focusCardAt(fp-1); return; }
+        if(k==='ArrowUp'&&fp>0&&(fcols<2||fp>=fcols)){ focusCardAt(fp-1); return; }
         if(k==='ArrowRight'&&fcol<fcols-1&&fp+1<fn){ focusCardAt(fp+1); return; }
         if(k==='ArrowLeft'&&fcol>0){ focusCardAt(fp-1); return; }
       }
@@ -17245,14 +17245,25 @@ function closeFmtModal(){
     if(arrow&&!typing&&!(ae&&ae.type==='range')){
       const nav=(mediaMode==='live'&&panelOpen())||(mediaMode!=='live'&&(function(){ const vv=$('vodview'); return !!vv&&getComputedStyle(vv).display!=='none'; })());
       if(nav){
-        const ts=(typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now();
+        /* [fix v3: "kanallar 2'şer 2'şer atlıyor + UI donuyor"] Donma sırasında kullanıcı tuşu uzun basılı tutuyor →
+           kumandanın otomatik tekrarı (repeat) devreye giriyor ve her tekrar bir adım daha atlatıyordu. Şimdi:
+           (1) Store'dan iletilen tuşlar ORİJİNAL basış zamanıyla ölçülür (__origTs), iletim/donma gecikmesi sayılmaz;
+           (2) donma yüzünden kuyrukta bekleyip >250 ms gecikmeyle işlenen repeat olayları atılır;
+           (3) basıştan sonraki ilk 700 ms'deki repeat'ler yutulur (eskiden 450), çift keydown aralığı 150 ms. */
+        window.__evTs=window.__evTs||function(e){
+          try{ if(typeof e.__origTs==='number') return e.__origTs; if(typeof e.timeStamp==='number'&&e.timeStamp>0) return e.timeStamp; }catch(_){}
+          return (typeof performance!=='undefined'&&performance.now)?performance.now():Date.now();
+        };
+        const ts=window.__evTs(ev);
         const N=window.__navKeyGate||(window.__navKeyGate={k:'',t0:-1e9,last:-1e9});
         let ok2=true;
-        if(!ev.repeat||N.k!==k||ts-N.last>700){      // yeni basış
-          if(N.k===k&&ts-N.last>=0&&ts-N.last<120) ok2=false; // çift keydown
+        const lag=(ts<1e11&&typeof performance!=='undefined'&&performance.now)?(performance.now()-ts):0;
+        if(ev.repeat&&lag>250){ ok2=false; }           // donma sırasında birikmiş eski repeat
+        else if(!ev.repeat||N.k!==k||ts-N.last>700){   // yeni basış
+          if(N.k===k&&ts-N.last>=0&&ts-N.last<150) ok2=false; // çift keydown
           else { N.k=k; N.t0=ts; }
-        }else{                                        // repeat
-          if(ts-N.t0<450||ts-N.last<80) ok2=false;
+        }else{                                         // repeat
+          if(ts-N.t0<700||ts-N.last<110) ok2=false;
         }
         if(!ok2){ stop(); return; }
         N.last=ts;
@@ -19689,7 +19700,7 @@ var __zk={t0:0,lastEv:0,zapTs:-1e9,seen:(typeof WeakSet==='function'?new WeakSet
 function __zapKeyOk(ev){
   if(!ev) return true;                       // olaysız çağrılar nextCh/prevCh içindeki __zapGate'e güvenir
   if(__zk.seen){ if(__zk.seen.has(ev)) return false; __zk.seen.add(ev); }
-  const ts=(typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now();
+  const ts=(typeof window.__evTs==='function')?window.__evTs(ev):((typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now());
   const gap=ts-__zk.lastEv; __zk.lastEv=ts;
   // yeni basış: tekrar (repeat) olmayan olay YA DA olay akışında uzun boşluk (tuş bırakılıp yeniden basıldı)
   const fresh=!ev.repeat||gap>ZAP_STREAM_GAP;
@@ -31562,7 +31573,9 @@ function tvKeyName(ev){
     var d=ev.data; if(!d||d.source!=='umitmod-store'||d.type!=='store-key') return;
     try{ window.focus(); }catch(_){}
     var t=document.activeElement; if(!t||t===document.documentElement) t=document.body;
-    t.dispatchEvent(mkKey(d.key,d.keyCode,d.repeat));
+    var se=mkKey(d.key,d.keyCode,d.repeat);
+    try{ if(typeof d.ts==='number'&&typeof d.origin==='number'&&performance.timeOrigin) se.__origTs=d.ts+d.origin-performance.timeOrigin; }catch(_){}
+    t.dispatchEvent(se);
   });
   // (1) odak isteği
   function askFocus(){
