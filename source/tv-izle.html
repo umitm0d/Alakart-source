@@ -6036,7 +6036,7 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
   <div class="fmt-card compact-card">
     <div class="fmt-ico sm" id="genPromptIco"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 000-1.41l-2.34-2.34a1 1 0 00-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg></div>
     <div class="fmt-ttl" id="genPromptTtl">Yeniden Adlandır</div>
-    <input type="text" id="genPromptInput" class="chinfo-input" maxlength="60" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmGenPrompt();}">
+    <input type="text" id="genPromptInput" class="chinfo-input" maxlength="60" autocomplete="off" enterkeyhint="done" autocapitalize="sentences" spellcheck="false" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmGenPrompt();}">
     <div class="fmt-btns" style="margin-top:12px;">
       <button class="fmt-btn" onclick="confirmGenPrompt()">Kaydet</button>
       <button class="fmt-btn sec" id="genPromptResetBtn" style="display:none;" onclick="revertChannelName()">Orijinal İsme Dön</button>
@@ -16816,6 +16816,10 @@ function closeFmtModal(){
       return document.activeElement===el;
     }catch(_){ return false; }
   }
+  /* [fix] Dışarıdan (ad değiştirme modalı kapanınca) belirli kanal kartına güvenle odak ver */
+  window.__chpFocusRi=function(ri){
+    try{ const pos=posOfRi(ri); return pos>=0 ? focusCardAt(pos) : false; }catch(_){ return false; }
+  };
   window.__chpFocusPlaying=function(){
     try{
       if(mediaMode!=='live'||!filtered.length) return false;
@@ -17220,6 +17224,9 @@ function closeFmtModal(){
         ae.click();
         if(wasSide){
           setTimeout(function(){
+            /* [fix: "Yeni Kategori / kanal adı kutusunda odak kendiliğinden kaçıyor"] OK ile bir modal (Yeni Kategori vb.) açıldıysa
+               odak artık modalın içindedir; eskiden bu zamanlayıcı odağı kutudan alıp yan çubuktaki kategoriye geri veriyordu. */
+            if(topLayer()) return;
             const a=document.activeElement;
             if(a&&a!==document.body&&document.contains(a)&&inPanel(a)) return;
             const t=document.querySelector('#sidebar .catbtn.on')||document.querySelector('#mob-cats .on,#mob-cats .catbtn')||document.querySelector('#sidebar .catbtn');
@@ -32261,6 +32268,135 @@ function tvKeyName(ev){
   animation-duration:2.6s!important;animation-iteration-count:infinite!important;
 }
 </style>
+<script id="umit-genprompt-guard">
+/* ══ [fix v7] "Kanal adı / Kategori adı kutusunda klavye açılınca odak kendi kendine en alttaki kanala gidiyor, orada takılıyor" ══
+   KÖK NEDENLER:
+   1) "+ YENİ" ile açılan Yeni Kategori penceresinde OK'tan 60 ms sonra çalışan zamanlayıcı odağı yazı kutusundan alıp
+      yan çubuktaki kategoriye geri veriyordu (kumanda denetleyicisi — düzeltildi) → klavye kapanıyor, odak kayıyordu.
+   2) Bu kutu, arama kutularındaki IME oturum mantığını (__umitOpenIme) hiç kullanmıyordu: klavye açılırken gelen çift OK
+      "Enter" olarak kutuya düşüp kaydet/kapat tetikliyor, IME'nin "İleri/Önceki" eylemi (Tab) ya da yerel yön gezintisi odağı
+      pencerenin ARKASINDAKİ kanal kartlarına atabiliyordu. Orada modal "üst katman" olduğundan tuşlar yutulup kullanıcı takılıyordu.
+   3) Pencere kapanınca odak body'de kalıyor, sonraki tuş "son kart/alttaki kart"a atlıyordu.
+   ÇÖZÜM: (a) kutu IME oturumuyla açılır, kumanda OK'u klavyeyi açar / IME "Bitti" kaydeder; çift OK yutulur,
+   (b) pencere açıkken odak dışarı kaçarsa geri alınır, Tab pencere içinde döner,
+   (c) pencere kapanınca odak kanalın kartına (ad değiştirme) / "+ YENİ" butonuna (kategori) geri verilir,
+   (d) arama kutusunda klavye açıkken kullanıcı tuşu olmadan kanal kartına atlayan odak kutuya geri alınır. */
+(function(){
+  if(window.__umitGenPromptGuard) return; window.__umitGenPromptGuard=true;
+  var $=function(id){ return document.getElementById(id); };
+  function modal(){ return $('genPromptModal'); }
+  function isOpen(){ var m=modal(); return !!m&&m.classList.contains('show'); }
+  function isTv(){ return document.documentElement.classList.contains('tv-device'); }
+  function isOkKey(ev){ var k=ev.key; return k==='Enter'||k==='Select'||k==='OK'||ev.keyCode===13||ev.keyCode===23||ev.keyCode===66; }
+  function items(){
+    var m=modal(); if(!m) return [];
+    return [].slice.call(m.querySelectorAll('input,button')).filter(function(e){ return !e.disabled&&e.offsetWidth>0&&e.offsetHeight>0; });
+  }
+  var lastEl=null, ctx={mode:null,ri:-1,opener:null};
+
+  function startIme(){
+    if(!isOpen()||!isTv()) return;
+    var inp=$('genPromptInput'); if(!inp) return;
+    try{
+      if(window.__umitOpenIme) window.__umitOpenIme(inp); else inp.focus();
+      if(ctx.mode==='rename') inp.select();   /* eski ad seçili kalsın: yazınca değişsin */
+    }catch(_){}
+  }
+  function wrapOpen(name){
+    var o=window[name]; if(typeof o!=='function'||o.__gpw) return;
+    var w=function(){
+      var ae=document.activeElement, m=modal();
+      var op=(ae&&ae!==document.body&&ae!==document.documentElement&&!(m&&m.contains(ae)))?ae:null;
+      ctx={mode:(name==='openRenamePrompt'?'rename':'newcat'),ri:(name==='openRenamePrompt'?arguments[0]:-1),opener:op};
+      var r=o.apply(this,arguments);
+      if(isOpen()){ lastEl=null; setTimeout(startIme,70); }
+      return r;
+    };
+    w.__gpw=true; window[name]=w;
+  }
+  function afterClose(){
+    var S=window.__imeSess; if(S) S.cancel=true; window.__imeGuardUntil=0;
+    var c=ctx;
+    [40,240].forEach(function(ms){
+      setTimeout(function(){
+        if(isOpen()) return;
+        var cp=$('catPickModal'); if(cp&&cp.classList.contains('show')) return;
+        var ae=document.activeElement;
+        var lost=!ae||ae===document.body||ae===document.documentElement||!document.contains(ae);
+        if(!lost) return;
+        var done=false;
+        if(c.mode==='rename'&&c.ri>=0&&typeof window.__chpFocusRi==='function') done=window.__chpFocusRi(c.ri);
+        if(!done&&c.opener&&c.opener.isConnected&&c.opener.offsetParent!==null){
+          try{ c.opener.focus({preventScroll:true}); done=(document.activeElement===c.opener); }catch(_){}
+        }
+        if(!done){
+          var t=document.querySelector('#sidebar .catbtn-add')||document.querySelector('#sidebar .catbtn.on')||document.querySelector('#sidebar .catbtn');
+          if(t){ try{ t.focus({preventScroll:true}); }catch(_){} }
+        }
+      },ms);
+    });
+  }
+  function wrapClose(name){
+    var o=window[name]; if(typeof o!=='function'||o.__gpw) return;
+    var w=function(){ var r=o.apply(this,arguments); if(!isOpen()) afterClose(); return r; };
+    w.__gpw=true; window[name]=w;
+  }
+  wrapOpen('openRenamePrompt'); wrapOpen('openNewCatPrompt');
+  wrapClose('closeGenPrompt'); wrapClose('confirmGenPrompt'); wrapClose('revertChannelName');
+
+  /* Tuşlar: Tab modal içinde döner; kumanda OK'u kutuda klavyeyi açar, IME "Bitti" (Enter) kaydeder */
+  window.addEventListener('keydown',function(ev){
+    if(!isOpen()) return;
+    if(ev.ctrlKey||ev.altKey||ev.metaKey) return;
+    if(ev.key==='Tab'){
+      var its=items(); if(!its.length) return;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      var i=its.indexOf(document.activeElement);
+      var n=i<0?0:(i+(ev.shiftKey?-1:1)+its.length)%its.length;
+      try{ its[n].focus({preventScroll:true}); }catch(_){}
+      return;
+    }
+    var inp=$('genPromptInput');
+    if(!inp||document.activeElement!==inp||!isOkKey(ev)||!isTv()) return;   /* dokunmatik/PC: Enter = kaydet (satır içi işleyici) */
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    if(ev.repeat) return;
+    var S=window.__imeSess||{}, now=Date.now();
+    if(window.__imeGuardUntil&&now<window.__imeGuardUntil) return;         /* klavye açılırken gelen çift OK */
+    if(S.el===inp&&now-(S.openAt||0)<450) return;
+    var up=(S.el===inp&&S.vv&&S.up);
+    var typed=window.__imeIsDone?window.__imeIsDone(inp):false;
+    if(up||typed){ try{ confirmGenPrompt(); }catch(_){} return; }          /* IME'nin "Bitti" tuşu */
+    if(window.__umitOpenIme) window.__umitOpenIme(inp);                      /* kumanda OK → klavyeyi aç */
+  },true);
+
+  /* Odak koruması */
+  var lastUser=0;
+  ['keydown','pointerdown','mousedown','touchstart','click'].forEach(function(t){
+    window.addEventListener(t,function(){ lastUser=Date.now(); },true);
+  });
+  window.addEventListener('focusin',function(e){
+    var t=e.target; if(!t||!t.closest) return;
+    if(isOpen()){
+      var m=modal();
+      if(m.contains(t)){ lastEl=t; return; }
+      e.stopImmediatePropagation();                       /* modal açıkken arkadaki öğeye odak: yok say, geri al */
+      var its=items();
+      var back=(lastEl&&its.indexOf(lastEl)>=0)?lastEl:(its.filter(function(x){ return x.classList.contains('fmt-btn'); })[0]||its[0]);
+      setTimeout(function(){
+        if(isOpen()&&!m.contains(document.activeElement)&&back){ try{ back.focus({preventScroll:true}); }catch(_){} }
+      },0);
+      return;
+    }
+    var S=window.__imeSess;
+    if(!S||!S.el||S.cancel||!S.el.isConnected||t===S.el) return;
+    if(Date.now()-Math.max(S.openAt||0,S.lastInput||0)>20000) return;
+    if(!t.closest('#chlist .chi')) return;
+    if(Date.now()-lastUser<500) return;                   /* kullanıcı bastıysa/dokunduysa serbest */
+    e.stopImmediatePropagation();                         /* tuşsuz, kendiliğinden kanal kartına atlama: kutuya geri al */
+    setTimeout(function(){ try{ if(S.el.isConnected&&!S.cancel) S.el.focus({preventScroll:true}); }catch(_){} },0);
+  },true);
+})();
+</script>
 </body>
 </html>
  
