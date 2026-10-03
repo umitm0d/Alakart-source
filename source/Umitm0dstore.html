@@ -12413,7 +12413,7 @@ body.low-perf .alarm-text {
       color: #8a8a98; cursor: pointer; font-size: 11px;
     }
     .sohbet-reaction-picker {
-      position: absolute; z-index: 5000;
+      position: absolute; z-index: 100200;
       display: flex; gap: 4px;
       background: var(--card);
       border: 1px solid rgba(255,255,255,0.15);
@@ -12422,7 +12422,13 @@ body.low-perf .alarm-text {
       box-shadow: 0 6px 20px rgba(0,0,0,0.4);
     }
     .sohbet-reaction-picker button {
-      background: none; border: none; font-size: 16px; cursor: pointer; padding: 2px 4px;
+      background: none; border: 2px solid transparent; font-size: 16px; cursor: pointer; padding: 2px 4px;
+      border-radius: 8px; outline: none;
+    }
+    /* Kumanda (D-pad) odağı: seçili emoji net görünsün */
+    .sohbet-reaction-picker button:focus,
+    .sohbet-reaction-picker button:focus-visible {
+      border-color: #00ff88; background: rgba(0,255,136,0.18); transform: scale(1.25);
     }
     /* @here/@herkes duyuru mesajı — sadece admin/mod gönderebilir */
     .sohbet-msg-body.sohbet-msg-announcement {
@@ -50489,27 +50495,85 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!chips) return `<div class="sohbet-reaction-bar sohbet-reaction-bar-empty">${addBtn}</div>`;
       return `<div class="sohbet-reaction-bar">${chips}${addBtn}</div>`;
     }
-    function openSohbetReactionPicker(triggerEl, msgId) {
+    // [fix: "Kumanda ile tepki emojisi seçilemiyor, Geri tuşu ile kapanmıyor"]
+    // Eski seçici body'ye eklenen sıradan bir div'di: ne kumanda ızgarasına
+    // (getActiveModal/CLASS_MODALS) ne de Geri tuşu sistemine
+    // (BACK_CLOSABLE_IDS) dahildi. Artık ikisine de bağlı; açılınca ilk emojiye
+    // odaklanır, Sol/Sağ ile gezilir, OK ile seçilir, Geri/Esc ile kapanır.
+    function closeSohbetReactionPicker(restoreFocus) {
       document.querySelectorAll('.sohbet-reaction-picker').forEach(el => el.remove());
+      if (typeof window.__sohbetReactionPickerCleanup === 'function') {
+        try { window.__sohbetReactionPickerCleanup(); } catch (e) {}
+        window.__sohbetReactionPickerCleanup = null;
+      }
+      const trg = window.__sohbetReactionPickerTrigger;
+      window.__sohbetReactionPickerTrigger = null;
+      if (restoreFocus !== false && trg) {
+        try {
+          let el = trg.isConnected ? trg : null;
+          if (!el && trg.dataset && trg.dataset.msgId) {
+            el = Array.prototype.find.call(document.querySelectorAll('.sohbet-reaction-add-btn'), b => b.dataset.msgId === trg.dataset.msgId);
+          }
+          if (el) el.focus({ preventScroll: true });
+        } catch (e) {}
+      }
+      if (typeof window.pwaRecomputeModalVisibility === 'function') window.pwaRecomputeModalVisibility();
+    }
+    window.closeSohbetReactionPicker = closeSohbetReactionPicker;
+    function openSohbetReactionPicker(triggerEl, msgId) {
+      closeSohbetReactionPicker(false);
+      const openedAt = Date.now();
       const picker = document.createElement('div');
-      picker.className = 'sohbet-reaction-picker';
-      picker.innerHTML = SOHBET_REACTION_EMOJIS.map(em => `<button data-emoji="${em}">${em}</button>`).join('');
+      picker.className = 'sohbet-reaction-picker show';
+      picker.id = 'sohbetReactionPicker';
+      picker.setAttribute('role', 'dialog');
+      picker.setAttribute('aria-label', 'Tepki seç');
+      picker.innerHTML = SOHBET_REACTION_EMOJIS.map(em => `<button type="button" data-emoji="${em}">${em}</button>`).join('');
       document.body.appendChild(picker);
+      window.__sohbetReactionPickerTrigger = triggerEl;
       const rect = triggerEl.getBoundingClientRect();
       picker.style.top = (window.scrollY + rect.bottom + 4) + 'px';
-      picker.style.left = Math.max(8, rect.left - 40) + 'px';
+      const maxLeft = Math.max(8, (window.innerWidth || document.documentElement.clientWidth) - picker.offsetWidth - 8);
+      picker.style.left = Math.min(Math.max(8, rect.left - 40), maxLeft) + 'px';
       picker.addEventListener('click', (e) => {
         e.stopPropagation();
+        // OK tuşuna basılı tutulunca "+" butonundan gelen tekrar eden Enter,
+        // açılır açılmaz ilk emojiyi seçmesin.
+        if (Date.now() - openedAt < 300) return;
         const btn = e.target.closest('button[data-emoji]');
         if (!btn) return;
         toggleSohbetMessageReaction(msgId, btn.dataset.emoji);
-        picker.remove();
+        closeSohbetReactionPicker(true);
       });
-      setTimeout(() => {
-        document.addEventListener('click', function closePicker(ev) {
-          if (!picker.contains(ev.target)) { picker.remove(); document.removeEventListener('click', closePicker); }
-        });
-      }, 0);
+      // Bazı kumandalarda OK (DPAD_CENTER=23 / ENTER=66) 'Enter' olarak gelmez.
+      picker.addEventListener('keydown', (e) => {
+        if ((e.keyCode === 23 || e.keyCode === 66) && e.key !== 'Enter') {
+          const btn = e.target.closest && e.target.closest('button[data-emoji]');
+          if (btn) { e.preventDefault(); e.stopPropagation(); btn.click(); }
+        }
+      });
+      // Geri / Esc / GoBack: önce seçiciyi kapat, başka hiçbir şeye gitmesin.
+      const onBackKey = (e) => {
+        const k = e.key;
+        if (k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || k === 'Backspace' || e.keyCode === 4) {
+          e.preventDefault(); e.stopImmediatePropagation();
+          closeSohbetReactionPicker(true);
+        }
+      };
+      window.addEventListener('keydown', onBackKey, true);
+      const onDocClick = (ev) => {
+        if (!picker.contains(ev.target)) closeSohbetReactionPicker(false);
+      };
+      const tid = setTimeout(() => document.addEventListener('click', onDocClick), 0);
+      window.__sohbetReactionPickerCleanup = () => {
+        clearTimeout(tid);
+        window.removeEventListener('keydown', onBackKey, true);
+        document.removeEventListener('click', onDocClick);
+      };
+      // Odağı ilk emojiye ver (kumanda ile hemen gezilebilsin).
+      const first = picker.querySelector('button');
+      if (first) { try { first.focus({ preventScroll: true }); } catch (e) { first.focus(); } }
+      if (typeof window.pwaRecomputeModalVisibility === 'function') window.pwaRecomputeModalVisibility();
     }
 
     // ==== [perf] Artımlı liste güncelleme (sohbet + canlı chat) ====
@@ -58560,7 +58624,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       //  - .live-viewers-panel: canlı yayında "İzleyenler" listesi
       //  - .live-close-choice-overlay: TV senkron yayını kapatma seçimi
       //  - .team-picker-panel: favori takım seçim dropdown'u (ayarlar içinde)
-      const CLASS_MODALS = ['.perf-modal', '.forum-modal', '.detail-modal', '.description-modal', '.header-more-panel', '.live-viewers-panel', '.live-close-choice-overlay', '.team-picker-panel'];
+      const CLASS_MODALS = ['.sohbet-reaction-picker', '.perf-modal', '.forum-modal', '.detail-modal', '.description-modal', '.header-more-panel', '.live-viewers-panel', '.live-close-choice-overlay', '.team-picker-panel'];
       // authGate, discoverySourceOverlay ve forceNicknameOverlay modal değil,
       // sabit tam ekran overlay'ler — ama TV'de kumandayla kullanılabilmesi
       // için aynı d-pad grid sistemine dahil ediliyor. Hiçbirinin kapatma
@@ -58695,6 +58759,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // birlikte geri alınıyor).
         if (modal.classList.contains('team-picker-panel')) {
           if (typeof closeTeamPicker === 'function') closeTeamPicker();
+          return;
+        }
+        // Sohbet tepki (emoji) seçicisi — kendi kapat butonu yok.
+        if (modal.classList.contains('sohbet-reaction-picker')) {
+          if (typeof closeSohbetReactionPicker === 'function') closeSohbetReactionPicker(true);
+          else modal.remove();
           return;
         }
         // TV senkron yayını kapatma seçim overlay'inin kapatma butonu
@@ -61677,6 +61747,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // olanlardan içeriye doğru öncelik sırasına göre DEĞİL, hepsi eşit kontrol edilir;
       // görünür olan (display !== none / .show veya .visible class'lı) ilk eşleşen kapatılır.
       const BACK_CLOSABLE_IDS = [
+        'sohbetReactionPicker',
         'cmConfirmOverlay', 'cmPromptOverlay', 'cmKickOverlay',
         'forumTopicPreviewOverlay',
         'reportContentModal',
@@ -61807,6 +61878,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       function closeBackClosableModal(el) {
         const id = el.id;
         try {
+          if (id === 'sohbetReactionPicker' && typeof closeSohbetReactionPicker === 'function') { closeSohbetReactionPicker(true); return; }
           if (id === 'adminPanel') { el.style.display = 'none'; return; }
           if (id === 'adminUsersPanel' && typeof closeAdminUsersPanel === 'function') { closeAdminUsersPanel(); return; }
           if (id === 'profileModal' && typeof closeProfileModal === 'function') { closeProfileModal(); return; }
@@ -61936,6 +62008,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
       // İlk yüklemede (ör. sayfa bir modal açıkken yenilendiyse) durumu senkronize et.
       pwaRecomputeModalVisibility();
+      // Dinamik oluşturulan paneller (ör. sohbet tepki seçici) geri-tuşu guard'ını
+      // tetikleyebilsin diye dışarı açılıyor.
+      window.pwaRecomputeModalVisibility = pwaRecomputeModalVisibilityBatched;
 
       // ------------------------------------------------------------------------
       // FORUM İÇİ NAVİGASYON (mağaza -> forum listesi -> konu detayı)
