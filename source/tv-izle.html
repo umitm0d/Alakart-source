@@ -22534,7 +22534,9 @@ document.addEventListener('keydown',ev=>{
     case'p':case'P':if(prevIdx>=0)playIdx(prevIdx);break;
     case'z':case'Z':cycleFit();break;
     case'0':case'1':case'2':case'3':case'4':case'5':case'6':case'7':case'8':case'9':
-      numBuf+=ev.key;toast('Kanal: '+numBuf,'ch');clearTimeout(numTmr);numTmr=setTimeout(()=>{jumpNum(parseInt(numBuf));numBuf='';},1600);break;
+      /* [fix: "Kumandadaki rakamlarla kanal değişmiyor"] Rakam girişi artık dosya sonundaki
+         "umit-numpad" betiğinde (capture, her kumanda tuş kodunu tanır). Burada çift işlem olmasın. */
+      break;
   }
 });
 function navCat(d){const i=cats.indexOf(curCat);const c=cats[(i+d+cats.length)%cats.length];curCat=c;renderSidebar();setFiltered();renderCh();}
@@ -33610,6 +33612,136 @@ html.fs-exit #app{background:var(--bg0,#000)}
     if(!inFs()) return;
     var k=ev.key,c=ev.keyCode;
     if(k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Escape'||c===4||c===27||c===111) hold(700);
+  },true);
+})();
+</script>
+
+<style id="umit-numpad-css">
+#tvxNum{display:none!important}
+#umitNumPad{
+  position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2147483600;
+  display:none;flex-direction:column;align-items:center;justify-content:center;gap:6px;
+  min-width:clamp(150px,18vw,300px);padding:clamp(12px,2.4vh,28px) clamp(26px,4vw,64px);
+  border-radius:clamp(16px,2.4vw,32px);background:rgba(0,0,0,.62);
+  border:2px solid var(--acc,#f97316);pointer-events:none;text-align:center;
+  font-family:'Outfit','JetBrains Mono',sans-serif;
+}
+#umitNumPad.show{display:flex}
+#umitNumPadV{
+  font-size:clamp(4rem,14vw,11rem);font-weight:900;line-height:1;letter-spacing:.06em;
+  color:var(--acc,#f97316);text-shadow:0 0 28px color-mix(in srgb,var(--acc,#f97316) 55%,transparent);
+  font-variant-numeric:tabular-nums;
+}
+#umitNumPadN{
+  max-width:60vw;font-size:clamp(.9rem,2vw,1.8rem);font-weight:700;color:#fff;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+#umitNumPadN.miss{color:var(--red,#ef4444)}
+</style>
+<div id="umitNumPad" aria-live="polite"><div id="umitNumPadV"></div><div id="umitNumPadN"></div></div>
+<script>
+/* ══ KUMANDA RAKAM GİRİŞİ ══
+   [istek: "Kumandadaki numaralarla kanal değişmiyor. Numara tuşuna basınca ekranın ortasında seçilen
+   tema renginde görünsün; 123 diye basılabilsin; 2 sn tuşa basılmazsa o numaradaki kanalı açsın"]
+   - Rakam tuşu (üst sıra, numpad, Android keyCode 7-16) → tampon (numBuf); ekran ortasında tema renginde gösterilir.
+   - Her yeni rakamda 2 sn sayaç yenilenir; 2 sn rakam gelmezse jumpNum() ile kanal açılır.
+   - OK/Enter beklemeden açar, Geri/Esc iptal eder, Backspace son rakamı siler.
+   - Kısa tuş atama özelliği (basılı tut / çift basış) bozulmasın diye X12'nin dinleyicisinden SONRA kayıtlı
+     ve onun kullandığı numBuf/numTmr'yi paylaşır; X12 olayı tüketirse buraya hiç gelmez. */
+(function(){
+  var HOLD_MS=2000, MAX_DIGITS=5, downAt={}, hideT=null;
+  function $(id){return document.getElementById(id);}
+  function digitOf(ev){
+    var k=ev.key;
+    if(k&&k.length===1&&k>='0'&&k<='9') return k;
+    var m=/^(?:Digit|Numpad)([0-9])$/.exec(ev.code||''); if(m) return m[1];
+    if(ev.shiftKey) return null;
+    var kc=ev.keyCode||ev.which||0;
+    if(kc>=48&&kc<=57) return String(kc-48);
+    if(kc>=96&&kc<=105) return String(kc-96);
+    if((!k||k==='Unidentified')&&kc>=7&&kc<=16) return String(kc-7);   /* Android KEYCODE_0..9 */
+    return null;
+  }
+  function typingNow(){
+    var a=document.activeElement; if(!a) return false;
+    var t=a.tagName;
+    if(t==='TEXTAREA'||t==='SELECT'||a.isContentEditable) return true;
+    if(t==='INPUT'){ var ty=(a.type||'text').toLowerCase(); return ['button','checkbox','radio','range','color','file','submit','reset','image'].indexOf(ty)<0; }
+    return false;
+  }
+  function modalOpen(){
+    try{
+      if(document.querySelector('.x12-modal.show')) return true;
+      var ids=['appSettingsModal','catManageModal','childModeModal','progReminderModal','fmt-modal','umitCfm'];
+      for(var i=0;i<ids.length;i++){ var e=$(ids[i]); if(e&&(e.classList.contains('show')||e.classList.contains('in'))) return true; }
+      var d=$('detailModal'); if(d&&d.style.display==='flex') return true;
+      if(window.__umitVkOpen&&window.__umitVkOpen()) return true;
+    }catch(_){}
+    return false;
+  }
+  function active(){
+    try{
+      var a=$('app'); if(a&&a.style.display==='none') return false;
+      if(typeof mediaMode!=='undefined'&&mediaMode!=='live') return false;
+    }catch(_){ return false; }
+    return !typingNow()&&!modalOpen();
+  }
+  function nameByNum(n){
+    try{ var c=(filtered||[]).find(function(x){return x.num===n;})||channels.find(function(x){return x.num===n;}); return c?c.name:null; }catch(_){ return null; }
+  }
+  function render(){
+    var el=$('umitNumPad'); if(!el) return;
+    var host=document.fullscreenElement||document.webkitFullscreenElement||document.body;
+    if(el.parentNode!==host) host.appendChild(el);
+    if(!numBuf){ el.classList.remove('show'); return; }
+    $('umitNumPadV').textContent=numBuf;
+    var nm=nameByNum(parseInt(numBuf,10)), n=$('umitNumPadN');
+    n.textContent=nm||'Kanal bulunamadı'; n.classList.toggle('miss',!nm);
+    el.classList.add('show');
+  }
+  function hide(){ var el=$('umitNumPad'); if(el) el.classList.remove('show'); clearTimeout(hideT); }
+  function commit(){
+    clearTimeout(numTmr); var b=numBuf; numBuf=''; hide();
+    if(b){ try{ jumpNum(parseInt(b,10)); }catch(_){} }
+  }
+  function arm(){
+    clearTimeout(numTmr); numTmr=setTimeout(commit,HOLD_MS);
+    clearTimeout(hideT); hideT=setTimeout(function(){ if(!numBuf) hide(); },HOLD_MS+150);
+  }
+  document.addEventListener('keydown',function(ev){
+    if(ev.ctrlKey||ev.altKey||ev.metaKey) return;
+    var d=digitOf(ev);
+    if(d!==null){
+      if(!active()) return;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      if(ev.repeat) return;                       /* basılı tutma: kısa tuş ataması (X12) kendi akışında */
+      downAt[d]=Date.now();
+      if(numBuf.length>=MAX_DIGITS) numBuf='';
+      numBuf+=d; render(); arm();
+      return;
+    }
+    if(!numBuf) return;
+    var k=ev.key;
+    if(k==='Enter'||k==='Select'||k==='OK'||ev.keyCode===13||ev.keyCode===23||ev.keyCode===66){
+      ev.preventDefault(); ev.stopImmediatePropagation(); commit(); return;
+    }
+    if(k==='Backspace'){
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      numBuf=numBuf.slice(0,-1); if(numBuf){ render(); arm(); } else { clearTimeout(numTmr); hide(); }
+      return;
+    }
+    if(k==='Escape'||k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||ev.keyCode===4||ev.keyCode===27){
+      ev.preventDefault(); ev.stopImmediatePropagation(); numBuf=''; clearTimeout(numTmr); hide(); return;
+    }
+  },true);
+  /* Uzun basış (kanal tuşa atama, ≥0.8 sn) rakam girişi sayılmasın */
+  document.addEventListener('keyup',function(ev){
+    var d=digitOf(ev); if(d===null||!downAt[d]) return;
+    var held=Date.now()-downAt[d]; downAt[d]=0;
+    if(held>=780&&numBuf&&numBuf.charAt(numBuf.length-1)===d){
+      numBuf=numBuf.slice(0,-1);
+      if(numBuf){ render(); arm(); } else { clearTimeout(numTmr); hide(); }
+    }
   },true);
 })();
 </script>
