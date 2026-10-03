@@ -20,6 +20,21 @@
   },true);
 })();
 </script>
+<script id="umit-early-keys">
+/* [v3] Sanal klavye + arama geçmişi kumandası için ERKEN tuş yönlendirici: diğer tüm window-capture
+   dinleyicilerinden (d-pad ızgarası, Geri yöneticisi...) ÖNCE çalışır; işleyici true dönerse olay yutulur. */
+(function(){
+  window.__umitEarlyKeys=[];
+  window.addEventListener('keydown',function(ev){
+    var a=window.__umitEarlyKeys;
+    for(var i=0;i<a.length;i++){
+      var r=false; try{ r=a[i](ev); }catch(e){}
+      if(r){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+    }
+  },true);
+})();
+</script>
+
 <script>
 /* [istek: "Kumanda ile kanallarda sürükle-bırak çalışmıyor"] Taşıma modu açıkken (ya da odak ⋮⋮ tutamağındayken OK) tuşlar
    Geri yöneticisi dahil TÜM işleyicilerden önce burada işlenir (bkz. umit-reorder-js → window.__chKb). */
@@ -13945,6 +13960,8 @@ function umitOverlayClosed(fromPopstate){
   }
   // EN ÜSTTEN en alta doğru sıralı katmanlar
   const LAYERS=[
+    {id:'umitVk',          open:()=>!!(window.__umitVkOpen&&window.__umitVkOpen()),   close:()=>{ try{ window.__umitVkClose&&window.__umitVkClose(false); }catch(e){} }},
+    {id:'srchHist',        open:()=>!!(window.__umitSrchHistOpen&&window.__umitSrchHistOpen()), close:()=>{ try{ window.__umitSrchHistClose&&window.__umitSrchHistClose(); }catch(e){} }},
     {id:'chKbMove',         open:()=>has('chKbMove','show'),         close:()=>{ try{ if(window.__chKb) window.__chKb.cancel(); }catch(e){} }},
     {id:'tvxQM',            open:()=>has('tvxQM','show'),             close:()=>{ try{ if(typeof TVX!=='undefined'&&TVX.closeMenu) TVX.closeMenu(); }catch(e){} }},
     {id:'voice-listen-modal',open:()=>has('voice-listen-modal','show'),close:()=>{ try{ voiceCloseListenModal(); }catch(e){ try{ voiceSetListeningUI(false); }catch(_){} } }},
@@ -30379,31 +30396,54 @@ setInterval(inject,4000);
 </script>
 
 <script>
-/* [özellik: "arama geçmişi + sesli arama"] #srch için son 8 aramayı saklar
-   (localStorage umitSrchHist), odakta listeler; mikrofon butonu tr-TR ile
-   tek seferlik dinleyip sonucu arama kutusuna yazar. */
+/* [özellik: "arama geçmişi + sesli arama"] #srch için son 8 aramayı saklar (localStorage umitSrchHist).
+   [v3 fix] Kumanda: geçmiş satırları ve ✕ düğmeleri artık kumanda ile seçilir (↓/↑ satır, →/← ✕'e geç, OK seç/sil).
+   Geri tuşu önce geçmişi kapatır (Geri yöneticisine katman olarak bağlı: __umitSrchHistOpen/Close). */
 (function(){
   var KEY='umitSrchHist',MAX=8;
   function load(){try{return JSON.parse(localStorage.getItem(KEY)||'[]');}catch(e){return [];}}
   function save(a){try{localStorage.setItem(KEY,JSON.stringify(a.slice(0,MAX)));}catch(e){}}
   function add(q){q=(q||'').trim();if(q.length<2)return;var a=load().filter(function(x){return x.toLowerCase()!==q.toLowerCase();});a.unshift(q);save(a);}
+  window.__umitSrchHistAdd=add;
+  window.__umitFocusFirstCard=function(){ try{ var c=document.querySelector('#chlist .chi'); if(c) c.focus({preventScroll:true}); }catch(e){} };
+  var st=document.createElement('style');
+  st.textContent='#srchHist .sh-row{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;font-size:.82rem;cursor:pointer;}'+
+    '#srchHist .sh-x{opacity:.65;margin-left:12px;padding:4px 10px;border-radius:8px;}'+
+    '#srchHist .sh-row.hi{background:rgba(251,191,36,.18);box-shadow:inset 0 0 0 3px var(--acc3,#fbbf24);}'+
+    '#srchHist .sh-x.hi{opacity:1;background:var(--acc,#f97316);color:#fff;box-shadow:0 0 0 3px var(--acc3,#fbbf24);}';
+  document.head.appendChild(st);
+  function isBack(ev){var k=ev.key,c=ev.keyCode;return k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||c===4||k==='Escape'||c===27;}
+  function isOk(ev){var k=ev.key,c=ev.keyCode;return k==='Enter'||k==='Select'||k==='OK'||c===13||c===23||c===66;}
   function setup(){
     var inp=document.getElementById('srch'),box=document.getElementById('srchHist'),mic=document.getElementById('srchMic');
     if(!inp||!box||inp.__histSet)return;inp.__histSet=true;
+    var cur=-1,col=0,okAt=0;
+    function visible(){return box.style.display==='block';}
+    function hide(){box.style.display='none';cur=-1;col=0;}
+    window.__umitSrchHistOpen=visible;
+    window.__umitSrchHistClose=function(){hide();};
+    function hl(){
+      var rows=box.children;
+      for(var i=0;i<rows.length;i++){
+        rows[i].classList.toggle('hi',i===cur&&col===0);
+        var x=rows[i].lastChild; if(x) x.classList.toggle('hi',i===cur&&col===1);
+      }
+    }
+    function pick(q){inp.value=q;hide();doSearch(q);add(q);window.__umitFocusFirstCard();}
+    function del(q){save(load().filter(function(v){return v!==q;}));var keep=cur;render();if(visible()){cur=Math.min(keep,box.children.length-1);col=0;hl();}}
     function render(){
       var a=load();
-      if(!a.length||inp.value.trim()){box.style.display='none';return;}
-      box.innerHTML='';
+      if(!a.length||inp.value.trim()||(window.__umitVkOpen&&window.__umitVkOpen())){hide();return;}
+      box.innerHTML='';cur=-1;col=0;
       a.forEach(function(q){
-        var r=document.createElement('div');
-        r.style.cssText='display:flex;align-items:center;justify-content:space-between;padding:9px 12px;font-size:.82rem;cursor:pointer;';
+        var r=document.createElement('div');r.className='sh-row';r.setAttribute('role','option');
         var t=document.createElement('span');t.textContent=q;t.style.flex='1';
-        var x=document.createElement('span');x.textContent='✕';x.style.cssText='opacity:.55;padding-left:12px;';
+        var x=document.createElement('span');x.className='sh-x';x.textContent='✕';
         r.appendChild(t);r.appendChild(x);
         r.addEventListener('mousedown',function(e){
           e.preventDefault();
-          if(e.target===x){save(load().filter(function(v){return v!==q;}));render();return;}
-          inp.value=q;box.style.display='none';doSearch(q);
+          if(e.target===x){del(q);return;}
+          pick(q);
         });
         box.appendChild(r);
       });
@@ -30411,8 +30451,25 @@ setInterval(inject,4000);
     }
     inp.addEventListener('focus',render);
     inp.addEventListener('input',render);
-    inp.addEventListener('blur',function(){add(inp.value);setTimeout(function(){box.style.display='none';},150);});
-    inp.addEventListener('keydown',function(e){if(e.key==='Enter'){add(inp.value);box.style.display='none';}});
+    inp.addEventListener('blur',function(){add(inp.value);setTimeout(function(){ if(document.activeElement!==inp) hide(); },150);});
+    inp.addEventListener('keydown',function(e){if(e.key==='Enter'&&cur<0){add(inp.value);hide();}});
+    /* Kumanda: erken tuş yönlendirici (d-pad ızgarasından önce) */
+    window.__umitEarlyKeys&&window.__umitEarlyKeys.push(function(ev){
+      if(!visible()||document.activeElement!==inp) return false;
+      if(ev.ctrlKey||ev.altKey||ev.metaKey) return false;
+      var k=ev.key,n=box.children.length;
+      if(isBack(ev)){ hide(); return true; }
+      if(k==='ArrowDown'){ if(cur<n-1){cur++;col=0;hl();return true;} hide(); return false; }
+      if(k==='ArrowUp'){ if(cur>0){cur--;col=0;hl();return true;} if(cur===0){cur=-1;col=0;hl();return true;} return false; }
+      if((k==='ArrowRight'||k==='ArrowLeft')&&cur>=0){ col=(k==='ArrowRight')?1:0; hl(); return true; }
+      if(isOk(ev)&&cur>=0){
+        if(ev.repeat) return true;
+        var q=box.children[cur]&&box.children[cur].firstChild.textContent;
+        if(q){ if(col===1) del(q); else pick(q); }
+        return true;
+      }
+      return false;
+    });
     var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
     if(SR&&mic){
       mic.style.display='block';inp.style.paddingRight='28px';
@@ -32382,6 +32439,18 @@ function tvKeyName(ev){
 }
 #pw-brand #pwb-load{position:relative;z-index:1;}
 
+/* [v3 fix: "yayın açılana kadar ışık akmıyor, donuk duruyor (TV box)"] KÖK NEDEN: logo altındaki kayan ışık
+   (#pwb-load::after) ve ortadaki tampon çubuğu (#spin::after) sakin/hafif modda "animation-iteration-count:1"
+   kuralına (html.umit-calm *::after) takılıp TEK tur oynuyor ve başlangıç karesinde donuyordu. #id özgüllüğü +
+   !important ile her modda sonsuz döngü; sadece transform → GPU katmanında (ana iş parçacığı meşgulken de akar). */
+#pwb-load::after,#spin::after{
+  will-change:transform;
+  animation-name:pwbar!important;animation-duration:1.15s!important;
+  animation-timing-function:linear!important;animation-iteration-count:infinite!important;
+  animation-play-state:running!important;
+}
+#pw.is-loading #pwb-load{display:block!important;}
+
 /* 2) "Yükleniyor" rozeti: sabit gölge yerine nabız atan hale */
 #loading .ld-badge{position:relative;}
 #loading .ld-badge::after{
@@ -32606,6 +32675,189 @@ function tvKeyName(ev){
         t.focus({preventScroll:true});                    /* klavye açılmaz (inputmode=none) */
       }catch(_){}
     },40);
+  },true);
+})();
+</script>
+
+<div id="umitVk" aria-hidden="true"></div>
+<style id="umit-vk-css">
+#umitVk{position:fixed;left:0;right:0;bottom:0;z-index:2147483000;display:none;box-sizing:border-box;padding:10px 14px 14px;
+  background:rgba(10,12,20,.98);border-top:2px solid var(--acc,#f97316);color:#fff;font-family:'Outfit',system-ui,sans-serif;}
+#umitVk.show{display:block;}
+#umitVk .vk-prev{box-sizing:border-box;max-width:1100px;margin:0 auto 8px;padding:8px 14px;min-height:40px;border-radius:10px;background:#1b1f2d;
+  border:1px solid rgba(255,255,255,.2);font-weight:700;font-size:1.1rem;line-height:1.35;white-space:nowrap;overflow:hidden;}
+#umitVk .vk-prev i{font-style:normal;opacity:.45;font-weight:500;}
+#umitVk .vk-row{display:flex;gap:6px;justify-content:center;margin:0 auto 6px;max-width:1100px;}
+#umitVk .vk-k{flex:1 1 0;min-width:0;height:clamp(34px,6vh,54px);display:flex;align-items:center;justify-content:center;box-sizing:border-box;
+  border:1px solid rgba(255,255,255,.16);border-radius:9px;background:#252a3b;color:#fff;font-weight:700;font-size:1.05rem;cursor:pointer;user-select:none;-webkit-user-select:none;}
+#umitVk .vk-k.w2{flex:2 1 0;}#umitVk .vk-k.w3{flex:3 1 0;}#umitVk .vk-k.w5{flex:5 1 0;}
+#umitVk .vk-k.act{background:#3a4258;}#umitVk .vk-k.done{background:#16a34a;}#umitVk .vk-k.tg{background:var(--acc,#f97316);}
+#umitVk .vk-k.on{background:var(--acc,#f97316);outline:3px solid var(--acc3,#fbbf24);outline-offset:1px;z-index:2;}
+</style>
+<script id="umit-vk">
+/* ══ [v3 istek] TV'de kendi SANAL KLAVYEMİZ ══
+   TV kutularında sistem klavyesi (IME) çoğu zaman yok / açılmıyor. TV modunda (html.tv-device) metin kutularında OK/tık →
+   ekran içi klavye açılır. Gerçek odak kutuda kalır (readOnly) → sistem klavyesi hiç açılmaz, odak korumalarıyla çakışmaz.
+   Kumanda: ←↑→↓ gezin, OK bas, Geri kapat. Fiziksel klavye de çalışır. Zorla aç/kapat: localStorage.umitVk='1'/'0'. */
+(function(){
+  if(window.__umitVk) return; window.__umitVk=true;
+  var root=document.documentElement, host=document.getElementById('umitVk');
+  if(!host) return;
+  var el=null,open=false,openAt=0,shift=false,reveal=false,orig='',ry=0,rx=0,rows=[],saveRO=false,saveIM=null;
+  var ROWS=[
+    ['1','2','3','4','5','6','7','8','9','0'],
+    ['q','w','e','r','t','y','u','ı','o','p','ğ','ü'],
+    ['a','s','d','f','g','h','j','k','l','ş','i'],
+    ['z','x','c','v','b','n','m','ö','ç','.','-']
+  ];
+  function isBack(ev){var k=ev.key,c=ev.keyCode;return k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||c===4||k==='Escape'||c===27;}
+  function isOk(ev){var k=ev.key,c=ev.keyCode;return k==='Enter'||k==='Select'||k==='OK'||c===13||c===23||c===66;}
+  function tvOn(){ var f=null; try{f=localStorage.getItem('umitVk');}catch(e){} if(f==='1') return true; if(f==='0') return false; return root.classList.contains('tv-device'); }
+  function textLike(t){
+    if(!t||t.tagName!=='INPUT'||host.contains(t)||t.readOnly&&!t.__vkRO) return false;
+    var ty=(t.type||'text').toLowerCase(); return ty==='text'||ty==='password'||ty==='url'||ty==='search'||ty==='email'||ty==='tel';
+  }
+  function up(ch){ return shift?ch.toLocaleUpperCase('tr'):ch; }
+  function build(){
+    host.innerHTML='';
+    var prev=document.createElement('div'); prev.className='vk-prev'; host.appendChild(prev);
+    var pw=(el.type==='password');
+    var defs=ROWS.map(function(r){return r.map(function(c){return {t:'c',c:c};});});
+    defs.push([{t:'shift',l:'⇧',w:'w2'},{t:'c',c:'@'},{t:'c',c:'_'},{t:'c',c:'/'},{t:'c',c:':'},{t:'c',c:'?'},{t:'c',c:'='},{t:'c',c:'&'},{t:'bs',l:'⌫',w:'w2'}]);
+    var last=[{t:'clear',l:'Temizle',w:'w2',cls:'act'},{t:'space',l:'Boşluk',w:'w5'}];
+    if(pw) last.push({t:'eye',l:'Göster',w:'w2',cls:'act'});
+    last.push({t:'cancel',l:'İptal',w:'w2',cls:'act'},{t:'done',l:'Bitti ✓',w:'w3',cls:'done'});
+    defs.push(last);
+    rows=[];
+    defs.forEach(function(r,yi){
+      var rowEl=document.createElement('div'); rowEl.className='vk-row'; var arr=[];
+      r.forEach(function(d,xi){
+        var b=document.createElement('div'); b.className='vk-k'+(d.w?' '+d.w:'')+(d.cls?' '+d.cls:'');
+        b.setAttribute('role','button'); b._d=d; b._c=d.c||null;
+        b.addEventListener('mousedown',function(e){e.preventDefault();});
+        b.addEventListener('click',function(e){e.preventDefault();e.stopPropagation();ry=yi;rx=xi;mark();press(d);});
+        rowEl.appendChild(b); arr.push(b);
+      });
+      host.appendChild(rowEl); rows.push(arr);
+    });
+    labels(); 
+  }
+  function labels(){
+    rows.forEach(function(r){ r.forEach(function(b){
+      var d=b._d;
+      if(d.t==='c') b.textContent=up(d.c);
+      else if(d.t==='eye') b.textContent=reveal?'Gizle':'Göster';
+      else b.textContent=d.l;
+      if(d.t==='shift') b.classList.toggle('tg',shift);
+    });});
+  }
+  function mark(){
+    rows.forEach(function(r,yi){ r.forEach(function(b,xi){ b.classList.toggle('on',yi===ry&&xi===rx); }); });
+    var p=host.querySelector('.vk-prev'); if(!p||!el) return;
+    var v=el.value||''; if(el.type==='password'&&!reveal) v=v.replace(/./g,'•');
+    if(v.length>70) v='…'+v.slice(-69);
+    p.textContent=''; var s=document.createTextNode(v); p.appendChild(s);
+    var c=document.createElement('i'); c.textContent='▏'; p.appendChild(c);
+    if(!v){ var ph=document.createElement('i'); ph.textContent=el.getAttribute('placeholder')||''; p.insertBefore(ph,c); }
+  }
+  function setVal(v){
+    if(el.maxLength>0&&v.length>el.maxLength) return;
+    el.value=v; try{ el.dispatchEvent(new Event('input',{bubbles:true})); }catch(e){}
+    mark();
+  }
+  function press(d){
+    if(!el) return;
+    if(d.t==='c'){ setVal(el.value+up(d.c)); if(shift){shift=false;labels();} }
+    else if(d.t==='space') setVal(el.value+' ');
+    else if(d.t==='bs') setVal(el.value.slice(0,-1));
+    else if(d.t==='clear') setVal('');
+    else if(d.t==='shift'){ shift=!shift; labels(); }
+    else if(d.t==='eye'){ reveal=!reveal; labels(); mark(); }
+    else if(d.t==='cancel'){ if(el.value!==orig) setVal(orig); closeVk(false); }
+    else if(d.t==='done') closeVk(true);
+  }
+  function openVk(t){
+    if(!t) return;
+    if(open&&el===t) return;
+    if(open) closeVk(false,true);
+    el=t; open=true; openAt=Date.now(); shift=false; reveal=false; orig=t.value||'';
+    saveRO=t.readOnly; saveIM=t.getAttribute('inputmode'); t.__vkRO=true;
+    try{ t.setAttribute('inputmode','none'); t.readOnly=true; }catch(e){}
+    try{ window.__umitSrchHistClose&&window.__umitSrchHistClose(); }catch(e){}
+    var app=document.getElementById('app'); if(app&&host.parentElement!==app) app.appendChild(host);
+    build(); ry=1; rx=0; host.classList.add('show'); host.setAttribute('aria-hidden','false'); mark();
+    try{ if(document.activeElement!==t) t.focus({preventScroll:true}); }catch(e){}
+    /* klavye alta oturur: kutu klavyenin ARKASINDA kalıyorsa görünür alana kaydır */
+    try{ var r=t.getBoundingClientRect(), h=host.getBoundingClientRect().height; if(r.bottom>innerHeight-h-8) t.scrollIntoView({block:'center'}); }catch(e){}
+  }
+  function closeVk(commit,silent){
+    if(!open) return;
+    var t=el; open=false; el=null;
+    host.classList.remove('show'); host.setAttribute('aria-hidden','true');
+    try{ t.readOnly=saveRO; if(saveIM===null) t.setAttribute('inputmode','none'); else t.setAttribute('inputmode',saveIM); }catch(e){}
+    t.__vkRO=false;
+    if(silent) return;
+    try{ t.dispatchEvent(new Event('change',{bubbles:true})); }catch(e){}
+    try{ window.__imeGuardUntil=0; }catch(e){}
+    if(!commit){ try{ t.focus({preventScroll:true}); }catch(e){} return; }
+    if(t.id==='genPromptInput'){ try{ if(typeof confirmGenPrompt==='function') confirmGenPrompt(); }catch(e){} return; }
+    if(t.id==='srch'){ try{ window.__umitSrchHistAdd&&window.__umitSrchHistAdd(t.value); }catch(e){} setTimeout(function(){ window.__umitFocusFirstCard&&window.__umitFocusFirstCard(); },30); return; }
+    if(t.classList&&t.classList.contains('cat-search-inp')){
+      var fc=document.querySelector('#sidebar-catlist .catbtn')||document.querySelector('#sidebar .catbtn');
+      if(fc){ setTimeout(function(){ try{ fc.focus({preventScroll:true}); }catch(e){} },30); return; }
+    }
+    try{ t.focus({preventScroll:true}); }catch(e){}
+  }
+  window.__umitVkOpen=function(){ return open; };
+  window.__umitVkClose=closeVk;
+  window.__umitVkShow=openVk;
+
+  function move(dx,dy){
+    if(dy){
+      var cur=rows[ry][rx], r=cur.getBoundingClientRect(), cx=r.left+r.width/2;
+      var ny=Math.max(0,Math.min(rows.length-1,ry+dy)); if(ny===ry) return;
+      var best=0,bd=1e9; rows[ny].forEach(function(b,i){ var q=b.getBoundingClientRect(),d=Math.abs(q.left+q.width/2-cx); if(d<bd){bd=d;best=i;} });
+      ry=ny; rx=best;
+    } else rx=Math.max(0,Math.min(rows[ry].length-1,rx+dx));
+    mark();
+  }
+  function vkKey(ev){
+    if(!open) return false;
+    if(ev.ctrlKey||ev.metaKey||ev.altKey) return false;
+    var k=ev.key;
+    if(isBack(ev)){ if(!ev.repeat) closeVk(false); return true; }
+    if(k==='ArrowUp'){move(0,-1);return true;} if(k==='ArrowDown'){move(0,1);return true;}
+    if(k==='ArrowLeft'){move(-1,0);return true;} if(k==='ArrowRight'){move(1,0);return true;}
+    if(isOk(ev)){ if(ev.repeat||Date.now()-openAt<450) return true; press(rows[ry][rx]._d); return true; }
+    if(k==='Backspace'){ setVal(el.value.slice(0,-1)); return true; }
+    if(k==='Tab') return true;
+    if(k&&k.length===1){ setVal(el.value+k); return true; }
+    return false;
+  }
+  function openerKey(ev){
+    if(open||!tvOn()||!isOk(ev)||ev.ctrlKey||ev.altKey||ev.metaKey) return false;
+    var a=document.activeElement; if(!textLike(a)) return false;
+    if(ev.repeat) return true;
+    openVk(a); return true;
+  }
+  window.__umitEarlyKeys&&window.__umitEarlyKeys.push(vkKey,openerKey);
+  /* IME'yi çağıran eski kod yolları (kategori adı penceresi, OK→klavye) TV modunda sanal klavyeye yönlensin */
+  var oIme=window.__umitOpenIme;
+  window.__umitOpenIme=function(t){ if(tvOn()&&textLike(t)){ openVk(t); return; } return oIme?oIme.apply(this,arguments):undefined; };
+
+  /* Kumanda ile odaklanınca sistem klavyesi kendiliğinden açılmasın (OK ile bizimki açılır) */
+  var lastPtr=0;
+  ['pointerdown','touchstart','mousedown'].forEach(function(t){ window.addEventListener(t,function(){ lastPtr=Date.now(); },true); });
+  document.addEventListener('focusin',function(e){
+    var t=e.target; if(!tvOn()||!textLike(t)||open) return;
+    if(Date.now()-lastPtr<800) return;
+    try{ t.setAttribute('inputmode','none'); }catch(_){}
+  },true);
+  /* Fare/hava faresi tıklaması (dokunmatik olmayan TV): sanal klavyeyi aç */
+  document.addEventListener('click',function(e){
+    if(open||!tvOn()||(navigator.maxTouchPoints>0)) return;
+    var t=e.target; if(!textLike(t)) return;
+    openVk(t);
   },true);
 })();
 </script>
