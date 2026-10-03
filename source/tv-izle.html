@@ -17040,8 +17040,18 @@ function closeFmtModal(){
         /* [fix v5: "arama kutusunda klavye bazen açılmıyor"] Kutuya ok tuşuyla odaklanınca (programatik focus) Android
            ekran klavyesi açılmıyordu ve Enter hiçbir şey yapmıyordu. Şimdi: Enter → klavyeyi aç (blur+focus+click,
            tuş basışı kullanıcı jesti sayılır). Kutuda yazı varsa ve klavye zaten açıldıysa Enter → sonuç listesine geç. */
-        if(ae.id==='srch'||ae.id==='vodsrch'||ae.matches('#chpanel-search input')){
-          if(ae.__imeOpen&&ae.value&&ae.value.length){ stop(); try{ ae.blur(); }catch(_){} ae.__imeOpen=false; toCardFrom(null); return; }
+        /* [fix] Eskiden sadece #srch/#vodsrch kapsanıyordu; "Kategori ara" (.cat-search-inp, kenar çubuğunda) hiç
+           kapsanmadığı için OK'ta klavye açılmıyordu. Artık panel içindeki TÜM tek satırlı metin kutuları aynı yolu kullanır. */
+        if(ae.tagName==='INPUT'){
+          if(ae.__imeOpen&&ae.value&&ae.value.length){
+            stop(); try{ ae.blur(); }catch(_){} ae.__imeOpen=false;
+            /* kategori aramasında Enter → sonuç kategorilerine, kanal aramasında → kanal kartlarına geç */
+            if(ae.closest&&ae.closest('#sidebar,#mob-cats')){
+              const fc=document.querySelector('#sidebar-catlist .catbtn')||document.querySelector('#sidebar .catbtn');
+              if(fc){ focusEl(fc); return; }
+            }
+            toCardFrom(null); return;
+          }
           stop(); window.__umitOpenIme&&window.__umitOpenIme(ae); return;
         }
         return;
@@ -17169,7 +17179,20 @@ function closeFmtModal(){
     const card=vCardOf(ae);
     const isCatBtn=!!(ae.classList&&ae.classList.contains('vcard-catbtn'));
     if(ok){
-      if(typing) return;
+      if(typing){
+        /* [fix] Film/Dizi ara ve kategori ara kutularında OK ekran klavyesini açsın (canlı panelle aynı mantık) */
+        if(ae.tagName==='INPUT'){
+          if(ae.__imeOpen&&ae.value&&ae.value.length){
+            stop(); try{ ae.blur(); }catch(_){} ae.__imeOpen=false;
+            const vcb=document.querySelector('#vodcats-catlist .vcatbtn');
+            if(ae.closest&&ae.closest('#vodcats-catlist,#vodcats')&&vcb){ focusEl(vcb); return; }
+            if(!vFocusAt(0)&&vcb) focusEl(vcb);
+            return;
+          }
+          stop(); window.__umitOpenIme&&window.__umitOpenIme(ae); return;
+        }
+        return;
+      }
       if(card&&!isCatBtn){ stop(); card.click(); return; }
       if(isTextInput(ae)) return;
       stop();
@@ -17268,6 +17291,9 @@ function closeFmtModal(){
     if(typeof mediaMode==='undefined') return;
     const app=$('app'); if(app&&app.style.display==='none') return;
     const stop=function(){ ev.preventDefault(); ev.stopImmediatePropagation(); };
+    /* [fix: klavye açılırken odak kayması] Klavye açma işlemi sürerken (≤900 ms) odak body'de ya da arama kutusundaysa
+       gelen OK / ok tuşları yutulur; yoksa "odak kayboldu" mantığı son karta atlıyordu. */
+    if((arrow||ok)&&window.__imeGuardUntil&&Date.now()<window.__imeGuardUntil&&(!ae||ae===document.body||ae===document.documentElement||isTextInput(ae))){ stop(); return; }
     // 1) GERİ: sesli komut modalı her zaman en üstte
     if(back){
       const vlm=$('voice-listen-modal');
@@ -31706,17 +31732,31 @@ function tvKeyName(ev){
     },true);
   }
   /* Arama kutusu için ekran klavyesini açma: blur→focus→click (kullanıcı jesti içinde) + imleci sona al */
+  /* [fix: "kanal ara / kategori ara'da klavye açılmıyor + odak kendi kendine aşağı kayıyor"]
+     KÖK NEDEN 1: Eski sürüm blur()'dan 30 ms SONRA focus() yapıyordu. Bu 30 ms'de odak body'deydi; kumandanın
+     ürettiği ikinci OK / tekrar (repeat) olayı ya da ok tuşu geldiğinde "odak kayboldu" sanılıp son kanal
+     kartına odak veriliyordu → odak aşağı kayıyor, klavye hiç açılmıyordu.
+     ÇÖZÜM: blur→focus→click AYNI senkron adımda yapılır (arada tuş olayı işlenemez); ayrıca 900 ms'lik bir
+     koruma penceresi (window.__imeGuardUntil) açılır, bu sürede OK/ok tuşları yutulur (bkz. onKey).
+     Odak yine de kaybolursa 120/350 ms'de (blur'suz) tekrar denenir. */
   window.__umitOpenIme=function(el){
     if(!el) return;
-    try{ el.readOnly=false; el.setAttribute('inputmode','text'); }catch(_){}
-    try{ el.blur(); }catch(_){}
-    setTimeout(function(){
-      try{ if(window.tvAskParentFocus) window.tvAskParentFocus(); }catch(_){}
+    window.__imeGuardUntil=Date.now()+900;
+    try{ el.readOnly=false; el.removeAttribute('readonly'); el.setAttribute('inputmode','text'); }catch(_){}
+    try{ if(window.tvAskParentFocus) window.tvAskParentFocus(); }catch(_){}
+    function show(){
       try{ el.focus(); }catch(_){}
       try{ el.click(); }catch(_){}
       try{ var l=(el.value||'').length; el.setSelectionRange(l,l); }catch(_){}
       el.__imeOpen=true;
-    },30);
+    }
+    try{ el.blur(); }catch(_){}
+    show();
+    [120,350].forEach(function(ms){
+      setTimeout(function(){
+        if(document.activeElement!==el){ window.__imeGuardUntil=Date.now()+600; show(); }
+      },ms);
+    });
   };
   document.addEventListener('input',function(e){ var t=e.target; if(t&&t.tagName==='INPUT') t.__imeOpen=true; },true);
   document.addEventListener('focusout',function(e){ var t=e.target; if(t&&t.__imeOpen&&!e.relatedTarget) return; if(t) t.__imeOpen=false; },true);
