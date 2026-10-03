@@ -15904,6 +15904,32 @@ body.low-perf .alarm-text {
       background: rgba(10,10,15,0.75); color: #fff; display: flex; align-items: center; justify-content: center;
       font-size: 12px; text-decoration: none; border: 1px solid rgba(255,255,255,0.25);
     }
+
+    /* [fix TV] "Yukarı Çık" balonu odak alınca kayboluyordu: genel
+       "html.tv-device button:focus { position: relative }" kuralı fixed olan
+       balonu normal akışa düşürüyordu. Fixed konumu odakta da koru. */
+    html.tv-device .scroll-to-top:focus,
+    html.tv-device .scroll-to-top:focus-visible {
+      position: fixed !important;
+      bottom: 30px !important;
+      left: 30px !important;
+      z-index: 1050 !important;
+      transform: scale(1.1) !important;
+    }
+    html.tv-device .scroll-to-top { transition: none !important; }
+    html.tv-device .scroll-to-top i { animation: none !important; }
+    /* [perf TV] Forumda sonsuz animasyonlar (rütbe çerçevesi glow/dönen halka,
+       rozet parlaması, pulse), blur ve geçişler zayıf TVBox CPU'sunda UI'ı
+       donduruyordu. TV'de forum içinde kapatıldı. */
+    html.tv-device #forumView *,
+    html.tv-device #forumView *::before,
+    html.tv-device #forumView *::after {
+      animation: none !important;
+      transition: none !important;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+    }
+    html.tv-device .forum-user-trigger:focus { border-radius: 10px; }
     </style>
     <!-- Firebase SDK (İndirme Sayacı + Puanlama/Yorum için) -->
     <!-- PERFORMANS: Bu 6 script önceden defer/async OLMADAN buradaydı — tarayıcı
@@ -30411,6 +30437,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       openForumUserProfileModal(uid, trigger.dataset.userName || '');
     }
     document.addEventListener('click', handleForumUserTriggerEvent, true);
+    // TV: odaklı profil öğesinde OK/Enter -> tıkla (div'ler Enter'da kendiliğinden click üretmez)
+    document.addEventListener('keydown', function(e) {
+      if (e.key !== 'Enter' && e.key !== 'Select' && e.key !== 'OK') return;
+      const a = document.activeElement;
+      if (a && a.classList && a.classList.contains('forum-user-trigger')) {
+        e.preventDefault();
+        a.click();
+      }
+    }, true);
 
     // İsmi tek seferlik değiştirir: hem Firebase Auth profilini hem de users/{uid} kaydını günceller
     async function renameCurrentUser(newName) {
@@ -36210,11 +36245,44 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }, { passive: true });
     
+    // [fix TV] Yukarı çıkınca balon gizleniyor (tabindex=-1) ve odak kayboluyordu;
+    // odağı forumda konu sahibinin profiline (yoksa ilk görünen öğeye) ver.
+    function umitFocusProfileAfterTop() {
+      const vis = el => el && el.offsetParent !== null && el.id !== 'scrollToTop';
+      const forum = document.getElementById('forumView');
+      const forumOpen = forum && getComputedStyle(forum).display !== 'none';
+      let target = null;
+      if (forumOpen) {
+        const cands = forum.querySelectorAll('#forumTopicHeader .forum-user-trigger, .forum-user-trigger');
+        for (const c of cands) { if (vis(c)) { target = c; break; } }
+        if (!target) {
+          const f = forum.querySelectorAll('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
+          for (const c of f) { if (vis(c)) { target = c; break; } }
+        }
+      }
+      if (!target) {
+        const f = document.querySelectorAll('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])');
+        for (const c of f) { if (vis(c)) { target = c; break; } }
+      }
+      if (!target) return;
+      if (!target.hasAttribute('tabindex') && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA)$/.test(target.tagName)) {
+        target.setAttribute('tabindex', '0');
+        target.setAttribute('role', 'button');
+      }
+      try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
+    }
     scrollToTopBtn.addEventListener('click', () => {
-      window.scrollTo({
-        top: 0,
-        behavior: 'smooth'
-      });
+      const isTvDev = document.documentElement.classList.contains('tv-device');
+      // TV'de smooth scroll zayıf cihazda kasıyor ve odak yeri belirsizleşiyor: anında çık.
+      window.scrollTo({ top: 0, behavior: isTvDev ? 'auto' : 'smooth' });
+      if (isTvDev) {
+        window.__umitDpadScrollUntil = performance.now() + 600;
+        setTimeout(umitFocusProfileAfterTop, 0);
+        setTimeout(() => {
+          const a = document.activeElement;
+          if (!a || a === document.body || a.id === 'scrollToTop') umitFocusProfileAfterTop();
+        }, 150);
+      }
     });
     
     // Filtre Event Listeners
@@ -54172,6 +54240,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         editable.dispatchEvent(new Event('input', { bubbles: true }));
       }
       let proxyLastTypedAt = 0;
+      // [fix TV: klavye sürekli açılıp kapanıyor] Ekran klavyesinde kumandayla
+      // gezerken sızan/sahte Yukarı-Aşağı tuşları (tek satırda imleç hem ilk hem
+      // son satır sayıldığı için) odağı kutudan çıkarıp klavyeyi kapatıyor,
+      // geri gelince yeniden açılıyordu. Klavye "açık olabilir" penceresi
+      // boyunca Yukarı/Aşağı kutuda tutulur; Geri/Escape, blur veya viewport
+      // büyümesi (klavye kapandı) bu korumayı hemen kaldırır.
+      let imeGuardUntil = 0, imeLastH = window.innerHeight;
+      proxy.addEventListener('focus', function() { imeGuardUntil = performance.now() + 700; imeLastH = window.innerHeight; });
+      proxy.addEventListener('blur', function() { imeGuardUntil = 0; });
+      proxy.addEventListener('click', function() { imeGuardUntil = performance.now() + 6000; });
+      proxy.addEventListener('input', function() { imeGuardUntil = performance.now() + 6000; });
+      proxy.addEventListener('keydown', function(e) {
+        const k = e.key, now = performance.now();
+        if (k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || e.keyCode === 4) { imeGuardUntil = 0; return; }
+        if (k === 'Enter' || k === 'Select' || k === 'OK') { imeGuardUntil = now + 6000; return; }
+        if (now < imeGuardUntil) imeGuardUntil = Math.max(imeGuardUntil, now + 1500);
+      }, true);
+      window.addEventListener('resize', function() {
+        if (document.activeElement !== proxy) return;
+        const h = window.innerHeight;
+        if (h > imeLastH + 50) imeGuardUntil = 0;
+        else if (h < imeLastH - 50) imeGuardUntil = performance.now() + 6000;
+        imeLastH = h;
+      }, { passive: true });
       proxy.addEventListener('input', syncProxyToEditable);
       proxy.addEventListener('input', function() { proxyLastTypedAt = performance.now(); });
       // tv-device sınıfı sayfa yüklendikten hemen sonra <html>'e eklendiği
@@ -54247,6 +54339,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // içinde) gerçekten yazıldıysa bu sahte event'i yoksayıp kullanıcının
         // yazmaya devam etmesine izin veriyoruz.
         if (performance.now() - proxyLastTypedAt < 500) { e.stopPropagation(); return; }
+        if (performance.now() < imeGuardUntil) { e.stopPropagation(); return; }
         if (e.key === 'ArrowUp' && isFirstLine) {
           // İlk satırın başında/ortasında yukarı: dışarı çık, genel d-pad
           // koduna bırak (ör. RTE araç çubuğuna veya bir üstteki öğeye gider).
@@ -58866,7 +58959,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       function autoTabIndex(root) {
         if (!document.documentElement.classList.contains('tv-device')) return;
         if (root.nodeType !== 1) return;
-        const candidates = root.querySelectorAll ? root.querySelectorAll('[onclick]:not([tabindex]):not(button):not(a):not(input):not(select):not(textarea)') : [];
+        const candidates = root.querySelectorAll ? root.querySelectorAll('[onclick]:not([tabindex]):not(button):not(a):not(input):not(select):not(textarea), .forum-user-trigger:not([tabindex])') : [];
         candidates.forEach(el => {
           el.setAttribute('tabindex', '0');
           if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
