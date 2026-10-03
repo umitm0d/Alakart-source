@@ -1703,6 +1703,17 @@ body.modal-open #main.pw-mini .pw-mini-hit{pointer-events:none;}
 .pw-mini-close svg{width:14px;height:14px;}
 .pw-mini-expand{bottom:14px;right:8px;}
 .pw-mini-expand svg{width:14px;height:14px;}
+/* [fix: "mini playerı kumanda ile kontrol edemiyorum"] Kapat (✕) ve Tam ekran butonlarına
+   kumandayla odaklanılabiliyor; odak halkası belirgin, TV'de butonlar büyütülmüş. */
+.pw-mini-close:focus,.pw-mini-close:focus-visible,
+.pw-mini-expand:focus,.pw-mini-expand:focus-visible{
+  outline:3px solid #ffd54a;outline-offset:2px;
+  background:rgba(249,115,22,.92);border-color:#fff;transform:scale(1.18);
+}
+html.tv-device .pw-mini-close,html.tv-device .pw-mini-expand{width:40px;height:40px;}
+html.tv-device .pw-mini-close{top:10px;right:10px;}
+html.tv-device .pw-mini-expand{bottom:16px;right:10px;}
+html.tv-device .pw-mini-close svg,html.tv-device .pw-mini-expand svg{width:20px;height:20px;}
 .pw-mini-progress{
   position:absolute;left:0;right:0;bottom:0;height:4px;
   background:rgba(255,255,255,.14);pointer-events:none;
@@ -14756,6 +14767,8 @@ function pipShrinkToMini(fromLive){
   pipActive=true;
   pipIsLive=!!fromLive;
   pipReturnMode=fromLive?'live':mediaMode;
+  /* [fix] Küçülmeden önce açılmış "Bu formatta oynatılamadı" uyarısı listede tuşları ele geçirmesin */
+  try{ closeFmtModal(); }catch(_){}
   // Her küçülmede kutuyu varsayılan sağ-alt köşeye sıfırlıyoruz (bir
   // önceki sürükleme konumundan kalan left/top custom property'lerini
   // temizleyerek) — kullanıcı isterse tekrar istediği köşeye sürükleyebilir.
@@ -16516,6 +16529,16 @@ function copyVodDebugLog(){
 
 let fmtModalUrl='';
 function showExternalPlayerHint(url,reason){
+  /* [fix: "mini player açıkken film/dizi listesinde kumanda çalışmıyor"] Mini oynatıcıdaki (arka plan) yayın
+     hata verince bu tam ekran uyarı açılıp odağı ve TÜM tuşları ele geçiriyordu (BLOCK_IDS + fmt-modal
+     yakalayıcısı) → kullanıcı Filmler/Diziler/Kaldığın Yerde'de gezinemiyordu. Mini modda sadece kısa bildirim. */
+  try{
+    if(typeof pipActive!=='undefined' && pipActive){
+      const nowT=Date.now();
+      if(nowT-(window.__miniFailToastT||0)>8000){ window.__miniFailToastT=nowT; try{ toast('Mini oynatıcıdaki yayın açılamadı','warn'); }catch(_){} }
+      return;
+    }
+  }catch(_){}
   fmtModalUrl=url||'';
   const m=document.getElementById('fmt-modal');
   if(!m) return;
@@ -17256,6 +17279,110 @@ function closeFmtModal(){
     focusEl(t);
   }
 
+  /* ───────── MİNİ OYNATICI + SATIR (RAF) GEZİNMESİ ─────────
+     [fix: \"Dizi/film ve Kaldığın Yerde kumanda ile gezilemiyor, mini playerı kumanda ile kontrol edemiyorum\"]
+     KÖK NEDENLER:
+     1) Mini oynatıcının butonları (#pwMiniClose/#pwMiniExpand) #vodview/#topbar dışında olduğundan denetleyici
+        onları hiç aday saymıyordu; ayrıca tüm kutuyu kaplayan #pwMiniHit yalnız pointer olayıyla çalışıyordu.
+     2) \"Kaldığın Yerde\" ve Keşfet satırlarında en-yakın-öğe (spatial) mantığı geniş başlık butonundan aşağı
+        inerken soldaki ilk karta değil, ızgaradaki uzak bir karta atlıyor; satırlara hiç girilemiyordu.
+     ÇÖZÜM: (a) mini kutu için ayrı bağlam (↑ kapat, ↓ tam ekran, ← listeye dön, OK = seç, Geri = listeye dön);
+     listeden ızgara/satır kenarında → ile mini kutuya geçilir. (b) Satır tabanlı gezinme: aynı yatay bantta
+     ←→ sıradaki kart, ↑↓ komşu banda (aynı sütuna en yakın kart). */
+  function miniOn(){ try{ const m=$('main'); return !!pipActive && !!m && m.classList.contains('pw-mini'); }catch(_){ return false; } }
+  function miniBtns(){ const out=[]; ['pwMiniClose','pwMiniExpand'].forEach(function(id){ const b=$(id); if(b&&usable(b)) out.push(b); }); return out; }
+  let lastVodEl=null;
+  document.addEventListener('focusin',function(e){ const t=e.target; if(t&&t.closest&&t.closest('#vodview,#topbar')) lastVodEl=t; },true);
+  /* mini kutu, öğeyle aynı yatay şeritteyse (üst üste biniyorsa) → ile ona geçilebilir */
+  function miniNear(el){
+    try{ const m=$('main'); if(!miniOn()||!m||!el) return false; const mr=m.getBoundingClientRect(), r=el.getBoundingClientRect(); return r.bottom>mr.top-8&&r.top<mr.bottom+8; }catch(_){ return false; }
+  }
+  function focusMini(which){
+    if(!miniOn()) return false;
+    const bs=miniBtns(); if(!bs.length) return false;
+    const want=$(which==='close'?'pwMiniClose':'pwMiniExpand');
+    focusEl(bs.indexOf(want)>=0?want:bs[0]); return true;
+  }
+  function leaveMini(){
+    let t=lastVodEl;
+    if(!(t&&t.isConnected&&usable(t))) t=null;
+    if(!t){ const vc=visibleVCards(); t=vc.length?vc[0]:document.querySelector('.mmtab.on'); }
+    if(t) focusEl(t);
+  }
+  function miniCtx(ev,ae,back,ok,arrow,stop){
+    const k=ev.key;
+    if(back){ stop(); leaveMini(); return; }
+    if(ok){
+      stop(); if(ev.repeat) return;
+      if(ae.id==='pwMiniHit'){ try{ pipExpandFromMini(); }catch(_){} return; }
+      ae.click(); return;
+    }
+    if(!arrow) return;
+    stop();
+    if(k==='ArrowUp'){ focusMini('close'); return; }
+    if(k==='ArrowDown'){ focusMini('expand'); return; }
+    if(k==='ArrowLeft'){ leaveMini(); return; }
+    /* ArrowRight: ekran kenarı — yerinde kal */
+  }
+  let vnav={el:null,x:0};
+  function cxOf(el){ const r=el.getBoundingClientRect(); return r.left+r.width/2; }
+  function bodyBands(){
+    const vv=$('vodview'); if(!vv) return [];
+    const ents=focusables(vv,{exclude:'#vodgrid'}).map(function(e){ return {e:e,r:e.getBoundingClientRect()}; });
+    ents.sort(function(a,b){ return (a.r.top-b.r.top)||(a.r.left-b.r.left); });
+    const bands=[];
+    ents.forEach(function(it){
+      let b=null;
+      for(let i=bands.length-1;i>=0&&!b;i--){
+        const bd=bands[i];
+        const ov=Math.min(bd.bottom,it.r.bottom)-Math.max(bd.top,it.r.top);
+        if(ov>0.5*Math.min(bd.bottom-bd.top,it.r.height)) b=bd;
+      }
+      if(!b){ b={top:it.r.top,bottom:it.r.bottom,items:[]}; bands.push(b); }
+      else{ b.top=Math.min(b.top,it.r.top); b.bottom=Math.max(b.bottom,it.r.bottom); }
+      b.items.push(it);
+    });
+    bands.forEach(function(b){ b.items.sort(function(a,c){ return a.r.left-c.r.left; }); });
+    bands.sort(function(a,b){ return a.top-b.top; });
+    return bands;
+  }
+  /* banttaki hedef öğe: geniş kaynaktan (başlık şeridi) gelinirse soldaki ilk görünen; aksi halde sütuna en yakın */
+  function pickInBand(band,x,wide){
+    const vis=band.items.filter(function(it){ const c=it.r.left+it.r.width/2; return c>=0&&c<=innerWidth; });
+    const pool=vis.length?vis:band.items;
+    if(wide) return pool[0].e;
+    let best=pool[0],bd=Infinity;
+    pool.forEach(function(it){ const d=Math.abs(it.r.left+it.r.width/2-x); if(d<bd){ bd=d; best=it; } });
+    return best.e;
+  }
+  /* true: işlendi · 'edge': yatay kenar (yerinde kal) · false: bu mantık ilgilenmiyor */
+  function bandMove(ae,k){
+    const bands=bodyBands(); let bi=-1,ii=-1;
+    for(let i=0;i<bands.length&&bi<0;i++){
+      const j=bands[i].items.findIndex(function(it){ return it.e===ae; });
+      if(j>=0){ bi=i; ii=j; }
+    }
+    if(bi<0) return false;
+    const band=bands[bi];
+    if(k==='ArrowRight'||k==='ArrowLeft'){
+      const ni=ii+(k==='ArrowRight'?1:-1);
+      if(ni<0||ni>=band.items.length) return 'edge';
+      const t=band.items[ni].e; vnav={el:t,x:cxOf(t)}; focusEl(t); return true;
+    }
+    const nb=bands[bi+(k==='ArrowDown'?1:-1)];
+    if(!nb) return false;
+    const w=ae.getBoundingClientRect().width, wide=w>innerWidth*0.6;
+    const x=(vnav.el===ae)?vnav.x:cxOf(ae);
+    const t=pickInBand(nb,x,wide);
+    vnav={el:t,x:wide?cxOf(t):x}; focusEl(t); return true;
+  }
+  function bandAboveCard(card){
+    const rc=card.getBoundingClientRect(); const x=(vnav.el===card)?vnav.x:(rc.left+rc.width/2);
+    const bands=bodyBands().filter(function(b){ return b.bottom<=rc.top+6; });
+    if(!bands.length) return null;
+    return pickInBand(bands[bands.length-1],x,false);
+  }
+
   function vodListCtx(ev,ae,typing,back,ok,arrow,stop){
     const k=ev.key;
     const vv=$('vodview'), tb=$('topbar');
@@ -17314,7 +17441,19 @@ function closeFmtModal(){
     focusables(tb).forEach(function(e){ cands.push(e); });
     focusables(vv,{exclude:'#vodgrid'}).forEach(function(e){ cands.push(e); });
     visibleVCards().forEach(function(c){ cands.push(c); });
+    miniBtns().forEach(function(e){ cands.push(e); });
     if(card&&!isCatBtn){
+      if(miniOn()&&(k==='ArrowRight'||k==='ArrowDown')){
+        const mp=vPosOf(card), mc=vCols(), mn=vodVirtState.list.length;
+        if(mp>=0){
+          if(k==='ArrowRight'&&(mp%mc===mc-1||mp+1>=mn)&&miniNear(card)&&focusMini('expand')) return;
+          if(k==='ArrowDown'&&mp+mc>=mn&&mp>=Math.floor((mn-1)/mc)*mc&&focusMini('expand')) return;
+        }
+      }
+      if(k==='ArrowUp'){
+        const up=vPosOf(card);
+        if(up>=0&&up<vCols()){ const bt=bandAboveCard(card); if(bt){ focusEl(bt); return; } }
+      }
       if(moveFromVCard(card,k)) return;
       const t=spatial(card,k,cands.filter(function(e){ return !vCardOf(e); }));
       if(t) focusEl(t);
@@ -17325,6 +17464,14 @@ function closeFmtModal(){
       if(k==='ArrowLeft'&&c){ c.focus({preventScroll:true}); return; }
       if(c){ const pos=vPosOf(c); if(pos>=0&&(k==='ArrowUp'||k==='ArrowDown')){ vFocusAt(pos+(k==='ArrowDown'?vCols():-vCols())); } }
       return;
+    }
+    /* satır (raf) tabanlı gezinme — Kaldığın Yerde, Keşfet satırları, kategori çipleri */
+    const brd=bandMove(ae,k);
+    if(brd===true) return;
+    if(brd==='edge'){ if(k==='ArrowRight'&&miniNear(ae)) focusMini('expand'); return; }
+    if(k==='ArrowDown'&&tb&&tb.contains(ae)){
+      const bs=bodyBands();
+      if(bs.length){ const x0=cxOf(ae); const bt=pickInBand(bs[0],x0,false); vnav={el:bt,x:x0}; focusEl(bt); return; }
     }
     const t=spatial(ae,k,cands);
     if(!t){
@@ -17449,6 +17596,11 @@ function closeFmtModal(){
         if(!ok2){ stop(); return; }
         N.last=ts;
       }
+    }
+    // 4c) Mini oynatıcının butonlarında odak varsa tuşlar sadece mini bağlamına gider
+    if(mediaMode!=='live'&&miniOn()){
+      const mEl=$('main');
+      if(ae&&ae!==document.body&&mEl&&mEl.contains(ae)){ miniCtx(ev,ae,back,ok,arrow,stop); return; }
     }
     // 5) Bağlam: canlı / film-dizi listesi / VOD oynatıcı
     if(mediaMode==='live'){ liveCtx(ev,ae,typing,back,ok,stop); return; }
