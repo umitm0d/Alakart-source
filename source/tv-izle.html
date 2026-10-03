@@ -122,7 +122,15 @@
       try{ st='\nodak='+(a?a.tagName+(a.id?'#'+a.id:'')+(a.readOnly?'(RO)':''):'-')+' gecmis='+((document.getElementById('srchHist')||{style:{}}).style.display==='block'?'acik':'kapali')+' sira='+(window.__umitSrchHistCur?window.__umitSrchHistCur():'?')+' klavye='+((window.__umitVkOpen&&window.__umitVkOpen())?'acik':'kapali'); }catch(_){}
       hud.textContent='v7 | '+hudSeq.join('  ')+st;
       /* [istek: "loglari admin debuga ekle, açıkta gözükmesin"] Şerit artık ekranda çıkmaz; satır Hata Kaydı (Debug) paneline yazılır. */
-      try{ if(typeof vodDebugLog==='function') vodDebugLog('[TUS] '+line+' '+st.replace(/\n/g,' | '),'info'); }catch(_){}
+      try{
+        var _pn=document.getElementById('vod-debug-panel'), _m='[TUS] '+line+' '+st.replace(/\n/g,' | ');
+        if(_pn&&_pn.classList.contains('show')&&typeof vodDebugLog==='function') vodDebugLog(_m,'info');
+        else if(typeof vodDebugLines!=='undefined'){   /* panel kapalıyken yalnız diziye yaz: tuş başına DOM işi yok */
+          var _t=new Date(), _p2=function(n,l){return String(n).padStart(l||2,'0');};
+          vodDebugLines.push({ts:_p2(_t.getHours())+':'+_p2(_t.getMinutes())+':'+_p2(_t.getSeconds())+'.'+_p2(_t.getMilliseconds(),3),msg:_m,level:'info'});
+          if(vodDebugLines.length>300) vodDebugLines.shift();
+        }
+      }catch(_){}
       if(!hudShow) return;
       hud.style.display='block'; clearTimeout(hudT); hudT=setTimeout(function(){ hud.style.display='none'; hudSeq=[]; },7000);
     }catch(_){}
@@ -146,6 +154,7 @@
       if(window.__umitHudLog) window.__umitHudLog('GERI->klavye kapandi');
     }catch(_){}
   },true);
+  window.addEventListener('keydown',function(){ window.__umitLastKeyAt=Date.now(); },true);
   window.addEventListener('keydown',function(ev){
     var a=window.__umitEarlyKeys, res='gecti', rel=relevant();
     for(var i=0;i<a.length;i++){
@@ -5158,7 +5167,7 @@ html.tv-device.vod-skin #ov .ov-bot{padding-left:max(14px,2.5vw)!important;paddi
 </style>
 <script>
 /* film/dizi sekmesinde (mediaMode!=='live') CSS'in yan paneli gizleyebilmesi için html sınıfı */
-setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode!=='undefined'&&mediaMode!=='live'; h.classList.toggle('mm-nonlive',nl); h.classList.toggle('vod-full',nl&&!!curPlayItem&&!pipActive); }catch(e){} },800);
+setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode!=='undefined'&&mediaMode!=='live'; h.classList.toggle('mm-nonlive',nl); h.classList.toggle('vod-full',nl&&!!curPlayItem&&!pipActive); }catch(e){} },2000);
 </script>
 </head>
 <body>
@@ -14210,7 +14219,7 @@ function umitOverlayClosed(fromPopstate){
     new MutationObserver(soon).observe(document.body,{childList:true});
   }
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',watch); else watch();
-  setInterval(function(){ if(!document.hidden) sync(); },1500);   // güvence: gözlemcinin kaçırdığı (iç içe oluşturulan) katmanlar için
+  setInterval(function(){ if(!document.hidden && Date.now()-(window.__umitLastKeyAt||0)>1200) sync(); },4000);   // güvence: gözlemcinin kaçırdığı (iç içe oluşturulan) katmanlar için
   window.__umitBackSync=sync;
 })();
 
@@ -16637,6 +16646,17 @@ function toggleVodDebugPanel(){
     const body=document.getElementById('vod-debug-body');
     vdlUpdateCount();
     if(body && !vodDebugLines.length) vdlRenderEmpty(body);
+    /* panel kapalıyken sessizce birikmiş satırları (tuş günlüğü dahil) açılışta çiz */
+    if(body && vodDebugLines.length && body.querySelectorAll('.vdl-line').length!==vodDebugLines.length){
+      const fr=document.createDocumentFragment();
+      vodDebugLines.forEach(l=>{
+        const cls=l.level==='error'?'vdl-err':l.level==='warn'?'vdl-warn':l.level==='info'?'vdl-info':'';
+        const d=document.createElement('div'); d.className='vdl-line'+(cls?' '+cls:'');
+        const t=document.createElement('span'); t.className='vdl-ts'; t.textContent='['+l.ts+']';
+        d.appendChild(t); d.appendChild(document.createTextNode(l.msg)); fr.appendChild(d);
+      });
+      body.innerHTML=''; body.appendChild(fr);
+    }
     // Panel her açıldığında en son (en güncel) hatayı görebilmek için
     // baştan en alta kaydırılır; sonrasında kullanıcı istediği yere
     // kaydırabilir (yukarıdaki "yakınsa kaydır" mantığı devreye girer).
@@ -22785,7 +22805,7 @@ document.addEventListener('fullscreenchange',function(){
   const voiceOn=()=>{ try{ return typeof voiceBusy==='function'&&voiceBusy(1200); }catch(_){ return false; } };
   function note(){ const o=listOpen()||voiceOn(); if(o||prevOpen) lastSeen=Date.now(); prevOpen=o; }
   try{ const c=cp(); if(c) new MutationObserver(note).observe(c,{attributes:true,attributeFilter:['class']}); }catch(_){}
-  setInterval(note,400);
+  setInterval(note,1000);
   function onChange(){
     const now=realFs();
     if(wasFs&&!now){
@@ -26093,7 +26113,9 @@ function updDiscoverTabVisibility(){
   const LOW_FPS_THRESHOLD=32; // ortalama bunun altına düşerse "zorlanıyor" say
   const MAX_ROUNDS=3;         // en fazla bu kadar örnekleme turu (sonsuz döngü olmasın)
   let round=0, lastTs=null, frames=0, dropped=0;
+  let pmDone=false;
   function frame(ts){
+    if(pmDone) return;   // karar verildi: sonsuz rAF döngüsü (her karede boşuna kare üretimi) durur
     if(document.hidden){ lastTs=null; requestAnimationFrame(frame); return; } // arka plandayken ölçme, dönüşte yanlış "uzun kare" sayılmasın diye referansı sıfırla
     if(lastTs!=null){
       const dt=ts-lastTs;
@@ -26112,10 +26134,11 @@ function updDiscoverTabVisibility(){
     if(avgFps<LOW_FPS_THRESHOLD || dropped>elapsedFrames*0.25){
       document.documentElement.classList.add('perf-lite');
       document.documentElement.classList.add('umit-lite');   // takılma ölçüldü → blur/gölge/filtreyi de kapat
+      pmDone=true;
       return; // hedefe ulaşıldı, izlemeyi bırak
     }
     dropped=0;
-    if(round<MAX_ROUNDS) setTimeout(evaluate,SAMPLE_MS);
+    if(round<MAX_ROUNDS) setTimeout(evaluate,SAMPLE_MS); else pmDone=true;
   }
   setTimeout(evaluate,SAMPLE_MS);
 })();
