@@ -17373,6 +17373,24 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
     </div>
   </div>
 
+  <style>
+    /* [perf] Tema değişince :root değişkenleri tüm sayfayı yeniden boyar; yüzlerce
+       eleman aynı anda `transition: all` ile renk animasyonuna giriyordu (kasma).
+       Geçiş anında tüm transition/animasyonlar bir kare için kapatılır. */
+    html.umit-theme-switching *,
+    html.umit-theme-switching *::before,
+    html.umit-theme-switching *::after {
+      transition: none !important;
+    }
+    /* [perf] Tema penceresi açıkken arkadaki sayfanın sonsuz animasyonları
+       (hero, rozetler, kayan yazı vb.) görünmez olduğu halde her kare boyanıyordu. */
+    html.umit-theme-open body > *:not(#themePickerModal),
+    html.umit-theme-open body > *:not(#themePickerModal) *,
+    html.umit-theme-open body > *:not(#themePickerModal) *::before,
+    html.umit-theme-open body > *:not(#themePickerModal) *::after {
+      animation-play-state: paused !important;
+    }
+  </style>
   <script>
     // ==================== ÇOKLU TEMA SİSTEMİ ====================
     // Önceden burada gündüz/karanlık (2 seçenekli, saat bazlı otomatik geçişli)
@@ -17495,27 +17513,80 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
         umitApplyThemeColors(savedThemeId);
       } catch (e) {}
     })();
-    function umitSetTheme(themeId) {
+    let __umitThemeSwitchTimer = null;
+    function umitThemeApplyQuiet(themeId) {
+      const root = document.documentElement;
+      root.classList.add('umit-theme-switching');
       umitApplyThemeColors(themeId);
-      try { localStorage.setItem('umitmodThemeId', themeId); } catch (e) {}
+      if (__umitThemeSwitchTimer) clearTimeout(__umitThemeSwitchTimer);
+      // İki kare sonra geçişleri geri aç (stil yeniden hesabı bu sürede biter).
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        __umitThemeSwitchTimer = setTimeout(() => root.classList.remove('umit-theme-switching'), 60);
+      }));
+    }
+    function umitThemeAfterApply() {
       if (typeof applyMarqueeSettings === 'function' && typeof lastMarqueeVal !== 'undefined' && lastMarqueeVal) {
         applyMarqueeSettings(lastMarqueeVal);
       }
       if (typeof studioSendTheme === 'function') studioSendTheme();
       if (typeof tvSendTheme === 'function') tvSendTheme();
-      umitRenderThemePicker(); // aktif seçimi (tik işareti) güncelle
+      const modal = document.getElementById('themePickerModal');
+      if (modal && modal.style.display !== 'none') umitRenderThemePicker(); // tik işaretini güncelle
     }
+    // fromRemote=true: başka cihazdan gelen değişiklik — tekrar Firebase'e yazma.
+    function umitSetTheme(themeId, fromRemote) {
+      umitThemeApplyQuiet(themeId);
+      try { localStorage.setItem('umitmodThemeId', themeId); } catch (e) {}
+      umitThemeAfterApply();
+      if (!fromRemote) umitThemePushRemote(themeId);
+    }
+
+    // ---------- Tema senkronizasyonu (üye hesabı: telefon <-> TV <-> diğer cihazlar) ----------
+    // users/{uid}/themeId alanında tutulur. Bir cihazda tema değişince diğer tüm
+    // cihazlarda (açık oturum) anında uygulanır.
+    let __umitThemeSyncRef = null, __umitThemeSyncUid = null, __umitThemeSyncFirst = true;
+    function umitThemePushRemote(themeId) {
+      try {
+        if (typeof firebaseDB === 'undefined' || !firebaseDB || typeof currentUser === 'undefined' || !currentUser) return;
+        firebaseDB.ref('users/' + currentUser.uid + '/themeId').set(themeId).catch(() => {});
+      } catch (e) {}
+    }
+    function umitStartThemeSync(user) {
+      try {
+        if (!user || typeof firebaseDB === 'undefined' || !firebaseDB) return;
+        if (__umitThemeSyncRef && __umitThemeSyncUid === user.uid) return; // zaten dinleniyor
+        if (__umitThemeSyncRef) { try { __umitThemeSyncRef.off(); } catch (e) {} }
+        __umitThemeSyncUid = user.uid;
+        __umitThemeSyncFirst = true;
+        __umitThemeSyncRef = firebaseDB.ref('users/' + user.uid + '/themeId');
+        __umitThemeSyncRef.on('value', snap => {
+          const remoteId = snap.val();
+          let localId = UMIT_DEFAULT_THEME_ID;
+          try { localId = localStorage.getItem('umitmodThemeId') || UMIT_DEFAULT_THEME_ID; } catch (e) {}
+          const first = __umitThemeSyncFirst; __umitThemeSyncFirst = false;
+          if (typeof remoteId === 'string' && UMIT_THEMES.some(t => t.id === remoteId)) {
+            if (remoteId !== localId) umitSetTheme(remoteId, true); // hesaptaki tema kazanır
+          } else if (first && localId !== UMIT_DEFAULT_THEME_ID) {
+            umitThemePushRemote(localId); // hesapta tema yok: bu cihazınkini yükle
+          }
+        }, () => {});
+      } catch (e) {}
+    }
+    window.umitStartThemeSync = umitStartThemeSync;
     function umitOpenThemePicker() {
       const modal = document.getElementById('themePickerModal');
       if (!modal) return;
+      document.documentElement.classList.add('umit-theme-open');
       umitRenderThemePicker();
       modal.style.display = 'flex';
       if (typeof lockBodyScroll === 'function') lockBodyScroll();
     }
     function umitCloseThemePicker() {
       const modal = document.getElementById('themePickerModal');
+      const wasOpen = modal && modal.style.display !== 'none';
       if (modal) modal.style.display = 'none';
-      if (typeof unlockBodyScroll === 'function') unlockBodyScroll();
+      document.documentElement.classList.remove('umit-theme-open');
+      if (wasOpen && typeof unlockBodyScroll === 'function') unlockBodyScroll();
     }
     function umitRenderThemePicker() {
       const list = document.getElementById('themePickerList');
@@ -17537,7 +17608,10 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
       list.querySelectorAll('.umit-theme-row').forEach(el => {
         el.addEventListener('click', () => {
           const id = el.getAttribute('data-theme-id');
-          umitSetTheme(id);
+          // [perf] Önce modal kapansın (tek boyama), tema sonraki karede uygulansın.
+          umitCloseThemePicker();
+          requestAnimationFrame(() => umitSetTheme(id));
+          return;
           // [fix: "Temalarda bir tema seçildi mi onaylasın ve modalı kapatsın"]
           // Önceden tema seçimi sadece rengi uygulayıp tik işaretini
           // güncelliyordu (umitRenderThemePicker), modal AÇIK kalıyordu —
@@ -17548,7 +17622,6 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
           // seçim hem uygulanıyor hem de modal otomatik kapanıyor — diğer
           // "seç ve kapat" tipi tek seçimlik modallerle (ör. görüntü modu)
           // tutarlı davranış.
-          umitCloseThemePicker();
         });
       });
     }
@@ -25549,6 +25622,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Keşif sorgusu artık AUTH ÖNCESİ (sayfa açılır açılmaz) soruluyor ve cevabı
     // pendingDiscoveryInfo değişkeninde bekliyor; burada tekrar sormuyoruz.
     async function activateVerifiedUser(user) {
+      try { if (typeof umitStartThemeSync === 'function') umitStartThemeSync(user); } catch (e) {}
       // KRİTİK: approved/banned durumu (watchUserStatus → renderAuthUI) her şeyden
       // önce, bağımsız olarak başlatılır. Önceden bu fonksiyonun EN SONUNDA
       // (Promise.all bittikten sonra) çağrılıyordu — yani saveUserProfile,
