@@ -14176,6 +14176,7 @@ function umitOverlayClosed(fromPopstate){
   });
   function sync(){
     const L=topLayer();
+    if(L) window.__umitLayerSeenT=Date.now();
     if(L && !pushed){ pushGuard(); }
     else if(!L && pushed){
       pushed=false;
@@ -14217,6 +14218,7 @@ function umitOverlayClosed(fromPopstate){
     if(!back) return;
     const L=topLayer();
     if(!L) return;
+    window.__umitLayerSeenT=Date.now();
     ev.preventDefault(); ev.stopImmediatePropagation();
     lastKeyBack=Date.now();
     try{ L.close(); }catch(e){}
@@ -14238,6 +14240,28 @@ function umitOverlayClosed(fromPopstate){
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',watch); else watch();
   setInterval(function(){ if(!document.hidden && Date.now()-(window.__umitLastKeyAt||0)>1200) sync(); },4000);   // güvence: gözlemcinin kaçırdığı (iç içe oluşturulan) katmanlar için
   window.__umitBackSync=sync;
+  /* [istek] Tam ekran korumaları için: yayının üstünde gerçekten görünen bir katman var mı? */
+  const isFsNowBM=()=>!!document.fullscreenElement||!!document.webkitFullscreenElement||document.documentElement.classList.contains('fs-fallback');
+  window.__umitUiLayerOpen=function(){
+    try{
+      for(const L of LAYERS){
+        let o=false; try{ o=L.open(); }catch(e){}
+        if(!o) continue;
+        /* tam ekranda görünmeyen (display:none) kalmış .open sınıflı kanal paneli katman sayılmaz */
+        if(L.id==='chpanel' && isFsNowBM() && !has('chpanel','fs-open')) continue;
+        return true;
+      }
+    }catch(e){}
+    try{ const dm=$('detailModal'); if(dm&&dm.style.display==='flex') return true; }catch(e){}
+    try{ if(typeof actorModalOpen==='function'&&actorModalOpen()) return true; }catch(e){}
+    return !!document.querySelector('.x12-modal.show,.x13-modal.show');
+  };
+  window.__umitCloseTopLayer=function(){
+    const L=topLayer(); if(!L) return false;
+    try{ L.close(); }catch(e){}
+    setTimeout(sync,40);
+    return true;
+  };
 })();
 
 window.addEventListener('popstate',function(){
@@ -22765,8 +22789,14 @@ function applyFsFallback(on){
   // zorunlu yeniden ölçüm tetikleyip, panel şu an açık olsun ya da
   // olmasın, tam ekrana giriş/çıkışın HER ZAMAN doğru genişlikle
   // sonuçlanmasını garanti ediyoruz.
+  /* [fix: "tam ekrana geçerken kasıyor"] Geçiş sırasında ya da liste görünmezken kanal listesini
+     yeniden ölçüp çizmek ana iş parçacığını boşuna dolduruyordu. Artık sadece "bir sonraki çizimde
+     yeniden ölç" işareti (cols=0) bırakılıyor; liste gerçekten görünürse çiziliyor
+     (liste açılırken openFsChlist zaten yeniden ölçüyor). */
   const remeasure=()=>{
     chVirtState.cols=0;
+    if(window.__umitFsAnim) return;
+    if(typeof chPanelShown==='function' && !chPanelShown()) return;
     if(typeof chVirtRenderNow==='function')chVirtRenderNow(true);
   };
   requestAnimationFrame(remeasure);
@@ -22816,6 +22846,8 @@ function doFullscreen(){
 document.addEventListener('fullscreenchange',function(){
   const remeasure=()=>{
     chVirtState.cols=0;
+    if(window.__umitFsAnim) return;   /* geçiş animasyonu sürerken ağır çizim yapma */
+    if(typeof chPanelShown==='function' && !chPanelShown()) return;   /* liste görünmüyorsa açılırken zaten ölçülüyor */
     if(typeof chVirtRenderNow==='function')chVirtRenderNow(true);
   };
   requestAnimationFrame(remeasure);
@@ -22835,6 +22867,9 @@ document.addEventListener('fullscreenchange',function(){
   const realFs=()=>!!(document.fullscreenElement||document.webkitFullscreenElement);
   let lastSeen=0, prevOpen=false, wasFs=realFs();
   const voiceOn=()=>{ try{ return typeof voiceBusy==='function'&&voiceBusy(1200); }catch(_){ return false; } };
+  /* [istek: "sadece yayın açıkken Geri tam ekrandan çıksın"] Yayının üstünde herhangi bir katman (liste, menü,
+     ayarlar, modal, sesli komut...) açıkken ya da hemen az önce Geri ile kapatıldıysa tam ekran korunur. */
+  const uiLayer=()=>{ try{ return !!(window.__umitUiLayerOpen&&window.__umitUiLayerOpen()) || (Date.now()-(window.__umitLayerSeenT||0)<700); }catch(_){ return false; } };
   function note(){ const o=listOpen()||voiceOn(); if(o||prevOpen) lastSeen=Date.now(); prevOpen=o; }
   try{ const c=cp(); if(c) new MutationObserver(note).observe(c,{attributes:true,attributeFilter:['class']}); }catch(_){}
   setInterval(note,1000);
@@ -22842,8 +22877,9 @@ document.addEventListener('fullscreenchange',function(){
     const now=realFs();
     if(wasFs&&!now){
       const userExit=Date.now()-(window.__umitFsUserExit||0)<1500;
-      if(!userExit&&(listOpen()||voiceOn()||Date.now()-lastSeen<1000)){
+      if(!userExit&&(listOpen()||voiceOn()||uiLayer()||Date.now()-lastSeen<1000)){
         try{ if(listOpen()&&typeof closeFsChlist==='function') closeFsChlist(); }catch(_){}
+        try{ if(window.__umitUiLayerOpen&&window.__umitUiLayerOpen()&&window.__umitCloseTopLayer) window.__umitCloseTopLayer(); }catch(_){}
         // [istek] Sesli komut açıkken Geri tam ekrandan çıkarsa: sesli komutu kapat, tam ekranı geri kur
         try{ if(voiceListening && recentBack(1500)) voiceCloseListenModal(); }catch(_){}
         const el=document.getElementById('app');
@@ -22867,29 +22903,11 @@ document.addEventListener('fullscreenchange',function(){
 window.umitAnimFullscreen=function(){
   const already=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
   if(already) return false;
-  const pw=document.getElementById('pw');
-  const first=pw?pw.getBoundingClientRect():null;
+  /* [fix: "tam ekrana geçerken kasıla kasıla oluyor"] Eski FLIP (her karede ölçüm + geçiş sırasında liste yeniden
+     çizimi) kaldırıldı; tek, yalnızca-transform'lu (GPU) geçiş umitExpandToFullscreen() içinde. */
+  if(typeof window.umitExpandToFullscreen==='function'){ window.umitExpandToFullscreen(); return true; }
   try{ document.getElementById('chpanel').classList.remove('open'); }catch(_){}
   doFullscreen();
-  if(!first||!pw||!pw.animate||first.width<20) return true;
-  const t0=performance.now();
-  (function wait(){
-    const r=pw.getBoundingClientRect();
-    if(Math.abs(r.width-first.width)<8&&Math.abs(r.height-first.height)<8){
-      if(performance.now()-t0<900) requestAnimationFrame(wait);
-      return;
-    }
-    requestAnimationFrame(function(){
-      const L=pw.getBoundingClientRect();
-      if(L.width<=0||L.height<=0) return;
-      pw.style.transformOrigin='0 0';
-      const a=pw.animate([
-        {transform:'translate('+(first.left-L.left)+'px,'+(first.top-L.top)+'px) scale('+(first.width/L.width)+','+(first.height/L.height)+')'},
-        {transform:'none'}
-      ],{duration:450,easing:'cubic-bezier(.22,.8,.2,1)'});
-      a.onfinish=a.oncancel=function(){ pw.style.transformOrigin=''; };
-    });
-  })();
   return true;
 };
 
@@ -32601,7 +32619,9 @@ function tvKeyName(ev){
   const isFsNow=()=>!!document.fullscreenElement||!!document.webkitFullscreenElement||root.classList.contains('fs-fallback');
   let lastIntentionalExit=0, wasReal=false;
   const voiceHold=()=>{ try{ return typeof voiceBusy==='function'&&voiceBusy(1200); }catch(e){ return false; } };
-  const listOpenFs=()=>{ const cp=$('chpanel'); return (!!cp&&cp.classList.contains('fs-open'))||voiceHold(); };
+  const uiLayerFs=()=>{ try{ return !!(window.__umitUiLayerOpen&&window.__umitUiLayerOpen()) || (Date.now()-(window.__umitLayerSeenT||0)<700); }catch(e){ return false; } };
+  /* [istek: "sadece yayın açıkken Geri tam ekrandan çıksın"] liste + her türlü katman (menü, ayar, modal, sesli komut) */
+  const listOpenFs=()=>{ const cp=$('chpanel'); return (!!cp&&cp.classList.contains('fs-open'))||voiceHold()||uiLayerFs(); };
   const intentional=()=>Date.now()-lastIntentionalExit<1500;
 
   // Kullanıcının bilerek yaptığı çıkış (tam ekran butonu / F kısayolu) işaretlensin
@@ -32613,6 +32633,7 @@ function tvKeyName(ev){
 
   function keepFullscreen(){
     try{ if(typeof voiceListening!=='undefined'&&voiceListening&&typeof recentBack==='function'&&recentBack(1500)) voiceCloseListenModal(); }catch(e){}
+    try{ if(window.__umitUiLayerOpen&&window.__umitUiLayerOpen()&&window.__umitCloseTopLayer) window.__umitCloseTopLayer(); }catch(e){}
     try{ if(typeof closeFsChlist==='function') closeFsChlist(); }catch(e){}
     try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
     try{ if(!root.classList.contains('fs-fallback') && typeof _afb==='function') _afb.call(window,true); }catch(e){}
@@ -32643,33 +32664,62 @@ function tvKeyName(ev){
   // ── 2. OK: aynı kanala tekrar basınca animasyonlu tam ekran ──
   function umitExpandToFullscreen(){
     if(window.__umitExpanding) return;
+    if(isFsNow()) return;
     const pw=$('pw');
-    try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
     try{ const a=document.activeElement; if(a&&a!==document.body) a.blur(); }catch(e){}
-    if(!pw){ doFullscreen(); return; }
+    const plain=function(){ try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){} doFullscreen(); };
+    if(!pw||!pw.animate){ plain(); return; }
     const r=pw.getBoundingClientRect();
-    if(r.width<40||r.height<40){ doFullscreen(); return; }
-    window.__umitExpanding=true;
+    if(r.width<40||r.height<40){ plain(); return; }
+    /* [fix: "tam ekrana geçerken kasıla kasıla oluyor"] Eski sürüm left/top/width/height'i her karede animasyonla
+       değiştiriyordu (her karede yeniden yerleşim + video yeniden boyutlanması) ve aynı anda tam ekran geçişi/liste
+       yeniden çizimi de çalışıyordu. Şimdi: (1) yayın kutusu TEK SEFERDE son (tam ekran) boyutuna alınır,
+       (2) küçükten büyüğe hareket yalnızca transform ile (GPU, yerleşim yok) yapılır, (3) tam ekran geçişi ve
+       ağır işler animasyon BİTTİKTEN sonra, ekranı zaten kaplayan sabit yayının arkasında yapılır. */
+    window.__umitExpanding=true; window.__umitFsAnim=true;
+    const vw=window.innerWidth, vh=window.innerHeight;
     const oldStyle=pw.getAttribute('style');
     const ph=document.createElement('div');
     ph.style.cssText='flex:none;visibility:hidden;width:'+r.width+'px;height:'+r.height+'px;';
     pw.parentNode.insertBefore(ph,pw);
-    pw.style.cssText=(oldStyle?oldStyle+';':'')+'position:fixed;left:'+r.left+'px;top:'+r.top+'px;width:'+r.width+'px;height:'+r.height+'px;margin:0;flex:none;max-width:none;max-height:none;z-index:2147483000;transition:none;';
-    void pw.offsetWidth;
-    const ease='cubic-bezier(.22,.9,.28,1)';
-    pw.style.transition=['left','top','width','height'].map(p=>p+' .42s '+ease).join(',');
-    pw.style.left='0px'; pw.style.top='0px';
-    pw.style.width=window.innerWidth+'px'; pw.style.height=window.innerHeight+'px';
-    const restore=()=>{
+    pw.style.cssText=(oldStyle?oldStyle+';':'')+'position:fixed;left:0;top:0;width:'+vw+'px;height:'+vh+'px;margin:0;flex:none;max-width:none;max-height:none;z-index:2147483000;transition:none;transform-origin:0 0;will-change:transform;';
+    let lastResize=Date.now();
+    const onRs=function(){ lastResize=Date.now(); };
+    window.addEventListener('resize',onRs,true);
+    let done=false;
+    const finish=function(anim){
+      if(done) return; done=true;
+      window.removeEventListener('resize',onRs,true);
+      try{ anim&&anim.cancel(); }catch(e){}
       if(oldStyle) pw.setAttribute('style',oldStyle); else pw.removeAttribute('style');
       try{ ph.remove(); }catch(e){}
-      window.__umitExpanding=false;
+      window.__umitExpanding=false; window.__umitFsAnim=false;
       try{ if(typeof hideControls==='function') hideControls(); }catch(e){}
+      try{ const cp=$('chpanel'); if(cp) cp.classList.remove('open'); }catch(e){}
+      try{ if(typeof chVirtState!=='undefined') chVirtState.cols=0; }catch(e){}
     };
-    setTimeout(function(){
+    let anim=null;
+    try{
+      anim=pw.animate([
+        {transform:'translate('+r.left+'px,'+r.top+'px) scale('+(r.width/vw)+','+(r.height/vh)+')'},
+        {transform:'none'}
+      ],{duration:300,easing:'cubic-bezier(.22,.8,.2,1)',fill:'both'});
+    }catch(e){ finish(null); plain(); return; }
+    let started=false;
+    const afterAnim=function(){
+      if(started) return; started=true;
+      /* yayın artık ekranı tamamen kaplıyor: liste kapat + tam ekrana geç (altta, görünmeden) */
+      try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
       try{ if(!isFsNow()) doFullscreen(); }catch(e){}
-      let n=0; const iv=setInterval(function(){ n++; if(isFsNow()||n>25){ clearInterval(iv); setTimeout(restore,60); } },60);
-    },440);
+      const t0=Date.now();
+      const iv=setInterval(function(){
+        const settled=isFsNow() && (Date.now()-lastResize>180);
+        if(settled || Date.now()-t0>1600){ clearInterval(iv); finish(anim); }
+      },60);
+    };
+    anim.onfinish=afterAnim;
+    anim.oncancel=afterAnim;
+    setTimeout(afterAnim,700);   /* güvence */
   }
   window.umitExpandToFullscreen=umitExpandToFullscreen;
 
