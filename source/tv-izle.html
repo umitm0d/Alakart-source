@@ -15,8 +15,18 @@
     /* olay ZAMANI (ev.timeStamp): ana iş parçacığı kanal açarken takılsa bile (sıraya girmiş ikinci olay)
        işleme anına değil gerçek basış zamanına bakılır */
     var now=(typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now();
-    if(last[k]&&now-last[k]<140){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+    if(last[k]&&now-last[k]<60){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
     last[k]=now;
+  },true);
+  /* [perf] Basılı tutulan ok/kanal tuşları: bir adım işlenip kare çizilene kadar sonraki tekrarlar atılır (yavaş TV'de olay kuyruğu birikip UI kilitlenmesin) */
+  var rbusy=false;
+  window.addEventListener('keydown',function(ev){
+    if(!ev.repeat) return;
+    var k=ev.key;
+    if(k!=='ArrowUp'&&k!=='ArrowDown'&&k!=='ArrowLeft'&&k!=='ArrowRight'&&k!=='ChannelUp'&&k!=='ChannelDown') return;
+    if(rbusy){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+    rbusy=true;
+    requestAnimationFrame(function(){ setTimeout(function(){ rbusy=false; },0); });
   },true);
 })();
 </script>
@@ -111,6 +121,7 @@
   }
   function hudLog(line){
     if(!dbgOn) return;
+    if(!hudShow){ var _p0=document.getElementById('vod-debug-panel'); if(!(_p0&&_p0.classList.contains('show'))) return; }
     try{
       if(!hud){
         hud=document.createElement('div');
@@ -10347,9 +10358,15 @@ function resolveEpgId(id,name){
   if(_resolveEpgIdCache) _resolveEpgIdCache[cacheKey]=result;
   return result;
 }
+const __epgNowC=new WeakMap();
 function epgNow(id,name){
   const rid=resolveEpgId(id,name);
   if(!rid||!epgData[rid])return null;
+  { const __a=epgData[rid], __c=__epgNowC.get(__a), __t=Date.now(), __o=getEpgHourOffset();
+    if(__c&&__t-__c.t<10000&&__c.o===__o) return __c.v;
+    const __n=__t-__o*3600000;
+    const __v=__a.find(p=>p.start&&p.stop&&+p.start<=__n&&+p.stop>__n)||null;
+    __epgNowC.set(__a,{t:__t,v:__v,o:__o}); return __v; }
   // [istek: görseldeki "Saat Kayması"] Bazı XMLTV kaynakları farklı bir
   // saat diliminde/hatalı offsetle yayınlanıyor olabilir — kullanıcı
   // Ayarlar panelinden ±saat cinsinden bir düzeltme uygulayabiliyor.
@@ -17206,7 +17223,22 @@ function closeFmtModal(){
      konuma bakıp "en yakın" tahmin etmek yerine açık kurallarla yapılır. */
   function byLeft(a,b){ const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect(); return (ra.left+ra.width/2)-(rb.left+rb.width/2); }
   function byTop(a,b){ const ra=a.getBoundingClientRect(), rb=b.getBoundingClientRect(); return (ra.top-rb.top)||(ra.left-rb.left); }
+  let __sideC=null, __sideMo=null, __sideTried=false;
+  function __sideInit(){
+    if(__sideTried) return; __sideTried=true;
+    try{
+      let n=0; const mo=new MutationObserver(function(){ __sideC=null; });
+      ['sidebar','mob-cats'].forEach(function(id){ const e=$(id); if(e){ mo.observe(e,{childList:true,subtree:true,attributes:true,attributeFilter:['style','hidden','class']}); n++; } });
+      window.addEventListener('resize',function(){ __sideC=null; });
+      if(n>0) __sideMo=mo;
+    }catch(_){ __sideMo=null; }
+  }
   function sideItems2(){
+    __sideInit();
+    if(__sideC&&__sideMo){ let ok=true; for(let i=0;i<__sideC.length;i++){ if(!__sideC[i].isConnected){ ok=false; break; } } if(ok) return __sideC.slice(); }
+    const res=__sideItems2Calc(); if(__sideMo) __sideC=res; return res.slice();
+  }
+  function __sideItems2Calc(){
     const out=[]; ['sidebar','mob-cats'].forEach(function(id){ focusables($(id)).forEach(function(e){ out.push(e); }); });
     /* [perf] rect'ler bir kez okunur (eskiden sıralama karşılaştırması başına 2 getBoundingClientRect) */
     const ks=out.map(function(e){ const r=e.getBoundingClientRect(); return {e:e,t:r.top,l:r.left}; });
@@ -33047,6 +33079,12 @@ function tvKeyName(ev){
     var c=document.createElement('i'); c.textContent='▏'; p.appendChild(c);
     if(!v){ var ph=document.createElement('i'); ph.textContent=el.getAttribute('placeholder')||''; p.insertBefore(ph,c); }
   }
+  function hi(){
+    var nb=rows[ry]&&rows[ry][rx];
+    if(markPrev&&markPrev!==nb) markPrev.classList.remove('on');
+    if(nb){ nb.classList.add('on'); markPrev=nb; }
+  }
+  function cxOf(b){ if(b._cx===undefined){ var q=b.getBoundingClientRect(); b._cx=q.left+q.width/2; } return b._cx; }
   function setVal(v){
     if(el.maxLength>0&&v.length>el.maxLength) return;
     el.value=v; mark();
@@ -33120,12 +33158,12 @@ function tvKeyName(ev){
 
   function move(dx,dy){
     if(dy){
-      var cur=rows[ry][rx], r=cur.getBoundingClientRect(), cx=r.left+r.width/2;
+      var cx=cxOf(rows[ry][rx]);
       var ny=Math.max(0,Math.min(rows.length-1,ry+dy)); if(ny===ry) return;
-      var best=0,bd=1e9; rows[ny].forEach(function(b,i){ var q=b.getBoundingClientRect(),d=Math.abs(q.left+q.width/2-cx); if(d<bd){bd=d;best=i;} });
+      var best=0,bd=1e9; rows[ny].forEach(function(b,i){ var d=Math.abs(cxOf(b)-cx); if(d<bd){bd=d;best=i;} });
       ry=ny; rx=best;
     } else rx=Math.max(0,Math.min(rows[ry].length-1,rx+dx));
-    mark();
+    hi();
   }
   function vkKey(ev){
     if(!open) return false;
@@ -33373,6 +33411,17 @@ function tvKeyName(ev){
   },true);
 })();
 </script>
+<style id="umit-perf-boost">
+/* [perf v14] Kumanda gezinmesinde sıfır gecikme: geçişler kapalı, blur yok, odakta layout değişimi yok */
+#chlist .chi,#chlist .chi-logo,#sidebar .catbtn,#mob-cats .catbtn,#chpanel-toolbar button,#chpanel .chi-act-btn,#umitVk .vk-k{transition:none!important}
+.chi-n,.ltag,.chi-act-btn,.vcard-catbtn{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+.chi-n{background:rgba(0,0,0,.72)}
+#chpanel .chi:focus,#chpanel .chi:focus-visible{position:absolute!important}
+html.tv-device.tvx-focusfx .chi:focus,html.tv-device.tvx-focusfx .chi:focus-visible,html.tv-device.tvx-focusfx .chi.kbd-hi{transform:none!important;transition:none!important}
+#chlist .chi{contain:layout style}
+#chlist{overscroll-behavior:contain;scroll-behavior:auto!important}
+.chi:hover .chi-logo{transform:none}
+</style>
 </body>
 </html>
  
