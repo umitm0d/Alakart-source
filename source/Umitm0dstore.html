@@ -52,6 +52,109 @@
 <head>
 <meta name="referrer" content="no-referrer">
   <meta charset="UTF-8" />
+<script>
+/* [fix: "guncelle modali cikinca butonlara odak gelmiyor, secim yapamiyorum" - v2]
+   KOK NEDENLER: (1) Modal ust sayfada aciliyor ama TV Izle (iframe) klavye odagini tutabiliyor; ust sayfadaki
+   button.focus() WebView'larda iframe'den odagi her zaman almiyor, tuslar iframe'e gidiyor ve modal hic gormuyordu.
+   (2) Tuslari isleyen kod sayfanin cok sonrasinda kayitliydi; daha once kayitli window-capture dinleyicileri
+   ok/OK tuslarini once yutabiliyordu. (3) Odak gostergesi sadece brightness(1.1) idi: odak gelse bile gorunmuyordu.
+   COZUM: Bu blok <head>'de, tum dinleyicilerden ONCE kayit olur. Modal (#liveUpdateConfirmModal.show) aciksa ok/OK
+   tuslarini kendisi yonetir (secili buton data-tvsel + net halka ile gosterilir, OK secili butonu tiklar), TV Izle
+   iframe'ine 'upd-modal' mesaji yollayip oradaki tuslari da 'upd-modal-key' olarak geri alir. Modal acilisina denk
+   gelen OK (700 ms) yutulur: kanal secerken cikan modal yanlislikla "Guncelle"yi tetiklemesin. Geri/Esc'e karismaz. */
+(function () {
+  if (window.__updGateV2) return; window.__updGateV2 = true;
+  var KC = { 19: 'ArrowUp', 20: 'ArrowDown', 21: 'ArrowLeft', 22: 'ArrowRight', 23: 'Enter', 66: 'Enter', 13: 'Enter' };
+  var IDS = ['liveUpdateConfirmYes', 'liveUpdateConfirmNo'];
+  var shownAt = 0, sel = 0, lastOk = 0, wasOpen = false, lastPing = 0;
+  function modal() { var m = document.getElementById('liveUpdateConfirmModal'); return (m && m.classList.contains('show')) ? m : null; }
+  function btns() {
+    var out = [];
+    for (var i = 0; i < IDS.length; i++) {
+      var b = document.getElementById(IDS[i]);
+      if (b) { try { var r = b.getBoundingClientRect(); if (r.width > 0 && r.height > 0) out.push(b); } catch (e) { out.push(b); } }
+    }
+    return out;
+  }
+  function mark() {
+    var b = btns();
+    if (sel >= b.length) sel = Math.max(0, b.length - 1);
+    for (var i = 0; i < b.length; i++) { if (i === sel) b[i].setAttribute('data-tvsel', '1'); else b[i].removeAttribute('data-tvsel'); }
+    try { if (b[sel]) b[sel].focus({ preventScroll: true }); } catch (e) {}
+  }
+  function clearMarks() {
+    for (var i = 0; i < IDS.length; i++) { var b = document.getElementById(IDS[i]); if (b) b.removeAttribute('data-tvsel'); }
+  }
+  function tellTv(on) {
+    try {
+      var f = document.getElementById('tvIframe');
+      if (f && f.contentWindow) f.contentWindow.postMessage({ source: 'umitmod-store', type: 'upd-modal', on: !!on, ttl: 3500 }, '*');
+    } catch (e) {}
+  }
+  function sync() {
+    var m = modal();
+    if (m) {
+      if (!wasOpen) { wasOpen = true; shownAt = Date.now(); sel = 0; mark(); tellTv(true); lastPing = Date.now(); }
+      else if (Date.now() - lastPing > 1000) { lastPing = Date.now(); tellTv(true); }
+    } else if (wasOpen) {
+      wasOpen = false; clearMarks(); tellTv(false);
+    }
+  }
+  function handle(key, repeat) {
+    var m = modal(); if (!m) return false;
+    var b = btns(); if (!b.length) return false;
+    if (!wasOpen) sync();
+    if (key === 'Enter') {
+      if (repeat) return true;
+      var now = Date.now();
+      if (now - shownAt < 700) return true;
+      if (now - lastOk < 400) return true;
+      lastOk = now;
+      if (sel >= b.length) sel = 0;
+      try { b[sel].click(); } catch (e) {}
+      return true;
+    }
+    if (key === 'ArrowLeft' || key === 'ArrowUp') sel = Math.max(0, sel - 1); else sel = Math.min(b.length - 1, sel + 1);
+    mark();
+    return true;
+  }
+  window.__updModalKey = handle;
+  window.addEventListener('keydown', function (e) {
+    if (!modal() || !btns().length) return;
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    var k = e.key;
+    if (!k || k === 'Unidentified' || k === 'Dead') k = KC[e.keyCode] || k;
+    if (k === 'Select' || k === 'OK') k = 'Enter';
+    if (k !== 'ArrowUp' && k !== 'ArrowDown' && k !== 'ArrowLeft' && k !== 'ArrowRight' && k !== 'Enter') return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    handle(k, !!e.repeat);
+  }, true);
+  window.addEventListener('message', function (ev) {
+    var d = ev.data;
+    if (!d || d.source !== 'umitmod-tv' || d.type !== 'upd-modal-key') return;
+    var f = document.getElementById('tvIframe');
+    if (f && ev.source !== f.contentWindow) return;
+    handle(d.key, !!d.repeat);
+  });
+  try {
+    var st = document.createElement('style');
+    st.id = 'updGateCss';
+    st.textContent =
+      '#liveUpdateConfirmModal .perf-modal-btn[data-tvsel="1"]{outline:3px solid #fff!important;outline-offset:3px!important;transform:scale(1.06)!important;filter:brightness(1.15)!important;box-shadow:0 0 0 7px rgba(0,170,255,.6),0 6px 20px rgba(0,0,0,.45)!important;transition:transform .12s ease,box-shadow .12s ease}' +
+      '#liveUpdateConfirmModal .perf-modal-btn:focus:not([data-tvsel="1"]){outline:none!important;transform:none!important;filter:none!important}';
+    (document.head || document.documentElement).appendChild(st);
+  } catch (e) {}
+  function boot() {
+    try {
+      var m = document.getElementById('liveUpdateConfirmModal');
+      if (m && window.MutationObserver) new MutationObserver(sync).observe(m, { attributes: true, attributeFilter: ['class'] });
+    } catch (e) {}
+    sync();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+  setInterval(sync, 500);
+})();
+</script>
   <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://firebaseio.com" crossorigin>
   <!-- [fix: "login bazen 15-20sn'de açılıyor"] KÖK NEDEN: Gerçek RTDB instance'ı
@@ -65926,7 +66029,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!tvOpen()) return;
         var um = updModal();
         if (um) { // güncelleme modalı açık: odağı iframe'e geri verme, modalda tut
-          var ae9 = document.activeElement, yb = byId('liveUpdateConfirmYes');
+          var ae9 = document.activeElement, yb = um.querySelector('[data-tvsel="1"]') || byId('liveUpdateConfirmYes');
           if (!(ae9 && um.contains(ae9)) && yb) { try { yb.focus({ preventScroll: true }); } catch (err) {} }
           return;
         }
