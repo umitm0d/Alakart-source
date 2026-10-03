@@ -4256,6 +4256,13 @@
                     console.warn('Could not save theme:', e);
                 }
 
+                // [fix: "Radyo tema senkronizasyonda radyonun teması değişmiyor"] Store gömülüyken Store teması
+                // önceliklidir: radyonun kendi tema seçimi (ve applyTheme'in sonraki çağrıları) onu ezmez.
+                if (window.__umitStorePalette) {
+                    this.applyStorePalette(window.__umitStorePalette);
+                    return;
+                }
+
                 // [store mini-player köprüsü] Seçilen temanın ana renklerini
                 // üst pencereye (Umitm0dstore.html) bildir ki oradaki mini
                 // player da aynı tema rengini kullanabilsin.
@@ -4267,6 +4274,34 @@
                         secondary: theme.colors.secondary,
                         surface: theme.colors.surface
                     }, '*');
+                } catch (e) {}
+            }
+
+            // Store'dan gelen palet ({primary,secondary,bg,panel,text,textSecondary,light}) → radyo CSS değişkenleri
+            applyStorePalette(p) {
+                if (!p || !p.primary || !p.bg || !p.panel) return;
+                const hx = h => { const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(String(h || '').trim()); return m ? [parseInt(m[1],16), parseInt(m[2],16), parseInt(m[3],16)] : null; };
+                const mix = (a, b, t) => { const A = hx(a), B = hx(b); if (!A || !B) return a; return '#' + [0,1,2].map(i => ('0' + Math.max(0, Math.min(255, Math.round(A[i] + (B[i] - A[i]) * t))).toString(16)).slice(-2)).join(''); };
+                const light = p.light === true;
+                const sec = p.secondary || p.primary;
+                const text = p.text || (light ? '#1a1a1a' : '#ffffff');
+                const text2 = p.textSecondary || (light ? '#4a4a4a' : '#b0b0c0');
+                const root = document.documentElement;
+                const v = {
+                    '--primary-color': p.primary,
+                    '--primary-dark': mix(p.primary, '#000000', 0.2),
+                    '--secondary-color': sec,
+                    '--background': p.bg,
+                    '--surface': p.panel,
+                    '--surface-light': mix(p.panel, '#ffffff', 0.07),
+                    '--surface-hover': mix(p.panel, '#ffffff', 0.14),
+                    '--text-primary': text,
+                    '--text-secondary': text2
+                };
+                Object.keys(v).forEach(k => root.style.setProperty(k, v[k]));
+                this._colCache = null; // spektrum/canvas renk önbelleğini hemen yenile
+                try {
+                    window.parent.postMessage({ source: 'umitradio-iframe', type: 'radio-theme', primary: p.primary, secondary: sec, surface: p.panel }, '*');
                 } catch (e) {}
             }
             
@@ -9392,6 +9427,15 @@ getItemsPerRow() {
         // Initialize app when DOM is loaded
         document.addEventListener('DOMContentLoaded', () => {
             window.radioApp = new RadioApp();
+            // [fix: Store tema senkronu] Store, tema değişince / iframe yüklenince {type:'theme', palette} yollar.
+            window.addEventListener('message', function (ev) {
+                const d = ev.data;
+                if (!d || d.source !== 'umitmod-store' || d.type !== 'theme') return;
+                if (!d.palette || !d.palette.primary) return;
+                window.__umitStorePalette = d.palette;
+                try { window.radioApp && window.radioApp.applyStorePalette(d.palette); } catch (e) {}
+            });
+            try { window.parent && window.parent !== window && window.parent.postMessage({ source: 'umitmod-radio', type: 'theme-request' }, '*'); } catch (e) {}
             // [Store mini-modal entegrasyonu] Üst sayfadaki (Umitm0dstore.html)
             // mini radyo modalı, gerçek oynatma/kanal listesi mantığına hiç
             // dokunmadan bu iframe'e komut gönderebilsin diye basit bir
