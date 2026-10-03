@@ -62850,6 +62850,34 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             return;
           }
         }
+        if (tvLevel === 1) {
+          // (a) yayının üstünde TV İzle'nin kendi katmanı (ayarlar, modal, menü...) açıksa yalnızca onu kapat
+          let __layerClosed = false;
+          try {
+            const fl = document.getElementById('tvIframe');
+            const wl = fl && fl.contentWindow;
+            if (wl && typeof wl.__umitUiLayerOpen === 'function' && wl.__umitUiLayerOpen() && typeof wl.__umitCloseTopLayer === 'function') {
+              __layerClosed = !!wl.__umitCloseTopLayer();
+            }
+          } catch (e) {}
+          if (__layerClosed) {
+            pushDebugLog('info', 'popstate(ana): TV İzle katmanı kapatıldı, TV İzle/tam ekran korunuyor');
+            try { history.pushState({ umitModalGuard: true, tvLevel: pwaTvGuardCount }, ''); } catch (e) {}
+            try { const fl2 = document.getElementById('tvIframe'); if (fl2) fl2.focus(); } catch (e) {}
+            return;
+          }
+          // (b) tam ekrandaysa (ya da tarayıcı Geri'yi tam ekran çıkışı diye az önce yuttuysa): sadece tam ekrandan çık
+          const __fsNow = !!(window.tvIframeIsFs && window.tvIframeIsFs());
+          const __fsJustLost = (Date.now() - (window.__tvFsLostT || 0)) < 900;
+          if (__fsNow || __fsJustLost) {
+            pushDebugLog('info', "popstate(ana): TV İzle tam ekrandan çıkılıyor, TV İzle kapatılmıyor");
+            if (__fsNow && window.tvExitFullscreenFromBack) window.tvExitFullscreenFromBack();
+            window.__tvFsLostT = 0;
+            try { history.pushState({ umitModalGuard: true, tvLevel: pwaTvGuardCount }, ''); } catch (e) {}
+            try { const fl3 = document.getElementById('tvIframe'); if (fl3) fl3.focus(); } catch (e) {}
+            return;
+          }
+        }
         if (tvLevel === 1 && typeof closeTv === 'function') {
           pushDebugLog('info', "popstate(ana): TV İzle'den mağazaya dönülüyor");
           // [fix: "geri tuşuna basınca çıkış yapılıyor ama arkada hâlâ
@@ -64963,6 +64991,48 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
          tuşu tarayıcıdan kilitlenir (Keyboard Lock; destekleyen Chromium WebView/Chrome'da tam ekran çıkışını
          engeller), (2) üst sayfaya düşen Geri/Esc tuşu yalnızca sesli komutu durdurur, (3) popstate (donanım
          Geri) TV'yi kapatmaz, (4) tarayıcı yine de tam ekrandan çıkardıysa tam ekran geri istenir. */
+      /* [fix: "TV İzle tam ekran açılırken Geri'ye basınca tam ekrandan çıkmak yerine TV İzle'den çıkıyor"]
+         Geri tuşu popstate olarak geliyordu ve TV İzle açıkken (liste/menü/sesli komut yoksa) doğrudan closeTv()
+         çalışıyordu; tam ekran hiç dikkate alınmıyordu. Artık: önce yayının üstündeki katman kapanır, sonra tam
+         ekran kapanır (TV İzle açık kalır), TV İzle'den çıkış ancak tam ekranda DEĞİLKEN olan Geri ile olur. */
+      window.__tvFsLostT = 0; window.__tvFsOwnExitT = 0;
+      let __tvWasFs = false;
+      function tvStoreIsFs() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+      function tvIframeIsFs() {
+        try {
+          const f = document.getElementById('tvIframe');
+          const d = f && f.contentDocument;
+          const root = d && d.documentElement;
+          if (root && root.classList.contains('fs-fallback')) return true;
+          if (d && (d.fullscreenElement || d.webkitFullscreenElement)) return true;
+        } catch (e) {}
+        return tvStoreIsFs();
+      }
+      function tvExitFullscreenFromBack() {
+        window.__tvFsOwnExitT = Date.now();
+        try {
+          const f = document.getElementById('tvIframe');
+          const w = f && f.contentWindow, d = f && f.contentDocument;
+          const root = d && d.documentElement;
+          const iframeFs = !!((root && root.classList.contains('fs-fallback')) || (d && (d.fullscreenElement || d.webkitFullscreenElement)));
+          // iframe kendi tam ekran düğmesiyle (toggle) kapanır: fs-fallback sınıfı + kendi tam ekranı birlikte temizlenir
+          if (iframeFs && w && typeof w.doFullscreen === 'function') w.doFullscreen();
+        } catch (e) {}
+        try {
+          if (tvStoreIsFs()) {
+            const r = document.exitFullscreen ? document.exitFullscreen() : (document.webkitExitFullscreen ? document.webkitExitFullscreen() : null);
+            if (r && typeof r.catch === 'function') r.catch(() => {});
+          }
+        } catch (e) {}
+        try { window.tvNotifyIframeFullscreenState && window.tvNotifyIframeFullscreenState(); } catch (e) {}
+      }
+      window.tvIframeIsFs = tvIframeIsFs; window.tvExitFullscreenFromBack = tvExitFullscreenFromBack;
+      document.addEventListener('fullscreenchange', function () {
+        const now = tvStoreIsFs();
+        // Tarayıcı Geri'yi tam ekran çıkışı olarak yuttuysa (kendi çağrımız değilse) birazdan gelecek popstate'i işaretle
+        if (__tvWasFs && !now && (Date.now() - window.__tvFsOwnExitT) > 1500 && (function () { const v = document.getElementById('tvView'); return !!v && getComputedStyle(v).display !== 'none'; })()) window.__tvFsLostT = Date.now();
+        __tvWasFs = now;
+      });
       window.__tvVoiceOn = false; window.__tvVoiceT = 0;
       window.__tvVoiceBusy = function (ms) { return !!window.__tvVoiceOn || (Date.now() - (window.__tvVoiceT || 0)) < (ms || 1200); };
       function tvViewVisibleForVoice() { const v = document.getElementById('tvView'); return !!v && getComputedStyle(v).display !== 'none'; }
