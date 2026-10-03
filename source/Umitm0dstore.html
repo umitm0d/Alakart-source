@@ -20607,6 +20607,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         badge.textContent = String(remaining);
       }, 1000);
     }
+    function focusLiveUpdateModal() {
+      const m = document.getElementById('liveUpdateConfirmModal');
+      if (!m || !m.classList.contains('show')) return;
+      const ae = document.activeElement;
+      if (ae && m.contains(ae)) return; // odak zaten modalda
+      try { // TV iframe'inin iç belgesi odağı tutuyorsa bırak
+        const f = document.getElementById('tvIframe');
+        const d = f && f.contentDocument;
+        if (d && d.activeElement && d.activeElement.blur) d.activeElement.blur();
+      } catch (e) {}
+      try { document.getElementById('liveUpdateConfirmYes')?.focus({ preventScroll: true }); } catch (e) {}
+    }
+    window.focusLiveUpdateModal = focusLiveUpdateModal;
     function showLiveUpdateConfirm(remoteVersion) {
       const modal = document.getElementById('liveUpdateConfirmModal');
       if (!modal) { // modal DOM'da yoksa eski (otomatik) davranışa düş
@@ -20626,9 +20639,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // ama gösterme anını burada elimizle de garantiliyoruz (bkz. perfModal
       // ile aynı desen), TVBox'ta bazı WebView'lerde MutationObserver
       // tetiklenmesi bir sonraki frame'e kayabiliyor.
-      requestAnimationFrame(() => {
-        document.getElementById('liveUpdateConfirmYes')?.focus();
-      });
+      /* [fix: "güncelle modalı çıkınca butonlara odak gelmiyor, seçim yapamıyorum"]
+         KÖK NEDEN: Tek seferlik rAF odağı, tam ekrandan çıkış (async) ve TV iframe'inin odak bekçisi
+         tarafından geri alınıyordu; odak iframe'de kalınca da TV tuş rölesi ok/OK tuşlarını TV'ye
+         aktarıp modal butonlarına hiç ulaştırmıyordu. Artık odak birkaç kez (rAF + 80/250/600/1200 ms)
+         doğrulanıp verilir, TV iframe'inin iç odağı bırakılır ve (bkz. #tvView tuş rölesi) modal
+         açıkken ok/OK tuşları doğrudan "Güncelle"/"Sonra" butonlarını yönetir. */
+      focusLiveUpdateModal();
+      requestAnimationFrame(focusLiveUpdateModal);
+      [80, 250, 600, 1200].forEach(ms => setTimeout(focusLiveUpdateModal, ms));
       // Geri sayım çubuğunu baştan başlat (animation restart hilesi: class
       // kaldırılıp reflow tetiklenip tekrar eklenir).
       const bar = document.getElementById('liveUpdateConfirmProgressBar');
@@ -20647,6 +20666,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     function hideLiveUpdateConfirm(animated) {
       clearLiveUpdateAutoDismissTimer();
+      // Modal kapanınca kumanda odağı TV İzle'ye geri dönsün (odak bekçisi)
+      setTimeout(() => { try { window.__tvEnsureFocusSoon && window.__tvEnsureFocusSoon(); } catch (e) {} }, 560);
       const modal = document.getElementById('liveUpdateConfirmModal');
       if (!modal) return;
       const content = modal.querySelector('.perf-modal-content');
@@ -65810,6 +65831,39 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if ((!key || key === 'Unidentified' || key === 'Dead') && KC[e.keyCode]) key = KC[e.keyCode];
         return key;
       }
+      /* [fix: güncelleme modalında odak/seçim] TV İzle açıkken #liveUpdateConfirmModal görünürse ok/OK tuşları
+         TV'ye aktarılmaz; "Güncelle" / "Sonra" butonlarını doğrudan bu blok yönetir (modal içi odak
+         yoksa ilk tuş butona odak verir, sonra ←/→/↑/↓ butonlar arası gezer, OK seçer). */
+      function updModal() {
+        var m = byId('liveUpdateConfirmModal');
+        return (m && m.classList.contains('show')) ? m : null;
+      }
+      var updLastOk = 0;
+      function updModalKey(e, key) {
+        var m = updModal(); if (!m) return false;
+        var isOkKey = (key === 'Enter' || key === 'Select' || key === 'OK');
+        var isArrowKey = (key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowRight');
+        if (!isOkKey && !isArrowKey) return false;
+        var btns = [byId('liveUpdateConfirmYes'), byId('liveUpdateConfirmNo')].filter(function (b) { return b && visible(b); });
+        if (!btns.length) return false;
+        e.preventDefault(); e.stopImmediatePropagation();
+        var ae = document.activeElement, i = btns.indexOf(ae);
+        if (i < 0) { // odak modalın dışında: önce butona al (bu basış seçim yapmaz)
+          try {
+            var f = frame(), d = f && f.contentDocument;
+            if (d && d.activeElement && d.activeElement.blur) d.activeElement.blur();
+          } catch (err) {}
+          try { btns[0].focus({ preventScroll: true }); } catch (err) {}
+          return true;
+        }
+        if (isOkKey) {
+          var now = Date.now(); if (now - updLastOk < 400) return true; // çift OK'u yut
+          updLastOk = now; btns[i].click(); return true;
+        }
+        var next = (key === 'ArrowLeft' || key === 'ArrowUp') ? i - 1 : i + 1;
+        if (next >= 0 && next < btns.length) { try { btns[next].focus({ preventScroll: true }); } catch (err) {} }
+        return true;
+      }
 
       // ---- Tuş rölesi (window capture: Store'un tüm diğer yakalayıcılarından önce) ----
       window.addEventListener('keydown', function (e) {
@@ -65817,6 +65871,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (e.ctrlKey || e.altKey || e.metaKey) return;
         var f = frame(); if (!f) return;
         var key = normKey(e);
+        if (updModal() && updModalKey(e, key)) return; // güncelleme modalı açık: tuşlar modalındır
         if (!key || !Object.prototype.hasOwnProperty.call(RELAY, key)) return;
         var ae = document.activeElement;
         // NOT: ae === f olsa bile tuş ÜST sayfaya geldiyse iframe iç belgesi odakta değildir → aktar.
@@ -65824,6 +65879,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (tbFocused && key !== 'ArrowDown') return; // toolbar'da normal gezinme
         if (layerOwnsFocus(ae)) return;               // Store'un kendi büyük katmanı
         if (isTyping(ae) && !hiddenBehindTv(ae)) return; // görünen yazı alanı
+        /* [fix: kanal ara / kategori ara'da klavye açılmıyor] Tuş üst sayfaya geldiyse iframe iç belgesi odakta
+           değildir; OK'u sentetik olay olarak iletmek ekran klavyesini açmaz (kullanıcı jesti yok). İframe'in iç
+           odağı bir metin kutusuysa klavye GERÇEK tuş olayının içinden doğrudan açtırılır. */
+        if (key === 'Enter' || key === 'Select' || key === 'OK') {
+          try {
+            var iw = f.contentWindow, idoc = f.contentDocument, iae = idoc && idoc.activeElement;
+            if (iae && iae.tagName === 'INPUT' && typeof iw.__umitOpenIme === 'function' &&
+                ['button', 'checkbox', 'radio', 'range', 'color', 'file', 'submit', 'reset', 'image'].indexOf((iae.type || '').toLowerCase()) < 0 &&
+                !(iae.__imeOpen && iae.value)) {
+              e.__tvRelayed = true;
+              e.preventDefault(); e.stopImmediatePropagation();
+              focusFrame(f);
+              iw.__umitOpenIme(iae);
+              return;
+            }
+          } catch (err) {}
+        }
         e.__tvRelayed = true;
         e.preventDefault(); e.stopImmediatePropagation();
         if (ae && !isBlank(ae) && ae !== f && !tbFocused && ae.blur) { try { ae.blur(); } catch (err) {} }
@@ -65836,6 +65908,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // ---- Odak bekçisi: odak kaybolursa iframe'e geri ver ----
       function ensureFocus() {
         if (!tvOpen()) return;
+        var um = updModal();
+        if (um) { // güncelleme modalı açık: odağı iframe'e geri verme, modalda tut
+          var ae9 = document.activeElement, yb = byId('liveUpdateConfirmYes');
+          if (!(ae9 && um.contains(ae9)) && yb) { try { yb.focus({ preventScroll: true }); } catch (err) {} }
+          return;
+        }
         var f = frame(); if (!f) return;
         var ae = document.activeElement;
         if (inVisibleToolbar(ae)) return; // kullanıcı üst çubukta gezinirken çalma
@@ -65846,6 +65924,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try { if (f.contentDocument && !f.contentDocument.hasFocus()) f.contentWindow.focus(); } catch (e) {}
       }
       function ensureSoon() { setTimeout(ensureFocus, 40); setTimeout(ensureFocus, 300); setTimeout(ensureFocus, 900); }
+      window.__tvEnsureFocusSoon = ensureSoon;
       ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (n) {
         document.addEventListener(n, ensureSoon);
         var f0 = byId('tvIframe');
@@ -65898,6 +65977,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         var d = ev.data;
         if (!d || d.source !== 'umitmod-tv' || d.type !== 'focus-me') return;
         if (!tvOpen()) return;
+        if (updModal()) return; // güncelleme modalı açıkken TV odağı geri çalmasın
         var f = frame(); if (f) focusFrame(f);
       });
     })();
