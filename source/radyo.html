@@ -6713,9 +6713,45 @@
                 this._imeGuardUntil = 0;
                 this._imeLastH = window.innerHeight;
                 const _si = this.searchInput;
-                _si.addEventListener('focus', () => { this._imeGuardUntil = performance.now() + 700; this._imeLastH = window.innerHeight; });
-                _si.addEventListener('blur', () => { this._imeGuardUntil = 0; });
-                _si.addEventListener('click', () => { this._imeGuardUntil = performance.now() + 6000; });
+                // [fix TV: kumandayla "Radyo ara" kutusuna gelince ekran klavyesi
+                // kendiliğinden açılıp sayfayı kaplıyor] D-pad odağı kutuya gelir
+                // gelmez updateFocusMode() input.focus() çağırıyor ve Android TV
+                // klavyesi hemen açılıyordu. Artık kutu varsayılan olarak
+                // salt-okunur (readonly + inputmode=none): odak/vurgu görünür ama
+                // klavye AÇILMAZ. Klavye sadece OK/Enter'a basınca (veya
+                // dokunma/tıklama ile) açılır; Enter/blur sonrası tekrar kilitlenir.
+                this._searchLock = (refocus) => {
+                    _si.__unlocking = true;
+                    _si.readOnly = true;
+                    _si.setAttribute('inputmode', 'none');
+                    this._imeGuardUntil = 0;
+                    if (refocus && document.activeElement === _si) { _si.blur(); _si.focus(); }
+                    _si.__unlocking = false;
+                };
+                this._searchUnlock = () => {
+                    _si.__unlocking = true;
+                    _si.readOnly = false;
+                    _si.setAttribute('inputmode', 'text');
+                    // blur + focus: zaten odaktaki kutuda klavyeyi gerçekten açtırır
+                    try { _si.blur(); } catch (e) {}
+                    try { _si.focus(); } catch (e) {}
+                    _si.__unlocking = false;
+                    this._imeGuardUntil = performance.now() + 6000;
+                    this._imeLastH = window.innerHeight;
+                };
+                this._searchLock(false);
+                _si.addEventListener('focus', () => {
+                    if (_si.readOnly) return; // sadece gezinme: klavye yok, ok tuşları gezinmeye devam etsin
+                    this._imeGuardUntil = performance.now() + 700; this._imeLastH = window.innerHeight;
+                });
+                _si.addEventListener('blur', () => {
+                    this._imeGuardUntil = 0;
+                    if (!_si.__unlocking) this._searchLock(false);
+                });
+                _si.addEventListener('click', () => {
+                    if (_si.readOnly) { this._searchUnlock(); return; } // dokunma/fare: klavyeyi aç
+                    this._imeGuardUntil = performance.now() + 6000;
+                });
                 _si.addEventListener('input', () => { this._imeGuardUntil = performance.now() + 6000; });
                 window.addEventListener('resize', () => {
                     if (document.activeElement !== _si) return;
@@ -6932,6 +6968,7 @@
                             clearTimeout(this._searchDebounceTimer);
                             this.searchChannels(this.searchInput.value);
                             this._imeGuardUntil = 0;
+                            if (this._searchLock) this._searchLock(true); // klavyeyi kapat, odak kutuda kalsın
                             return;
                         }
                         if (e.key === 'Escape') { this._imeGuardUntil = 0; }
@@ -7312,8 +7349,12 @@ getItemsPerRow() {
                         break;
                     case 'Enter':
                         this.playKeySound();
-                        // Enter: Arama yap
-                        this.searchChannels(this.searchInput.value);
+                        // Enter: kutu kilitliyse klavyeyi aç, değilse arama yap
+                        if (this.searchInput.readOnly && this._searchUnlock) {
+                            this._searchUnlock();
+                        } else {
+                            this.searchChannels(this.searchInput.value);
+                        }
                         break;
                     case 'Escape':
                     case 'Backspace':
@@ -7460,6 +7501,7 @@ getItemsPerRow() {
                         break;
                     case 'search':
                         if (this.searchInput) {
+                            if (this._searchLock && !this.searchInput.readOnly) this._searchLock(false);
                             this.searchInput.focus();
                             this.searchInput.parentElement.classList.add('focused');
                         }
