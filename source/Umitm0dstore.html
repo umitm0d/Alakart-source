@@ -17984,7 +17984,14 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
       heroBannerActiveIndex = ((index % total) + total) % total;
       heroBannerUpdateStackTransforms();
     }
-    function heroBannerNext() { heroBannerGoTo(heroBannerActiveIndex + 1); }
+    function heroBannerNext() {
+      // [perf] Sekme arka plandayken ya da hero başka bir sekme yüzünden gizliyken
+      // (Forum/TV/CS-Ümit...) transform güncellemesi yapma.
+      if (document.hidden) return;
+      const hs = document.getElementById('heroBannerSlider');
+      if (!hs || hs.offsetParent === null) return;
+      heroBannerGoTo(heroBannerActiveIndex + 1);
+    }
     function heroBannerPrev() { heroBannerGoTo(heroBannerActiveIndex - 1); }
     function heroBannerStartAuto() {
       if (heroBannerAutoTimer) clearInterval(heroBannerAutoTimer);
@@ -58505,17 +58512,47 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // hiç reflow tetiklenmiyor, sadece ilk basışta ve gerçek bir değişiklik
       // sonrası hesaplanıyor.
       function invalidatePageGridCache() { pageGridDirty = true; }
+      // [perf/TV] Eskiden body altındaki HER style/class değişimi (hero banner
+      // transform'u, kayan yazı, geri sayım, toast, spinner...) ızgarayı "kirli"
+      // yapıyordu; bir sonraki ok tuşunda tüm sayfa yeniden hesaplanıyordu
+      // (querySelectorAll + getComputedStyle + getBoundingClientRect = forced
+      // reflow). Artık sadece ızgarayı gerçekten etkileyebilecek değişimler
+      // işaretleniyor: odaklanabilir eleman (veya içinde odaklanabilir olan
+      // kapsayıcı) değişimleri, eleman ekleme/çıkarma ve disabled/tabindex.
+      const GRID_NOISY_SEL = '#marqueeBar, #heroBannerTrack, .toast-notification, #toastContainer, #userOnlineToast';
+      function gridMutationRelevant(m) {
+        const t = m.target;
+        if (!t || t.nodeType !== 1) return m.type === 'childList' && !!t;
+        try { if (t.closest(GRID_NOISY_SEL)) return false; } catch (e) {}
+        if (m.type === 'attributes') {
+          if (m.attributeName === 'disabled' || m.attributeName === 'tabindex') return true;
+          // style/class: yalnız odaklanabilir eleman ya da içinde odaklanabilir olan kapsayıcı
+          try { return t.matches(FOCUSABLE_SEL) || !!t.querySelector(FOCUSABLE_SEL); } catch (e) { return true; }
+        }
+        return true; // childList: ekleme/çıkarma daima ızgarayı etkileyebilir
+      }
       if (window.MutationObserver) {
-        new MutationObserver(() => { pageGridDirty = true; }).observe(document.body, {
+        new MutationObserver((muts) => {
+          if (pageGridDirty) return;
+          for (let i = 0; i < muts.length; i++) {
+            if (gridMutationRelevant(muts[i])) { pageGridDirty = true; return; }
+          }
+        }).observe(document.body, {
           childList: true, subtree: true, attributes: true,
           attributeFilter: ['style', 'class', 'disabled', 'tabindex']
         });
       }
+      // D-pad'in kendi tetiklediği scroll ızgarayı bozmaz (satırların birbirine
+      // göre konumu değişmez) — bu scroll'lar ızgarayı geçersiz kılmasın.
+      window.__umitDpadScrollUntil = 0;
       // Scroll/resize sonrası da konumlar değiştiği için (getBoundingClientRect
       // viewport-göreceli) önbellek geçersiz sayılmalı — ama bunlar sık
       // tetiklendiğinden ağır bir işlem yapmadan sadece bayrağı işaretliyoruz,
       // gerçek yeniden hesaplama yalnızca bir sonraki d-pad basışında olur.
-      window.addEventListener('scroll', invalidatePageGridCache, { passive: true });
+      window.addEventListener('scroll', () => {
+        if (performance.now() < window.__umitDpadScrollUntil) return;
+        pageGridDirty = true;
+      }, { passive: true });
       window.addEventListener('resize', invalidatePageGridCache, { passive: true });
       function getPageGrid() {
         const now = performance.now();
@@ -58629,6 +58666,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         else if (e.key === 'ArrowDown' && ri < grid.length - 1) target = grid[ri + 1].items[Math.min(ci, grid[ri + 1].items.length - 1)].el;
         else if (e.key === 'ArrowUp' && ri > 0) target = grid[ri - 1].items[Math.min(ci, grid[ri - 1].items.length - 1)].el;
         if (!target) return;
+        window.__umitDpadScrollUntil = performance.now() + 450;
         e.preventDefault();
         target.focus();
         // TV proxy textarea'larında (forum mesaj kutuları) focus() hemen
@@ -61451,6 +61489,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // durumu 0'dan 1'e her geçtiğinde TEK bir history guard'ı ekliyoruz.
       // (Yukarıdaki not: derinlik artık tutulmuyor, bkz. pushBackGuardState.)
       let pwaAnyModalWasVisible = false;
+      // [perf] 35+ modal için ayrı MutationObserver var; her tetiklemede
+      // findVisibleBackClosable() onlarca getComputedStyle/getBoundingClientRect
+      // çağırıyor. Aynı mikro-görevde gelen tetiklemeler tek hesaplamaya iniyor.
+      let pwaModalRecomputeQueued = false;
+      function pwaRecomputeModalVisibilityBatched() {
+        if (pwaModalRecomputeQueued) return;
+        pwaModalRecomputeQueued = true;
+        Promise.resolve().then(() => { pwaModalRecomputeQueued = false; pwaRecomputeModalVisibility(); });
+      }
       function pwaRecomputeModalVisibility() {
         const anyVisible = !!findVisibleBackClosable();
         if (anyVisible && !pwaAnyModalWasVisible) {
@@ -61465,7 +61512,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       BACK_CLOSABLE_IDS.forEach(id => {
         const el = document.getElementById(id);
         if (!el) return;
-        const mo = new MutationObserver(pwaRecomputeModalVisibility);
+        const mo = new MutationObserver(pwaRecomputeModalVisibilityBatched);
         mo.observe(el, { attributes: true, attributeFilter: ['class', 'style'] });
       });
       // İlk yüklemede (ör. sayfa bir modal açıkken yenilendiyse) durumu senkronize et.
