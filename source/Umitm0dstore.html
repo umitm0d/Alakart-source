@@ -21661,12 +21661,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (done) return;
           done = true;
           observer.disconnect();
-          clearTimeout(safetyTimeoutId);
           resolve();
         };
         const observer = new MutationObserver(() => { if (isClosed()) finish(); });
         observer.observe(gate, { attributes: true, attributeFilter: ['style', 'class'] });
-        const safetyTimeoutId = setTimeout(finish, 3000);
+        // [fix: "login ekranı açıkken arkada TV sesi geliyor"] Eskiden burada 3sn'lik güvenlik
+        // zaman aşımı vardı ve süre dolunca gate HÂLÂ AÇIKKEN (giriş yok / onay bekliyor /
+        // erişim engelli / kontrol sürüyor) resolve olup openTv(true) tetikleniyordu -> TV sesi
+        // login ekranının arkasında çalıyordu. Artık gate gerçekten kapanana kadar beklenir;
+        // kapanmazsa TV hiç açılmaz. (safetyTimeoutId tanımı bilerek kaldırıldı.)
       });
     }
 
@@ -21935,6 +21938,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // QR/kod onay geçişi senaryosudur.
           if (!window.__umitFastTvOpened) {
             Promise.all([splashGonePromise, waitForAuthGateReallyClosed()]).then(() => {
+              // [fix] Gate kapanıp tekrar açıldıysa (ban/erişim engeli/çıkış) ya da oturum yoksa TV açılmasın.
+              try {
+                const __g = document.getElementById('authGate');
+                const __gClosed = !__g || __g.style.display === 'none' || __g.classList.contains('authGateClosed');
+                if (!__gClosed || !currentUser || window.__umitAccessLocked) return;
+              } catch (e) {}
               openTv(true);
               try { setTimeout(() => localStorage.removeItem('umitmodResumeTvAfterUpdate'), 15000); } catch (e) {}
             });
@@ -25627,7 +25636,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // aktif zamanlayıcıyı saklar; renderAuthUI HER çağrıldığında öncekini iptal eder ve
     // zamanlayıcının kendisi de çalıştığı anda banned/kicked durumunu son kez doğrular.
     let authWelcomeCloseTimer = null;
-    // Banlanan kullanıcı ekranı gördükten 5sn sonra uygulamayı kapatan zamanlayıcı
+    // Banlanan kullanıcı ekranı gördükten 10sn sonra uygulamayı kapatan zamanlayıcı
     // (bkz. renderAuthUI'nin banned dalı ve closeAppForBannedUser).
     let umitBanAutoCloseTimer = null;
     // WebView (App24/APK) kabuğunda gerçek bir tarayıcı sekmesi olmadığı için
@@ -25864,7 +25873,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             commentedAppIds = await dbGet('commentedAppIds', []);
             // Adım 1: Henüz hiçbir oturum yok — keşif sorgusunu göster.
             // Zaten tamamlandıysa (kullanıcı çıkış yapıp tekrar bu ekrana düştüyse) tekrar sorma.
-            if (!discoveryStepDone) {
+            if (!discoveryStepDone && !umitDevBlockActive()) {
               runDiscoveryStep();
             }
           }
@@ -27229,9 +27238,73 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function umitAccessBlockDefaults() {
       return { title: 'ERİŞİMİN ENGELLENDİ', text: "Bu hesapla ÜmitMod Store'a erişimin şu an kapalı." };
     }
+    // ---- Cihaz düzeyinde erişim engeli bayrağı (çerez + localStorage) ----
+    // Erişim engeli ekranı gösterilen cihaza engellenen uid yazılır. Oturum kapansa / sayfa
+    // yenilense bile bayrak durduğu sürece (çerez/localStorage silinmedikçe) her açılışta
+    // erişim engeli ekranı gösterilir. Engellenen hesap tekrar giriş yapıp engeli KALKMIŞ
+    // görürse bayrak silinir. Admin hesabı (ADMIN_EMAIL) bu kuraldan muaftır.
+    function umitDevBlockUid() {
+      let ls = '', ck = '';
+      try { ls = localStorage.getItem('umitmodDevBlock') || ''; } catch (e) {}
+      try { const m = /(?:^|;\s*)umitmodDevBlock=([^;]+)/.exec(document.cookie || ''); ck = m ? decodeURIComponent(m[1]) : ''; } catch (e) {}
+      const v = ls || ck;
+      if (v) {
+        // biri silinmişse diğerinden geri yükle
+        if (!ls) { try { localStorage.setItem('umitmodDevBlock', v); } catch (e) {} }
+        if (!ck) { try { document.cookie = 'umitmodDevBlock=' + encodeURIComponent(v) + '; max-age=31536000; path=/; SameSite=Lax'; } catch (e) {} }
+      }
+      return v;
+    }
+    function umitDevBlockSet(uid) {
+      if (!uid || umitDevBlockUid()) return; // ilk engellenen uid korunur
+      try { localStorage.setItem('umitmodDevBlock', uid); } catch (e) {}
+      try { document.cookie = 'umitmodDevBlock=' + encodeURIComponent(uid) + '; max-age=31536000; path=/; SameSite=Lax'; } catch (e) {}
+    }
+    function umitDevBlockClear() {
+      try { localStorage.removeItem('umitmodDevBlock'); } catch (e) {}
+      try { document.cookie = 'umitmodDevBlock=; max-age=0; path=/; SameSite=Lax'; } catch (e) {}
+      try { sessionStorage.removeItem('umitAccessRecheck'); } catch (e) {}
+    }
+    function umitDevBlockActive() {
+      try { return !!umitDevBlockUid() && sessionStorage.getItem('umitAccessRecheck') !== '1'; } catch (e) { return !!umitDevBlockUid(); }
+    }
     function umitBannedOrAccess(val, u) {
-      window.__umitAccessOnly = !!(val && val.accessBlocked === true && val.banned !== true && !(u && u.email === ADMIN_EMAIL));
-      return (val && val.banned === true) || window.__umitAccessOnly;
+      let accessOnly = !!(val && val.accessBlocked === true && val.banned !== true && !(u && u.email === ADMIN_EMAIL));
+      try {
+        const fu = umitDevBlockUid();
+        if (fu && u && u.uid && u.email !== ADMIN_EMAIL && !(val && val.banned === true) && !accessOnly) {
+          if (fu === u.uid) umitDevBlockClear();   // engellenen hesap, engeli kalkmış halde geri döndü
+          else accessOnly = true;                   // aynı cihazdan başka hesapla giriş: cihaz engelli
+        }
+      } catch (e) {}
+      window.__umitAccessOnly = accessOnly;
+      return (val && val.banned === true) || accessOnly;
+    }
+    // Oturum YOKKEN (çıkış yapılmış / çerezden tanındı) erişim engeli ekranını gösterir.
+    function umitShowDeviceBlockScreen() {
+      try { if (typeof umitFastTvAbort === 'function') umitFastTvAbort(); } catch (e) {}
+      try { if (typeof umitStopMediaBehindGate === 'function') umitStopMediaBehindGate(); } catch (e) {}
+      const gate = document.getElementById('authGate');
+      const content = document.getElementById('appContent');
+      const pending = document.getElementById('authGatePending');
+      if (!gate || !pending) return;
+      umitAccessInstallHooks();
+      gate.style.display = 'flex'; gate.classList.remove('authGateClosed');
+      gate.classList.add('umitAccessMode');
+      if (content) content.style.display = 'none';
+      pending.style.display = 'block';
+      pending.innerHTML = umitAccessBlockedHtml(null) + `
+        <div style="margin-top:16px; text-align:center;">
+          <button type="button" id="umitAccessRecheckBtn" style="background:none; border:none; color:#9a9aa8; font-size:11.5px; text-decoration:underline; cursor:pointer; padding:6px 10px;">Engel kalktıysa tekrar giriş yap</button>
+        </div>`;
+      document.getElementById('umitAccessRecheckBtn')?.addEventListener('click', () => {
+        try { sessionStorage.setItem('umitAccessRecheck', '1'); } catch (e) {}
+        location.reload();
+      });
+      window.__umitAccessLocked = true;
+      document.body.classList.add('umitAccessLocked');
+      umitAccessStopEverything();
+      if (!umitAccessGuardIv) umitAccessGuardIv = setInterval(umitAccessStopEverything, 1500);
     }
     let __umitAccessCfgRef = null;
     function umitEnsureAccessBlockCfg() {
@@ -27333,7 +27406,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }, 250);
       umitAccessCloseTimer = setTimeout(async () => {
         umitCancelAccessClose();
-        try { await signOutUser(); } catch (e) {}
+        // [değişti] Oturum KENDİLİĞİNDEN kapatılmıyor; sadece uygulama/site kapatılır.
+        // Tekrar açılışta oturum sürdüğü için (ya da cihaz bayrağı sayesinde) engel ekranı yine gelir.
         closeAppForBannedUser();
       }, UMIT_ACCESS_CLOSE_MS);
     }
@@ -27366,7 +27440,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               <div id="accessBlockTitleEl" style="color:#ff4d5e; font-size:22px; font-weight:800; letter-spacing:0.4px; line-height:1.3; white-space:pre-line; overflow-wrap:anywhere;">${escapeHtml(c.title || d.title)}</div>
               <div style="height:1px; margin:16px auto; width:70%; background:linear-gradient(90deg, transparent, rgba(255,77,94,0.6), transparent);"></div>
               <div id="accessBlockTextEl" style="color:#f3dcdf; font-size:14.5px; line-height:1.6; white-space:pre-line; overflow-wrap:anywhere; max-height:42vh; overflow-y:auto;">${escapeHtml(c.text || d.text)}</div>
-              <div style="margin-top:22px; font-size:12px; color:#ff9aa5;"><span id="accessCountdown" style="font-weight:800;">${left}</span> saniye içinde çıkış yapılacak</div>
+              <div style="margin-top:22px; font-size:12px; color:#ff9aa5;"><span id="accessCountdown" style="font-weight:800;">${left}</span> saniye içinde uygulama kapanacak</div>
               <div style="margin:10px -22px -22px; height:4px; background:rgba(255,255,255,0.06);">
                 <div style="height:100%; background:linear-gradient(90deg,#ff3b50,#ff7a86); transform-origin:left; animation:umitAccBar ${UMIT_ACCESS_CLOSE_MS}ms linear forwards; animation-delay:-${elapsed}s;"></div>
               </div>
@@ -27375,6 +27449,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           `;
     }
     function renderAuthUI(user, approved, banned, kicked, kickedUntil, kickReason, dbName, dbPhoto, banReason, wasGhost, ghostInfo) {
+      // [yeni] Oturum yok ama bu cihaz daha önce erişim engeliyle işaretlenmiş (çerez/localStorage):
+      // giriş ekranı yerine erişim engeli ekranı gösterilir.
+      if (!user) {
+        try { if (umitDevBlockActive()) { umitShowDeviceBlockScreen(); return; } } catch (e) {}
+      }
       // [hızlı TV başlangıcı] Arka plan kontrolünün sonucu: yalnızca "oturum var +
       // onaylı + banlı/kicklı değil + e-posta doğrulanmış" ise TV açık kalır; aksi
       // halde TV kapatılır ve aşağıdaki dal (login/onay bekliyor/ban/kick) gösterilir.
@@ -27422,6 +27501,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // çıkış yapıp farklı bir duruma geçerse, eskiden kurulmuş kapanma zamanlayıcısı
       // arkada çalışıp uygulamayı gereksiz/yanlış zamanda kapatmaz.
       if (umitBanAutoCloseTimer) { clearTimeout(umitBanAutoCloseTimer); umitBanAutoCloseTimer = null; }
+      // [fix] Onaylı-ama-gate-açık takılmasına karşı bekçi: her render'da iptal edilir, yalnızca
+      // onaylı dal kurar (bkz. aşağıdaki window.__umitApprovedGateWd).
+      if (window.__umitApprovedGateWd) { clearTimeout(window.__umitApprovedGateWd); window.__umitApprovedGateWd = null; }
       // GÜVENLİK KATMANI (EN ÜST, KOŞULSUZ): "Banlı kullanıcı birkaç saniyeliğine bile
       // içeri girebiliyor" sorunu — appContent'i açan çeşitli kod yolları (cihaz limiti
       // ekranı, forceNickname overlay'i vb.) banned kontrolünü kendi mantıklarında ayrı
@@ -27497,7 +27579,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           gatePending.style.display = 'block';
           const safeBanReason = banReason ? escapeHtml(banReason) : 'Belirtilmedi';
           if (window.__umitAccessOnly && gate) gate.classList.add('umitAccessMode');
-          if (window.__umitAccessOnly) umitAccessLockdown(true, user);
+          if (window.__umitAccessOnly) { umitAccessLockdown(true, user); umitDevBlockSet(user.uid); }
           gatePending.innerHTML = window.__umitAccessOnly ? umitAccessBlockedHtml(user) : `
             <div style="background:rgba(255,40,40,0.10); border:1px solid rgba(255,60,60,0.35); border-radius:16px; padding:22px 16px; text-align:center;">
               <i class="fas fa-ban" style="color:#ff2d2d; font-size:56px; margin-bottom:12px; display:block; text-shadow:0 0 18px rgba(255,45,45,0.55);"></i>
@@ -27523,7 +27605,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             umitSpeakBanNotice(dbName, banReason);
             playBanAlertSound();
           }
-          // YENİ: Banlanan kullanıcı ekranı gördükten 5 saniye sonra site/uygulama
+          // YENİ: Banlanan kullanıcı ekranı gördükten 10 saniye sonra site/uygulama
           // otomatik kapanır — banlı kişinin ekranda oyalanmasını/denemeye devam
           // etmesini engellemek için istendi. Her renderAuthUI çağrısı (approved/kicked
           // gibi başka bir dala geçiş) fonksiyonun en başındaki authWelcomeCloseTimer
@@ -27532,7 +27614,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // banned render edilirse (ör. .on('value') aynı veriyle iki kez tetiklenirse)
           // birden fazla zamanlayıcı birikmesin diye önce temizliyoruz.
           if (umitBanAutoCloseTimer) clearTimeout(umitBanAutoCloseTimer);
-          umitBanAutoCloseTimer = window.__umitAccessOnly ? null : setTimeout(() => { closeAppForBannedUser(); }, 5000);
+          umitBanAutoCloseTimer = window.__umitAccessOnly ? null : setTimeout(() => { closeAppForBannedUser(); }, 10000);
         }
       } else if (user && kicked) {
         // Kullanıcı admin tarafından geçici olarak atılmış: süre dolana kadar erişemesin.
@@ -27724,6 +27806,26 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (gate) { gate.style.display = 'none'; gate.classList.add('authGateClosed'); }
           if (content) content.style.display = '';
         }
+        // [fix: "engel kalkıp tekrar onaylandıktan sonra login ekranı kapanmıyor"] Onaylı kullanıcıda
+        // gate geçiş zamanlayıcısı (finishApproving*) üst üste gelen render'lar yüzünden iptal olup
+        // yeniden kurulamazsa gate sonsuza dek açık kalabiliyordu. 4sn sonra gate hâlâ açıksa DB'den
+        // TAZE durum okunur; hâlâ onaylı + ban/engel/kick yoksa gate zorla kapatılır.
+        window.__umitApprovedGateWd = setTimeout(() => {
+          window.__umitApprovedGateWd = null;
+          try {
+            const g = document.getElementById('authGate');
+            if (!g || g.style.display === 'none' || g.classList.contains('authGateClosed')) return;
+            if (!currentUser || currentUser.uid !== user.uid || !firebaseDB) return;
+            firebaseDB.ref('users/' + user.uid).once('value').then(snap => {
+              const v = snap.val() || {};
+              const ok = v.approved === true && v.banned !== true && v.accessBlocked !== true && !(Number(v.kickedUntil || 0) > Date.now());
+              if (!ok || !currentUser || currentUser.uid !== user.uid) return;
+              try { delete g.dataset.approving; delete g.dataset.approvingCloseScheduled; } catch (e) {}
+              g.style.display = 'none'; g.classList.add('authGateClosed');
+              const c = document.getElementById('appContent'); if (c) c.style.display = '';
+            }).catch(() => {});
+          } catch (e) {}
+        }, 4000);
       } else if (user && !approved) {
         // Giriş yapılmış (ve e-postası doğrulanmış), ama admin onayı bekliyor
         stopEmailVerifyPolling();
