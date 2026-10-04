@@ -25887,6 +25887,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             stopWatchingMyFollowing();
             stopPresence();
             stopWatchingSelfDevice(); // cihaz kaydı dinleyicisini kapat, aksi halde eski uid'e sızabilir
+            try { sessionStorage.removeItem('umitmodWelcomeShown'); } catch (e) {}
             // Çıkış yapıldı: bu cihazın senkronizasyon dinleyicisini kapat, aksi
             // halde bir sonraki (farklı hesapla) girişte eski uid'in referansı
             // sızıp yanlış hesabın komutlarını dinlemeye devam edebilir.
@@ -32892,6 +32893,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (chkData && chkData.ok && chkData.status === 'approved' && chkData.token) {
               stopTvQrPolling();
               if (statusEl) statusEl.innerHTML = '<i class="fas fa-check" style="color:#00ff88;"></i> Onaylandı, giriş yapılıyor...';
+              try { sessionStorage.setItem('umitmodWelcomeForce', '1'); } catch (e) {}
               await firebaseAuth.signInWithCustomToken(chkData.token);
               // Token doğrulanır doğrulanmaz QR/PIN formunu kaldırıp marka temalı
               // "onaylanıyor" geçişine dön — onAuthStateChanged'ın gerçek approved
@@ -33765,6 +33767,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (typeof onApproved === 'function') {
         try { await onApproved(approvedId); } catch (e) { console.warn('onApproved hatası', e); }
       }
+      try { sessionStorage.setItem('umitmodWelcomeForce', '1'); } catch (e) {}
       await firebaseAuth.signInWithCustomToken(data.token);
     }
 
@@ -35440,9 +35443,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }).sort((a, b) => b.score - a.score);
       return scored[0].v;
     }
+    // Konuşma motoru olmayan/sessiz kalan cihazlar (TV WebView'ları) için yedek: Türkçe TTS ses
+    // dosyasını <audio> ile çalar. Not: resmi olmayan Google Translate TTS uç noktası kullanılır;
+    // erişilemezse sessizce atlanır.
+    let __umitTtsStarted = false, __umitTtsFallbackTimer = null, __umitTtsAudio = null, __umitTtsAudioUsed = '';
+    function umitSpeakViaAudio(text) {
+      try {
+        if (!text || __umitTtsAudioUsed === text) return;   // aynı cümle iki kez çalmasın
+        __umitTtsAudioUsed = text;
+        setTimeout(() => { __umitTtsAudioUsed = ''; }, 20000);
+        const url = 'https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=tr&q=' + encodeURIComponent(String(text).slice(0, 180));
+        const a = new Audio(url);
+        a.volume = 0.95;
+        __umitTtsAudio = a;
+        const pr = a.play();
+        if (pr && pr.catch) pr.catch(() => {});
+      } catch (e) {}
+    }
     function umitSpeakWelcomeGreeting(greetingText) {
       try {
-        if (!('speechSynthesis' in window) || !greetingText) return;
+        if (!greetingText) return;
+        __umitTtsStarted = false;
+        if (!('speechSynthesis' in window)) {
+          try { if (localStorage.getItem('umitWelcomeVoiceEnabled') === '0') return; } catch (e0) {}
+          umitSpeakViaAudio(greetingText);
+          return;
+        }
         // Kullanıcı ses ayarından kapatmışsa (bkz. aşağıdaki tercih) konuşma.
         let voiceEnabled = true;
         try { voiceEnabled = localStorage.getItem('umitWelcomeVoiceEnabled') !== '0'; } catch (e) {}
@@ -35481,7 +35507,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             utter.rate = 0.96;
             utter.pitch = 0.80;
             utter.volume = 0.95;
+            utter.onstart = function () { __umitTtsStarted = true; if (__umitTtsAudio) { try { __umitTtsAudio.pause(); } catch (e3) {} } };
             window.speechSynthesis.speak(utter);
+            // [fix: TV] Birçok TV WebView'ında konuşma motoru yok ya da komutu sessizce yutuyor
+            // (onstart hiç gelmez). 1.8sn içinde başlamazsa ses dosyası (Audio) yedeğine geç.
+            if (attempt === 0 && !__umitTtsFallbackTimer) {
+              __umitTtsFallbackTimer = setTimeout(() => {
+                __umitTtsFallbackTimer = null;
+                if (!__umitTtsStarted && !window.speechSynthesis.speaking) umitSpeakViaAudio(greetingText);
+              }, 1800);
+            }
             // [fix] Samsung Internet'te speak() çağrısından hemen sonra bile
             // speechSynthesis.speaking bazen false/true arasında yanlış rapor
             // verebiliyor (motor henüz gerçekten başlamamışken). 250ms sonra
@@ -35504,7 +35539,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // daha deniyoruz — banner görsel olarak hâlâ ekranda olabileceği
         // için ses "geç ama tutarlı" gelir, tamamen kaybolmaz.
         let spokenViaGesture = false;
-        const gestureEvents = ['pointerdown', 'touchstart', 'click'];
+        const gestureEvents = ['pointerdown', 'touchstart', 'click', 'keydown'];
         function retryOnGesture() {
           if (spokenViaGesture) return;
           spokenViaGesture = true;
@@ -35548,8 +35583,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Artık bayrak gerçekten kontrol ediliyor: aynı sekmede ikinci çağrı
       // sessizce yok sayılır.
       try {
-        if (sessionStorage.getItem('umitmodWelcomeShown') === '1') return;
-        sessionStorage.setItem('umitmodWelcomeShown', '1');
+        // [fix: "TV loginlerde sesli hoşgeldin gelmiyor"] Eskiden bayrak sabit '1' idi ve hiç
+        // temizlenmiyordu: TV WebView'ı açık kaldığı sürece (çıkış yapıp QR/PIN ile tekrar girişte
+        // dahil) karşılama bir daha çalmıyordu. Artık bayrak kullanıcıya (uid) bağlı, çıkışta
+        // temizleniyor ve TV'de açık giriş (QR/PIN/kod) yapıldığında zorla çalıyor.
+        const wUid = (typeof currentUser !== 'undefined' && currentUser && currentUser.uid) || '1';
+        const forced = sessionStorage.getItem('umitmodWelcomeForce') === '1';
+        if (!forced && sessionStorage.getItem('umitmodWelcomeShown') === wUid) return;
+        sessionStorage.setItem('umitmodWelcomeShown', wUid);
+        sessionStorage.removeItem('umitmodWelcomeForce');
       } catch (e) { /* sessionStorage yoksa tekrar-önleme çalışmaz, yine de göster */ }
       const banner = document.getElementById('welcomeBanner');
       const avatarEl = document.getElementById('welcomeBannerAvatar');
