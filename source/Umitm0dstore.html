@@ -16964,6 +16964,29 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
   </div>
 
 
+  <!-- [erişim engeli] Cihaz işaretliyse (çerez/localStorage) splash ve giriş ekranı HİÇ görünmeden
+       engel ekranı senkron olarak açılır; asıl mantık ana script'te (umitShowDeviceBlockScreen) devralır. -->
+  <script>
+  (function () {
+    try {
+      var ls = '', ck = '';
+      try { ls = localStorage.getItem('umitmodDevBlock') || ''; } catch (e) {}
+      try { var m = /(?:^|;\s*)umitmodDevBlock=([^;]+)/.exec(document.cookie || ''); ck = m ? decodeURIComponent(m[1]) : ''; } catch (e) {}
+      if (!(ls || ck)) return;
+      try { if (sessionStorage.getItem('umitAccessRecheck') === '1') return; } catch (e) {}
+      var g = document.getElementById('authGate'), p = document.getElementById('authGatePending');
+      if (!g || !p) return;
+      window.__umitEarlyDevBlock = true;
+      var st = document.createElement('style'); st.id = 'umitAccessCss';
+      st.textContent = '#authGate.umitAccessMode > *:not(#authGatePending) { display: none !important; } #authGate.umitAccessMode { background: radial-gradient(120% 80% at 50% 0%, rgba(255,40,60,0.20), #09090d 60%) !important; justify-content: center; } #authGate.umitAccessMode #authGatePending { display: block !important; width: 100%; max-width: 400px; } @keyframes umitAccPulse { 0% { box-shadow: 0 0 0 0 rgba(255,59,80,0.55); } 70% { box-shadow: 0 0 0 22px rgba(255,59,80,0); } 100% { box-shadow: 0 0 0 0 rgba(255,59,80,0); } } @keyframes umitAccBar { from { transform: scaleX(1); } to { transform: scaleX(0); } } @keyframes umitAccIn { from { opacity: 0; transform: translateY(14px) scale(0.97); } to { opacity: 1; transform: none; } }';
+      document.head.appendChild(st);
+      var sp = document.getElementById('appSplashScreen'); if (sp) sp.style.display = 'none';
+      g.style.display = 'flex'; g.classList.add('umitAccessMode');
+      p.style.display = 'block';
+      p.innerHTML = '<div style="position:relative; overflow:hidden; text-align:center; padding:34px 22px 22px; border-radius:26px; background:linear-gradient(160deg, rgba(255,59,80,0.16), rgba(16,8,11,0.94) 55%); border:1px solid rgba(255,59,80,0.45); box-shadow:0 20px 60px rgba(255,40,60,0.22); animation:umitAccIn .45s ease both;"><div style="width:84px; height:84px; margin:0 auto 18px; border-radius:50%; display:flex; align-items:center; justify-content:center; background:radial-gradient(circle at 35% 30%, #ff6b7a, #d6213a 70%); animation:umitAccPulse 2s infinite;"><i class="fas fa-lock" style="color:#fff; font-size:34px;"></i></div><div id="accessBlockTitleEl" style="color:#ff4d5e; font-size:22px; font-weight:800; line-height:1.3;">ERİŞİMİN ENGELLENDİ</div><div style="height:1px; margin:16px auto; width:70%; background:linear-gradient(90deg, transparent, rgba(255,77,94,0.6), transparent);"></div><div id="accessBlockTextEl" style="color:#f3dcdf; font-size:14.5px; line-height:1.6;">Bu hesapla ÜmitMod Store\'a erişimin şu an kapalı.</div></div>';
+    } catch (e) {}
+  })();
+  </script>
   <div id="appContent" style="display:none;">
   <!-- Performans Modu Sorgu Modal -->
   <div class="perf-modal" id="perfModal">
@@ -27284,6 +27307,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (typeof firebaseDB !== 'undefined' && firebaseDB && currentUser && currentUser.uid === uid) {
           await firebaseDB.ref('blockedDevices/' + did).set({ uid: uid, at: firebase.database.ServerValue.TIMESTAMP });
         }
+        umitDevBlockMarkServer();
       } catch (e) {}
     }
     async function umitDevBlockForget() {
@@ -27304,24 +27328,92 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try { if (blockedUid) umitDevBlockSet(blockedUid); } catch (e) {}
       return had;
     }
+    // ---- Tarayıcılar arası cihaz parmak izi ----
+    // Aynı telefondaki farklı tarayıcılar farklı deviceId/çerez üretir; ortak olan donanım
+    // özelliklerinden (ekran, DPR, çekirdek sayısı, saat dilimi, GPU adı) bir özet çıkarılır.
+    // UYARI: kesin kimlik değildir; Worker tarafında IP eşleşmesiyle birlikte değerlendirilir.
+    async function umitDeviceFingerprint() {
+      try {
+        if (window.__umitFp) return window.__umitFp;
+        const sw = Math.min(screen.width, screen.height), sh = Math.max(screen.width, screen.height);
+        let gpu = '';
+        try {
+          const cv = document.createElement('canvas');
+          const gl = cv.getContext('webgl') || cv.getContext('experimental-webgl');
+          if (gl) {
+            const ext = gl.getExtension('WEBGL_debug_renderer_info');
+            gpu = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) || '');
+          }
+        } catch (e) {}
+        gpu = gpu.toLowerCase().replace(/angle|opengl es[^)]*|direct3d[^)]*|vulkan[^)]*|qualcomm|apple|nvidia|intel|arm\b|[(),]/g, ' ').replace(/\s+/g, ' ').trim();
+        let tz = ''; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
+        const raw = [sw + 'x' + sh, (Math.round((window.devicePixelRatio || 1) * 10) / 10), screen.colorDepth || 0,
+                     navigator.hardwareConcurrency || 0, tz, gpu].join('|');
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+        const hex = Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
+        window.__umitFp = hex;
+        return hex;
+      } catch (e) { return ''; }
+    }
+    // Worker'a "bu hesap engelli, bu cihazı işaretle" der (cihaz ID'si + parmak izi + IP özeti).
+    async function umitDevBlockMarkServer() {
+      try {
+        if (typeof deviceSyncEnabled !== 'function' || !deviceSyncEnabled() || !currentUser) return;
+        const idToken = await currentUser.getIdToken();
+        const deviceId = await getDeviceId();
+        const fp = await umitDeviceFingerprint();
+        await fetch(FORUM_PUSH_WORKER_URL, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'markDeviceBlocked', idToken, deviceId, fp })
+        });
+      } catch (e) {}
+    }
+    // Yerel işaret yokken Worker'a sorar: bu cihaz ID'si / parmak izi engelli bir hesaba mı ait?
+    async function umitDevBlockServerCheck() {
+      try {
+        if (typeof deviceSyncEnabled !== 'function' || !deviceSyncEnabled()) return null;
+        try { const t = Number(localStorage.getItem('umitDevChkOk') || 0); if (t && Date.now() - t < 20 * 60 * 1000) return null; } catch (e) {}
+        const deviceId = await getDeviceId();
+        const fp = await umitDeviceFingerprint();
+        const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const to = setTimeout(() => { try { ctrl && ctrl.abort(); } catch (e) {} }, 3500);
+        const res = await fetch(FORUM_PUSH_WORKER_URL, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'checkDeviceBlock', deviceId, fp }), signal: ctrl ? ctrl.signal : undefined
+        });
+        clearTimeout(to);
+        const data = await res.json().catch(() => null);
+        if (data && data.ok && data.blocked && data.blockedUid) return data.blockedUid;
+        if (data && data.ok) { try { localStorage.setItem('umitDevChkOk', String(Date.now())); } catch (e) {} }
+      } catch (e) {}
+      return null;
+    }
+    // Açılış: yerel katmanlar (çerez/localStorage/IndexedDB) -> sunucu (cihaz ID'si + parmak izi).
     async function umitDevBlockHydrate() {
       try {
+        let recheck = false;
+        try { recheck = sessionStorage.getItem('umitAccessRecheck') === '1'; } catch (e) {}
         if (!umitDevBlockUid()) {
           let v = '';
           try { v = (await dbGet('umitmodDevBlock', '')) || ''; } catch (e) {}
-          if (!v) {
-            try {
-              const did = await getDeviceId();
-              if (typeof firebaseDB !== 'undefined' && firebaseDB) {
-                const snap = await firebaseDB.ref('blockedDevices/' + did).once('value');
-                const x = snap.val();
-                if (x && typeof x.uid === 'string') v = x.uid;
-              }
-            } catch (e) {}
-          }
           if (v) umitDevBlockSet(v);
         } else {
           umitDevBlockPersist(umitDevBlockUid());
+        }
+        if (!umitDevBlockUid() && !recheck) {
+          const su = await umitDevBlockServerCheck();
+          if (su) {
+            const had = umitDevBlockFromServer(su);
+            try { localStorage.removeItem('umitDevChkOk'); } catch (e) {}
+            // başka bir hesapla zaten oturum açıksa: bir kez yenile, işaret yerelde artık var
+            if (currentUser && !had) {
+              try {
+                if (sessionStorage.getItem('umitDevBlockReload') !== '1') {
+                  sessionStorage.setItem('umitDevBlockReload', '1'); location.reload(); return;
+                }
+              } catch (e) {}
+            }
+          }
         }
         try { await authReadyPromise; } catch (e) {}
         if (!currentUser && umitDevBlockActive()) {
@@ -27354,6 +27446,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const pending = document.getElementById('authGatePending');
       if (!gate || !pending) return;
       umitAccessInstallHooks();
+      // Splash ve 'ilk render' beklemesi engel ekranını geciktirmesin
+      try { if (typeof authFirstRenderResolve === 'function' && authFirstRenderResolve) { authFirstRenderResolve(); authFirstRenderResolve = null; } } catch (e) {}
+      try { if (typeof hideAppSplashScreen === 'function') hideAppSplashScreen(); } catch (e) {}
+      try { const dov = document.getElementById('discoverySourceOverlay'); if (dov) dov.style.display = 'none'; } catch (e) {}
       gate.style.display = 'flex'; gate.classList.remove('authGateClosed');
       gate.classList.add('umitAccessMode');
       if (content) content.style.display = 'none';
@@ -35105,6 +35201,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       function autoFullscreenOnFirstInteraction(e) {
         if (isFs()) return;
+        // Erişim engeli ekranındayken otomatik tam ekran devreye girmesin (ekranı bozuyor/çakışıyor)
+        try {
+          if (window.__umitEarlyDevBlock || window.__umitAccessLocked || document.body.classList.contains('umitAccessLocked') ||
+              document.getElementById('authGate')?.classList.contains('umitAccessMode')) return;
+        } catch (e2) {}
         if (isInteractiveTarget(e.target)) return; // bu tıklama zaten bir kontrolü hedefliyor, tam ekranı zorlama
         try {
           if (sessionStorage.getItem(AUTO_FS_SESSION_KEY)) return;
