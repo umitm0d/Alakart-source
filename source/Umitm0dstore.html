@@ -23742,6 +23742,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // davranışı gereken çağrılar (yoruma/puan bölümüne kaydırma vb.) mevcut
     // new Notification() yolunda kalmaya devam ediyor.
     async function showBrowserNotification(title, body, url, id, onClickAction) {
+      if (window.__umitAccessLocked) return;
       if (Notification.permission === 'granted') {
         const iconUrl = 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/Umitstore%26forum.png';
         const options = {
@@ -25321,6 +25322,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Kullanıcı giriş yaptığında FCM token'ını alır ve fcmTokens/{uid}/{tokenKey} altına yazar.
     // Push izni yoksa veya SW kayıtlı değilse sessizce çıkar (arka planda sürekli denemeye gerek yok).
     async function registerFcmToken(user) {
+      if (window.__umitAccessLocked) return;
       // GEÇİCİ DEBUG MODU: window.UMITMOD_DEBUG_PUSH = true iken her adımı
       // alert ile ekrana yazar (Chrome/Brave/Opera'da DevTools konsoluna
       // erişilemediği durumlarda teşhis için). Test bitince bu bloğu kaldır.
@@ -27246,6 +27248,77 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ---- Erişim engeli ekranı: sade kırmızı kart + 10 sn sonra çıkış & kapanış ----
     let umitAccessCloseTimer = null, umitAccessTick = null, umitAccessEnd = 0;
     const UMIT_ACCESS_CLOSE_MS = 10000;
+    // ---- Erişim engeli KİLİDİ: engelli üyede hiçbir şey çalışmasın ----
+    // TV/radyo/canlı yayın/sohbet kapanır, medya sürekli susturulur, bildirimler (yerel + push),
+    // toast'lar ve ekrandaki her şey (gate hariç) kapatılır; push token'ları sunucudan silinir.
+    window.__umitAccessLocked = false;
+    let umitAccessGuardIv = null, umitAccessHooksInstalled = false;
+    function umitAccessInstallHooks() {
+      if (umitAccessHooksInstalled) return; umitAccessHooksInstalled = true;
+      try {
+        if (typeof ServiceWorkerRegistration !== 'undefined' && ServiceWorkerRegistration.prototype.showNotification) {
+          const orig = ServiceWorkerRegistration.prototype.showNotification;
+          ServiceWorkerRegistration.prototype.showNotification = function () {
+            if (window.__umitAccessLocked) return Promise.resolve();
+            return orig.apply(this, arguments);
+          };
+        }
+      } catch (e) {}
+      try {
+        if (typeof window.Notification === 'function') {
+          window.Notification = new Proxy(window.Notification, {
+            construct(target, args) {
+              if (window.__umitAccessLocked) return { close() {}, addEventListener() {}, removeEventListener() {} };
+              return new target(...args);
+            }
+          });
+        }
+      } catch (e) {}
+      try {
+        const st = document.createElement('style');
+        st.textContent = 'body.umitAccessLocked * { visibility: hidden !important; } body.umitAccessLocked #authGate, body.umitAccessLocked #authGate * { visibility: visible !important; } body.umitAccessLocked { overflow: hidden !important; }';
+        document.head.appendChild(st);
+      } catch (e) {}
+    }
+    function umitAccessStopEverything() {
+      try { if (typeof __maintenanceStopMedia === 'function') __maintenanceStopMedia(); } catch (e) {}
+      try { if (typeof window.closeTv === 'function') window.closeTv(true); } catch (e) {}
+      try { if (typeof window.closeRadio === 'function') window.closeRadio(true); } catch (e) {}
+      try { if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') liveCloseWatch(); } catch (e) {}
+      try { if (typeof closeSohbet === 'function') { const sv = document.getElementById('sohbetView'); if (sv && sv.style.display !== 'none') closeSohbet(); } } catch (e) {}
+    }
+    async function umitAccessPurgePush(uid) {
+      try {
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg && reg.getNotifications) (await reg.getNotifications()).forEach(n => { try { n.close(); } catch (e) {} });
+        }
+      } catch (e) {}
+      try {
+        // Sunucu (Worker) push'u fcmTokens/{uid} altındaki token'lara gönderiyor: engelli üyeninkiler silinir.
+        // Engel kalkınca registerFcmToken token'ı kendiliğinden yeniden yazar.
+        if (!uid || typeof firebaseDB === 'undefined' || !firebaseDB) return;
+        const snap = await firebaseDB.ref('fcmTokens/' + uid).once('value');
+        const val = snap.val() || {};
+        await Promise.all(Object.keys(val).map(k => firebaseDB.ref('fcmTokens/' + uid + '/' + k).remove().catch(() => {})));
+      } catch (e) {}
+    }
+    function umitAccessLockdown(on, user) {
+      if (on) {
+        umitAccessInstallHooks();
+        const wasLocked = window.__umitAccessLocked;
+        window.__umitAccessLocked = true;
+        document.body.classList.add('umitAccessLocked');
+        umitAccessStopEverything();
+        if (!umitAccessGuardIv) umitAccessGuardIv = setInterval(umitAccessStopEverything, 1500);
+        if (!wasLocked) umitAccessPurgePush(user && user.uid);
+      } else if (window.__umitAccessLocked || umitAccessGuardIv) {
+        window.__umitAccessLocked = false;
+        document.body.classList.remove('umitAccessLocked');
+        if (umitAccessGuardIv) { clearInterval(umitAccessGuardIv); umitAccessGuardIv = null; }
+        try { if (typeof registerFcmToken === 'function' && currentUser) registerFcmToken(currentUser); } catch (e) {}
+      }
+    }
     function umitCancelAccessClose() {
       if (umitAccessCloseTimer) { clearTimeout(umitAccessCloseTimer); umitAccessCloseTimer = null; }
       if (umitAccessTick) { clearInterval(umitAccessTick); umitAccessTick = null; }
@@ -27327,7 +27400,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } catch (e) {}
       const gate = document.getElementById('authGate');
       const content = document.getElementById('appContent');
-      if (!(banned && window.__umitAccessOnly)) { umitCancelAccessClose(); if (gate) gate.classList.remove('umitAccessMode'); }
+      if (!(banned && window.__umitAccessOnly)) { umitCancelAccessClose(); umitAccessLockdown(false); if (gate) gate.classList.remove('umitAccessMode'); }
       // [fix: "Banlı hesap 3-5 saniye de olsa içeriye erişiyor"] renderAuthUI HER
       // çağrıldığında (durum ne olursa olsun) daha önce kurulmuş olabilecek "hoşgeldin
       // geçiş ekranını kapat" zamanlayıcısını iptal ediyoruz. Böylece eski bir approved
@@ -27424,6 +27497,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           gatePending.style.display = 'block';
           const safeBanReason = banReason ? escapeHtml(banReason) : 'Belirtilmedi';
           if (window.__umitAccessOnly && gate) gate.classList.add('umitAccessMode');
+          if (window.__umitAccessOnly) umitAccessLockdown(true, user);
           gatePending.innerHTML = window.__umitAccessOnly ? umitAccessBlockedHtml(user) : `
             <div style="background:rgba(255,40,40,0.10); border:1px solid rgba(255,60,60,0.35); border-radius:16px; padding:22px 16px; text-align:center;">
               <i class="fas fa-ban" style="color:#ff2d2d; font-size:56px; margin-bottom:12px; display:block; text-shadow:0 0 18px rgba(255,45,45,0.55);"></i>
@@ -35220,6 +35294,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       setTimeout(() => banner.classList.remove('show'), 5200);
     }
     function showToast(message, type = 'success') {
+      if (window.__umitAccessLocked) return;
       const toast = document.getElementById('toastNotification');
       const toastMessage = document.getElementById('toastMessage');
       const toastIcon = toast.querySelector('i');
