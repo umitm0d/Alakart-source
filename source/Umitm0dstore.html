@@ -16313,6 +16313,66 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
       }
     } catch (e) {}
   </script>
+  <script>
+    /* ── 🛡️ OTOMATİK PERFORMANS KORUMASI (düşük → ultra) ──
+       [istek: "en düşük cihazlarda bile UI kasma/donma yapmasın"] Mevcut düşük performans modu sadece TV'de otomatik, diğer
+       cihazlarda modal cevabına bağlıydı ("yüksek" seçen ya da hiç sorulmayan zayıf cihaz kasıyordu). Şimdi kullanıcı
+       kaydırırken/tuşla gezinirken GERÇEK kare süreleri ölçülür (boşta hiçbir maliyet yok: rAF döngüsü sadece etkileşim
+       sırasında ve etkileşimden 1.5 sn sonrasına kadar çalışır). 12 sn içinde 8 uzun kare (>90 ms):
+         • düşük performans KAPALIYSA → body.low-perf açılır (bir kez toast; tercih hiç kaydedilmemişse 'low' yazılır)
+         • düşük performans AÇIKSA → html.umit-ultra: kayan yazı, otomatik hero slaydı, metin gölgesi/backdrop/will-change kapanır.
+       ≤2 GB RAM / ≤2 çekirdek cihazlarda ultra baştan açılır. Geri dönüş yok (titreme olmasın); iç TV İzle'ye de bildirilir. */
+    (function umitStoreAutoPerf() {
+      var R = document.documentElement, ultra = false, looping = false, lastAct = 0, lastTs = 0, longs = [], done = false;
+      function body() { return document.body; }
+      function isLow() { var b = body(); return !!(b && b.classList.contains('low-perf')); }
+      function tellIframe() { try { var f = document.getElementById('tvIframe'); if (f && f.contentWindow) f.contentWindow.postMessage({ source: 'umitmod-store', type: 'umit-lite' }, '*'); } catch (e) {} }
+      function goUltra() {
+        if (ultra) return; ultra = true;
+        R.classList.add('umit-ultra');
+        try {
+          var st = document.createElement('style'); st.id = 'umitUltraCss';
+          st.textContent = 'html.umit-ultra #marqueeBarInner{animation:none!important;transform:none!important}' +
+            'html.umit-ultra *{text-shadow:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;will-change:auto!important;scroll-behavior:auto!important}' +
+            'html.umit-ultra .splash-cube,html.umit-ultra .splash-flag{animation:none!important}';
+          (document.head || R).appendChild(st);
+        } catch (e) {}
+        try { if (typeof heroBannerStopAuto === 'function') heroBannerStopAuto(); } catch (e) {}
+        tellIframe();
+      }
+      window.__umitStoreUltra = goUltra;
+      function goLow() {
+        var b = body(); if (!b || isLow()) return;
+        b.classList.add('low-perf');
+        try { updatePerfBadge(); } catch (e) {}
+        tellIframe();
+        try { if (typeof dbGet === 'function') dbGet('perfPreference').then(function (p) { if (!p) dbSet('perfPreference', 'low').catch(function () {}); }).catch(function () {}); } catch (e) {}
+        try { if (typeof showToast === 'function') showToast('Cihaz zorlandı: Düşük Performans Modu açıldı', 'success'); } catch (e) {}
+      }
+      function frame(ts) {
+        if (done) { looping = false; return; }
+        var now = Date.now();
+        if (lastTs && ts - lastTs > 90 && !document.hidden) {
+          longs.push(now); while (longs.length && now - longs[0] > 12000) longs.shift();
+          if (longs.length >= 8) {
+            longs.length = 0;
+            if (!isLow()) goLow(); else { goUltra(); done = true; looping = false; return; }
+          }
+        }
+        lastTs = ts;
+        if (now - lastAct < 1500) requestAnimationFrame(frame); else { looping = false; lastTs = 0; }
+      }
+      function act() {
+        lastAct = Date.now();
+        if (!looping && !done && typeof requestAnimationFrame === 'function') { looping = true; lastTs = 0; requestAnimationFrame(frame); }
+      }
+      ['scroll', 'touchmove', 'keydown', 'wheel'].forEach(function (n) { window.addEventListener(n, act, { capture: true, passive: true }); });
+      try {
+        var dm = navigator.deviceMemory, hc = navigator.hardwareConcurrency;
+        if ((dm && dm <= 2) || (hc && hc <= 2)) goUltra();
+      } catch (e) {}
+    })();
+  </script>
   <!-- Açılış Splash Ekranı (uygulama ilk açıldığında logo gösterir) -->
   <div id="appSplashScreen">
     <div class="splash-stage">
@@ -18561,6 +18621,7 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
     function heroBannerPrev() { heroBannerGoTo(heroBannerActiveIndex - 1); }
     function heroBannerStartAuto() {
       if (heroBannerAutoTimer) clearInterval(heroBannerAutoTimer);
+      if (document.documentElement.classList.contains('umit-ultra')) { heroBannerAutoTimer = null; return; } /* ultra hafif: otomatik slayt dönmez */
       if (heroBannerSlideEls.length <= 1) return;
       heroBannerAutoTimer = setInterval(heroBannerNext, 4200);
     }
@@ -21493,6 +21554,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return;
       }
       
+      /* [istek: "en düşük cihazlarda bile UI kasma/donma yapmasın"] ≤2 GB RAM, ≤2 çekirdek ya da Android ≤6: kullanıcıya
+         "yüksek performans" seçme şansı verip kasmasını beklemeden doğrudan düşük performans (tercih sonradan Ayarlar'dan değişir). */
+      try {
+        const __veryLow = (navigator.deviceMemory && navigator.deviceMemory <= 2) ||
+          (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2) ||
+          /Android [1-6]\./i.test(navigator.userAgent);
+        if (__veryLow) {
+          document.body.classList.add('low-perf');
+          dbSet('perfPreference', 'low').catch(() => {});
+          try { updatePerfBadge(); } catch (e) {}
+          return;
+        }
+      } catch (e) {}
       // Cihaz özelliklerini kontrol et
       const isLowEndDevice = 
         // RAM kontrolü (mevcut ise)
