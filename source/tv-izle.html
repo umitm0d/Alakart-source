@@ -11362,10 +11362,25 @@ function setFilteredBase(){
   else if(typeof curCat==='string' && curCat.startsWith('__U_')){filtered=userCatChannels(curCat.slice(4)).filter(chVisibleByModeFilters);}
   else{filtered=(curCat==='__ALL__'?[...channels]:channels.filter(c=>c.group===curCat)).filter(chVisibleByModeFilters);}
 }
-function setFiltered(){ setFilteredBase(); try{chApplySort();}catch(e){} }
+/* [istek: "Her kategoride yeniden numaralandırma 1'den en son kanala kadar sıralansın; kategorisinde 38. sıradaysa kanal 38 olsun"]
+   Kumanda/sesli komut numarası artık kanalın GÖSTERİLEN listedeki (seçili kategori) sırasıdır: 1..N. __cn her liste
+   kurulduğunda (kategori değişimi, sıralama, arama) yeniden yazılır. Liste dışındaki kanallarda __cn silinir → ch.num'a düşer.
+   Numaradan kanal bulma da aynı listedeki sıraya göre yapılır (bkz. chByNo). */
+function chRenumber(){
+  try{
+    const prev=window.__cnList;
+    if(prev) for(let i=0;i<prev.length;i++) prev[i].__cn=undefined;
+    for(let i=0;i<filtered.length;i++) filtered[i].__cn=i+1;
+    window.__cnList=filtered;
+  }catch(e){}
+}
+function chNo(ch){ return (ch&&ch.__cn!=null)?ch.__cn:(ch?ch.num:''); }
+function chByNo(n){ try{ n=parseInt(n,10); if(n>=1&&n<=filtered.length) return filtered[n-1]; }catch(e){} return null; }
+window.chNo=chNo; window.chByNo=chByNo; window.chRenumber=chRenumber;
+function setFiltered(){ setFilteredBase(); try{chApplySort();}catch(e){} chRenumber(); }
 function doSearch(q){
   const t=q.trim().toLowerCase();
-  if(t){filtered=channels.filter(c=>(c.__ln!==undefined&&c.__lnSrc===c.name?c.__ln:(c.__lnSrc=c.name,c.__ln=String(c.name).toLowerCase())).includes(t)).filter(chVisibleByModeFilters);renderCh();return;}
+  if(t){filtered=channels.filter(c=>(c.__ln!==undefined&&c.__lnSrc===c.name?c.__ln:(c.__lnSrc=c.name,c.__ln=String(c.name).toLowerCase())).includes(t)).filter(chVisibleByModeFilters);chRenumber();renderCh();return;}
   setFiltered();renderCh();
 }
 
@@ -11430,7 +11445,7 @@ function chFillPoolRow(d,ch,posIdx){
   const els=d._els;
   const __view=chViewEff();
   const __sig=ri+'|'+__view+'|'+(__view==='grid'?chVirtState.cardW:'')+'|'+(ri===curIdx?1:0)+'|'+
-    (favs.has(getChKey(ch))?1:0)+'|'+(curCat==='__REC__'?1:0)+'|'+ch.num+'|'+ch.name+'|'+(ch.logo||'')+'|'+
+    (favs.has(getChKey(ch))?1:0)+'|'+(curCat==='__REC__'?1:0)+'|'+chNo(ch)+'|'+ch.name+'|'+(ch.logo||'')+'|'+
     Math.floor(Date.now()/30000)+'|'+chEpgId(epgData)+'|'+(chVirtState.compact?1:0)+'|'+(window.__chKbRi===ri?1:0);
   if(d.__chSig===__sig) return;
   d.__chSig=__sig;
@@ -11468,7 +11483,7 @@ function chFillPoolRow(d,ch,posIdx){
   }
   d.classList.toggle('ch-kbmove',window.__chKbRi===ri);
   d.classList.toggle('on',ri===curIdx);
-  els.n.textContent=ch.num;
+  els.n.textContent=chNo(ch);
   els.nm.textContent=ch.name;
   if(els.recdel) els.recdel.style.display=(curCat==='__REC__')?'':'none';
   const now=epgNow(ch.tvg_id,ch.name);
@@ -20497,9 +20512,13 @@ var __zapPend=-1, __zapTmr=null;
 function __zapStep(d){
   if(!channels||!channels.length) return;
   const base=(__zapPend>=0)?__zapPend:curIdx;
-  let n=base+d; if(n>=channels.length) n=0; else if(n<0) n=channels.length-1;
+  let n;
+  /* seçili kategori listesindeyse o kategorinin sırasında (1..N) ilerle, değilse tüm kanallarda */
+  const __lst=filtered, __p=(__lst&&__lst.length)?__lst.findIndex(c=>c.__ri===base):-1;
+  if(__p>=0){ let q=__p+d; if(q>=__lst.length) q=0; else if(q<0) q=__lst.length-1; n=__lst[q].__ri; }
+  else{ n=base+d; if(n>=channels.length) n=0; else if(n<0) n=channels.length-1; }
   __zapPend=n;
-  try{ const c=channels[n]; if(c) toast((c.num?c.num+' · ':'')+c.name,'ch'); }catch(_){}
+  try{ const c=channels[n]; if(c) toast((chNo(c)?chNo(c)+' · ':'')+c.name,'ch'); }catch(_){}
   clearTimeout(__zapTmr);
   __zapTmr=setTimeout(function(){
     const t=__zapPend; __zapPend=-1; __zapTmr=null;
@@ -20866,13 +20885,17 @@ function voiceHandleCommand(rawText){
     return;
   }
 
+  // Kategori komutları: "sonraki kategori", "önceki kategori", "<ad> kategorisi", "kategori <ad>"
+  if(/sonraki\s*kategori|kategori\s*(ileri|sonraki)/.test(text)){ navCat(1); return; }
+  if(/önceki\s*kategori|kategori\s*(geri|önceki)/.test(text)){ navCat(-1); return; }
+  const __catM=text.match(/^(.+?)\s*kategori(?:si|yi|ye|sini)?(?:\s*(?:aç|ac|geç|göster))?$/)||text.match(/^kategori\s+(.+?)(?:\s*(?:aç|ac|geç|göster))?$/);
+  if(__catM&&chSetCatByName(__catM[1])) return;
+
   // Kanal numarasıyla açma: "46", "46'yı aç", "kanal 46", "kırk altı"
   const __chNum=voiceParseChannelNumber(text);
   if(__chNum!=null){
-    let __i=-1;
-    try{ const f=filtered.find(c=>c.num===__chNum); if(f) __i=f.__ri; }catch(e){}
-    if(__i<0) __i=channels.findIndex(c=>c.num===__chNum);
-    if(__i>=0){ playIdx(__i); toast(__chNum+' · '+channels[__i].name+' açılıyor','ok'); }
+    const __f=chByNo(__chNum);
+    if(__f){ playIdx(__f.__ri); toast(__chNum+' · '+__f.name+' açılıyor','ok'); }
     else toast('Kanal '+__chNum+' bulunamadı','err');
     return;
   }
@@ -21080,7 +21103,8 @@ function voiceCommandList(){
     {cmd:'"sonraki" / "ileri"', desc:'Sonraki kanala geçer'},
     {cmd:'"önceki" / "geri"', desc:'Önceki kanala geçer'},
     {cmd:'"<kanal adı> aç"', desc:'Örn: "atv aç", "trt 1\'e geç"'},
-    {cmd:'"46" / "46\'yı aç"', desc:'Numarası söylenen kanalı açar (kırk altı da olur)'},
+    {cmd:'"46" / "46\'yı aç"', desc:'Seçili kategoride 46. sıradaki kanalı açar (kırk altı da olur)'},
+    {cmd:'"spor kategorisi" / "sonraki kategori"', desc:'Kategori değiştirir; numaralar o kategoride 1\'den başlar'},
     {cmd:'"duraklat"', desc:'Oynatmayı duraklatır'},
     {cmd:'"oynat" / "devam et"', desc:'Duraklatılan yayını sürdürür'},
     {cmd:'"sesi kapat" / "sesi aç"', desc:'Sesi kapatır/açar'},
@@ -22742,7 +22766,21 @@ document.addEventListener('keydown',ev=>{
       break;
   }
 });
-function navCat(d){const i=cats.indexOf(curCat);const c=cats[(i+d+cats.length)%cats.length];curCat=c;renderSidebar();setFiltered();renderCh();}
+function navCat(d){const i=cats.indexOf(curCat);const c=cats[(i+d+cats.length)%cats.length];curCat=c;renderSidebar();setFiltered();renderCh();try{ toast('Kategori: '+catLabel(curCat)+' ('+filtered.length+' kanal)','ch'); }catch(_){}}
+/* [istek: "kumandaya listelerin kategorilerini ekle"] Kategori seçimi: ad (sesli) ya da sıra (sonraki/önceki) ile.
+   Kategori değişince numaralandırma o kategori için 1..N yeniden kurulur. */
+function chSetCatByName(spoken){
+  try{
+    const t=voiceDeaccent(spoken).replace(/\s+/g,' ').trim(); if(!t) return false;
+    let best=null;
+    cats.forEach(function(c){ const l=voiceDeaccent(catLabel(c)).replace(/\s+/g,' ').trim(); if(!l) return; if(l===t){ best=c; } else if(best===null&&(l.indexOf(t)>=0||t.indexOf(l)>=0)){ best=c; } });
+    if(best===null) return false;
+    curCat=best; renderSidebar(); setFiltered(); renderCh();
+    toast('Kategori: '+catLabel(curCat)+' ('+filtered.length+' kanal)','ok');
+    return true;
+  }catch(e){ return false; }
+}
+window.chSetCatByName=chSetCatByName;
 
 /* [fix: "kanal listesi açıkken aşağı/yukarı ok tuşu kanal değiştiriyor,
    kanaldan kanal seçemiyorum"] Kanal listesi sanallaştırılmış (yalnızca
@@ -22806,10 +22844,8 @@ function chListResetArrowCursor(){
   document.querySelectorAll('#chlist .chi.kbd-hi').forEach(n=>n.classList.remove('kbd-hi'));
 }
 function jumpNum(n){
-  let i=-1;
-  try{ const f=filtered.find(c=>c.num===n); if(f) i=f.__ri; }catch(e){}
-  if(i<0) i=channels.findIndex(c=>c.num===n);
-  i>=0?playIdx(i):toast('Kanal '+n+' bulunamadı','err');
+  const f=chByNo(n);
+  f?playIdx(f.__ri):toast('Kanal '+n+' bulunamadı','err');
 }
 
 /* ══ CONTROLS AUTO-HIDE ══
@@ -23551,7 +23587,7 @@ function showChTransition(ch){
   }
 
   document.getElementById('ct-ch-name').textContent=ch.name;
-  document.getElementById('ct-num').textContent=(ch.num!=null&&ch.num!=='')?ch.num:'';
+  document.getElementById('ct-num').textContent=(chNo(ch)!=null&&chNo(ch)!=='')?chNo(ch):'';
   document.getElementById('ct-ch-time').textContent=new Date().toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});
 
   // [istek: "Bannerdaki çözünürlük gerçeği göstermiyor 1280x720p olan
@@ -23726,7 +23762,7 @@ function playIdx(idx){
   const it=document.getElementById('ci'+idx);
   if(it){it.classList.add('on');}
   document.getElementById('ovnm').textContent=ch.name;
-  document.getElementById('chbadge').textContent=ch.num;
+  document.getElementById('chbadge').textContent=chNo(ch);
   const now=epgNow(ch.tvg_id,ch.name);
   document.getElementById('ovpr').textContent=now?`${fmt(now.start)}  ${now.title}`:'';
   document.getElementById('progs').textContent=now?fmt(now.start):'';
@@ -30014,7 +30050,7 @@ applyCfg();
 /* ═══════ 5) KANAL NUMARASI OVERLAY + BİLGİ BANDI ═══════ */
 var numTimer=null,barTimer=null;
 function chNameByNum(n){
-  try{var c=(typeof filtered!=='undefined'&&filtered.find(function(x){return x.num===n;}))||channels.find(function(x){return x.num===n;});return c?c.name:null;}catch(e){return null;}
+  try{var c=chByNo(n);return c?c.name:null;}catch(e){return null;}
 }
 function showNum(buf){
   if(!cfg('numov'))return;
@@ -30038,7 +30074,7 @@ function showInfoBar(){
     var up=epgUpco(ch.tvg_id,ch.name)||[];
     nxt=up.find(function(p){return !now||+p.start>=+now.stop;})||null;
   }catch(e){}
-  $('tvxBarN').textContent=ch.num!=null?ch.num:'';
+  $('tvxBarN').textContent=chNo(ch)!=null?chNo(ch):'';
   $('tvxBarNm').textContent=ch.name||'';
   $('tvxBarPr').textContent=now?(clk(now.start)+'  '+now.title):'';
   $('tvxBarNx').textContent=nxt?('Sonra: '+clk(nxt.start)+'  '+nxt.title):'';
@@ -31658,6 +31694,7 @@ function moveChannel(from,to){
   var nov=chNumOvGet(), novN=chNumOvNGet();
   for(i=0;i<upto;i++){ filtered[i].num=i+1; nov[keys[i]]=i+1; novN[keysN[i]]=i+1; }
   chNumOvSave(); chNumOvNSave();
+  try{ chRenumber(); }catch(e){}
   updChDelCatBtn();
   refreshChVirtVisible();
   toast(ch.name+' → '+(to+1)+'. sıra (kumanda no: '+(to+1)+')','ok');
@@ -34046,7 +34083,7 @@ html.fs-exit #app{background:var(--bg0,#000)}
     return !typingNow()&&!modalOpen();
   }
   function nameByNum(n){
-    try{ var c=(filtered||[]).find(function(x){return x.num===n;})||channels.find(function(x){return x.num===n;}); return c?c.name:null; }catch(_){ return null; }
+    try{ var c=chByNo(n); return c?c.name:null; }catch(_){ return null; }
   }
   function render(){
     var el=$('umitNumPad'); if(!el) return;
