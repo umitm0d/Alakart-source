@@ -7915,7 +7915,13 @@ function asRenderThemeSwatches(){
     if(window.ResizeObserver) new ResizeObserver(measure).observe(tb);
     ['fullscreenchange','webkitfullscreenchange','resize','orientationchange'].forEach(ev=>
       (ev==='resize'||ev==='orientationchange'?window:document).addEventListener(ev,()=>setTimeout(measure,60)));
-    new MutationObserver(()=>setTimeout(measure,30)).observe(document.documentElement,{attributes:true,attributeFilter:['class','data-topmenu']});
+    let _sig='';
+    new MutationObserver(()=>{
+      const h=document.documentElement;
+      const sg=h.className.replace(/\bfs-(flip|exit)\b/g,'').replace(/\s+/g,' ').trim()+'|'+h.getAttribute('data-topmenu');
+      if(sg===_sig) return; _sig=sg;   /* yalnızca geçici sınıf değiştiyse yerleşimi zorlama (TV kutusunda takılma) */
+      setTimeout(measure,30);
+    }).observe(document.documentElement,{attributes:true,attributeFilter:['class','data-topmenu']});
     /* sekme/PiP dönüşünde ve uygulama içi sekme (mini↔tam) geçişinde yeniden ölç */
     window.__umitMeasureTm=measure;
     document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ measure(); setTimeout(measure,120); setTimeout(measure,500); } });
@@ -34045,11 +34051,24 @@ function tvKeyName(ev){
       else if(typeof doFullscreen==='function') doFullscreen();
     }catch(e){}
   }
-  function pushGuard(){
+  /* [fix: "ilk açılışta Geri uygulamadan çıkıyor, kanal değişince tam ekran↔normal dönüyor"]
+     KÖK SEBEP: guard girdisi sayfa açılır açılmaz (kullanıcı HİÇ dokunmadan, 3 sn'lik interval ile) ekleniyordu.
+     Chrome/WebView "history manipulation intervention" gereği etkileşimsiz eklenen girdiyi Geri'de ATLAR → ilk Geri
+     doğrudan uygulamadan çıkarıyordu. İlk kullanıcı etkileşiminden sonra guardPushed zaten true olduğu için yenisi
+     eklenmiyordu; ancak bir kanal/liste işlemi yeni (etkileşimli) girdi eklediğinde düzeliyordu.
+     ÇÖZÜM: girdiye seri no + "etkileşimliydi mi" bilgisi eklenir; ilk etkileşimde etkileşimsiz eklenmişse bir kez
+     yeniden (artık atlanamaz) eklenir. Eski girdiye düşülürse (seri no uyuşmaz) gerçek Geri sayılır. */
+  let guardN=0, guardAct=true;
+  function hasAct(){ try{ return navigator.userActivation? !!navigator.userActivation.hasBeenActive : true; }catch(e){ return true; } }
+  function pushGuard(force){
     try{
-      if(history.state&&history.state.umitFsG){ guardPushed=true; return; }
-      history.pushState({umitFsG:true},'',location.href); guardPushed=true;
+      if(!force&&history.state&&history.state.umitFsG){ guardPushed=true; return; }
+      guardN++; guardAct=hasAct();
+      history.pushState({umitFsG:true,n:guardN},'',location.href); guardPushed=true;
     }catch(e){}
+  }
+  function upgradeGuard(){
+    try{ if(guardPushed&&!guardAct&&hasAct()) pushGuard(true); }catch(e){}
   }
   function isBack(ev){
     const k=ev.key, c=ev.keyCode;
@@ -34069,7 +34088,14 @@ function tvKeyName(ev){
         if(ev.repeat) return;
         lastBackAt=Date.now();
         try{ doFullscreen(); }catch(e){}
+        return;
       }
+      /* canlı TV ekranında, üstte katman yokken Geri uygulamadan çıkarmasın (çıkış yalnızca ev ikonuyla) */
+      try{
+        const ap=document.getElementById('app');
+        if(!isFsNow()&&!layerOpen()&&!window.__umitExpanding&&typeof mediaMode!=='undefined'&&mediaMode==='live'
+           &&ap&&getComputedStyle(ap).display!=='none'){ ev.preventDefault(); ev.stopImmediatePropagation(); }
+      }catch(e){}
       return;
     }
     ev.preventDefault(); ev.stopImmediatePropagation();
@@ -34094,7 +34120,7 @@ function tvKeyName(ev){
   window.addEventListener('popstate',function(ev){
     if(skipPop){ skipPop=false; try{ ev.stopImmediatePropagation(); }catch(e){} return; }   // kendi sessiz guard tüketimimiz
     const st=ev.state;
-    if(st&&st.umitFsG){
+    if(st&&st.umitFsG&&(st.n===undefined||st.n===guardN||Date.now()<fwdUntil)){
       guardPushed=true;
       if(Date.now()<fwdUntil){ fwdUntil=0; try{ ev.stopImmediatePropagation(); }catch(e){} }   // kendi ileri dönüşümüz
       return;                                                                                   // üstteki başka katmanın guard'ı kapandı, bizimki yerinde
@@ -34126,8 +34152,9 @@ function tvKeyName(ev){
   /* [istek: "Geri tuşu tam ekran ↔ normal ekran arasında dönsün, TV İzle'den yalnızca ev ikonuyla çıkılsın"] Guard girdisi
      tam ekranda da, yayın yokken de hep hazır tutulur; her Geri bir guard tüketir ve hemen yenisi kurulur, böylece Geri
      hiçbir zaman sayfadan/uygulamadan çıkarmaz. */
-  function ensure(){ if(!guardPushed) pushGuard(); }
-  ['pointerdown','touchstart','mousedown','keydown'].forEach(function(t){
+  function ensure(){ if(!guardPushed) pushGuard(); else upgradeGuard(); }
+  ensure();   /* açılışta hemen kur (etkileşimsizse ilk dokunuşta/tuşta yükseltilir) */
+  ['pointerdown','pointerup','touchstart','touchend','mousedown','click','keydown','keyup'].forEach(function(t){
     window.addEventListener(t,function(){ setTimeout(ensure,0); },{capture:true,passive:true});
   });
   setInterval(function(){ if(!document.hidden) ensure(); },3000);
@@ -34925,7 +34952,7 @@ html.umit-lite .chi:focus,html.umit-lite .chi:focus-visible,html.umit-lite .chi.
 /* [fix: "tam ekrandan çıkarken / liste Geri ile kapanırken üstte turuncu+sarı ekran boyu çizgi"]
    Tam ekran giriş/çıkış anında (Geri → tam ekrana geri dönüş dahil) üst menü/durum çubuğu ve odak halkaları
    birkaç kare boyunca yarım yerleşmiş halde çiziliyordu. Geçiş süresince bunlar bastırılır. */
-html.fs-flip *{outline:none!important}
+html.fs-flip button:focus,html.fs-flip a:focus,html.fs-flip [tabindex]:focus,html.fs-flip input:focus{outline:none!important}
 html.fs-flip #chpanel *:focus,html.fs-flip #sidebar *:focus,html.fs-flip #topbar *:focus{box-shadow:none!important}
 html.fs-flip #topbar,html.fs-flip #sb,html.fs-flip #chpanel,html.fs-flip #sidebar,html.fs-flip #fs-chlist-backdrop{transition:none!important;animation:none!important}
 html.fs-flip.fs-fallback #topbar,html.fs-flip.fs-fallback #sb,
@@ -34958,7 +34985,7 @@ html.fs-flip #app:-webkit-full-screen #topbar,html.fs-flip #app:-webkit-full-scr
    Çıkış sırasında viewport yeniden boyutlanırken üst menü/durum çubuğu yarım yerleşmiş çizilebiliyor.
    Çıkış başladığı andan yerleşim bitene kadar (son resize/fullscreenchange'den ~450 ms sonra) gizli tutulur. */
 html.fs-exit #topbar,html.fs-exit #sb,html.fs-exit #mmtabs{visibility:hidden!important;transition:none!important;animation:none!important}
-html.fs-exit *{outline:none!important}
+html.fs-exit button:focus,html.fs-exit a:focus,html.fs-exit [tabindex]:focus,html.fs-exit input:focus{outline:none!important}
 html.fs-exit #app{background:var(--bg0,#000)}
 </style>
 <script id="umit-fs-exit-js">
