@@ -5123,6 +5123,9 @@ html.tv-device .icbtn.lg{animation:none!important;box-shadow:0 4px 18px color-mi
    olarak vurgulayıp kullanıcının dikkatini oraya çekiyoruz. */
 .umit-audio-codec-hint{animation:umitAudioHintPulse 1.1s ease-in-out 4;box-shadow:0 0 0 2px #ff5252 !important;}
 @keyframes umitAudioHintPulse{0%,100%{opacity:1;}50%{opacity:.55;}}
+</style><style id="umit-chlist-perf">
+html.tv-device .chi-logo,html.umit-lite .chi-logo{transition:none!important}
+html.tv-device .chi:hover .chi-logo,html.umit-lite .chi:hover .chi-logo{transform:none!important}
 </style><script id="tvStorageSnapshot" type="application/json">__TV_STORAGE_SNAPSHOT__</script>
 <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 
@@ -8035,6 +8038,24 @@ function saveLastWatched(pl,ch){
     localStorage.setItem(LASTPL_KEY,plKeyOf(pl));
     localStorage.setItem(LASTCH_KEY,chKeyBase(ch));
   }catch(e){}
+}
+/* [fix: "kumanda ile zap yaptığım kanal son izlenen olarak kaydolmuyor, listeden seçtiğim görünüyor"]
+   KÖK NEDEN: zap sonrası kayıt 900 ms ertelenmişti (playIdx içindeki setTimeout). Kumandayla zap yapıp hemen
+   uygulamadan çıkınca (Android WebView onPause → JS zamanlayıcıları durur, pagehide/visibilitychange her
+   cihazda tetiklenmez; eski WebView'larda pagehide dinleyici sırası da ters) ertelenmiş kayıt hiç çalışmıyor,
+   eski (listeden seçilen) kanal kalıyordu. ÇÖZÜM: son kanal/liste anahtarı (2 küçük değer) kanal değişir
+   değişmez SENKRON yazılır. Prototip setItem ile yazıldığı için "kirli" bayrağı set etmez (zap sırasında her
+   saniye tüm anahtarları Store'a göndermeyi tetiklemez); Store (iframe) senkronu zap bittikten ~700 ms sonra
+   tek seferde yapılır. */
+function umitSaveLastNow(pl,ch){
+  if(!isLastChEnabled()||!pl||!ch)return;
+  try{
+    const sp=Storage.prototype.setItem;
+    sp.call(localStorage,LASTPL_KEY,plKeyOf(pl));
+    sp.call(localStorage,LASTCH_KEY,chKeyBase(ch));
+  }catch(e){ try{ saveLastWatched(pl,ch); }catch(_){} }
+  clearTimeout(window.__umitLastSyncTmr);
+  window.__umitLastSyncTmr=setTimeout(function(){ try{ umitTvSyncStorageToStore(true); }catch(e){} },700);
 }
 // Sayfa açılışında (setup ekranı yerine) otomatik devam edilecek kayıtlı
 // listenin pls[] içindeki index'ini döner, yoksa -1.
@@ -11460,34 +11481,52 @@ function chFillPoolRow(d,ch,posIdx){
   if(els.ltag) els.ltag.textContent=isEmbedUrl(ch.url)?'FİLM':'CANLI';
   // Logo: sadece URL değiştiyse img'i güncelle (aynı kart node'u yeniden
   // kullanıldığında gereksiz img yeniden yükleme/decode'unu önler).
-  if(chLastLogoUrl.get(d)!==ch.logo){
-    chLastLogoUrl.set(d,ch.logo);
-    let img=els.logoWrap.querySelector('img[data-fallback]');
-    let icoSpan=els.logoWrap.querySelector('.ico');
-    // [özellik: "logosuz kanallarda bannerda logomu kullan"] Kanalın hiç
-    // logosu olmadığı VEYA logo linki kırık/erişilemez olduğu durumda
-    // artık jenerik TV ikonu yerine ÜmitTV markalı banner (UMIT_SVG_URL)
-    // gösteriliyor.
-    if(!img){
-      img=document.createElement('img');
-      img.setAttribute('data-fallback','1');
-      img.loading='lazy';
-      img.decoding='async';
-      img.draggable=false;
-      els.logoWrap.insertBefore(img,els.logoWrap.firstChild);
-    }
-    if(icoSpan) icoSpan.style.display='none';
-    img.style.display='';
-    img.onerror=null;
-    if(ch.logo){
-      img.src=ch.logo;
-      img.onerror=function(){
-        this.onerror=null;
-        this.src=UMIT_SVG_URL;
-      };
+  if(chLastLogoUrl.get(d)===ch.logo){
+    if(d.__logoHid){ d.__logoHid=false; clearTimeout(d.__logoTmr); const __im1=els.logoWrap.querySelector('img[data-fallback]'); if(__im1) __im1.style.visibility=''; }
+  }else{
+    /* [perf: "kanal listesinde kumanda ile gezinirken UI çok kasıyor (1000-1500 kanal)"] Gezinirken her satır kayışında
+       yeni kanalların logoları (uzak URL'ler) indirilip decode ediliyordu; zayıf TV kutusunda bu ana thread'i/ağı
+       boğuyordu. Tuş basılıyken (son ~160 ms içinde ok navigasyonu) logo atamasını erteliyoruz: gezinme durunca
+       sadece EKRANDA KALAN kartların logosu yüklenir. İlk doldurma ve dokunmatik kaydırma eskisi gibi anında. */
+    const __nt=(window.performance&&performance.now)?performance.now():Date.now();
+    if(d.__logoSeen&&window.__chNavT&&(__nt-window.__chNavT)<160){
+      clearTimeout(d.__logoTmr);
+      const __im0=els.logoWrap.querySelector('img[data-fallback]'); if(__im0) __im0.style.visibility='hidden';
+      d.__logoHid=true;
+      d.__logoTmr=setTimeout(function(){ try{ if(d.dataset.ri===String(ri)&&d.style.display!=='none') chApplyLogo(d,ch); }catch(e){} },170);
     }else{
-      img.src=UMIT_SVG_URL;
+      clearTimeout(d.__logoTmr);
+      chApplyLogo(d,ch);
     }
+  }
+}
+function chApplyLogo(d,ch){
+  const els=d._els;
+  d.__logoSeen=true; d.__logoHid=false;
+  if(chLastLogoUrl.get(d)===ch.logo) return;
+  chLastLogoUrl.set(d,ch.logo);
+  let img=els.logoWrap.querySelector('img[data-fallback]');
+  let icoSpan=els.logoWrap.querySelector('.ico');
+  if(!img){
+    img=document.createElement('img');
+    img.setAttribute('data-fallback','1');
+    img.loading='lazy';
+    img.decoding='async';
+    img.draggable=false;
+    els.logoWrap.insertBefore(img,els.logoWrap.firstChild);
+  }
+  if(icoSpan) icoSpan.style.display='none';
+  img.style.display='';
+  img.style.visibility='';
+  img.onerror=null;
+  if(ch.logo){
+    img.src=ch.logo;
+    img.onerror=function(){
+      this.onerror=null;
+      this.src=UMIT_SVG_URL;
+    };
+  }else{
+    img.src=UMIT_SVG_URL;
   }
 }
 
@@ -17620,7 +17659,7 @@ function closeFmtModal(){
           const __pn=(window.performance&&performance.now)?performance.now():Date.now();
           if(ev.repeat){
             const __stale=(ev.timeStamp&&ev.timeStamp<1e11)?(__pn-ev.timeStamp):0;
-            if(__pn-(window.__chNavT||0)<55||__stale>150) return;
+            if(__pn-(window.__chNavT||0)<(document.documentElement.classList.contains('tv-device')?85:55)||__stale>150) return;
           }
           window.__chNavT=__pn;
         }
@@ -23582,16 +23621,19 @@ function playIdx(idx){
   /* [istek: "en son izlenen kanalda başlasın"] 900 ms'lik erteleme sırasında uygulama kapatılırsa (kanal değiştirip hemen çıkış) son kanal
      kaydedilmiyordu; bekleyen kayıt sayfa gizlenirken/kapanırken hemen yazılır. */
   window.__umitPendLast={pl:_lazyPl,ch:ch};
+  try{ if(_lazyPl) umitSaveLastNow(_lazyPl,ch); }catch(e){}
   if(!window.__umitPendLastHook){
     window.__umitPendLastHook=true;
-    const flushLast=function(){ try{ const q=window.__umitPendLast; if(q&&q.pl&&q.ch){ saveLastWatched(q.pl,q.ch); window.__umitPendLast=null; } }catch(e){} };
+    const flushLast=function(){ try{ const q=window.__umitPendLast; if(q&&q.ch){ try{recentChAdd(q.ch);}catch(e){} if(q.pl) umitSaveLastNow(q.pl,q.ch); window.__umitPendLast=null; } }catch(e){} try{ umitTvSyncStorageToStore(true); }catch(e){} };
     window.addEventListener('pagehide',flushLast,true);
     window.addEventListener('beforeunload',flushLast,true);
+    window.addEventListener('pause',flushLast,true);
+    document.addEventListener('freeze',flushLast,true);
     document.addEventListener('visibilitychange',function(){ if(document.hidden) flushLast(); },true);
   }
   window.__umitLazyChTmr=setTimeout(function(){
     try{recentChAdd(ch);}catch(e){}
-    try{if(_lazyPl)saveLastWatched(_lazyPl,ch);window.__umitPendLast=null;}catch(e){}
+    try{window.__umitPendLast=null;}catch(e){}
     try{updMediaSessionMeta(ch,epgNow(ch.tvg_id,ch.name));}catch(e){}
     try{updRecBtnVisibility();}catch(e){}
   },900);
