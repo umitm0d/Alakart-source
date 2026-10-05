@@ -62889,6 +62889,23 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // (bu platform kısıtlaması, JS ile aşılamaz) ama artık en azından "ilk
       // basışta hiç tepki yok, birkaç basıştan sonra sessizce kapanıyor" akışı
       // yerine "her basışta gerçekten çıkış denemesi yapılıyor" garantisi var.
+      // [istek: TV İzle'den dönünce 2 Geri'de çıkış] Kök sentinel girdisinin Navigation API anahtarını hatırla: TV İzle'den dönüşte
+      // girdi SAYMAK yerine doğrudan bu girdiye traverseTo() ile dönülür (iframe'in eklediği "hayalet" girdiler sayılmak zorunda kalmaz).
+      try {
+        const __nav = window.navigation;
+        if (__nav && !history.__umitRootKeyHook) {
+          const __origPush = history.pushState;
+          history.pushState = function (st) {
+            const r = __origPush.apply(this, arguments);
+            try { if (st && st.umitRootSentinel && __nav.currentEntry) window.__umitRootNavKey = __nav.currentEntry.key; } catch (e) {}
+            return r;
+          };
+          history.__umitRootKeyHook = true;
+          window.addEventListener('popstate', () => {
+            try { if (history.state && history.state.umitRootSentinel && __nav.currentEntry) window.__umitRootNavKey = __nav.currentEntry.key; } catch (e) {}
+          }, { capture: true });
+        }
+      } catch (e) {}
       try {
         history.pushState({ umitRootSentinel: true }, '');
         pushDebugLog('info', 'initPwaBackButtonHandler: kök sentinel history girişi eklendi, historyLen=' + history.length, null, true);
@@ -63861,10 +63878,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // (ve guard MutationObserver'ı) FAZLADAN history.go(-1)/back() yapıp kök sentinel'i de
           // tüketiyordu → mağazaya dönünce geçmiş boşalıyor, sonraki geri tuşu uygulamayı kapatıyordu.
           pwaTvGuardCount = Math.max(0, pwaTvGuardCount - 1);
+          let __dep2 = 0;
+          try { const f1 = document.getElementById('tvIframe'); const w1 = f1 && f1.contentWindow; if (w1 && typeof w1.__umitHistDepth === 'function') __dep2 = w1.__umitHistDepth() | 0; } catch (e) {}
           closeTv(true);
           if (typeof openStoreHome === 'function') openStoreHome();
           lastTvNavLevel = 0;
-          pwaEnsureRootSentinel();
+          // [istek] Geri ile Store'a dönüşte de iframe'in bıraktığı girdileri temizle (sonraki Geri'ler boşa gitmesin)
+          if (typeof window.umitResetBackHistoryAfterTv === 'function') window.umitResetBackHistoryAfterTv(__dep2);
+          else pwaEnsureRootSentinel();
           return;
         }
         // Forum/DM/TV açık değilse Radyo'yu bir kademe geri al (aynı desen).
@@ -64082,12 +64103,35 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Sonuç: Store kök ekranında 1. Geri → "Çıkmak için tekrar geri tuşuna basın" toast'ı, 2 sn içinde 2. Geri → çıkış.
       window.umitResetBackHistoryAfterTv = function(iframeDepth) {
         try {
-          window.__umitPendingIframeDepth = Math.max(0, Math.min(40, iframeDepth | 0));
+          const depth = Math.max(0, Math.min(40, iframeDepth | 0));
           pwaExitConfirmAt = 0;
           appExitInProgress = false;
-          pushDebugLog('info', 'umitResetBackHistoryAfterTv: TV İzle iframe girdisi=' + (iframeDepth | 0) + ', historyLen=' + history.length, null, true);
-          window.pwaSyncNavHistoryToStore();
-          // Tüketim bittikten sonra (senkronizasyon bayrağı ≤1.2 sn) üstteki girdi kök/guard değilse tek bir kök sentinel ekle
+          pushDebugLog('info', 'umitResetBackHistoryAfterTv: iframeDepth=' + depth + ', historyLen=' + history.length + ', rootKey=' + (window.__umitRootNavKey || '-'), null, true);
+          let viaNav = false;
+          try {
+            const nav = window.navigation, key = window.__umitRootNavKey;
+            if (nav && key && nav.currentEntry && nav.currentEntry.key !== key && nav.entries().some(e => e.key === key)) {
+              // Yöntem 1 (sayımdan bağımsız): kök sentinel girdisine doğrudan dön. Üstteki tüm guard + iframe girdileri ileri girdiye düşer,
+              // sonraki herhangi bir pushState onları zaten siler.
+              pwaForumGuardCount = 0; pwaDmGuardCount = 0; pwaSohbetGuardCount = 0; pwaTvGuardCount = 0; pwaRadioGuardCount = 0; pwaTabGuardCount = 0;
+              lastForumNavLevel = 0; lastDmNavLevel = 0; lastSohbetNavLevel = 0; lastTvNavLevel = 0; lastRadioNavLevel = 0;
+              pwaSyncingNavHistory = true;
+              pwaSyncingNavHistoryRemaining = 1;
+              if (pwaSyncingNavHistoryTimer) clearTimeout(pwaSyncingNavHistoryTimer);
+              pwaSyncingNavHistoryTimer = setTimeout(() => {
+                pwaSyncingNavHistory = false; pwaSyncingNavHistoryRemaining = 0; pwaSyncingNavHistoryTimer = null;
+              }, 1200);
+              const tr = nav.traverseTo(key);
+              try { tr.committed.catch(() => {}); tr.finished.catch(() => {}); } catch (e) {}
+              viaNav = true;
+            }
+          } catch (e) { viaNav = false; }
+          if (!viaNav) {
+            // Yöntem 2 (yedek): guard sayaçları + TV İzle'nin bildirdiği iframe derinliği kadar history.go(-n)
+            window.__umitPendingIframeDepth = depth;
+            window.pwaSyncNavHistoryToStore();
+          }
+          // Tüketim bittikten sonra üstteki girdi kök/guard değilse tek bir kök sentinel ekle; çıkış onayını sıfırla
           setTimeout(function() {
             try {
               if (pwaSyncingNavHistory) return;
@@ -64912,6 +64956,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // seçicilerine bağımlı olmadan, srcdoc'a küçük bir betik eklenir: düşük
       // performans/TV modunda yükleme katmanını metninden bulur ve içindeki
       // (ilerleme çubuğu hariç) tüm sonsuz animasyon/filtre/gölge titreşimlerini durdurur.
+      // [istek: TV İzle'den dönünce geri geçmişi temiz olsun] iframe'in history.pushState girdilerine "derinlik" yazar
+      // (tv-izle dosyası zaten aynı kancayı içerir; __umitHistDepthHook bayrağıyla ikinci kez kurulmaz). Eski TV İzle sürümlerinde de çalışır.
+      function tvInjectHistDepthHook(html) {
+        try {
+          const code = '(' + function () {
+            if (window.__umitHistDepthHook) return; window.__umitHistDepthHook = true;
+            try {
+              var H = window.history, P = H.pushState, R = H.replaceState;
+              var depth = function () { try { var st = H.state; return (st && typeof st === 'object' && (st.__umitD | 0)) || 0; } catch (e) { return 0; } };
+              var tag = function (st, d) { if (!st || typeof st !== 'object') return st; var c = {}, k; for (k in st) c[k] = st[k]; c.__umitD = d; return c; };
+              H.pushState = function (st, t, u) { try { st = tag(st, depth() + 1); } catch (e) {} return P.call(H, st, t, u); };
+              H.replaceState = function (st, t, u) { try { st = tag(st, depth()); } catch (e) {} return R.call(H, st, t, u); };
+              window.__umitHistDepth = depth;
+            } catch (e) {}
+          }.toString() + ')();';
+          const tag = '\x3cscript>' + code + '\x3c/script>';
+          if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + tag);
+          return tag + html;
+        } catch (e) {
+          return html;
+        }
+      }
       function tvInjectLiteLoaderFix(html) {
         /* [perf: "uygulama açılırken ilk ~10 sn UI donuyor (TVBox)"] KÖK NEDEN: Eski sürüm, iframe'e enjekte ettiği
            betikle ilk 30 sn boyunca (MutationObserver + 1 sn'lik interval) her 200 ms'de TV İzle belgesinin TÜM metin
@@ -65092,6 +65158,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           html = tvInjectStorageSnapshot(html);
           html = tvInjectLiteLoaderFix(html);
           html = tvInjectModernLoader(html);
+          html = tvInjectHistDepthHook(html);
           // [fix: "TV İzle yükleniyor diyor, ses var görüntü yok, uzun süre sonra görüntü geliyor"]
           // KÖK NEDEN: "yükleniyor" katmanı (opak, iframe'in üstünde) ve tvIframeReady yalnızca iframe'in
           // 'load' olayında kaldırılıyordu. 'load', belgenin TÜM alt kaynakları (kanal logoları, fontlar,
@@ -66066,10 +66133,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           try {
             const tvv = document.getElementById('tvView');
             if (tvv && tvv.style.display !== 'none' && typeof closeTv === 'function') {
+              let __dep = (typeof d.depth === 'number') ? d.depth : -1;
+              if (__dep < 0) { try { const f0 = document.getElementById('tvIframe'); const w0 = f0 && f0.contentWindow; __dep = (w0 && typeof w0.__umitHistDepth === 'function') ? (w0.__umitHistDepth() | 0) : 0; } catch (e) { __dep = 0; } }
               closeTv(true);
-              // [istek: "Store Dön"] TV İzle'nin bildirdiği iframe geçmiş derinliğiyle birlikte tüm geri geçmişini sıfırla
-              // (tv-close ile go-home art arda gelir; TV bu noktada artık gizli olduğundan ikincisi burayı atlar).
-              try { if (typeof window.umitResetBackHistoryAfterTv === 'function') window.umitResetBackHistoryAfterTv(d.depth); } catch (e) {}
+              // [istek: "Store Dön"] tüm geri geçmişini kök ekrana sıfırla (tv-close ile go-home art arda gelir; TV bu noktada
+              // artık gizli olduğundan ikincisi burayı atlar).
+              try { if (typeof window.umitResetBackHistoryAfterTv === 'function') window.umitResetBackHistoryAfterTv(__dep); } catch (e) {}
             }
           } catch (e) {}
           try { window.__tvVoiceOn = false; if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); } catch (e) {}
