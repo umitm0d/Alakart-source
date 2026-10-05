@@ -11362,20 +11362,29 @@ function setFilteredBase(){
   else if(typeof curCat==='string' && curCat.startsWith('__U_')){filtered=userCatChannels(curCat.slice(4)).filter(chVisibleByModeFilters);}
   else{filtered=(curCat==='__ALL__'?[...channels]:channels.filter(c=>c.group===curCat)).filter(chVisibleByModeFilters);}
 }
-/* [istek: "Her kategoride yeniden numaralandırma 1'den en son kanala kadar sıralansın; kategorisinde 38. sıradaysa kanal 38 olsun"]
-   Kumanda/sesli komut numarası artık kanalın GÖSTERİLEN listedeki (seçili kategori) sırasıdır: 1..N. __cn her liste
-   kurulduğunda (kategori değişimi, sıralama, arama) yeniden yazılır. Liste dışındaki kanallarda __cn silinir → ch.num'a düşer.
-   Numaradan kanal bulma da aynı listedeki sıraya göre yapılır (bkz. chByNo). */
+/* [istek: "Her kategoride yeniden numaralandırma yapma, 1'den en son kanala kadar sırala; haber kategorisinde ilk kanal
+   38. sıradaysa kanal numarası 38 olarak kalsın"]
+   Kanal numarası artık KATEGORİDEN BAĞIMSIZ, sabittir: listedeki (görünür) tüm kanalların sırası 1..N. __cn yalnızca
+   liste/gizleme değişince yeniden hesaplanır; kategori, arama, favori vb. görünüm değişince numara DEĞİŞMEZ.
+   Kumanda tuşları, sesli komut ve telefon kumandası aynı numarayı kullanır (bkz. chByNo). */
 function chRenumber(){
   try{
-    const prev=window.__cnList;
-    if(prev) for(let i=0;i<prev.length;i++) prev[i].__cn=undefined;
-    for(let i=0;i<filtered.length;i++) filtered[i].__cn=i+1;
-    window.__cnList=filtered;
+    const vis=channels.filter(chVisibleByModeFilters);
+    for(let i=0;i<channels.length;i++) channels[i].__cn=undefined;
+    for(let i=0;i<vis.length;i++) vis[i].__cn=i+1;
+    window.__cnAll=vis; window.__cnLen=channels.length; window.__cnRef=channels;
   }catch(e){}
 }
 function chNo(ch){ return (ch&&ch.__cn!=null)?ch.__cn:(ch?ch.num:''); }
-function chByNo(n){ try{ n=parseInt(n,10); if(n>=1&&n<=filtered.length) return filtered[n-1]; }catch(e){} return null; }
+function chByNo(n){
+  try{
+    n=parseInt(n,10);
+    if(!window.__cnAll||window.__cnRef!==channels||window.__cnLen!==channels.length) chRenumber();
+    const l=window.__cnAll;
+    if(n>=1&&n<=l.length) return l[n-1];
+  }catch(e){}
+  return null;
+}
 window.chNo=chNo; window.chByNo=chByNo; window.chRenumber=chRenumber;
 function setFiltered(){ setFilteredBase(); try{chApplySort();}catch(e){} chRenumber(); }
 function doSearch(q){
@@ -21103,8 +21112,8 @@ function voiceCommandList(){
     {cmd:'"sonraki" / "ileri"', desc:'Sonraki kanala geçer'},
     {cmd:'"önceki" / "geri"', desc:'Önceki kanala geçer'},
     {cmd:'"<kanal adı> aç"', desc:'Örn: "atv aç", "trt 1\'e geç"'},
-    {cmd:'"46" / "46\'yı aç"', desc:'Seçili kategoride 46. sıradaki kanalı açar (kırk altı da olur)'},
-    {cmd:'"spor kategorisi" / "sonraki kategori"', desc:'Kategori değiştirir; numaralar o kategoride 1\'den başlar'},
+    {cmd:'"46" / "46\'yı aç"', desc:'Listedeki 46 numaralı kanalı açar; numara kategoriye göre değişmez (kırk altı da olur)'},
+    {cmd:'"spor kategorisi" / "sonraki kategori"', desc:'Kategori değiştirir; kanal numaraları aynı kalır (örn. haberde ilk kanal 38 ise 38)'},
     {cmd:'"duraklat"', desc:'Oynatmayı duraklatır'},
     {cmd:'"oynat" / "devam et"', desc:'Duraklatılan yayını sürdürür'},
     {cmd:'"sesi kapat" / "sesi aç"', desc:'Sesi kapatır/açar'},
@@ -31697,7 +31706,7 @@ function moveChannel(from,to){
   try{ chRenumber(); }catch(e){}
   updChDelCatBtn();
   refreshChVirtVisible();
-  toast(ch.name+' → '+(to+1)+'. sıra (kumanda no: '+(to+1)+')','ok');
+  toast(ch.name+' → '+(to+1)+'. sıra (kategori içi sıra; kumanda no: '+chNo(ch)+')','ok');
 }
 
 list.addEventListener('pointerdown',function(ev){
@@ -32262,7 +32271,9 @@ setTimeout(inject,1500);setTimeout(inject,5000);
       vod:(typeof mediaMode!=='undefined'&&mediaMode!=='live')?1:0,
       t:Math.floor(vid.currentTime||0), d:isFinite(vid.duration)?Math.floor(vid.duration):0
     };
-    plInfo(o);
+    plInfo(o); catInfo(o);
+    /* kanal numarası (kategoriden bağımsız, sabit) */
+    try{ o.no=(live&&!item&&c)?(chNo(c)||0):0; }catch(e){}
     /* [istek: film/dizi kumandası] telefon hangi film/bölümün oynadığını vurgulayabilsin (update() birleştirdiği için boşken null) */
     o.k=item?(item.kind||null):null;
     o.sid=(item&&item.seriesId!=null)?String(item.seriesId):null;
@@ -32287,6 +32298,19 @@ setTimeout(inject,1500);setTimeout(inject,5000);
       if(sig!==plSig||(++plCnt%12)===0){ plSig=sig; o.pl=sig.slice(0,3000); }
     }catch(e){}
   }
+  /* [istek: "Kumanda paneline listelerin kategorilerini ekle"] Kategori adları (cl, satır sonu ile ayrılmış) ve
+     aktif kategori sırası (ca) duruma eklenir; adlar yalnızca değişince (ve ~1 dk'da bir) gönderilir. */
+  var clSig='', clCnt=0;
+  function catNames(){
+    try{ return (cats||[]).map(function(c){ return String(catLabel(c)||'').replace(/\n/g,' ').slice(0,40); }); }catch(e){ return []; }
+  }
+  function catInfo(o){
+    try{
+      o.ca=(typeof cats!=='undefined'&&cats)?cats.indexOf(curCat):-1;
+      var nm=catNames(), sig=nm.join('\n');
+      if(sig!==clSig||(++clCnt%12)===0){ clSig=sig; o.cl=sig.slice(0,3000); }
+    }catch(e){}
+  }
   var stT=0;
   function sendState(){ clearTimeout(stT); stT=setTimeout(function(){ try{ P('remote-state',state()); }catch(e){} },250); }
   ['playing','pause','volumechange','loadedmetadata','loadstart','emptied','waiting','error','ended'].forEach(function(ev){ vid.addEventListener(ev,sendState); });
@@ -32309,7 +32333,13 @@ setTimeout(inject,1500);setTimeout(inject,5000);
 
   function sendList(){
     var names=[]; try{ names=(channels||[]).slice(0,3000).map(function(c){ return String(c.name||'').replace(/\n/g,' ').slice(0,70); }); }catch(e){}
-    P('remote-list',{names:names.join('\n'),n:names.length});
+    /* [istek] Her kanal için sabit numara (nos) ve kategori sırası (cg; kategori yoksa -1) + kategori adları (cats). */
+    var nos=[], cg=[];
+    try{
+      var ci={}; (cats||[]).forEach(function(c,i){ if(typeof c==='string'&&c.indexOf('__')!==0&&ci[c]==null) ci[c]=i; });
+      (channels||[]).slice(0,3000).forEach(function(c){ nos.push(chNo(c)||0); var g=ci[c.group||'DİĞER']; cg.push(g==null?-1:g); });
+    }catch(e){}
+    P('remote-list',{names:names.join('\n'),n:names.length,nos:nos.join(','),cg:cg.join(','),cats:catNames().join('\n').slice(0,3000),ca:(function(){ try{ return cats.indexOf(curCat); }catch(e){ return -1; } })()});
   }
   function vol(dv){
     vid.muted=false; var v=Math.max(0,Math.min(1,(vid.volume||0)+dv)); vid.volume=v;
@@ -32361,6 +32391,37 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     };
     try{ Promise.resolve(selectFsQuickPl(i)).then(function(){ done(1); },function(e){ done(0,e); }); }
     catch(e){ done(0,e); }
+  }
+  /* [istek] Telefondan kategori seç: 'cat-idx' (i = kategori sırası, n = ad) · 'cat+' / 'cat-' (sonraki/önceki).
+     Kanal numaraları değişmez; yalnızca gösterilen liste o kategoriye döner. 'play-no' = sabit numarayla aç. */
+  function catByCmd(c){
+    rmtUsed=true;
+    try{
+      var n=cats.length; if(!n){ A(c.k,0,'kategori-yok'); return; }
+      var i=cats.indexOf(curCat);
+      if(c.a==='cat+') i=(i+1+n)%n; else if(c.a==='cat-') i=(i-1+n)%n;
+      else{
+        i=+c.i;
+        if(!cats[i]||(c.n&&norm(catLabel(cats[i])).slice(0,40)!==norm(c.n).slice(0,40))){
+          var nm=catNames(), j=nm.indexOf(norm(c.n).slice(0,40)); i=j;
+        }
+      }
+      if(i<0||!cats[i]){ A(c.k,0,'kategori-yok'); P('remote-err','cat-idx: kategori bulunamadı · '+String(c.n||'').slice(0,60)); return; }
+      curCat=cats[i]; try{ chListResetArrowCursor(); }catch(_){}
+      renderSidebar(); setFiltered(); renderCh();
+      try{ toast('Kategori: '+catLabel(curCat)+' ('+filtered.length+' kanal)','ch'); }catch(_){}
+      A(c.k,1);
+    }catch(e){ A(c.k,0,'hata'); P('remote-err','cat-idx: '+(e&&e.message||e)); }
+    sendState();
+  }
+  function noByCmd(c){
+    try{
+      var f=chByNo(c.v!=null?c.v:c.i);
+      if(!f){ A(c.k,0,'kanal-yok'); P('remote-err','play-no: '+(c.v!=null?c.v:c.i)+' numaralı kanal yok'); return; }
+      try{ if(typeof mediaMode!=='undefined'&&mediaMode!=='live') setMediaMode('live'); }catch(_){}
+      playIdx(f.__ri); A(c.k,1);
+    }catch(e){ A(c.k,0,'hata'); P('remote-err','play-no: '+(e&&e.message||e)); }
+    sendState();
   }
   try{
     var _ln=window.launch;
@@ -32483,6 +32544,8 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     if(c.a!=='list'&&c.a!=='vq'&&c.a!=='sinfo'){ try{ toast('📱 '+c.a+(c.n?' · '+c.n:''),'ch'); }catch(e){} }
     if(c.a==='play-idx'){ playByCmd(c,0); return; }
     if(c.a==='pl-idx'){ plByCmd(c); return; }
+    if(c.a==='cat-idx'||c.a==='cat+'||c.a==='cat-'){ catByCmd(c); return; }
+    if(c.a==='play-no'){ noByCmd(c); return; }
     if(c.a==='vq'){ vQuery(c); return; }
     if(c.a==='sinfo'){ serInfoByCmd(c); return; }
     if(c.a==='play-vod'){ playVodByCmd(c); return; }
