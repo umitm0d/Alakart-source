@@ -1,6 +1,33 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script id="umit-nav-governor">
+/* [perf: "TVBox'ta kanal listesi açıkken yayın oynarken UI donuyor"]
+   Kumanda ile gezinirken (ok/kanal tuşları, son ~450 ms) >=900 ms periyotlu arka plan zamanlayıcıları
+   (saat, istatistik, senkron, guard, depolama taraması...) ana iş parçacığını bölüp kareyi geciktiriyordu.
+   Bu zamanlayıcıların tikleri gezinme sürerken ATLANIR (en fazla 4 ardışık tik; sonra mutlaka çalışır).
+   <900 ms periyotlular (hls.js tick'leri, kayıt, vb.) hiç etkilenmez. */
+(function(){
+  if(window.__umitNavGov) return; window.__umitNavGov=true;
+  var NAV={ArrowUp:1,ArrowDown:1,ArrowLeft:1,ArrowRight:1,ChannelUp:1,ChannelDown:1,PageUp:1,PageDown:1,Unidentified:1};
+  var KC={19:1,20:1,21:1,22:1,37:1,38:1,39:1,40:1};
+  var last=-1e9;
+  function now(){ return (window.performance&&performance.now)?performance.now():Date.now(); }
+  window.addEventListener('keydown',function(ev){ if(NAV[ev.key]||KC[ev.keyCode]) last=now(); },true);
+  window.__navBusy=function(ms){ return now()-last<(ms||450); };
+  var _si=window.setInterval;
+  window.setInterval=function(fn,ms){
+    if(typeof fn!=='function'||!(ms>=900)) return _si.apply(window,arguments);
+    var extra=Array.prototype.slice.call(arguments,2), skipped=0;
+    return _si.call(window,function(){
+      if(skipped<4&&window.__navBusy()){ skipped++; return; }
+      skipped=0;
+      return fn.apply(this,extra);
+    },ms);
+  };
+})();
+</script>
+
 <script>
 /* [fix: "Hiremco Matrix Pro cihazda uygulama aşırı donuyor ve kasıyor"] Bu kutu WebView UA'sında
    tv/tvbox ifadesi göndermiyor, FPS izleyicisi de ilk 3 sn'de geç/hiç tetiklenmiyordu. Hiremco/Matrix
@@ -11748,7 +11775,7 @@ function chVirtRenderNow(forceMeasure){
 
   const viewH=list.clientHeight||400;
   const scrollTop=list.scrollTop;
-  const bufferRows=(document.documentElement.classList.contains('umit-lite')||document.documentElement.classList.contains('tv-device'))?2:4;   // hafif modda daha az DOM düğümü
+  const bufferRows=document.documentElement.classList.contains('tv-device')?1:(document.documentElement.classList.contains('umit-lite')?2:4);   // hafif modda daha az DOM düğümü
   const goingUp=scrollTop<vcLastScrollTop; vcLastScrollTop=scrollTop;
   const startRow=Math.max(0,Math.floor(scrollTop/rowH)-bufferRows);
   const endRow=Math.min(totalRows,Math.ceil((scrollTop+viewH)/rowH)+bufferRows);
@@ -34334,6 +34361,33 @@ html.fs-exit #app{background:var(--bg0,#000)}
       if(numBuf){ render(); arm(); } else { clearTimeout(numTmr); hide(); }
     }
   },true);
+})();
+</script>
+<script id="umit-nav-perf">
+/* [perf] Kumanda basışında zorunlu stil/layout hesabı yaptıran chPanelShown() (getComputedStyle + getBoundingClientRect)
+   her tuşta tekrar tekrar çalışıyordu. Sonuç 80 ms önbelleğe alınır; panel/tam ekran/boyut değişince hemen sıfırlanır. */
+(function(){
+  try{
+    var orig=window.chPanelShown;
+    if(typeof orig!=='function'||orig.__memo) return;
+    var t0=-1e9,v0=false;
+    var memo=function(){
+      var t=(performance&&performance.now)?performance.now():Date.now();
+      if(t-t0<80) return v0;
+      v0=orig(); t0=t; return v0;
+    };
+    memo.__memo=true;
+    window.chPanelShown=memo;
+    function reset(){ t0=-1e9; }
+    if(window.MutationObserver){
+      var cp=document.getElementById('chpanel');
+      if(cp) new MutationObserver(reset).observe(cp,{attributes:true,attributeFilter:['class','style']});
+      new MutationObserver(reset).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
+    }
+    ['fullscreenchange','webkitfullscreenchange','resize','orientationchange'].forEach(function(n){
+      window.addEventListener(n,reset,true); document.addEventListener(n,reset,true);
+    });
+  }catch(e){}
 })();
 </script>
 </body>
