@@ -11878,7 +11878,14 @@ function __umitLogoFromText(txt){
     return URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml'}));
   }catch(e){ return null; }
 }
+window.__umitLogoCbs=window.__umitLogoCbs||[];
+/* Yerel logo hazır olunca (ya da zaten hazırsa hemen) cb(url) çağrılır — hiçbir yerde uzak adres beklenmez */
+function umitLogoReady(cb){
+  try{ if(__umitLogoLocal){ cb(__umitLogoLocal); return; } }catch(e){}
+  window.__umitLogoCbs.push(cb);
+}
 function __umitLogoApplyPending(){
+  try{ const q=window.__umitLogoCbs.splice(0); q.forEach(function(f){ try{ f(__umitLogoLocal); }catch(e){} }); }catch(e){}
   try{
     (chVirtState.pool||[]).forEach(function(d){
       if(!d.__needLogo||!d._els) return; d.__needLogo=false;
@@ -11945,7 +11952,7 @@ function chApplyLogo(d,ch){
     img.onerror=useLocal;
     img.src=ch.logo;
     /* ölü/yavaş logo sunucusu: hata gelmesini beklemeden 3.5 sn sonra yerel logoya geç */
-    img.__fbTmr=setTimeout(function(){ if(!img.complete||!img.naturalWidth) useLocal(); },3500);
+    img.__fbTmr=setTimeout(function(){ if(!img.complete||!img.naturalWidth) useLocal(); },2000);
   }else{
     useLocal();
   }
@@ -20579,9 +20586,13 @@ function streamLoadImmediate(rawUrl){
       manifestLoadingMaxRetry:1,
       manifestLoadingRetryDelay:100,
       manifestLoadingTimeOut:2200,
-      levelLoadingMaxRetry:1,
-      levelLoadingRetryDelay:100,
-      levelLoadingTimeOut:2200,
+      /* [fix: "yayın izlerken sürekli yükleniyora düşüyor"] Canlı yayında playlist HER birkaç saniyede yeniden istenir.
+         2.2 sn / 1 deneme, yavaş IPTV sunucusunda tek gecikmede FATAL hata → yayın yok edilip proxy zinciriyle baştan
+         başlıyordu. Playlist yenilemesi artık sabırlı (6 sn, 4 deneme); ilk açılış hızlı fallback'i (manifest) aynı kaldı. */
+      levelLoadingMaxRetry:4,
+      levelLoadingRetryDelay:500,
+      levelLoadingMaxRetryTimeout:5000,
+      levelLoadingTimeOut:6000,
 
       // ── ABR — Uyarlamalı Bit Hızı (ExoPlayer AdaptiveTrackSelection) ──
       // ExoPlayer'ın bandwidthFraction=0.80 (bant genişliğinin %80'ini
@@ -20617,11 +20628,23 @@ function streamLoadImmediate(rawUrl){
     let fallbackDone=false, mediaErrorCount=0, networkErrorCount=0, liveHealthyResetTmr=null, tsWrapTried=false;
     _liveTried.add((_xtHttps&&streamUrl===_xtHttps)?'hs':streamUrl.indexOf('x-real-ip.umitm0d')>=0?'xr':(streamUrl.indexOf('ank.umitm0d1')>=0?'p1':(streamUrl.indexOf('proxy1.umittv')>=0?'p2':(streamUrl.indexOf('amk.umitm0d1')>=0?'p3':'direct'))));
     // [fix: "çık gir yapınca oynatmadı" — bkz. loadVodStream'deki aynı not]
+    let livePlayedOk=false, liveInPlaceTries=0, liveInPlaceTmr=null;
     const armLiveHealthyReset=()=>{
       clearTimeout(liveHealthyResetTmr);
       liveHealthyResetTmr=setTimeout(()=>{mediaErrorCount=0;networkErrorCount=0;},12000);
     };
-    vid.addEventListener('playing',armLiveHealthyReset);
+    /* [fix: dinleyici sızıntısı] Eskiden her kanal geçişinde #vid'e yeni 'playing' dinleyicisi ekleniyor, hiç
+       çıkarılmıyordu → zaplamayla birikip her 'playing'de onlarca ölü zamanlayıcı kuruyordu (UI kasması). */
+    if(vid.__liveHealthyFn) vid.removeEventListener('playing',vid.__liveHealthyFn);
+    const _onLivePlaying=()=>{
+      armLiveHealthyReset();
+      if(!livePlayedOk){ livePlayedOk=true; }
+      /* 8 sn kesintisiz oynadıysa yerinde-kurtarma hakkı yenilenir */
+      clearTimeout(liveInPlaceTmr);
+      liveInPlaceTmr=setTimeout(()=>{ liveInPlaceTries=0; },8000);
+    };
+    vid.__liveHealthyFn=_onLivePlaying;
+    vid.addEventListener('playing',_onLivePlaying);
 
     hls.on(Hls.Events.MANIFEST_PARSED,()=>{resetVsQualityOnLoad();
       vid.play().catch(()=>{});
@@ -20724,6 +20747,24 @@ function streamLoadImmediate(rawUrl){
          şans verip hızla fallback'e geçiliyor (anlık kesinti için yeterli,
          kalıcı sorunlarda yavaşlatmaz). manifestParsingError'da retry
          işe yaramaz (sunucu yine aynı TS'i döndürür) — bu dal atlanır. */
+      /* [fix: "yayın izlerken yükleniyora geçiyor, ekran sürekli yeniden bağlanıyor"] Yayın zaten oynadıysa (geçici
+         ağ takılması, playlist/segment zaman aşımı) tüm proxy zincirini baştan başlatmak ekranı yükleniyora düşürüyordu.
+         Önce AYNI adreste artan beklemeyle yerinde toparlanır (en çok 8 kez, ~25 sn); yayın tekrar oynayınca hak yenilenir.
+         Gerçekten kopmuşsa (sınır dolunca) eski fallback zinciri aynen devreye girer. */
+      if(d.type===Hls.ErrorTypes.NETWORK_ERROR && !isFormatMismatch && livePlayedOk && liveInPlaceTries<8){
+        liveInPlaceTries++;
+        const _wait=Math.min(500*liveInPlaceTries,3500);
+        setStatus('Bağlantı yeniden deneniyor...','buf');
+        clearTimeout(liveInPlaceTmr);
+        setTimeout(()=>{
+          try{
+            if(!hls) return;
+            if(liveInPlaceTries%3===0){ hls.stopLoad(); hls.loadSource(loadSourceUrl); hls.startLoad(-1); }
+            else hls.startLoad(-1);
+          }catch(e){}
+        },_wait);
+        return;
+      }
       if(d.type===Hls.ErrorTypes.NETWORK_ERROR && !isFormatMismatch){
         networkErrorCount++;
         // Segment hataları geçici olabilir → 3 kez artan beklemeyle startLoad;
@@ -20811,9 +20852,14 @@ function streamLoadImmediate(rawUrl){
     startHls(rawUrl);                                        // Normal HLS → önce direkt dene (.ts dahil)
   }
 
-  vid.onwaiting=()=>{showSpin(true);setStatus('Tamponlanıyor...','buf');};
+  /* [fix: "ekran sürekli yükleniyora düşüyor"] Her kısa 'waiting' (mikro-takılma) anında yükleme ekranını açıyordu →
+     yanıp sönme + sürekli yeniden boyama. Artık yalnızca 700 ms'yi aşan gerçek tamponlamada gösterilir. */
+  vid.onwaiting=()=>{
+    clearTimeout(vid.__waitTmr);
+    vid.__waitTmr=setTimeout(()=>{ try{ if(vid.readyState<3&&!vid.paused){ showSpin(true); setStatus('Tamponlanıyor...','buf'); } }catch(e){} },700);
+  };
   // [fix: aynı 'kalıcı Tamponlanıyor' sorunu — bkz. loadVodStream'deki not]
-  vid.onplaying=()=>{showSpin(false);setStatus((channels[curIdx]?.name||''),'ok');};
+  vid.onplaying=()=>{clearTimeout(vid.__waitTmr);showSpin(false);setStatus((channels[curIdx]?.name||''),'ok');};
   vid.onloadedmetadata=()=>{setFit(curFit);};
   vid.oncanplay=()=>{
     showSpin(false);
@@ -24007,7 +24053,15 @@ function umitLogoUnclip(img){
     }).catch(function(){});
   }catch(e){}
 }
-(function(){const pb=document.getElementById('pw-brand-img');if(pb){pb.src=UMIT_SVG_URL;umitLogoUnclip(pb);}const li=document.getElementById('ld-logo-img');if(li)li.src=UMIT_SVG_URL;const bi=document.getElementById('brand-logo-img');if(bi)bi.src=UMIT_SVG_URL;})();
+(function(){
+  /* [fix: "logolar geç yükleniyor"] Üç marka logosu da artık yerel (önbellekten) logoyu kullanır; hazır değilse tek bir indirme
+     bitince hepsi birlikte güncellenir. Ağ tamamen başarısızsa eski uzak adres son çare olarak kalır. */
+  ['pw-brand-img','ld-logo-img','brand-logo-img'].forEach(function(id){
+    const im=document.getElementById(id); if(!im) return;
+    umitLogoReady(function(u){ im.src=u; });
+  });
+  setTimeout(function(){ ['pw-brand-img','ld-logo-img','brand-logo-img'].forEach(function(id){ const im=document.getElementById(id); if(im&&!im.getAttribute('src')) im.src=UMIT_SVG_URL; }); },6000);
+})();
 /* [istek: oynatıcıdaki gri ikon yerine kendi logom] Video gerçekten kare
    çizene kadar #pw-brand (logo) görünür; kare gelince .has-frames ile gizlenir. */
 (function(){
@@ -24080,11 +24134,42 @@ function showChTransition(ch,preview,pos,total){
   const __lg=ch.logo||'';
   if(inner.__lg!==__lg){
     inner.__lg=__lg;
+    /* [fix: "bannerda logolar geç yükleniyor, logosuz olanlara direkt bizim logo"]
+       • Logosuz kanal: ağ yok — yerel (blob) Ümit logosu ANINDA; henüz hazır değilse TV simgesi, hazır olunca değişir.
+       • Logolu kanal: logo yüklenirken yerel Ümit logosu görünür (boş kutu yok); 1.2 sn içinde gelmezse/hata verirse yerel kalır. */
+    const img=document.createElement('img');
+    img.decoding='async'; img.draggable=false; img.loading='eager';
+    const glow='width:58px;height:58px;filter:drop-shadow(0 0 10px #f97316) drop-shadow(0 0 22px #fbbf24)';
+    const showLocal=function(){
+      img.onerror=null; img.onload=null; clearTimeout(img.__t);
+      img.style.cssText=glow;
+      umitLogoReady(function(u){ if(inner.__lg===__lg){ img.src=u; } });
+    };
+    inner.textContent='';
+    inner.appendChild(img);
     if(ch.logo){
-      inner.innerHTML=`<img src="${e(ch.logo)}" onerror="this.src='${UMIT_SVG_URL}'">`;
-    } else {
-      inner.innerHTML=`<img src="${UMIT_SVG_URL}" style="width:58px;height:58px;filter:drop-shadow(0 0 10px #f97316) drop-shadow(0 0 22px #fbbf24)">`;
+      img.onload=function(){ clearTimeout(img.__t); };
+      img.onerror=showLocal;
+      if(__umitLogoLocal) img.src=__umitLogoLocal;       /* geçici: gerçek logo gelene kadar boş kalmasın */
+      const real=new Image();
+      real.decoding='async';
+      real.onload=function(){ if(inner.__lg===__lg){ clearTimeout(img.__t); img.style.cssText=''; img.onerror=showLocal; img.src=ch.logo; } };
+      real.onerror=function(){ if(inner.__lg===__lg) showLocal(); };
+      real.src=ch.logo;
+      img.__t=setTimeout(function(){ if(inner.__lg===__lg&&!real.complete) showLocal(); },1200);
+    }else{
+      showLocal();
     }
+  }
+  /* komşu kanalların logolarını boştayken önceden ısıt: bir sonraki zap'ta banner logosu hazır olsun */
+  if(!isPrev){
+    try{
+      const run=function(){
+        const l=filtered, i=l?l.indexOf(ch):-1; if(i<0) return;
+        [-2,-1,1,2,3].forEach(function(o){ const c=l[i+o]; if(c&&c.logo&&!c.__pre){ c.__pre=1; const im=new Image(); im.decoding='async'; im.src=c.logo; } });
+      };
+      (window.requestIdleCallback||function(f){ return setTimeout(f,400); })(run);
+    }catch(_){}
   }
 
   /* kategori · sıra (eski üst bannerdaki "ULUSAL · 15 / 931" bilgisi alt karta taşındı) */
