@@ -11030,6 +11030,33 @@ function chSortGet(){ if(!chSortMap){ try{chSortMap=JSON.parse(localStorage.getI
 function chNumOvGet(){ if(!chNumOv){ try{chNumOv=JSON.parse(localStorage.getItem('umittv_ch_numov')||'{}')||{};}catch(e){chNumOv={};} } return chNumOv; }
 function chSortSave(){ chLsSet('umittv_ch_sort',chSortGet()); }
 function chNumOvSave(){ chLsSet('umittv_ch_numov',chNumOvGet()); }
+/* [istek: "Favori kanallara sesli komutla Ümit 1, Ümit 2 şeklinde kısayol; ÜMİT 3 diyince favorilerdeki 3. kanal açılsın;
+   favorilerde sürükle-bırak ile sıralanabilsin"]
+   Favoriler listesi, kullanıcının sürükle-bırak ile belirlediği sırayla (umittv_ch_sort['__FAV__']) döner; sıralanmamış
+   (yeni eklenen) favoriler sona eklenir. Görünür kategori ne olursa olsun aynı sıra kullanılır. */
+function favOrdered(){
+  try{
+    let arr=channels.filter(c=>favs.has(getChKey(c))&&chVisibleByModeFilters(c));
+    const ord=chSortGet()['__FAV__']||[], ordN=chSortNGet()['__FAV__']||[];
+    if(!ord.length&&!ordN.length) return arr;
+    const pos=new Map(), posN=new Map();
+    ord.forEach((k,i)=>{ if(!pos.has(k)) pos.set(k,i); });
+    ordN.forEach((k,i)=>{ if(!posN.has(k)) posN.set(k,i); });
+    const big=Math.max(ord.length,ordN.length)+1;
+    return arr.map((c,i)=>{ const k=getChKey(c), kn=chKeyNum(c); return [c,pos.has(k)?pos.get(k):(posN.has(kn)?posN.get(kn):big),i]; })
+      .sort((a,b)=>(a[1]-b[1])||(a[2]-b[2])).map(x=>x[0]);
+  }catch(e){ return []; }
+}
+function playFavN(n){
+  const l=favOrdered();
+  if(!l.length){ toast('Favorilerde kanal yok','warn'); return false; }
+  const ch=l[n-1];
+  if(!ch){ toast('Favorilerde '+n+'. kanal yok (toplam '+l.length+')','warn'); return false; }
+  try{ if(typeof mediaMode!=='undefined'&&mediaMode!=='live'&&typeof setMediaMode==='function') setMediaMode('live'); }catch(e){}
+  playIdx(ch.__ri); toast('Ümit '+n+' · '+ch.name+' açılıyor','ok');
+  return true;
+}
+window.favOrdered=favOrdered; window.playFavN=playFavN;
 function chApplySort(){
   if(curCat==='__REC__') return;
   const ord=chSortGet()[curCat]||[], ordN=chSortNGet()[curCat]||[];
@@ -20863,6 +20890,15 @@ function voiceHandleCommand(rawText){
   if(/sesi\s*kapat|sessize\s*al/.test(text)){ if(!vid.muted) toggleMute(); return; }
   if(/sesi\s*aç/.test(text)){ if(vid.muted) toggleMute(); return; }
 
+  // [istek: "Ümit 1, Ümit 2 ... favori kısayolu"] "ümit 3", "ümit üç", "ümit 3'ü aç" → favorilerdeki 3. kanal.
+  // Konuşma tanıma ismi farklı yazabilir (umut/ümüt/ömit): hepsi kabul edilir.
+  {
+    const __um=text.match(/^(?:ümit|umit|ümüt|umut|ömit|omit|ümi̇t|ümmit|ümid|umid|ümt)\s*(.*)$/);
+    if(__um){
+      const __n=voiceParseChannelNumber(__um[1].trim());
+      if(__n!=null&&__n>=1){ playFavN(__n); return; }
+    }
+  }
   // [istek: "Liste değiş diyince kayıtlı listeler arasında değişim yapsın
   // otomatik. Birinci liste diyince birinci liste açılsın"]
   // "liste değiş" / "liste değiştir" gibi ifadeler kayıtlı listeler
@@ -21112,6 +21148,7 @@ function voiceCommandList(){
     {cmd:'"sonraki" / "ileri"', desc:'Sonraki kanala geçer'},
     {cmd:'"önceki" / "geri"', desc:'Önceki kanala geçer'},
     {cmd:'"<kanal adı> aç"', desc:'Örn: "atv aç", "trt 1\'e geç"'},
+    {cmd:'"ümit 1" ... "ümit 10"', desc:'Favorilerdeki 1., 2., ... kanalı açar (favorilerde sürükleyerek sırala)'},
     {cmd:'"46" / "46\'yı aç"', desc:'Listedeki 46 numaralı kanalı açar; numara kategoriye göre değişmez (kırk altı da olur)'},
     {cmd:'"spor kategorisi" / "sonraki kategori"', desc:'Kategori değiştirir; kanal numaraları aynı kalır (örn. haberde ilk kanal 38 ise 38)'},
     {cmd:'"duraklat"', desc:'Oynatmayı duraklatır'},
@@ -31774,14 +31811,17 @@ function moveChannel(from,to){
   for(i=0;i<upto;i++){ keys.push(getChKey(filtered[i])); keysN.push(chKeyNum(filtered[i])); }
   if(curCat==='__REC__') recentChSetOrder(keys);
   else { chSortGet()[curCat]=keys; chSortNGet()[curCat]=keysN; chSortSave(); chSortNSave(); }
-  // Kumanda numarası = bırakılan/oturduğu sıra
-  var nov=chNumOvGet(), novN=chNumOvNGet();
-  for(i=0;i<upto;i++){ filtered[i].num=i+1; nov[keys[i]]=i+1; novN[keysN[i]]=i+1; }
-  chNumOvSave(); chNumOvNSave();
+  // Kumanda numarası = bırakılan/oturduğu sıra (Favoriler hariç: orada sıra "Ümit N" kısayoludur, kanal numarası sabit kalır)
+  if(curCat!=='__FAV__'){
+    var nov=chNumOvGet(), novN=chNumOvNGet();
+    for(i=0;i<upto;i++){ filtered[i].num=i+1; nov[keys[i]]=i+1; novN[keysN[i]]=i+1; }
+    chNumOvSave(); chNumOvNSave();
+  }
   try{ chRenumber(); }catch(e){}
   updChDelCatBtn();
   refreshChVirtVisible();
-  toast(ch.name+' → '+(to+1)+'. sıra (kategori içi sıra; kumanda no: '+chNo(ch)+')','ok');
+  if(curCat==='__FAV__') toast(ch.name+' → Ümit '+(to+1),'ok');
+  else toast(ch.name+' → '+(to+1)+'. sıra (kategori içi sıra; kumanda no: '+chNo(ch)+')','ok');
 }
 
 list.addEventListener('pointerdown',function(ev){
@@ -32634,6 +32674,10 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     if(c.a==='pl-idx'){ plByCmd(c); return; }
     if(c.a==='cat-idx'||c.a==='cat+'||c.a==='cat-'){ catByCmd(c); return; }
     if(c.a==='play-no'){ noByCmd(c); return; }
+    if(c.a==='play-fav'){
+      try{ var okf=window.playFavN(+c.v||(+c.i+1)); A(c.k,okf?1:0,okf?'':'kanal-yok'); }catch(e){ A(c.k,0,'hata'); P('remote-err','play-fav: '+(e&&e.message||e)); }
+      sendState(); return;
+    }
     if(c.a==='vq'){ vQuery(c); return; }
     if(c.a==='sinfo'){ serInfoByCmd(c); return; }
     if(c.a==='play-vod'){ playVodByCmd(c); return; }
