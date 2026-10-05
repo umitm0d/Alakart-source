@@ -4,9 +4,10 @@
 <script id="umit-nav-governor">
 /* [perf: "TVBox'ta kanal listesi açıkken yayın oynarken UI donuyor"]
    1) Kumanda ile gezinirken (ok/kanal tuşları, son ~450 ms) >=900 ms periyotlu arka plan zamanlayıcılarının tikleri atlanır (en fazla 4 ardışık).
-   2) Yayın OYNARKEN ve liste açıkken aynı zamanlayıcılar 5 tikte 1 çalışır.
-   v3: SADECE zamanlayıcı seyreltme. Sayfaya sınıf eklemez, CSS değiştirmez, layout okumaz (offsetWidth/getComputedStyle yok):
-   v2'deki html sınıfı geçişi + '*' kuralı tüm sayfayı yeniden stillendirip video katmanını bozuyordu. */
+   2) [SESSİZ MOD v4] Yayın oynarken + kanal paneli açıkken (3 sn kesintisiz) aynı zamanlayıcılar 5 tikte 1, o da ana iş parçacığı
+      BOŞTAYKEN çalışır; canlı yayında #vid 'timeupdate' dinleyicileri en çok 1 sn'de bir çalışır.
+   ÖNEMLİ: sessiz mod sayfaya sınıf eklemez, CSS değiştirmez, layout okumaz (v2'deki html sınıfı + '*' kuralı tüm sayfayı yeniden
+   stillendirip donma yapıyordu). Sadece JS zamanlaması değişir; koşul bozulunca anında normale döner. */
 (function(){
   if(window.__umitNavGov) return; window.__umitNavGov=true;
   var NAV={ArrowUp:1,ArrowDown:1,ArrowLeft:1,ArrowRight:1,ChannelUp:1,ChannelDown:1,PageUp:1,PageDown:1,Unidentified:1};
@@ -17,8 +18,12 @@
   window.__navBusy=function(ms){ return now()-last<(ms||450); };
   var _si=window.setInterval;
   var de=document.documentElement;
-  var qv=false, qt=-1e9;
-  function compute(){
+
+  /* ── Sessiz mod: yalnızca ölçüm (DOM/CSS yazmaz, layout okumaz) ──
+     Koşul: video oynuyor + sekme görünür + kanal paneli açık/görünür. Koşul 3 sn KESİNTİSİZ sürerse sessiz mod başlar
+     (tamponlama/duraklatma titremesi modu açıp kapatmaz); koşul bozulunca hemen biter. */
+  var qv=false, qt=-1e9, okSince=0;
+  function raw(){
     if(document.hidden) return false;
     var v=document.getElementById('vid');
     if(!v||v.paused||v.ended) return false;
@@ -29,21 +34,70 @@
   }
   window.__umitQuiet=function(){
     var t=now(); if(t-qt<1500) return qv;
-    qt=t; try{ qv=compute(); }catch(e){ qv=false; }
+    qt=t; var r=false; try{ r=raw(); }catch(e){}
+    if(!r){ okSince=0; qv=false; }
+    else{ if(!okSince) okSince=t; qv=(t-okSince)>=3000; }
     return qv;
   };
+
+  /* Sessiz modda izin verilen tik, ana iş parçacığı BOŞTAYKEN (requestIdleCallback) çalışır → kareyi bölmez */
+  var ric=window.requestIdleCallback
+    ? function(f){ return window.requestIdleCallback(f,{timeout:2500}); }
+    : function(f){ return setTimeout(f,80); };
+
+  /* Sessiz modda bile aynen çalışması GEREKEN zamanlayıcılar (sayaçlar / durum / yeniden deneme) */
   var KEEP=/nextLeft|x12NextEp|sendState|updRecStatus|\btries\b/;
   window.setInterval=function(fn,ms){
     if(typeof fn!=='function'||!(ms>=900)) return _si.apply(window,arguments);
-    var extra=Array.prototype.slice.call(arguments,2), skipped=0, qn=0, keep=false;
+    var extra=Array.prototype.slice.call(arguments,2), skipped=0, qn=0, keep=false, pend=false;
     try{ keep=KEEP.test(Function.prototype.toString.call(fn)); }catch(e){}
     return _si.call(window,function(){
       if(skipped<4&&window.__navBusy()){ skipped++; return; }
       skipped=0;
-      if(!keep&&window.__umitQuiet()&&(++qn%5)!==0) return;
+      if(!keep&&window.__umitQuiet()){
+        if((++qn%5)!==0||pend) return;
+        pend=true; var self=this;
+        ric(function(){ pend=false; try{ fn.apply(self,extra); }catch(e){ setTimeout(function(){ throw e; },0); } });
+        return;
+      }
       return fn.apply(this,extra);
     },ms);
   };
+
+  /* Canlı yayında + sessiz modda #vid 'timeupdate' dinleyicileri en çok 1 sn'de bir çalışır (ilerleme/DVR/ipucu güncellemeleri).
+     VOD/dizide ve sessiz mod dışında hiç dokunulmaz. */
+  try{
+    var HVP=window.HTMLVideoElement&&HTMLVideoElement.prototype;
+    if(HVP&&!HVP.__umitTU){
+      HVP.__umitTU=true;
+      var _ael=HVP.addEventListener, _rel=HVP.removeEventListener, wm=(typeof WeakMap==='function')?new WeakMap():null;
+      if(wm){
+        HVP.addEventListener=function(type,fn,opt){
+          if(type==='timeupdate'&&typeof fn==='function'&&this.id==='vid'){
+            var w=wm.get(fn);
+            if(!w){
+              var lt=-1e9;
+              w=function(){
+                try{
+                  if(typeof mediaMode!=='undefined'&&mediaMode==='live'&&window.__umitQuiet()){
+                    var t=now(); if(t-lt<1000) return; lt=t;
+                  }
+                }catch(e){}
+                return fn.apply(this,arguments);
+              };
+              wm.set(fn,w);
+            }
+            return _ael.call(this,type,w,opt);
+          }
+          return _ael.apply(this,arguments);
+        };
+        HVP.removeEventListener=function(type,fn,opt){
+          if(type==='timeupdate'&&typeof fn==='function'){ var w=wm.get(fn); if(w) return _rel.call(this,type,w,opt); }
+          return _rel.apply(this,arguments);
+        };
+      }
+    }
+  }catch(e){}
 })();
 </script>
 <script id="umit-setup-remote">
@@ -6593,6 +6647,19 @@ html.fs-fallback #chKbMove{z-index:2147483000}
             <input type="checkbox" id="as-hideadult-toggle" onchange="asSetHideAdult(this.checked)">
             <span class="as-switch"></span>
           </label>
+
+          <label class="as-toggle-row as-row-as-toggle" for="as-deadch-toggle">
+            <span class="as-toggle-ico">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 100 20 10 10 0 000-20zm5 13.59L15.59 17 12 13.41 8.41 17 7 15.59 10.59 12 7 8.41 8.41 7 12 10.59 15.59 7 17 8.41 13.41 12 17 15.59z"/></svg>
+            </span>
+            <span class="as-toggle-txt">Çalışmayan Kanalları Otomatik Çıkar</span>
+            <input type="checkbox" id="as-deadch-toggle" checked onchange="umitDeadToggle(this.checked)">
+            <span class="as-switch"></span>
+          </label>
+
+          <button class="as-row" onclick="umitDeadRestore()">
+            <span class="as-row-t" id="as-deadch-restore-t">Çıkarılan Kanalları Geri Getir (0)</span><span class="as-chev">›</span>
+          </button>
 
           <label class="as-toggle-row as-row-as-toggle" for="as-stats-toggle">
             <span class="as-toggle-ico">
@@ -34688,6 +34755,149 @@ html:root:root #ch-transition .ct-next{border-top:1px solid var(--bord2)!importa
 html:root:root #ch-transition .ct-prog{background:var(--bg4)!important;box-shadow:none!important;}
 html:root:root #ch-transition .ct-logo-inner{box-shadow:none!important;}
 </style>
+<script id="umit-dead-channels">
+/* [istek: "Çalışmayan kanalları listeden otomatik çıkarsın"]
+   Kanal, uygulamanın kendi "35 sn kare gelmedi" bekçisi sonrası hâlâ görüntü vermiyorsa hata sayılır:
+   404/410 → 2 hata (≥90 sn arayla), belirsiz hata → 3 hata (≥10 dk arayla, yakın zamanda başka kanal açılmış olmalı).
+   401/403/429/509 (hesap/cihaz limiti), embed/harici oynatıcı, favoriler, çevrimdışı/arka plan ve toplu kesinti (3 dk'da 3 kanal) SAYILMAZ.
+   Çıkarılanlar yalnızca gizlenir (umittv_deadch), 14 gün sonra yeniden denenir; Ayarlar'dan geri getirilebilir. */
+(function(){
+  'use strict';
+  if(window.__umitDeadCh) return; window.__umitDeadCh=true;
+  var KEY='umittv_deadch', EXPIRE=14*864e5, HARD_GAP=90e3, SOFT_GAP=600e3, CHECK_MS=42000;
+  function ls(){ try{ return JSON.parse(localStorage.getItem(KEY)||'{}')||{}; }catch(e){ return {}; } }
+  var D=ls(), nDead=0, recent=[], outageUntil=0, lastOk=0, tm=null, favWarned={};
+  function save(){ try{ localStorage.setItem(KEY,JSON.stringify(D)); }catch(e){} }
+  function recount(){
+    var t=Date.now(), ch=false; nDead=0;
+    for(var k in D){ var e=D[k];
+      if(!e||(e.d&&t-e.d>EXPIRE)||(!e.d&&(!e.t||t-e.t>3*864e5))){ delete D[k]; ch=true; continue; }
+      if(e.d) nDead++;
+    }
+    if(ch) save();
+  }
+  recount();
+  function on(){ try{ return !(typeof appSettings!=='undefined'&&appSettings&&appSettings.autoRemoveDead===false); }catch(e){ return true; } }
+  function key(c){ try{ return chKeyBase(c); }catch(e){ return (c.name||'')+'|'+String(c.url||'').slice(-30); } }
+  function say(m,t){ try{ if(typeof toast==='function') toast(m,t||'warn'); }catch(e){} }
+
+  /* 1) Ölü işaretli kanallar TÜM listelerden (kategori, arama, favori, numaralandırma) düşer; channels[] dizisine dokunulmaz → indeksler bozulmaz */
+  var origVis=window.chVisibleByModeFilters;
+  if(typeof origVis==='function'&&!origVis.__dead){
+    var wv=function(c){
+      if(nDead&&c&&on()){ var e=D[key(c)]; if(e&&e.d) return false; }
+      return origVis.apply(this,arguments);
+    };
+    wv.__dead=true; window.chVisibleByModeFilters=wv;
+  }
+
+  function refresh(){
+    var tries=0;
+    (function go(){
+      if(window.__navBusy&&window.__navBusy(3000)&&tries++<10){ setTimeout(go,1500); return; }
+      try{ buildCats(); try{ renderSidebar(); }catch(e){} setFiltered(); renderCh(); }catch(e){}
+    })();
+  }
+
+  function alive(v){
+    return v.readyState>=2&&(v.videoWidth>0||(!v.paused&&v.currentTime>0.5));
+  }
+
+  /* 2) Başarılı oynatma: son başarı zamanı + o kanalın hata sayacı sıfırlanır */
+  var vid=document.getElementById('vid');
+  if(vid){
+    vid.addEventListener('playing',function(){
+      try{
+        if(!alive(vid)) return;
+        lastOk=Date.now();
+        var c=channels[curIdx]; if(!c) return;
+        var k=key(c); if(D[k]&&!D[k].d){ delete D[k]; save(); }
+      }catch(e){}
+    });
+  }
+
+  /* 3) Hata tespiti: uygulamanın kendi 35 sn'lik "kare gelmedi" bekçisi kurulunca, ondan 7 sn sonra durumu kontrol et */
+  var armOrig=window.armLiveWatchdog;
+  if(typeof armOrig==='function'&&!armOrig.__dead){
+    var nw=function(){
+      try{
+        clearTimeout(tm);
+        var idx=curIdx, ch=channels[idx], at=Date.now();
+        tm=setTimeout(function(){ check(idx,ch,at); },CHECK_MS);
+      }catch(e){}
+      return armOrig.apply(this,arguments);
+    };
+    nw.__dead=true; window.armLiveWatchdog=nw;
+  }
+
+  function check(idx,ch,armedAt){
+    try{
+      if(!on()||!ch) return;
+      if(typeof mediaMode==='undefined'||mediaMode!=='live') return;
+      if(curIdx!==idx||channels[idx]!==ch) return;
+      if(document.hidden||navigator.onLine===false) return;
+      var lp=(typeof appSettings!=='undefined'&&appSettings&&appSettings.livePlayer)||'internal';
+      if(lp!=='internal') return;
+      if(typeof isEmbedUrl==='function'&&isEmbedUrl(ch.url)) return;
+      if(typeof umitTvExternallyPaused!=='undefined'&&umitTvExternallyPaused) return;
+      var v=document.getElementById('vid'); if(!v) return;
+      var k=key(ch);
+      if(alive(v)){ if(D[k]&&!D[k].d){ delete D[k]; save(); } return; }
+      if(ch.altUrls&&ch.altUrls.length&&(ch.__altTried||0)<ch.altUrls.length) return;   // yedek kaynaklar denenmeden ölü sayma
+      var t=Date.now();
+      if(t<outageUntil) return;
+      // Hata sınıfı: yalnız bu denemeden SONRAKİ hls hatası geçerli
+      var e=window.__lastHlsErr, code=NaN;
+      if(e&&e.at>=armedAt-1000) code=+e.code;
+      if(code===401||code===403||code===429||code===509||code===511) return;   // hesap/cihaz limiti: kanal ölü değil
+      var hard=(code===404||code===410);
+      if(!hard&&(!lastOk||t-lastOk>1800e3)) return;   // belirsiz hata + yakın zamanda hiçbir kanal açılmamış → ağ sorunu olabilir
+      // Toplu kesinti koruması: 3 dk içinde 3 FARKLI kanal başarısızsa bu ağ/sağlayıcı sorunudur, sayma
+      recent=recent.filter(function(x){ return t-x.t<180e3; }); recent.push({t:t,k:k});
+      var uniq={}; recent.forEach(function(x){ uniq[x.k]=1; });
+      if(Object.keys(uniq).length>=3){ outageUntil=t+300e3; recent=[]; return; }
+      var en=D[k]||(D[k]={s:0,h:0,t:0,n:ch.name||''});
+      if(en.t&&t-en.t<(hard?HARD_GAP:SOFT_GAP)) return;   // aynı denemenin tekrarı sayılmaz
+      en.t=t; en.n=ch.name||en.n;
+      if(hard) en.h=(en.h||0)+1; else en.s=(en.s||0)+1;
+      var total=(en.h||0)+(en.s||0), need=hard?2:3;
+      var dead=(en.h||0)>=2||total>=3;
+      if(dead){
+        var isFav=false; try{ isFav=!!(typeof favs!=='undefined'&&favs.has(getChKey(ch))); }catch(x){}
+        if(isFav){ if(!favWarned[k]){ favWarned[k]=1; say('Favori kanal çalışmıyor olabilir: '+(ch.name||'')+' (listede bırakıldı)'); } return; }
+        en.d=t; recount(); save();
+        say('«'+(ch.name||'Kanal')+'» çalışmıyor, listeden çıkarıldı (Ayarlar → geri getir)');
+        refresh();
+      }else{
+        save();
+        say('Kanal açılmadı ('+total+'/'+need+'): '+(ch.name||'')+' — tekrar başarısız olursa listeden çıkarılır','info');
+      }
+    }catch(e){}
+  }
+
+  /* 4) Ayarlar: aç/kapa + geri getir */
+  window.umitDeadToggle=function(onv){
+    try{ appSettings.autoRemoveDead=!!onv; saveAppSettings(); }catch(e){}
+    refresh();
+  };
+  window.umitDeadRestore=function(){
+    var n=nDead; D={}; nDead=0; save(); syncUI(); refresh();
+    say(n?(n+' kanal geri getirildi'):'Geri getirilecek kanal yok','info');
+  };
+  function syncUI(){
+    try{
+      var t=document.getElementById('as-deadch-toggle'); if(t) t.checked=on();
+      var r=document.getElementById('as-deadch-restore-t'); if(r) r.textContent='Çıkarılan Kanalları Geri Getir ('+nDead+')';
+    }catch(e){}
+  }
+  var oa=window.openAppSettings;
+  if(typeof oa==='function'&&!oa.__dead){
+    var wo=function(){ var r=oa.apply(this,arguments); syncUI(); return r; };
+    wo.__dead=true; window.openAppSettings=wo;
+  }
+  syncUI();
+})();
+</script>
 </body>
 </html>
  
