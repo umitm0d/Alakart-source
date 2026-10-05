@@ -353,7 +353,7 @@ window.__umitPatchHlsLite=function(){
       try{
         if(lite()){
           c={}; for(var k in (cfg||{})) c[k]=cfg[k];
-          lim(c,'maxBufferLength',15); lim(c,'maxMaxBufferLength',24); lim(c,'backBufferLength',10);
+          lim(c,'maxBufferLength',15); lim(c,'maxMaxBufferLength',24); lim(c,'backBufferLength',c.vodSeekFriendly?24:10); /* VOD: ±10 sn sarma geri tamponun içinde kalsın → ağ/flush yok */
           lim(c,'maxBufferSize',20*1000*1000);
           if(c.capLevelToPlayerSize===undefined) c.capLevelToPlayerSize=true;
           if(c.capLevelOnFPSDrop===undefined) c.capLevelOnFPSDrop=true;
@@ -5685,6 +5685,24 @@ html.tv-device.vod-skin #ov *,html.perf-lite.vod-skin #ov *,html.umit-lite.vod-s
 }
 html.tv-device.vod-skin #ov .vs-top-btn:focus,
 html.tv-device.vod-skin #ov .vs-top-btn:focus-visible{outline:3px solid var(--acc2,#f59e0b);outline-offset:2px;}
+</style>
+<style id="umit-seek-perf">
+/* [fix: "Mi Box'ta sarma yapınca UI aşırı kasıyor"] Sarma sırasında ekranda olan, sürekli yeniden boyanan öğeler TV/hafif modda sadeleştirilir:
+   - "Tamponlanıyor" çubuğu (#spin): sonsuz animasyon + 12px glow (box-shadow) → glow yok, animasyon 8 adımlı (≈8 kare/sn)
+   - ilerleme çubuğu: width geçişleri (.3/.5 sn) her karede yeniden yerleşim yapıyordu → geçiş yok, parlama yok
+   - kontrol katmanı (#ov) açılış geçişi 0.3 sn tam ekran saydam katman → 80 ms */
+html.tv-device #spin::after,html.tv-device #pwb-load::after,
+html.perf-lite #spin::after,html.perf-lite #pwb-load::after,
+html.umit-lite #spin::after,html.umit-lite #pwb-load::after{
+  box-shadow:none!important;animation:pwbar 1.6s steps(8,end) infinite!important;
+}
+html.tv-device .prog-fill,html.tv-device .prog-buf,html.tv-device .prog-bar,
+html.perf-lite .prog-fill,html.perf-lite .prog-buf,html.perf-lite .prog-bar,
+html.umit-lite .prog-fill,html.umit-lite .prog-buf,html.umit-lite .prog-bar{
+  transition:none!important;box-shadow:none!important;
+}
+html.tv-device #ov,html.perf-lite #ov,html.umit-lite #ov{transition:opacity .08s linear!important;}
+html.tv-device #tvxSeek,html.perf-lite #tvxSeek,html.umit-lite #tvxSeek{background:rgba(0,0,0,.88)!important;}
 </style>
 </head>
 <body>
@@ -16823,6 +16841,8 @@ function loadVodStream(url){
         // Artık otomatik seçim + 4 Mbps başlangıç bant tahmini: ilk segment orta/yüksek
         // kaliteden gelir, bağlantı gerçekten yetmezse ABR zaten aşağı iner.
         startLevel:-1,
+        vodSeekFriendly:true,        // hafif mod yaması bunu görünce geri tamponu sarma için daha geniş tutar
+        capLevelOnFPSDrop:false,     // sarma sırasındaki geçici kare kaybı kaliteyi KALICI düşürmesin
         abrEwmaDefaultEstimate:4000000,
         abrEwmaFastVoD:3.0,
         abrEwmaSlowVoD:9.0,
@@ -17139,7 +17159,7 @@ function vodPlayHlsFromProbe(hlsUrl,originalUrl,vodOpts){
   hls=null;
   try{ vid.pause();vid.removeAttribute('src');vid.load(); }catch(e){}
   showSpin(true); setStatus('HLS ile bağlanıyor...','buf');
-  const h=new Hls({enableWorker:true,maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:30,
+  const h=new Hls({enableWorker:true,maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:30,vodSeekFriendly:true,capLevelOnFPSDrop:false,
     xhrSetup:function(xhr){xhr.withCredentials=false;}});
   hls=h;
   let settled=false;
@@ -19660,7 +19680,9 @@ let _lastProgSaveSec=-1;
 vid.addEventListener('timeupdate',()=>{
   if(!curPlayItem) return;
   const sec=Math.floor(vid.currentTime);
+  if(vid.seeking) return;                                   // sarma sırasında senkron localStorage yazımı yapma
   if(sec%5!==0 || sec===_lastProgSaveSec) return; // her ~5 sn'de bir, ve sadece bir kez yaz
+  { const _pn=Date.now(); if(_pn-(window.__umitProgAt||0)<10000) return; window.__umitProgAt=_pn; } // tüm ilerleme tablosunu yazmak TV kutusunda pahalı: ≥10 sn aralık
   _lastProgSaveSec=sec;
   saveProgress(curPlayItem.kind,curPlayItem.id,vid.currentTime,vodDuration(),{name:curPlayItem.name,poster:curPlayItem.poster,seriesId:curPlayItem.seriesId,seriesName:curPlayItem.seriesName,seriesPoster:curPlayItem.seriesPoster,plName:(typeof actPl==='number'&&pls[actPl]?pls[actPl].name:'')});
 });
@@ -23066,9 +23088,10 @@ function vodCommitSeek(target){
   let tries=0;
   const verify=()=>{
     if(myToken!==vodSeekVerifyToken)return; // yeni bir seek başladı, bu zinciri bırak
-    if(vid.seeking && !(typeof hls!=='undefined' && hls) && !window._mts && (Date.now()-(window._lastSeekAt||0))<10000){
-      setTimeout(verify,250); return; // native: sunucu yanıtını bekle, isteği iptal edip yeniden atama
-    }
+    { const _engine=(typeof hls!=='undefined' && hls)||window._mts;
+      if(vid.seeking && (Date.now()-(window._lastSeekAt||0))<(_engine?4000:10000)){
+        setTimeout(verify,250); return; // sunucu/MSE yanıtını bekle; sarma sürerken currentTime'ı tekrar atıp işlemi baştan başlatma
+      } }
     tries++;
     if(Math.abs(vid.currentTime-target)>1.5 && tries<20){
       // [umidotivi'deki _doSeek yaklaşımı] Düz vid.currentTime ataması art
@@ -23826,8 +23849,8 @@ window.__umitNoSeekNow=function(){
 let ovTimer=null;
 function showControls(){
   const pw=document.getElementById('pw');
-  pw.classList.add('shov');
-  clearTimeout(ovTimer);
+  const wasShown=pw.classList.contains('shov');
+  if(!wasShown) pw.classList.add('shov');   /* zaten açıksa class'ı yeniden yazıp stil/MutationObserver zincirini tetikleme */
   const isTv=document.documentElement.classList.contains('tv-device');
   const isFsNowSC=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
   let delay=(isTv&&!isFsNowSC)?4500:(isTv?3000:6500);
@@ -23840,6 +23863,13 @@ function showControls(){
       delay=(ae0&&ov0&&ov0.contains(ae0))?12000:Math.max(delay,6000);
     }
   }catch(_){}
+  /* [fix: "Mi Box'ta sarma yapınca UI aşırı kasıyor"] Kumanda tuşu basılı tutulunca (sarma) saniyede ~30 keydown geliyor ve
+     her biri showControls()'u çağırıp zamanlayıcıyı baştan kuruyordu. Bar zaten açıksa ve aynı süre zaten kuruluysa,
+     sayaç en fazla 300 ms'de bir yenilenir. */
+  { const _n=Date.now();
+    if(wasShown && ovTimer && window.__umitScDelay===delay && _n-(window.__umitScAt||0)<300) return;
+    window.__umitScAt=_n; window.__umitScDelay=delay; }
+  clearTimeout(ovTimer);
   ovTimer=setTimeout(()=>{
     if(window.__umOvHold){showControls();return;}
     try{
@@ -31273,8 +31303,12 @@ function seekPress(dir,repeat){
   }
   seekHold.target=Math.max(0,Math.min(isFinite(dur)?dur:seekHold.target,seekHold.target));
   var el=$('tvxSeek');
-  el.textContent=(dir<0?'⏪ ':'⏩ ')+fmtT(seekHold.target)+(isFinite(dur)?' / '+fmtT(dur):'');
-  el.classList.add('show');
+  /* tuş tekrarında (≈30/sn) göstergeyi en fazla ~11 kez/sn güncelle; hedef hesabı yine her olayda tam doğru */
+  if(!repeat||!el._u||now-el._u>=90){
+    el._u=now;
+    el.textContent=(dir<0?'⏪ ':'⏩ ')+fmtT(seekHold.target)+(isFinite(dur)?' / '+fmtT(dur):'');
+    if(!el.classList.contains('show')) el.classList.add('show');
+  }
   try{showControls();}catch(e){}
   clearTimeout(seekHold.timer);
   seekHold.timer=setTimeout(seekCommit,650);
