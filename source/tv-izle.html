@@ -336,6 +336,37 @@ html.umit-quiet .chi:focus,html.umit-quiet .chi:focus-visible,html.umit-quiet .c
     if(box){ var c=document.documentElement.classList; c.add('perf-lite'); c.add('umit-lite'); }
   }catch(e){}
 })();
+/* [fix: "Hiremco cihazlarda aşırı donuyor, UI kasıyor"] VOD/dizi oynatıcısının (loadVodStream) ve yedek Hls
+   örneklerinin tampon ayarları (30/60 sn ileri, 30-60 sn geri, sınırsız bayt) hafif modu hiç dikkate almıyordu;
+   twimg/tabii gibi çok bitrate'li dizi akışlarında zayıf kutunun belleği/MSE'si dolup arayüz donuyordu.
+   hls.js yüklenince Hls kurucusu sarılır: hafif mod (umit-lite/perf-lite/tv-device) AÇIKKEN tamponlar sadece
+   KÜÇÜLTÜLÜR (hiçbir ayar büyütülmez), normal cihazlarda hiçbir şey değişmez. Hafif mod kurucu çağrıldığı
+   anda okunur, yani FPS izleyicisi sonradan perf-lite açarsa sonraki yüklemelere yansır. */
+window.__umitPatchHlsLite=function(){
+  try{
+    var H=window.Hls; if(!H||H.__umitLite) return;
+    var cl=document.documentElement.classList;
+    function lite(){ return cl.contains('umit-lite')||cl.contains('perf-lite')||cl.contains('tv-device'); }
+    function lim(c,k,v){ if(typeof c[k]!=='number'||!isFinite(c[k])||c[k]>v) c[k]=v; }
+    function LiteHls(cfg){
+      var c=cfg;
+      try{
+        if(lite()){
+          c={}; for(var k in (cfg||{})) c[k]=cfg[k];
+          lim(c,'maxBufferLength',15); lim(c,'maxMaxBufferLength',24); lim(c,'backBufferLength',10);
+          lim(c,'maxBufferSize',20*1000*1000);
+          if(c.capLevelToPlayerSize===undefined) c.capLevelToPlayerSize=true;
+          c.capLevelOnFPSDrop=true;
+        }
+      }catch(e){ c=cfg; }
+      return new H(c);
+    }
+    LiteHls.prototype=H.prototype;
+    try{ Object.setPrototypeOf(LiteHls,H); }catch(e){ for(var n in H){ try{ LiteHls[n]=H[n]; }catch(_){} } }
+    LiteHls.__umitLite=true;
+    window.Hls=LiteHls;
+  }catch(e){}
+};
 </script>
 <script>
 /* [fix: "kumanda odağı her basışta iki kare atlıyor"] Bazı TV kumandaları/WebView'lar tek basışa
@@ -698,7 +729,7 @@ window._hlsReady=new Promise(function(resolve){
   function tryLoadHls(urls,i){
     if(i>=urls.length){resolve(false);return;}
     var s=document.createElement('script');
-    s.onload=function(){window.HlsLoaded=true;resolve(true);};
+    s.onload=function(){ try{ window.__umitPatchHlsLite&&window.__umitPatchHlsLite(); }catch(e){} window.HlsLoaded=true;resolve(true);};
     s.onerror=function(){tryLoadHls(urls,i+1);};
     s.src=urls[i];
     document.head.appendChild(s);
@@ -12126,7 +12157,7 @@ function chFillPoolRow(d,ch,posIdx){
   els.n.textContent=chNo(ch);
   els.nm.textContent=ch.name;
   if(els.recdel) els.recdel.style.display=(curCat==='__REC__')?'':'none';
-  const now=epgNow(ch.tvg_id,ch.name);
+  const now=isDiziCh(ch)?null:epgNow(ch.tvg_id,ch.name); /* [istek: VOD, canlı değil] dizi bölümünde "şu an yayında" EPG satırı olmaz */
   if(now){els.ep.style.display='';els.ep.textContent=now.title;}
   else{els.ep.style.display='none';els.ep.textContent='';}
   const isFav=favs.has(getChKey(ch));
@@ -24648,7 +24679,14 @@ function showChTransition(ch,preview,pos,total){
    Kategorisi "DİZİ" içeren (CUMA/CUMARTESİ/... DİZİLERİ) kanallar dizi bölümüdür: VOD oynatıcıyla (sarma, ilerleme çubuğu,
    kaldığı yerden devam) açılır; Geri'ye basınca Canlı TV listesine dönülür. */
 function isDiziCh(ch){
-  try{ return !!ch&&!isEmbedUrl(ch.url)&&/D[İI]Z[İI]/.test(String(ch.group||'').toLocaleUpperCase('tr')); }catch(e){ return false; }
+  try{
+    if(!ch||isEmbedUrl(ch.url)) return false;
+    /* [istek: "bu yayınlar VOD olarak işaretlensin, canlı yayın değil"] Kategori adı sadece "DİZİ" içermese de (grup adı
+       değişse/boş gelse bile) video.twimg.com/amplify_video ve ext_tw_video linkleri HER ZAMAN yüklenmiş videodur, canlı değil. */
+    if(/^https?:\/\/video\.twimg\.com\/(?:amplify_video|ext_tw_video)\//i.test(String(ch.url||''))) return true;
+    var g=String(ch.group||''); 
+    return /D[İI]Z[İI]/.test(g.toLocaleUpperCase('tr'))||/D[İI]Z[İI]/.test(g.toUpperCase());
+  }catch(e){ return false; }
 }
 function umitDiziKey(u){ let h=0; u=String(u||''); for(let i=0;i<u.length;i++){ h=(h*31+u.charCodeAt(i))|0; } return 'dz_'+(h>>>0).toString(36); }
 function playIdx(idx){
