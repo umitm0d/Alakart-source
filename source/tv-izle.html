@@ -377,6 +377,9 @@
       if(window.__umitHudLog) window.__umitHudLog('GERI->klavye kapandi');
     }catch(_){}
   },true);
+  /* [fix v11: "UI donuyor"] window.__navBusy() kodun 2 yerinde çağrılıyordu (Store senkronunu ve ağır işleri kumanda kullanılırken erteleme)
+     ama HİÇ TANIMLI DEĞİLDİ → koruma sessizce hep "boş" sayılıyor, ağır işler tuş basışlarının tam ortasında çalışıyordu. */
+  window.__navBusy=function(ms){ return (Date.now()-(window.__umitLastKeyAt||0))<(ms||1500); };
   window.addEventListener('keydown',function(){ window.__umitLastKeyAt=Date.now(); },true);
   window.addEventListener('keydown',function(ev){
     var a=window.__umitEarlyKeys, res='gecti', rel=relevant();
@@ -8270,7 +8273,17 @@ function umitSaveLastNow(pl,ch){
     sp.call(localStorage,LASTCH_KEY,chKeyBase(ch));
   }catch(e){ try{ saveLastWatched(pl,ch); }catch(_){} }
   clearTimeout(window.__umitLastSyncTmr);
-  window.__umitLastSyncTmr=setTimeout(function(){ try{ umitTvSyncStorageToStore(true); }catch(e){} },700);
+  /* [fix v11] Zap bittikten 700 ms sonra TÜM umittv_ anahtarlarını okuyup Store'a postMessage ile kopyalamak, kullanıcı tam o sırada
+     bir sonraki tuşa basarken ana iş parçacığını donduruyordu. Artık tuş kullanımı durana kadar (en fazla ~8 sn) ertelenir;
+     sayfa kapanırken zorunlu gönderim zaten ayrıca yapılıyor. */
+  (function waitIdle(n){
+    window.__umitLastSyncTmr=setTimeout(function(){
+      try{
+        if(n<8&&window.__navBusy&&window.__navBusy(1500)){ waitIdle(n+1); return; }
+        umitTvSyncStorageToStore(true);
+      }catch(e){}
+    },n?1000:700);
+  })(0);
 }
 // Sayfa açılışında (setup ekranı yerine) otomatik devam edilecek kayıtlı
 // listenin pls[] içindeki index'ini döner, yoksa -1.
@@ -20807,9 +20820,13 @@ function __zapStep(d){
 function __zapCommit(){
   if(__zapTmr){ clearTimeout(__zapTmr); }
   const t=__zapPend; __zapPend=-1; __zapTmr=null;
+  const __will=(t>=0&&t!==curIdx);
+  /* [fix v11: "2 tane banner çıkıyor"] Eskiden OSD, kanal geçiş kartı açıldıktan sonra 1300 ms daha ekranda kalıyordu → iki banner
+     üst üste. Artık yayın açılacaksa OSD ANINDA kapanır ve alttaki kart devralır (her an en fazla BİR banner). */
+  if(__will){ clearTimeout(__zapOsdT); if(__zapOsdEl) __zapOsdEl.style.display='none'; }
   window.__zapInPlay=true;
-  try{ if(t>=0&&t!==curIdx) playIdx(t); }finally{ window.__zapInPlay=false; __zapDone(); }
-  __zapOsdHide(1300);
+  try{ if(__will) playIdx(t); }finally{ window.__zapInPlay=false; __zapDone(); }
+  if(!__will) __zapOsdHide(700);
 }
 var __zapOsdEl=null, __zapOsdT=0;
 function __zapOsd(c,pos,total){
@@ -20822,6 +20839,14 @@ function __zapOsd(c,pos,total){
       __zapOsdEl.innerHTML='<div class="zo-n" style="font:900 3.2rem/1 system-ui,sans-serif;color:var(--acc,#f97316);min-width:2.2ch;text-align:center"></div><div style="min-width:0"><div class="zo-nm" style="font:800 1.7rem/1.15 system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div><div class="zo-sub" style="font:600 1rem/1.3 system-ui,sans-serif;opacity:.7;margin-top:4px"></div></div>';
     }
     if(__zapOsdEl.parentNode!==host) host.appendChild(__zapOsdEl);
+    /* [fix v11] Zap sırasında önceki kanalın alt bilgi kartı hâlâ açıksa kapat: aynı anda tek banner */
+    try{
+      const __ct=document.getElementById('ch-transition');
+      if(__ct&&(__ct.classList.contains('show')||__ct.classList.contains('hide'))){
+        try{ clearTimeout(ctTimer); }catch(_){}
+        __ct.classList.remove('show','hide');
+      }
+    }catch(_){}
     __zapOsdEl.querySelector('.zo-n').textContent=(chNo(c)!=null&&chNo(c)!=='')?chNo(c):'';
     __zapOsdEl.querySelector('.zo-nm').textContent=c.name||'';
     __zapOsdEl.querySelector('.zo-sub').textContent=(c.group?c.group+'  ·  ':'')+pos+' / '+total;
@@ -24859,6 +24884,19 @@ try { window.parent.postMessage({ source: 'umitmod-tv', type: 'tvstate-request' 
     if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
     if (!document.documentElement.classList.contains('tv-device')) return;
 
+    /* [fix v11: "kumanda 2'şer 2'şer atlıyor + UI donuyor"] Tek yetkili gezinme motoru KUMANDA DENETLEYİCİSİ (onKey). Bu eski ızgara motoru,
+       onKey'in yönettiği bölgelerde (kanal paneli, kenar çubuğu, üst menü, film/dizi listesi, oynatıcı) olayı yutulmamış bulursa
+       odağı İKİNCİ kez ilerletiyor ve her tuşta tüm sayfadaki odaklanabilirleri getComputedStyle ile tarıyordu. Artık o bölgelerde karışmaz. */
+    if (e.defaultPrevented) return;
+    try {
+      if (window.__chpNavInit) {
+        const a0 = document.activeElement;
+        const live0 = (typeof mediaMode !== 'undefined' && mediaMode === 'live');
+        const vv0 = document.getElementById('vodview');
+        const vodList0 = !!vv0 && getComputedStyle(vv0).display !== 'none';
+        if ((live0 || vodList0) && a0 && a0.closest && a0.closest('#chpanel,#sidebar,#topbar,#mob-cats,#chlist,#vodview,#ov,#main')) return;
+      }
+    } catch (_) {}
     const active = document.activeElement;
     // Odak hiçbir UI elemanında değilse (body/app) bu betik karışmaz —
     // o durumu yukarıdaki kanal değiştirme kısayolları yönetir.
