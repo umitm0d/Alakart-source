@@ -16974,6 +16974,15 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
       try { var m = /(?:^|;\s*)umitmodDevBlock=([^;]+)/.exec(document.cookie || ''); ck = m ? decodeURIComponent(m[1]) : ''; } catch (e) {}
       if (!(ls || ck)) return;
       try { if (sessionStorage.getItem('umitAccessRecheck') === '1') return; } catch (e) {}
+      /* [fix: "erişim açtığım kişide uygulama açılışında erişim engellendi sayfası çıkıyor, sonra giriş
+         arkaplanda onaylanınca açılıyor"] KÖK NEDEN: cihazdaki eski 'umitmodDevBlock' işareti (engel
+         kalktıktan sonra bile silinmez, ancak hesap giriş yapıp engelin kalktığını görünce silinir)
+         oturum DOĞRULANMADAN, açılışta senkron olarak engel ekranını basıyordu; birkaç saniye sonra oturum
+         onaylanıp işaret temizlenince uygulama açılıyordu. ÇÖZÜM: engel ekranı artık burada hemen
+         gösterilmiyor. Karar oturum doğrulandıktan sonra verilir (bkz. umitDevBlockHydrate / renderAuthUI):
+         oturum yok + işaret var -> engel ekranı yine çıkar; oturum var ve engel kalkmış -> işaret
+         silinir, ekran hiç görünmeden uygulama açılır. */
+      if (!window.UMIT_EARLY_BLOCK_SCREEN) return;
       var g = document.getElementById('authGate'), p = document.getElementById('authGatePending');
       if (!g || !p) return;
       window.__umitEarlyDevBlock = true;
@@ -64626,17 +64635,36 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try {
           const PLKEY_STORE = 'umittv_pls';
           const BRAND_URL = 'https://kablotvumit.umitm0d.workers.dev/playlist.m3u';
+          const BRAND_EPG = 'https://kabloepgtv.umitmodpremiumtr.workers.dev/';
+          /* [fix: "otomatik linki değiştirdim hala eskisi gözüküyor"] KÖK NEDEN: marka listesi kaydı
+             (brand:true) localStorage + buluttaki umittv_pls içinde ESKİ url/epg ile saklanıyordu; kontrol
+             yalnızca "marka listesi var mı" diye baktığı için kayıt hiç güncellenmiyordu. Artık her açılışta
+             marka kaydının url/epg alanı buradaki güncel değerle eşitlenir; eski bilinen adresli (brand
+             bayrağı olmayan) kayıtlar da marka sayılıp taşınır, mükerrer marka kaydı tekilleştirilir. */
+          const OLD_BRAND_URLS = ['https://umit.umittv.workers.dev/iptv.m3u'];
           const raw = localStorage.getItem(PLKEY_STORE);
           let list = [];
           if (raw) { try { list = JSON.parse(raw) || []; } catch (e) { list = []; } }
-          const hasBrand = Array.isArray(list) && list.some(p => p && (p.brand || p.url === BRAND_URL));
-          if (!hasBrand) {
-            const newList = [{
-              name: 'ÜmitModTV',
-              url: BRAND_URL,
-              epg: 'https://kabloepgtv.umitmodpremiumtr.workers.dev/',
-              brand: true
-            }].concat(Array.isArray(list) ? list : []);
+          if (!Array.isArray(list)) list = [];
+          let changed = false, seen = false;
+          const migrated = [];
+          list.forEach(p => {
+            const isBrand = p && (p.brand || p.url === BRAND_URL || OLD_BRAND_URLS.indexOf(p.url) >= 0);
+            if (!isBrand) { migrated.push(p); return; }
+            if (seen) { changed = true; return; }          // ikinci marka kaydını at
+            seen = true;
+            if (p.url !== BRAND_URL || p.epg !== BRAND_EPG || !p.brand) {
+              p = Object.assign({}, p, { url: BRAND_URL, epg: BRAND_EPG, brand: true });
+              changed = true;
+            }
+            migrated.push(p);
+          });
+          let newList = migrated;
+          if (!seen) {
+            newList = [{ name: 'ÜmitModTV', url: BRAND_URL, epg: BRAND_EPG, brand: true }].concat(migrated);
+            changed = true;
+          }
+          if (changed) {
             localStorage.setItem(PLKEY_STORE, JSON.stringify(newList));
             if (currentUser && currentUser.uid && firebaseDB) {
               firebaseDB.ref('users/' + currentUser.uid + '/tvStorage/' + PLKEY_STORE)
