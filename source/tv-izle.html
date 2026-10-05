@@ -2682,6 +2682,8 @@ html.tv-device #pw.shov #umitMediaBtnBar{opacity:1;pointer-events:auto;}
 @keyframes ctIn{from{opacity:0;transform:translateY(100%)}}
 @keyframes ctOut{to{opacity:0;transform:translateY(100%)}}
 #ch-transition.hide{animation:ctOut .28s ease forwards;}
+.ct-pos{font-size:.74rem;font-weight:700;letter-spacing:.3px;opacity:.72;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+html.tv-device #ch-transition .ct-pos{font-size:clamp(.85rem,1.2vw,1.2rem)}
 
 .ct-card{
   width:100%;
@@ -20821,40 +20823,16 @@ function __zapCommit(){
   if(__zapTmr){ clearTimeout(__zapTmr); }
   const t=__zapPend; __zapPend=-1; __zapTmr=null;
   const __will=(t>=0&&t!==curIdx);
-  /* [fix v11: "2 tane banner çıkıyor"] Eskiden OSD, kanal geçiş kartı açıldıktan sonra 1300 ms daha ekranda kalıyordu → iki banner
-     üst üste. Artık yayın açılacaksa OSD ANINDA kapanır ve alttaki kart devralır (her an en fazla BİR banner). */
-  if(__will){ clearTimeout(__zapOsdT); if(__zapOsdEl) __zapOsdEl.style.display='none'; }
   window.__zapInPlay=true;
   try{ if(__will) playIdx(t); }finally{ window.__zapInPlay=false; __zapDone(); }
-  if(!__will) __zapOsdHide(700);
+  if(!__will) ctClose(600);   /* aynı kanala geri dönüldü: önizleme kartı kapansın */
 }
-var __zapOsdEl=null, __zapOsdT=0;
-function __zapOsd(c,pos,total){
-  try{
-    const fe=document.fullscreenElement||document.webkitFullscreenElement;
-    const host=(fe&&fe.id==='app')?fe:document.body;
-    if(!__zapOsdEl){
-      __zapOsdEl=document.createElement('div'); __zapOsdEl.id='umitZapOsd';
-      __zapOsdEl.style.cssText='position:fixed;left:50%;top:9%;transform:translateX(-50%);z-index:2147483000;display:none;align-items:center;gap:18px;padding:14px 26px;border-radius:18px;background:rgba(10,12,18,.88);border:2px solid var(--acc,#f97316);color:#fff;font-family:inherit;pointer-events:none;max-width:86vw';
-      __zapOsdEl.innerHTML='<div class="zo-n" style="font:900 3.2rem/1 system-ui,sans-serif;color:var(--acc,#f97316);min-width:2.2ch;text-align:center"></div><div style="min-width:0"><div class="zo-nm" style="font:800 1.7rem/1.15 system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div><div class="zo-sub" style="font:600 1rem/1.3 system-ui,sans-serif;opacity:.7;margin-top:4px"></div></div>';
-    }
-    if(__zapOsdEl.parentNode!==host) host.appendChild(__zapOsdEl);
-    /* [fix v11] Zap sırasında önceki kanalın alt bilgi kartı hâlâ açıksa kapat: aynı anda tek banner */
-    try{
-      const __ct=document.getElementById('ch-transition');
-      if(__ct&&(__ct.classList.contains('show')||__ct.classList.contains('hide'))){
-        try{ clearTimeout(ctTimer); }catch(_){}
-        __ct.classList.remove('show','hide');
-      }
-    }catch(_){}
-    __zapOsdEl.querySelector('.zo-n').textContent=(chNo(c)!=null&&chNo(c)!=='')?chNo(c):'';
-    __zapOsdEl.querySelector('.zo-nm').textContent=c.name||'';
-    __zapOsdEl.querySelector('.zo-sub').textContent=(c.group?c.group+'  ·  ':'')+pos+' / '+total;
-    __zapOsdEl.style.display='flex';
-    clearTimeout(__zapOsdT); __zapOsdT=setTimeout(function(){ if(__zapOsdEl) __zapOsdEl.style.display='none'; },2600);
-  }catch(_){}
-}
-function __zapOsdHide(ms){ clearTimeout(__zapOsdT); __zapOsdT=setTimeout(function(){ if(__zapOsdEl) __zapOsdEl.style.display='none'; },ms||0); }
+/* [istek: "Alttaki banner kalsın, üstteki gereksiz" + "tuşa basıldığı an açılacak kanal ve EPG'si görünsün"]
+   Üstteki zap OSD'si kaldırıldı. Her tuş basışında alttaki kanal kartı (ch-transition) ANINDA, henüz yayın açılmadan,
+   hedef kanalın no/ad/logo/EPG (şimdi + sırada + kalan süre) ve kategori sırası (15 / 931) ile güncellenir. Yayın 220 ms sonra
+   açılınca aynı kart yerinde kalır (yeniden animasyon yok), yayın başlayınca kapanır. Her an tek banner. */
+function __zapOsd(c,pos,total){ try{ showChTransition(c,true,pos,total); }catch(_){} }
+function __zapOsdHide(ms){ try{ ctClose(ms||0); }catch(_){} }
 window.addEventListener('keydown',function(ev){
   try{
     if(__zapPend<0||!__zapTmr) return;
@@ -23935,17 +23913,49 @@ function chSwitchClearFreeze(){
   const cv=document.getElementById('ch-freeze');
   if(cv) cv.style.display='none';
 }
-function showChTransition(ch){
+/* Kart kapatma: 'hide' animasyonu + 300 ms sonra temizlik. Temizlik zamanlayıcısı __ctRm'de tutulur ve yeni gösterimde iptal edilir
+   (eskiden hızlı zap'ta eski temizlik yeni kartı kapatıyordu → banner yanıp sönüyordu). */
+function ctClose(ms){
+  const o=document.getElementById('ch-transition'); if(!o) return;
+  clearTimeout(ctTimer);
+  ctTimer=setTimeout(function(){
+    o.classList.add('hide');
+    clearTimeout(window.__ctRm);
+    window.__ctRm=setTimeout(function(){ o.classList.remove('show','hide'); try{ chSwitchClearFreeze(); }catch(_){} },300);
+  },ms||0);
+}
+/* preview=true: tuşa basıldığı an (yayın açılmadan) hedef kanalın bilgisi; yayın/hls/video'ya hiç dokunmaz, ağır iş yapmaz */
+function showChTransition(ch,preview,pos,total){
+  const isPrev=!!preview;
   const overlay=document.getElementById('ch-transition');
   const inner=document.getElementById('ct-logo-inner');
   const mode=getChSwitchMode();
-  if(mode==='freeze') chSwitchArmFreeze(); else chSwitchClearFreeze();
+  if(!isPrev){ if(mode==='freeze') chSwitchArmFreeze(); else chSwitchClearFreeze(); }
 
-  if(ch.logo){
-    inner.innerHTML=`<img src="${e(ch.logo)}" onerror="this.src='${UMIT_SVG_URL}'">`;
-  } else {
-    inner.innerHTML=`<img src="${UMIT_SVG_URL}" style="width:58px;height:58px;filter:drop-shadow(0 0 10px #f97316) drop-shadow(0 0 22px #fbbf24)">`;
+  const __lg=ch.logo||'';
+  if(inner.__lg!==__lg){
+    inner.__lg=__lg;
+    if(ch.logo){
+      inner.innerHTML=`<img src="${e(ch.logo)}" onerror="this.src='${UMIT_SVG_URL}'">`;
+    } else {
+      inner.innerHTML=`<img src="${UMIT_SVG_URL}" style="width:58px;height:58px;filter:drop-shadow(0 0 10px #f97316) drop-shadow(0 0 22px #fbbf24)">`;
+    }
   }
+
+  /* kategori · sıra (eski üst bannerdaki "ULUSAL · 15 / 931" bilgisi alt karta taşındı) */
+  try{
+    let __pe=document.getElementById('ct-pos');
+    if(!__pe){ __pe=document.createElement('div'); __pe.id='ct-pos'; __pe.className='ct-pos'; const __n=document.getElementById('ct-ch-name'); if(__n&&__n.parentNode) __n.parentNode.insertBefore(__pe,__n.nextSibling); }
+    if(pos==null){
+      if(window.__ctPosMemo&&window.__ctPosMemo.ri===ch.__ri){ pos=window.__ctPosMemo.pos; total=window.__ctPosMemo.total; }
+      else{
+        const __l=filtered, __i=(__l&&__l.length&&ch.__ri!=null)?__l.findIndex(c=>c.__ri===ch.__ri):-1;
+        if(__i>=0){ pos=__i+1; total=__l.length; } else if(ch.__ri!=null){ pos=ch.__ri+1; total=channels.length; }
+      }
+    }
+    if(pos!=null) window.__ctPosMemo={ri:ch.__ri,pos:pos,total:total};
+    if(__pe) __pe.textContent=(pos!=null?((ch.group?ch.group+'  ·  ':'')+pos+' / '+total):(ch.group||''));
+  }catch(_){}
 
   document.getElementById('ct-ch-name').textContent=ch.name;
   document.getElementById('ct-num').textContent=(chNo(ch)!=null&&chNo(ch)!=='')?chNo(ch):'';
@@ -23999,12 +24009,12 @@ function showChTransition(ch){
     else { audEl.style.display='none'; document.getElementById('ct-tech').querySelector('.ct-tech-dot').style.display='none'; }
     techEl.style.display='flex';
   };
-  fillTech();
-  if(vid){
+  if(isPrev){ techEl.style.display='none'; } else { fillTech(); }
+  if(vid&&!isPrev){
     vid.removeEventListener('playing',fillTech);
     vid.addEventListener('playing',fillTech,{once:true});
   }
-  if(hls){
+  if(hls&&!isPrev){
     try{ hls.off(Hls.Events.LEVEL_SWITCHED,fillTech); }catch(e){}
     try{
       if(typeof hls.once==='function') hls.once(Hls.Events.LEVEL_SWITCHED,fillTech);
@@ -24038,14 +24048,13 @@ function showChTransition(ch){
     nextEl.style.display='none';
   }
 
+  clearTimeout(window.__ctRm);
   overlay.classList.remove('hide');
-  overlay.classList.add('show');
+  if(!overlay.classList.contains('show')) overlay.classList.add('show');
   clearTimeout(ctTimer);
   if(vid && ctSmartPlayingHandler){ vid.removeEventListener('playing',ctSmartPlayingHandler); ctSmartPlayingHandler=null; }
-  const closeOverlay=()=>{
-    overlay.classList.add('hide');
-    setTimeout(()=>{overlay.classList.remove('show','hide'); chSwitchClearFreeze();},300);
-  };
+  const closeOverlay=()=>ctClose(0);
+  if(isPrev){ ctTimer=setTimeout(closeOverlay,2600); return; }   /* güvence: commit gelmezse kart takılı kalmasın */
   // [istek: "Tam ekranda aşırı kasma... UI takıla takıla ilerliyor"]
   // TV cihazında kanal geçiş ekranı normal süresinin (2.8sn) yarısı kadar
   // kalır — kumandayla hızlı kanal gezinirken üst üste binen uzun
