@@ -34886,103 +34886,142 @@ html:root:root #ch-transition .ct-logo-inner{box-shadow:none!important;}
   var origVis=window.chVisibleByModeFilters;
   if(typeof origVis==='function'&&!origVis.__dead){
     var wv=function(c){
-      if(nDead&&c&&on()){ var e=D[key(c)]; if(e&&e.d) return false; }
+      if(nDead&&c&&on()){ var e=D[c.__dk||(c.__dk=key(c))]; if(e&&e.d) return false; }
       return origVis.apply(this,arguments);
     };
     wv.__dead=true; window.chVisibleByModeFilters=wv;
   }
 
-  function refresh(){
-    var tries=0;
-    (function go(){
-      if(window.__navBusy&&window.__navBusy(3000)&&tries++<10){ setTimeout(go,1500); return; }
-      try{ buildCats(); try{ renderSidebar(); }catch(e){} setFiltered(); renderCh(); }catch(e){}
-    })();
+  /* Liste yenileme: kumanda kullanılırken (zap/gezinme) yapılmaz, tuşlar 2.5 sn kesilince tek sefer yapılır.
+     now=true (Ayarlar'dan aç/kapa/geri getir) beklemeden yapar. */
+  var rfT=null;
+  function refresh(now){
+    clearTimeout(rfT);
+    (function go(n){
+      rfT=setTimeout(function(){
+        if(!now&&n<20&&window.__navBusy&&window.__navBusy(2500)){ go(n+1); return; }
+        try{ buildCats(); try{ renderSidebar(); }catch(e){} setFiltered(); renderCh(); }catch(e){}
+      },now?0:(n?1200:400));
+    })(0);
   }
 
   function alive(v){
     return v.readyState>=2&&(v.videoWidth>0||(!v.paused&&v.currentTime>0.5));
   }
 
-  /* 2) Başarılı oynatma: son başarı zamanı + o kanalın hata sayacı sıfırlanır */
+  /* 2) Başarılı oynatma: son başarı zamanı + o kanalın hata sayacı sıfırlanır; kesinti sayacı da sıfırlanır */
   var vid=document.getElementById('vid');
   if(vid){
     vid.addEventListener('playing',function(){
       try{
         if(!alive(vid)) return;
-        lastOk=Date.now();
+        lastOk=Date.now(); recent=[];
         var c=channels[curIdx]; if(!c) return;
         var k=key(c); if(D[k]&&!D[k].d){ delete D[k]; save(); }
       }catch(e){}
     });
   }
 
-  /* 3) Hata tespiti: uygulamanın kendi 35 sn'lik "kare gelmedi" bekçisi kurulunca, ondan 7 sn sonra durumu kontrol et */
+  /* 3) Hata tespiti — İKİ yol:
+     (a) YENİ: uygulama yayını tamamen bıraktığında (showExternalPlayerHint = "Bu formatta oynatılamadı/Yayın açılamadı" ekranı)
+         hemen sayılır → hızlı zaplarken de çalışır. Aynı kanal 2 AYRI denemede bırakılırsa listeden çıkar.
+     (b) Eski 42 sn bekçisi (kanalda kalınırsa): kesin 404/410 → "sert", belirsiz → "yumuşak" (3 deneme gerekir). */
+  var cur={i:-1,ch:null,a:0}, seq=0;
   var armOrig=window.armLiveWatchdog;
   if(typeof armOrig==='function'&&!armOrig.__dead){
     var nw=function(){
       try{
         clearTimeout(tm);
         var idx=curIdx, ch=channels[idx], at=Date.now();
-        tm=setTimeout(function(){ check(idx,ch,at); },CHECK_MS);
+        cur={i:idx,ch:ch,a:++seq};
+        var my=cur.a;
+        tm=setTimeout(function(){ check(idx,ch,at,my); },CHECK_MS);
       }catch(e){}
       return armOrig.apply(this,arguments);
     };
     nw.__dead=true; window.armLiveWatchdog=nw;
   }
 
-  function check(idx,ch,armedAt){
+  function eligible(ch){
+    if(!on()||!ch) return false;
+    if(typeof mediaMode==='undefined'||mediaMode!=='live') return false;
+    if(document.hidden||navigator.onLine===false) return false;
+    var lp=(typeof appSettings!=='undefined'&&appSettings&&appSettings.livePlayer)||'internal';
+    if(lp!=='internal') return false;
+    if(typeof isEmbedUrl==='function'&&isEmbedUrl(ch.url)) return false;
+    if(typeof umitTvExternallyPaused!=='undefined'&&umitTvExternallyPaused) return false;
+    if(typeof pipActive!=='undefined'&&pipActive) return false;
+    if(!lastOk) return false;   // bu oturumda hiç kanal açılmadıysa (ağ yok olabilir) sayma
+    return true;
+  }
+
+  function fail(ch,att,hard){
+    var t=Date.now(), k=key(ch);
+    if(t<outageUntil) return;
+    if(ch.altUrls&&ch.altUrls.length&&(ch.__altTried||0)<ch.altUrls.length) return;   // yedek kaynaklar denenmeden ölü sayma
+    var en=D[k]||(D[k]={s:0,h:0,t:0,a:0,n:ch.name||''});
+    if(en.a===att) return;                       // aynı deneme iki kez sayılmaz
+    // Toplu kesinti koruması: arada HİÇ kanal açılmadan 5 FARKLI kanal başarısızsa bu ağ/sağlayıcı sorunudur
+    recent=recent.filter(function(x){ return t-x.t<180e3; }); recent.push({t:t,k:k});
+    var uniq={}; recent.forEach(function(x){ uniq[x.k]=1; });
+    if(Object.keys(uniq).length>=5){ outageUntil=t+300e3; recent=[]; return; }
+    en.a=att; en.t=t; en.n=ch.name||en.n;
+    if(hard) en.h=(en.h||0)+1; else en.s=(en.s||0)+1;
+    var total=(en.h||0)+(en.s||0), need=hard?2:3;
+    if((en.h||0)>=2||total>=3){
+      var isFav=false; try{ isFav=!!(typeof favs!=='undefined'&&favs.has(getChKey(ch))); }catch(x){}
+      if(isFav){ save(); if(!favWarned[k]){ favWarned[k]=1; say('Favori kanal çalışmıyor olabilir: '+(ch.name||'')+' (listede bırakıldı)'); } return; }
+      en.d=t; recount(); save();
+      try{ var p=filtered.indexOf(ch); if(p>=0) filtered.splice(p,1); }catch(x){}   // zap sırasından HEMEN düşsün
+      say('«'+(ch.name||'Kanal')+'» çalışmıyor, listeden çıkarıldı (Ayarlar → geri getir)');
+      refresh(false);
+    }else{
+      save();
+    }
+  }
+
+  // (a) uygulama yayını bıraktı
+  var hintOrig=window.showExternalPlayerHint;
+  if(typeof hintOrig==='function'&&!hintOrig.__dead){
+    var wh=function(url,reason){
+      try{
+        if(reason!=='auth'){
+          var c=cur;
+          if(c.ch&&curIdx===c.i&&channels[c.i]===c.ch&&eligible(c.ch)){
+            var v=document.getElementById('vid');
+            if(!(v&&alive(v))) fail(c.ch,c.a,true);
+          }
+        }
+      }catch(e){}
+      return hintOrig.apply(this,arguments);
+    };
+    wh.__dead=true; window.showExternalPlayerHint=wh;
+  }
+
+  // (b) kanalda kalındıysa 42 sn sonra kontrol
+  function check(idx,ch,armedAt,att){
     try{
-      if(!on()||!ch) return;
-      if(typeof mediaMode==='undefined'||mediaMode!=='live') return;
       if(curIdx!==idx||channels[idx]!==ch) return;
-      if(document.hidden||navigator.onLine===false) return;
-      var lp=(typeof appSettings!=='undefined'&&appSettings&&appSettings.livePlayer)||'internal';
-      if(lp!=='internal') return;
-      if(typeof isEmbedUrl==='function'&&isEmbedUrl(ch.url)) return;
-      if(typeof umitTvExternallyPaused!=='undefined'&&umitTvExternallyPaused) return;
+      if(!eligible(ch)) return;
       var v=document.getElementById('vid'); if(!v) return;
       var k=key(ch);
       if(alive(v)){ if(D[k]&&!D[k].d){ delete D[k]; save(); } return; }
-      if(ch.altUrls&&ch.altUrls.length&&(ch.__altTried||0)<ch.altUrls.length) return;   // yedek kaynaklar denenmeden ölü sayma
       var t=Date.now();
-      if(t<outageUntil) return;
-      // Hata sınıfı: yalnız bu denemeden SONRAKİ hls hatası geçerli
+      if(!lastOk||t-lastOk>1800e3) return;
       var e=window.__lastHlsErr, code=NaN;
       if(e&&e.at>=armedAt-1000) code=+e.code;
       if(code===401||code===403||code===429||code===509||code===511) return;   // hesap/cihaz limiti: kanal ölü değil
-      var hard=(code===404||code===410);
-      if(!hard&&(!lastOk||t-lastOk>1800e3)) return;   // belirsiz hata + yakın zamanda hiçbir kanal açılmamış → ağ sorunu olabilir
-      // Toplu kesinti koruması: 3 dk içinde 3 FARKLI kanal başarısızsa bu ağ/sağlayıcı sorunudur, sayma
-      recent=recent.filter(function(x){ return t-x.t<180e3; }); recent.push({t:t,k:k});
-      var uniq={}; recent.forEach(function(x){ uniq[x.k]=1; });
-      if(Object.keys(uniq).length>=3){ outageUntil=t+300e3; recent=[]; return; }
-      var en=D[k]||(D[k]={s:0,h:0,t:0,n:ch.name||''});
-      if(en.t&&t-en.t<(hard?HARD_GAP:SOFT_GAP)) return;   // aynı denemenin tekrarı sayılmaz
-      en.t=t; en.n=ch.name||en.n;
-      if(hard) en.h=(en.h||0)+1; else en.s=(en.s||0)+1;
-      var total=(en.h||0)+(en.s||0), need=hard?2:3;
-      var dead=(en.h||0)>=2||total>=3;
-      if(dead){
-        var isFav=false; try{ isFav=!!(typeof favs!=='undefined'&&favs.has(getChKey(ch))); }catch(x){}
-        if(isFav){ if(!favWarned[k]){ favWarned[k]=1; say('Favori kanal çalışmıyor olabilir: '+(ch.name||'')+' (listede bırakıldı)'); } return; }
-        en.d=t; recount(); save();
-        say('«'+(ch.name||'Kanal')+'» çalışmıyor, listeden çıkarıldı (Ayarlar → geri getir)');
-        refresh();
-      }else{
-        save();
-        say('Kanal açılmadı ('+total+'/'+need+'): '+(ch.name||'')+' — tekrar başarısız olursa listeden çıkarılır','info');
-      }
+      fail(ch,att,(code===404||code===410));
     }catch(e){}
   }
 
   /* 4) Ayarlar: aç/kapa + geri getir */
   window.umitDeadToggle=function(onv){
     try{ appSettings.autoRemoveDead=!!onv; saveAppSettings(); }catch(e){}
-    refresh();
+    refresh(true);
   };
   window.umitDeadRestore=function(){
-    var n=nDead; D={}; nDead=0; save(); syncUI(); refresh();
+    var n=nDead; D={}; nDead=0; save(); syncUI(); refresh(true);
     say(n?(n+' kanal geri getirildi'):'Geri getirilecek kanal yok','info');
   };
   function syncUI(){
