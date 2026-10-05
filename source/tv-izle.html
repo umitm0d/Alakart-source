@@ -27,6 +27,148 @@
   };
 })();
 </script>
+<script id="umit-setup-remote">
+/* [fix: "kurulum ekranında kumanda ile sürükle-bırak ve BAŞLAT seçilemiyor, UI donuyor"]
+   KÖK NEDEN: #app gizliyken ana kumanda motoru (onKey) hiçbir şey yapmıyordu; tek yol, tüm sayfayı
+   (getComputedStyle + getBoundingClientRect, yüzlerce gizli öğe) tarayan genel ızgara betiğiydi — her ok tuşunda
+   takılıyor, satıra OK basınca renderSaved() satırları yeniden kurduğu için odak kayboluyor, BAŞLAT da liste
+   seçilene kadar disabled olduğundan hiç odaklanamıyordu. ÇÖZÜM: #setup görünürken tuşlar BURADA (yalnız
+   #setup içindeki ~30 öğe taranır): ←↑↓→ konuma göre gezinir, OK tıklar ve odağı geri verir, ⋮⋮ tutamağında
+   OK = taşıma modu (↑↓ sıralar, OK/Geri bitirir, sıra kaydedilir). */
+(function(){
+  if(window.__umitSetupRem) return; window.__umitSetupRem=true;
+  var SEL='button:not([disabled]),input:not([type="hidden"]):not([disabled]),select:not([disabled]),textarea:not([disabled]),summary,a[href],[tabindex]:not([tabindex="-1"]),.pl-row';
+  var moveIdx=-1, lastOk=0;
+  function kn(ev){
+    var k=window.__umitKName?window.__umitKName(ev):ev.key;
+    if(k==='Select'||k==='OK') k='Enter';
+    return k;
+  }
+  function setupEl(){
+    var s=document.getElementById('setup'); if(!s) return null;
+    if(s.style.display==='none') return null;
+    var ld=document.getElementById('loading'); if(ld&&ld.style.display==='flex') return null;
+    var app=document.getElementById('app'); if(app&&app.style.display&&app.style.display!=='none') return null;
+    return (s.offsetParent===null&&getComputedStyle(s).position!=='fixed')?null:s;
+  }
+  function typingEl(a){
+    if(!a||a.tagName==='TEXTAREA') return a&&a.tagName==='TEXTAREA';
+    if(a.tagName!=='INPUT') return false;
+    return ['button','checkbox','radio','range','color','file','submit','reset','image'].indexOf((a.type||'text').toLowerCase())<0;
+  }
+  function vis(el){
+    var r=el.getBoundingClientRect();
+    return (r.width>0&&r.height>0)?r:null;
+  }
+  function cands(s,ae){
+    var out=[],ns=s.querySelectorAll(SEL),inRow=ae&&ae.closest?ae.closest('.pl-row'):null;
+    for(var i=0;i<ns.length;i++){
+      var n=ns[i];
+      if(n.closest('.pl-row')&&n.closest('.pl-row')!==n){ continue; }   /* satır içi tutamak/sil: yalnız ←/→ ile */
+      if(n.closest('details:not([open])')&&n.tagName!=='SUMMARY') continue;
+      var r=vis(n); if(r) out.push({el:n,r:r});
+    }
+    return out;
+  }
+  function best(list,from,k){
+    var fr=from.getBoundingClientRect(),cx=fr.left+fr.width/2,cy=fr.top+fr.height/2,b=null,bs=1e9;
+    for(var i=0;i<list.length;i++){
+      var c=list[i]; if(c.el===from||c.el.contains(from)||from.contains(c.el)) continue;
+      var dx=c.r.left+c.r.width/2-cx, dy=c.r.top+c.r.height/2-cy,p,q;
+      if(k==='ArrowRight'){ if(dx<=4) continue; p=dx; q=Math.abs(dy); }
+      else if(k==='ArrowLeft'){ if(dx>=-4) continue; p=-dx; q=Math.abs(dy); }
+      else if(k==='ArrowDown'){ if(dy<=4) continue; p=dy; q=Math.abs(dx); }
+      else { if(dy>=-4) continue; p=-dy; q=Math.abs(dx); }
+      var sc=p+q*2.5; if(sc<bs){ bs=sc; b=c.el; }
+    }
+    return b;
+  }
+  function focusEl(el){
+    try{ el.focus({preventScroll:true}); }catch(e){ try{el.focus();}catch(_){} }
+    try{ el.scrollIntoView({block:'nearest',inline:'nearest'}); }catch(e){}
+  }
+  function rowAt(i){ return document.querySelector('#saved-list .pl-row[data-idx="'+i+'"]'); }
+  function paintMove(on){
+    var box=document.getElementById('saved-list'); if(!box) return;
+    var rs=box.querySelectorAll('.pl-row');
+    for(var i=0;i<rs.length;i++){ rs[i].style.outline=(on&&+rs[i].dataset.idx===moveIdx)?'2px solid var(--acc)':''; rs[i].style.opacity=(on&&+rs[i].dataset.idx===moveIdx)?'.7':''; }
+  }
+  function endMove(){ if(moveIdx<0) return; var i=moveIdx; moveIdx=-1; paintMove(false); var r=rowAt(i); if(r){ var h=r.querySelector('.pl-drag'); focusEl(h&&h.tabIndex===0?h:r); } }
+  function moveBy(d){
+    var n=moveIdx+d; if(n<0||n>=pls.length) return;
+    var act=(actPl!==null&&actPl>=0)?pls[actPl]:null, t=pls[moveIdx];
+    pls[moveIdx]=pls[n]; pls[n]=t;
+    actPl=act?pls.indexOf(act):actPl; if(actPl===-1) actPl=null;
+    moveIdx=n;
+    try{ savePls(); }catch(e){}
+    renderSaved(); try{ updLaunch(); }catch(e){}
+    var r=rowAt(n); if(r){ var h=r.querySelector('.pl-drag'); if(h){ h.tabIndex=0; focusEl(h); } }
+    paintMove(true);
+  }
+  window.addEventListener('keydown',function(ev){
+    var k=kn(ev);
+    if(k!=='ArrowUp'&&k!=='ArrowDown'&&k!=='ArrowLeft'&&k!=='ArrowRight'&&k!=='Enter'&&k!=='GoBack'&&k!=='Escape') return;
+    if(ev.ctrlKey||ev.altKey||ev.metaKey||ev.__tvSynth) return;
+    var s=setupEl(); if(!s) { moveIdx=-1; return; }
+    try{ if(window.__umitVkOpen&&window.__umitVkOpen()) return; }catch(e){}
+    try{ if(window.__umitUiLayerOpen&&window.__umitUiLayerOpen()) return; }catch(e){}
+    var ae=document.activeElement, typing=typingEl(ae);
+    if(typing&&(k==='ArrowLeft'||k==='ArrowRight'||k==='Enter'||k==='Escape'||k==='GoBack')) return;   /* metin: sanal klavye/imleç */
+    if(k==='GoBack'||k==='Escape'){ if(moveIdx>=0){ ev.preventDefault(); ev.stopImmediatePropagation(); endMove(); } return; }
+    if(ev.repeat&&(k==='ArrowUp'||k==='ArrowDown')){ var t=performance.now(); if(t-(window.__setupNavT||0)<90){ ev.preventDefault(); ev.stopImmediatePropagation(); return; } }
+    if(!ev.repeat){ var tn=performance.now(); if(window.__setupKeyK===k&&tn-(window.__setupKeyT||0)<110){ ev.preventDefault(); ev.stopImmediatePropagation(); return; } window.__setupKeyK=k; window.__setupKeyT=tn; }   /* çift keydown süzgeci */
+    window.__setupNavT=performance.now();
+    var inSetup=!!(ae&&ae!==document.body&&s.contains(ae));
+    /* Odak yok/kayıp: ilk uygun öğeye (seçili satır → ilk satır → BAŞLAT → ilk öğe) */
+    if(!inSetup){
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      var f=s.querySelector('.pl-row.sel')||s.querySelector('.pl-row')||s.querySelector('#btn-launch:not([disabled])')||s.querySelector(SEL);
+      if(f) focusEl(f); return;
+    }
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    var row=ae.closest?ae.closest('.pl-row'):null;
+    /* Taşıma modu */
+    if(moveIdx>=0){
+      if(k==='ArrowUp') moveBy(-1); else if(k==='ArrowDown') moveBy(1); else endMove();
+      return;
+    }
+    if(k==='Enter'){
+      var now=Date.now(); if(ev.repeat||now-lastOk<250) return; lastOk=now;
+      if(ae.classList&&ae.classList.contains('pl-drag')){
+        var r0=ae.closest('.pl-row'); if(r0){ moveIdx=+r0.dataset.idx; paintMove(true); try{ toast('Taşıma: ↑↓ sırala, OK bitir','info'); }catch(e){} }
+        return;
+      }
+      if(ae.classList&&ae.classList.contains('pl-row')){
+        var idx=+ae.dataset.idx; ae.click();
+        var r1=rowAt(idx); if(r1) focusEl(r1);
+        return;
+      }
+      if(ae.tagName==='SUMMARY'){ ae.click(); return; }
+      if(typeof ae.click==='function'){
+        var wasRow=ae.closest&&ae.closest('.pl-row'), ri=wasRow?+wasRow.dataset.idx:-1;
+        ae.click();
+        if(ri>=0){ setTimeout(function(){ var a=document.activeElement; if(a&&a!==document.body&&document.contains(a)) return; var r2=rowAt(Math.min(ri,pls.length-1)); if(r2) focusEl(r2); else { var n=s.querySelector(SEL); if(n) focusEl(n); } },30); }
+      }
+      return;
+    }
+    /* Satır içi yatay: ⋮⋮ ↔ satır ↔ sil */
+    if(row&&(k==='ArrowLeft'||k==='ArrowRight')){
+      var h=row.querySelector('.pl-drag'), x=row.querySelector('.btn-x');
+      if(h) h.tabIndex=0;
+      if(ae===row){ var t2=(k==='ArrowLeft')?h:x; if(t2) focusEl(t2); return; }
+      if(ae===h&&k==='ArrowRight'){ focusEl(row); return; }
+      if(ae===x&&k==='ArrowLeft'){ focusEl(row); return; }
+      return;
+    }
+    var from=row||ae, list=cands(s,ae), t3=best(list,from,k);
+    if(t3){ focusEl(t3); return; }
+    if(k==='ArrowDown'||k==='ArrowUp'){
+      var sc=s.querySelector('.setup-body')||s;
+      try{ (s.scrollHeight>s.clientHeight?s:sc).scrollBy(0,k==='ArrowDown'?120:-120); }catch(e){}
+    }
+  },true);
+})();
+</script>
 
 <script>
 /* [fix: "Hiremco Matrix Pro cihazda uygulama aşırı donuyor ve kasıyor"] Bu kutu WebView UA'sında
@@ -23430,14 +23572,19 @@ function toggleFav(ev,idx){
   const k=getChKey(ch);
   if(favs.has(k)){favs.delete(k);toast('Favorilerden çıkarıldı: '+ch.name,'unfav');}
   else{favs.add(k);toast('Favorilere eklendi: '+ch.name,'fav');}
-  saveFavs();renderCh();updFavOverlay();
+  saveFavs();
+  /* [fix: "favorilerden silerken kart hemen silinmiyor"] Favoriler kategorisinde filtered dizisi eski kalıyordu */
+  if(curCat==='__FAV__'){ try{ setFiltered(); }catch(e){} }
+  renderCh();updFavOverlay();
 }
 function toggleFavCur(){
   if(curIdx<0)return;
   const ch=channels[curIdx];const k=getChKey(ch);
   if(favs.has(k)){favs.delete(k);toast('Favorilerden çıkarıldı: '+ch.name,'unfav');}
   else{favs.add(k);toast('Favorilere eklendi: '+ch.name,'fav');}
-  saveFavs();renderCh();updFavOverlay();
+  saveFavs();
+  if(curCat==='__FAV__'){ try{ setFiltered(); }catch(e){} }
+  renderCh();updFavOverlay();
 }
 function updFavOverlay(){
   if(curIdx<0)return;
