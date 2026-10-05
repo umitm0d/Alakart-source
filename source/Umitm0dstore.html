@@ -16610,6 +16610,7 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
             tabPinBtn.classList.toggle('active', step === 'pin');
             const showQr = step === 'qr';
             const showPin = step === 'pin';
+            window.__tvQrPaused = showPin; // PIN girerken QR yoklaması durur (429 önlemi)
             panelQr.classList.toggle('active', showQr);
             panelQr.style.display = showQr ? 'flex' : 'none';
             panelPin.classList.toggle('active', showPin);
@@ -32965,6 +32966,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (statusEl) statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Bekleniyor...';
         const expiresAt = data.expiresAt || (Date.now() + 5 * 60 * 1000);
         tvQrPollInterval = setInterval(async () => {
+          // [fix HTTP 429] PIN adımındayken, sekme gizliyken veya sunucu 429 dediyse
+          // yoklama atlanır — aksi halde QR yoklaması PIN girişinin (codeLogin) rate-limit'ini tüketiyordu.
+          if (window.__tvQrPaused || document.hidden || Date.now() < (window.__tvQrBackoffUntil || 0)) return;
           if (Date.now() > expiresAt) {
             stopTvQrPolling();
             tvQrCurrentUrl = null;
@@ -32977,6 +32981,11 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ action: 'checkTvSession', sessionId: tvQrCurrentSession, deviceId, deviceName })
             });
+            if (chk.status === 429) {
+              const ra = parseInt(chk.headers.get('Retry-After') || '', 10);
+              window.__tvQrBackoffUntil = Date.now() + (ra > 0 ? ra * 1000 : 10000);
+              return;
+            }
             const chkData = await chk.json().catch(() => null);
             if (chkData && chkData.ok && chkData.status === 'approved' && chkData.token) {
               stopTvQrPolling();
@@ -33024,7 +33033,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // getAccessToken artık cache'li olduğu için checkTvSession isteğinin
         // kendisi de ucuzladı, bu yüzden aralığı sıklaştırmak worker'a
         // orantısız ek yük bindirmiyor.
-        }, 1200);
+        }, 2000);
       } catch (e) {
         console.error('TV QR oturumu oluşturulamadı:', e);
         canvas.innerHTML = '<i class="fas fa-qrcode" style="color:#5a5a68; font-size:28px;"></i>';
@@ -33819,14 +33828,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // bir Türkçe mesaja çevriliyor.
       let res;
       try {
-        res = await fetch(FORUM_PUSH_WORKER_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(Object.assign({ action: 'codeLogin', pin: trimmedPin, deviceId, deviceName }, trimmed ? { memberId: trimmed } : {}))
-        });
+        // [fix HTTP 429] Sunucu 429 dönerse Retry-After kadar (en çok 8 sn) bekleyip en fazla 3 kez otomatik dener.
+        for (let attempt = 0; attempt < 3; attempt++) {
+          res = await fetch(FORUM_PUSH_WORKER_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.assign({ action: 'codeLogin', pin: trimmedPin, deviceId, deviceName }, trimmed ? { memberId: trimmed } : {}))
+          });
+          if (res.status !== 429 || attempt === 2) break;
+          // Hatalı-PIN limiti (TOO_MANY_ATTEMPTS) otomatik denemeyle geçmez; hemen kullanıcıya göster.
+          let b429 = null; try { b429 = await res.clone().json(); } catch (e) {}
+          if (b429 && b429.error === 'TOO_MANY_ATTEMPTS') break;
+          const ra = parseInt(res.headers.get('Retry-After') || '', 10);
+          await new Promise(r => setTimeout(r, Math.min(8000, (ra > 0 ? ra * 1000 : 2000 * (attempt + 1)))));
+        }
       } catch (netErr) {
         console.error('Kod ile giriş — sunucuya ulaşılamadı:', netErr);
         throw new Error('Sunucuya ulaşılamadı. İnternet bağlantını kontrol edip tekrar dene.');
+      }
+      if (res.status === 429) {
+        let b = null; try { b = await res.clone().json(); } catch (e) {}
+        if (b && b.error === 'TOO_MANY_ATTEMPTS') throw new Error('Çok fazla hatalı deneme yapıldı, 1 dakika sonra tekrar dene.');
+        throw new Error('Çok fazla istek gönderildi. 10-15 saniye bekleyip PIN\'i tekrar gir.');
       }
       if (!res.ok) {
         throw new Error('Sunucu şu an yanıt vermiyor (HTTP ' + res.status + '). Birkaç saniye sonra tekrar dene.');
