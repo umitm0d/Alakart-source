@@ -348,18 +348,54 @@ window.__umitPatchHlsLite=function(){
     var cl=document.documentElement.classList;
     function lite(){ return cl.contains('umit-lite')||cl.contains('perf-lite')||cl.contains('tv-device'); }
     function lim(c,k,v){ if(typeof c[k]!=='number'||!isFinite(c[k])||c[k]>v) c[k]=v; }
-    function LiteHls(cfg){
-      var c=cfg;
+    /* [istek: "Her zaman yüksek çözünürlükle izletsin"] Ana oynatıcılar (film/dizi + canlı) için kalite artık en yüksek
+       seviyeye (varsayılan en çok 1080p) SABİTLENİR: ekran boyutuna göre kısma (capLevelToPlayerSize) ve kare kaybında kalıcı
+       düşürme (capLevelOnFPSDrop) kapalı, ABR kullanılmaz. Çoklu ekran (autoLevelCapping) ve sahne önizleme (startLevel:0)
+       örnekleri bilerek hariç. Kullanıcı Ayarlar > Kalite'den başka seviye ya da "Otomatik" seçerse o seçim geçerli olur.
+       Tavanı değiştirmek için: window.__umitMaxH=720 / 2160; kapatmak için: window.__umitAlwaysHigh=false. */
+    window.__umitMaxH=window.__umitMaxH||1080;
+    function wantHigh(cfg){ return window.__umitAlwaysHigh!==false && (!cfg||(cfg.startLevel!==0&&cfg.autoLevelCapping===undefined)); }
+    function pinHighest(inst){
       try{
+        inst.on(H.Events.MANIFEST_PARSED,function(){
+          try{
+            var L=inst.levels; if(!L||L.length<2) return;
+            var best=-1,bh=-1,bb=-1,low=0,lowH=1e9,i,h,b;
+            for(i=0;i<L.length;i++){
+              h=L[i].height||0; b=L[i].bitrate||0;
+              if(h&&h<lowH){lowH=h;low=i;}
+              if(h>window.__umitMaxH) continue;
+              if(h>bh||(h===bh&&b>bb)){best=i;bh=h;bb=b;}
+            }
+            if(best<0) best=low;            /* hepsi tavanın üstündeyse en düşük olanı seç */
+            try{ inst.startLevel=best; }catch(e){}
+            setTimeout(function(){
+              try{
+                if(typeof vsQualityLevel!=='undefined'&&vsQualityLevel!==-1&&vsQualityLevel!==best) return; /* kullanıcı elle seçmişse dokunma */
+                inst.currentLevel=best;
+                if(typeof vsQualityLevel!=='undefined'){ vsQualityLevel=best; if(typeof updQualityQuickBtn==='function') updQualityQuickBtn(); }
+              }catch(e){}
+            },0);
+          }catch(e){}
+        });
+      }catch(e){}
+    }
+    function LiteHls(cfg){
+      var c=cfg, hi=false;
+      try{
+        hi=wantHigh(cfg);
+        if(lite()||hi){ c={}; for(var k0 in (cfg||{})) c[k0]=cfg[k0]; }
+        if(hi){ c.capLevelToPlayerSize=false; c.capLevelOnFPSDrop=false; c.startLevel=-1; }
         if(lite()){
-          c={}; for(var k in (cfg||{})) c[k]=cfg[k];
           lim(c,'maxBufferLength',15); lim(c,'maxMaxBufferLength',24); lim(c,'backBufferLength',c.vodSeekFriendly?24:10); /* VOD: ±10 sn sarma geri tamponun içinde kalsın → ağ/flush yok */
           lim(c,'maxBufferSize',20*1000*1000);
           if(c.capLevelToPlayerSize===undefined) c.capLevelToPlayerSize=true;
           if(c.capLevelOnFPSDrop===undefined) c.capLevelOnFPSDrop=true;
         }
-      }catch(e){ c=cfg; }
-      return new H(c);
+      }catch(e){ c=cfg; hi=false; }
+      var inst=new H(c);
+      if(hi) pinHighest(inst);
+      return inst;
     }
     LiteHls.prototype=H.prototype;
     try{ Object.setPrototypeOf(LiteHls,H); }catch(e){ for(var n in H){ try{ LiteHls[n]=H[n]; }catch(_){} } }
