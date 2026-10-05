@@ -9308,7 +9308,7 @@ function xtHttpsUpgradeUrl(u){
   }catch(e){ return null; }
 }
 const _tvInIframe=(function(){try{return window.self!==window.top;}catch(e){return true;}})();
-async function xtFetchJSONNet(apiUrl){
+async function xtFetchJSONNet(apiUrl,reader){
   const isDirectDomain = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
   // [fix] about:srcdoc iframe'de location.protocol 'about:' döner — vodDirectFirstOk ile aynı
   // yöntemle (isSecureContext) ölçülüyor ki gömülüyken mixed-content doğru algılansın.
@@ -9345,7 +9345,7 @@ async function xtFetchJSONNet(apiUrl){
         try{
           const r=await fn(ac.signal);
           if(!r.ok){ vodDebugLog('xtFetchJSON['+label+']: HTTP '+r.status+' → '+apiUrl,'warn'); throw new Error('HTTP '+r.status); }
-          const j=await r.json();
+          const j=await (reader?reader(r):r.json());
           if(done) return;
           vodDebugLog('xtFetchJSON['+label+']: başarılı','info');
           finish(true,j);
@@ -9421,76 +9421,127 @@ function xtActionUrl(host,user,pass,action,extra){
   if(extra) u+='&'+extra;
   return u;
 }
-async function xtLoadAll(xt){
+/* ══ [istek: "çok ağır yükleniyor, paralel yükleme, 100 bin içerik, logolarla birlikte hızlı"] HIZLI XTREAM YÜKLEME ══
+   1) Canlı yayınlar ÖNCE gelir ve uygulama hemen açılır; film/dizi (100 bin+ kayıt olabilir) arkada paralel iner.
+   2) 100 bin kayıtlık JSON'un ayrıştırılması + alan eşlemesi ana iş parçacığında DEĞİL, Web Worker'da (3 ayrı iş
+      parçacığı: canlı/film/dizi aynı anda) yapılır → arayüz donmaz. Worker yoksa/çökerse eski yönteme düşer.
+   3) Eşlenmiş (küçük) sonuç Worker içinden IndexedDB'ye yazılır; sonraki açılışta anında gelir. */
+function __xtMapKind(kind,buf,ctx,cats){
+  var txt=(typeof buf==='string')?buf:new TextDecoder('utf-8').decode(buf);
+  var raw=JSON.parse(txt); txt=null;
+  if(!Array.isArray(raw)) return [];
+  var base=ctx.base, eu=encodeURIComponent(ctx.user), ep=encodeURIComponent(ctx.pass);
+  var cm=Object.create(null), i, c;
+  if(Array.isArray(cats)) for(i=0;i<cats.length;i++){ c=cats[i]; if(!c) continue; var k=String(c.category_id); if(!(k in cm)) cm[k]=c.category_name; }
+  var gcache=Object.create(null);
+  function grp(id){ var k=String(id), g=gcache[k]; if(g!==undefined) return g; var v=cm[k]; g=((v!==undefined&&v!==null&&v!==''?v:'DİĞER')+'').toUpperCase().trim()||'DİĞER'; gcache[k]=g; return g; }
+  function abs(u){ if(!u) return ''; var t=String(u).trim(); if(!t) return ''; if(/^https?:\/\//i.test(t)||t.slice(0,2)==='//') return t; return base+(t.charAt(0)==='/'?t:'/'+t); }
+  var out=new Array(raw.length);
+  if(kind==='live'){
+    var pre=base+'/live/'+eu+'/'+ep+'/', xt={base:base,user:ctx.user,pass:ctx.pass};
+    for(i=0;i<raw.length;i++){ c=raw[i]||{};
+      out[i]={num:parseInt(c.num,10)||i+1, name:c.name||'Kanal '+(i+1), group:grp(c.category_id), logo:abs(c.stream_icon)||'',
+        tvg_id:c.epg_channel_id||'', url:pre+c.stream_id+'.m3u8', stream_id:c.stream_id,
+        tv_archive:+c.tv_archive||0, tv_archive_duration:+c.tv_archive_duration||0, xt:xt};
+    }
+  }else if(kind==='vod'){
+    var pv=base+'/movie/'+eu+'/'+ep+'/';
+    for(i=0;i<raw.length;i++){ c=raw[i]||{}; var ex=c.container_extension||'mp4';
+      out[i]={id:c.stream_id, name:c.name||'Film', group:grp(c.category_id), poster:abs(c.stream_icon||c.cover)||'',
+        rating:c.rating||'', year:(c.releasedate||c.release_date||'').slice(0,4), ext:ex, added:parseInt(c.added,10)||0,
+        url:pv+c.stream_id+'.'+ex};
+    }
+  }else{
+    for(i=0;i<raw.length;i++){ c=raw[i]||{};
+      out[i]={id:c.series_id, name:c.name||'Dizi', group:grp(c.category_id), poster:abs(c.cover)||'', rating:c.rating||'',
+        year:(c.releaseDate||c.release_date||'').slice(0,4), plot:c.plot||'', added:parseInt(c.last_modified,10)||parseInt(c.added,10)||0};
+    }
+  }
+  return out;
+}
+function __xtWorkerSrc(){
+  return __xtMapKind.toString()+';\n'+
+  "self.onmessage=function(e){var m=e.data,out;"+
+  "try{out=__xtMapKind(m.kind,m.buf,m.ctx,m.cats);}catch(err){self.postMessage({ok:0,e:String(err&&err.message||err)});self.close();return;}"+
+  "self.postMessage({ok:1,v:out});"+
+  "if(!m.ck){self.close();return;}"+
+  "try{var rq=indexedDB.open('umittv_xtc',1);rq.onupgradeneeded=function(){try{rq.result.createObjectStore('c');}catch(_){}};"+
+  "rq.onsuccess=function(){try{var db=rq.result,tx=db.transaction('c','readwrite');tx.objectStore('c').put({at:Date.now(),v:out},m.ck);"+
+  "tx.oncomplete=tx.onerror=tx.onabort=function(){try{db.close();}catch(_){}self.close();};}catch(_){self.close();}};"+
+  "rq.onerror=rq.onblocked=function(){self.close();};}catch(_){self.close();}"+
+  "setTimeout(function(){self.close();},30000);};";
+}
+function xtMapOffThread(kind,buf,ctx,cats,ck){
+  return new Promise(function(resolve,reject){
+    var done=false, w=null, tm=0;
+    function main(){ if(done) return; done=true; clearTimeout(tm); try{ if(w) w.terminate(); }catch(e){}
+      try{ resolve(__xtMapKind(kind,buf,ctx,cats)); }catch(e){ reject(e); } }
+    try{
+      if(typeof Worker==='undefined'||typeof Blob==='undefined'||!window.URL||!URL.createObjectURL) return main();
+      var url=URL.createObjectURL(new Blob([__xtWorkerSrc()],{type:'application/javascript'}));
+      w=new Worker(url); setTimeout(function(){ try{URL.revokeObjectURL(url);}catch(e){} },3000);
+      tm=setTimeout(main,90000);
+      w.onmessage=function(ev){ if(done) return; var d=ev.data;
+        if(d&&d.ok){ done=true; clearTimeout(tm); resolve(d.v); } else main(); };
+      w.onerror=function(){ main(); };
+      w.postMessage({kind:kind,buf:buf,ctx:ctx,cats:cats,ck:ck||null});
+    }catch(e){ main(); }
+  });
+}
+async function xtNetKind(kind,url,ctx,catsP,store){
+  const buf=await xtFetchJSONNet(url,function(r){ return r.arrayBuffer(); });
+  let cats=[]; try{ cats=await catsP; }catch(e){}
+  const ck='xtm:'+url;
+  const out=await xtMapOffThread(kind,buf,ctx,cats,store?ck:null);
+  if(!out) throw new Error('Liste ayrıştırılamadı');
+  if(store) xtcMem.set(ck,{at:Date.now(),v:out});
+  return out;
+}
+async function xtLoadKind(kind,url,ctx,catsP,noCache){
+  const ck='xtm:'+url;
+  if(!noCache){
+    const c=await xtcGet(ck);
+    if(c&&Array.isArray(c.v)){
+      const age=Date.now()-c.at;
+      if(age<XTC_TTL){ vodDebugLog('xtLoadKind[önbellek]: '+url,'info'); return c.v; }
+      if(window.__umitFastStart&&age<XTC_STALE_MAX){
+        vodDebugLog('xtLoadKind[hızlı açılış, eski önbellek]: '+url,'info');
+        setTimeout(function(){ xtNetKind(kind,url,ctx,catsP,true).catch(function(){}); },20000);
+        return c.v;
+      }
+    }
+  }
+  try{ return await xtNetKind(kind,url,ctx,catsP,true); }
+  catch(e){ const c=await xtcGet(ck); if(c&&Array.isArray(c.v)){ vodDebugLog('xtLoadKind: ağ hatası, eski önbellek kullanıldı','warn'); return c.v; } throw e; }
+}
+/* Canlı yayınlar hazır olunca döner; film/dizi `rest` Promise'inde arkadan gelir. */
+async function xtLoadAllProgressive(xt){
   const {host,user,pass}=xt;
-  // Kategori isimlerini çekip id->ad eşlemesi kuruyoruz (grup adı olarak kullanılacak)
-  /* [istek: hızlı yükleme] kategoriler ve akış listeleri artık ARDIŞIK değil, 6 istek AYNI ANDA */
-  let _xn=0; const _xp=v=>{ _xn++; try{ setLd(15+_xn*9); }catch(e){} return v; };
-  const [liveCats,vodCats,seriesCats,liveRaw,vodRaw,seriesRaw]=await Promise.all([
-    xtFetchJSON(xtActionUrl(host,user,pass,'get_live_categories')).catch(()=>[]).then(_xp),
-    xtFetchJSON(xtActionUrl(host,user,pass,'get_vod_categories')).catch(()=>[]).then(_xp),
-    xtFetchJSON(xtActionUrl(host,user,pass,'get_series_categories')).catch(()=>[]).then(_xp),
-    xtFetchJSON(xtActionUrl(host,user,pass,'get_live_streams')).catch(()=>[]).then(_xp),
-    xtFetchJSON(xtActionUrl(host,user,pass,'get_vod_streams')).catch(()=>[]).then(_xp),
-    xtFetchJSON(xtActionUrl(host,user,pass,'get_series')).catch(()=>[]).then(_xp)
-  ]);
-  const _cm=new WeakMap(), _EMPTY=[];
-  const catName=(list,id)=>{
-    const L=Array.isArray(list)?list:_EMPTY; let m=_cm.get(L);
-    if(!m){ m=new Map(); L.forEach(c=>{ const k=String(c.category_id); if(!m.has(k)) m.set(k,c.category_name); }); _cm.set(L,m); }
-    const v=m.get(String(id)); return v!==undefined?v:'DİĞER';
-  };
-
-
-  const baseUrl=xtNormHost(host);
-  // [fix: "dizi film afiş parse sorunu"] Bazı Xtream panelleri stream_icon/cover
-  // alanını tam URL değil, "/uploads/x.jpg" gibi köke göre GÖRELİ bir yol olarak
-  // döndürüyor. Önceden bu değer doğrudan <img src> içine veriliyordu; tarayıcı
-  // bunu sayfanın kendi origin'ine göre çözmeye çalıştığından afiş hep kırık
-  // çıkıyordu. Artık http(s):// ile başlamayan (ve boş olmayan) her poster/logo
-  // değeri, sunucunun baseUrl'i önüne eklenerek mutlak URL'e çevriliyor.
-  const xtAbsUrl=(u)=>{
-    if(!u) return '';
-    const s=String(u).trim();
-    if(!s) return '';
-    if(/^https?:\/\//i.test(s) || s.startsWith('//')) return s;
-    return baseUrl + (s.startsWith('/') ? s : '/'+s);
-  };
-  const live=(liveRaw||[]).map((c,i)=>({
-    num:parseInt(c.num,10)||i+1,
-    name:c.name||'Kanal '+(i+1),
-    group:(catName(liveCats,c.category_id)||'DİĞER').toUpperCase().trim(),
-    logo:xtAbsUrl(c.stream_icon)||'',
-    tvg_id:c.epg_channel_id||'',
-    url:baseUrl+'/live/'+encodeURIComponent(user)+'/'+encodeURIComponent(pass)+'/'+c.stream_id+'.m3u8',
-    stream_id:c.stream_id,
-    tv_archive:+c.tv_archive||0, tv_archive_duration:+c.tv_archive_duration||0, xt:{base:baseUrl,user:user,pass:pass} /* [v5.3 catch-up] */
-  }));
-
-  const vod=(vodRaw||[]).map(c=>({
-    id:c.stream_id,
-    name:c.name||'Film',
-    group:(catName(vodCats,c.category_id)||'DİĞER').toUpperCase().trim(),
-    poster:xtAbsUrl(c.stream_icon||c.cover)||'',
-    rating:c.rating||'',
-    year:(c.releasedate||c.release_date||'').slice(0,4),
-    ext:c.container_extension||'mp4',
-    added:parseInt(c.added,10)||0,
-    url:baseUrl+'/movie/'+encodeURIComponent(user)+'/'+encodeURIComponent(pass)+'/'+c.stream_id+'.'+(c.container_extension||'mp4')
-  }));
-
-  const series=(seriesRaw||[]).map(c=>({
-    id:c.series_id,
-    name:c.name||'Dizi',
-    group:(catName(seriesCats,c.category_id)||'DİĞER').toUpperCase().trim(),
-    poster:xtAbsUrl(c.cover)||'',
-    rating:c.rating||'',
-    year:(c.releaseDate||c.release_date||'').slice(0,4),
-    plot:c.plot||'',
-    added:parseInt(c.last_modified,10)||parseInt(c.added,10)||0
-  }));
-
-  return {live,vod,series};
+  const baseUrl=xtNormHost(host), ctx={base:baseUrl,user:user,pass:pass};
+  const noCache=!!window.__xtNoCache;
+  const U=function(a){ return xtActionUrl(host,user,pass,a); };
+  const empty=function(){ return []; };
+  try{ setLd(15); }catch(e){}
+  // 3 kategori listesi (küçük) + canlı yayınlar hemen paralel başlar
+  const liveCatsP=xtFetchJSON(U('get_live_categories')).catch(empty);
+  const vodCatsP =xtFetchJSON(U('get_vod_categories')).catch(empty);
+  const serCatsP =xtFetchJSON(U('get_series_categories')).catch(empty);
+  const liveP=xtLoadKind('live',U('get_live_streams'),ctx,liveCatsP,noCache).catch(empty);
+  // Film/dizi: canlı gelince ya da en geç 1.5 sn sonra başlar (küçük canlı listeye bant genişliği öncelik tanır)
+  let kick; const kicked=new Promise(function(r){ kick=r; }); const kt=setTimeout(kick,1500);
+  liveP.then(function(){ clearTimeout(kt); kick(); });
+  const vodP=kicked.then(function(){ return xtLoadKind('vod',U('get_vod_streams'),ctx,vodCatsP,noCache); }).catch(empty);
+  const serP=kicked.then(function(){ return xtLoadKind('series',U('get_series'),ctx,serCatsP,noCache); }).catch(empty);
+  const live=await liveP;
+  try{ setLd(60); }catch(e){}
+  const rest=Promise.all([vodP,serP]).then(function(a){ return {vod:a[0]||[],series:a[1]||[]}; });
+  return {live:live||[],vod:[],series:[],rest:rest};
+}
+/* Eski imza: her şeyi bekler (liste yenileme / diğer listelerde arama gibi yerler bunu kullanır). */
+async function xtLoadAll(xt){
+  const r=await xtLoadAllProgressive(xt);
+  const rest=await r.rest;
+  return {live:r.live,vod:rest.vod,series:rest.series};
 }
 
 /* Bir dizinin sezon/bölüm listesini getirir (get_series_info). Sonuçlar
@@ -10333,9 +10384,12 @@ async function launch(_triedPlIdxs){
   }else if(pl.xtream){
     try{
       setLd(15);setLdMsg('Canlı kanallar yükleniyor...');
-      const res=await xtLoadAll(pl.xtream);
+      const res=await xtLoadAllProgressive(pl.xtream);
       pl.channels=res.live; pl.vod=res.vod; pl.series=res.series;
+      // Canlı yayın yoksa (salt film/dizi hesabı) film/dizi gelmeden açılamaz
+      if(!pl.channels.length){ const r2=await res.rest; pl.vod=r2.vod; pl.series=r2.series; res.rest=null; }
       if(!pl.channels.length && !pl.vod.length && !pl.series.length) throw new Error('İçerik bulunamadı');
+      if(res.rest){ pl.__restP=res.rest; }
       pl.loaded=true;
       setLd(70);
       setLdMsg('EPG yükleniyor...');epgLater(pl);
@@ -10380,6 +10434,17 @@ async function launch(_triedPlIdxs){
   updPlSwitch();
   updContentTypeUI();
   setLd(100);setLdMsg('Hazır');
+  // Film/dizi arkadan geldiğinde listeye uygula (100 bin kayıt açılışı beklemez)
+  if(pl.__restP){
+    const __rp=pl.__restP; pl.__restP=null;
+    __rp.then(function(r){
+      pl.vod=r.vod; pl.series=r.series;
+      if(pls[actPl]===pl){
+        vodList=pl.vod; seriesList=pl.series;
+        try{updContentTypeUI();}catch(e){}
+      }
+    }).catch(function(){});
+  }
   // [istek: "yayın en son kapatıldığı yerde başlasın"] Bu liste daha önce
   // izlenmişse (findLastChIdx sadece BU listenin channels[]'ı içinde
   // arıyor — başka bir listeden kalma eşleşme burada anlamsız/yanlış
@@ -10927,7 +10992,24 @@ function parseM3U(txt){
   return out;
 }
 
+function parseM3UWorker(txt){
+  return new Promise(function(resolve){
+    var done=false, w=null, tm=0;
+    function fin(v){ if(done) return; done=true; clearTimeout(tm); try{ if(w) w.terminate(); }catch(e){} resolve(v); }
+    try{
+      if(typeof Worker==='undefined'||typeof Blob==='undefined'||!window.URL||!URL.createObjectURL||txt.length<200000) return fin(null);
+      var src=parseM3U.toString()+";self.onmessage=function(e){try{self.postMessage({ok:1,v:parseM3U(e.data)});}catch(err){self.postMessage({ok:0});}};";
+      var url=URL.createObjectURL(new Blob([src],{type:'application/javascript'}));
+      w=new Worker(url); setTimeout(function(){ try{URL.revokeObjectURL(url);}catch(e){} },3000);
+      tm=setTimeout(function(){ fin(null); },60000);
+      w.onmessage=function(ev){ fin(ev.data&&ev.data.ok?ev.data.v:null); };
+      w.onerror=function(){ fin(null); };
+      w.postMessage(txt);
+    }catch(e){ fin(null); }
+  });
+}
 async function parseM3UAsync(txt,__a,__b){
+  { const __w=await parseM3UWorker(txt); if(__w&&__w.length){ try{ if(__a!=null) setLd(__b); }catch(e){} return __w; } }
   if(txt.charCodeAt(0)===0xFEFF) txt=txt.slice(1); // BOM'lu M3U'larda ilk #EXTINF eşleşmesin diye
   const lines=txt.split('\n'),out=[];let m={},n=1;
   const __N=lines.length||1; let __i=0, __t0=Date.now();
@@ -12395,8 +12477,8 @@ setTimeout(__umitLogoInit,0);
    ediliyordu: zayıf cihazda hem ağı (yayın segmentleri aynı Wi-Fi'de) hem ana thread'i boğuyordu. Hafif modda logolar
    en fazla 2'şer 2'şer, EN YENİ (ekranda görünen) satır önce olacak şekilde yüklenir; satır arada başka kanala geçtiyse
    boşuna indirilmez. Normal cihazlarda davranış aynı (sınırsız). */
-const __chLq=[]; let __chLqBusy=0;
-function chLogoLimit(){ const c=document.documentElement.classList; return (c.contains('umit-lite')||c.contains('perf-lite')||c.contains('tv-device'))?3:99; }
+const __chLq=[]; let __chLqBusy=0; const __logoDone=new Set();
+function chLogoLimit(){ const c=document.documentElement.classList; return (c.contains('umit-lite')||c.contains('perf-lite')||c.contains('tv-device'))?6:99; }
 function chLogoPump(lim){
   while(__chLqBusy<lim && __chLq.length){
     const it=__chLq.pop();
@@ -12455,13 +12537,13 @@ function chApplyLogo(d,ch){
     img.style.display=''; img.style.visibility='';
     const __lim=chLogoLimit();
     const __start=function(rel){
-      img.onload=function(){ clearTimeout(img.__fbTmr); if(rel) rel(); };
+      img.onload=function(){ clearTimeout(img.__fbTmr); try{ if(__logoDone.size>4000) __logoDone.clear(); __logoDone.add(ch.logo); }catch(e){} if(rel) rel(); };
       img.onerror=function(){ useLocal(); if(rel) rel(); };
       img.src=ch.logo;
       /* ölü/yavaş logo sunucusu: hata gelmesini beklemeden 2 sn sonra yerel logoya geç */
       img.__fbTmr=setTimeout(function(){ if(!img.complete||!img.naturalWidth) useLocal(); if(rel) rel(); },6500);
     };
-    if(__lim>=99){ __start(null); }
+    if(__lim>=99||__logoDone.has(ch.logo)){ __start(null); }
     else{
       /* sıradayken önceki kanalın logosu görünmesin */
       try{ img.removeAttribute('src'); }catch(e){}
