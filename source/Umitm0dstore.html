@@ -64021,7 +64021,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         // değişiklik olmadan tüketiliyor, birikince de birkaç basıştan sonra
         // gerçek çıkışa düşülüyordu. Diğer sekmelerle (forum/DM/sohbet/TV)
         // birebir aynı desene getirildi.
-        const total = pwaForumGuardCount + pwaDmGuardCount + pwaSohbetGuardCount + pwaTvGuardCount + pwaRadioGuardCount + pwaTabGuardCount;
+        // [istek: "TV İzle'den Store Dön → bütün geri geçmişi silinsin"] TV İzle iframe'i kendi history.pushState girdilerini
+        // (tam ekran/katman/Geri koruması) üst sayfanın geçmişine ekler; bunlar yukarıdaki sayaçlarda YOKTU, bu yüzden
+        // Store'a dönünce "boş" girişler birikip Geri tuşu birkaç basış hiçbir şey yapmıyordu. TV İzle bu sayıyı
+        // (window.__umitPendingIframeDepth) bildirir; burada diğer guard'larla birlikte tüketilir.
+        const __ifExtra = Math.max(0, Math.min(40, window.__umitPendingIframeDepth | 0));
+        window.__umitPendingIframeDepth = 0;
+        const total = pwaForumGuardCount + pwaDmGuardCount + pwaSohbetGuardCount + pwaTvGuardCount + pwaRadioGuardCount + pwaTabGuardCount + __ifExtra;
         pwaForumGuardCount = 0;
         pwaDmGuardCount = 0;
         pwaSohbetGuardCount = 0;
@@ -64067,6 +64073,30 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (pwaSyncingNavHistoryTimer) { clearTimeout(pwaSyncingNavHistoryTimer); pwaSyncingNavHistoryTimer = null; }
           }
         }
+      };
+
+      // [istek: "TV İzle'de logoya OK → Store Dön. Store'a dönünce bütün geri geçmişi silsin; Geri'ye basınca önce
+      // 'çıkmak için tekrar bas' toast'ı, 2. Geri'de uygulamadan çıkış"]
+      // Tarayıcı geçmişi JS ile gerçekten silinemez; bunun yerine bu oturumda eklenen TÜM girdiler (Store guard'ları +
+      // TV İzle iframe girdileri) history.go(-n) ile tüketilip kök sentinel'de durulur ve çıkış onayı sıfırlanır.
+      // Sonuç: Store kök ekranında 1. Geri → "Çıkmak için tekrar geri tuşuna basın" toast'ı, 2 sn içinde 2. Geri → çıkış.
+      window.umitResetBackHistoryAfterTv = function(iframeDepth) {
+        try {
+          window.__umitPendingIframeDepth = Math.max(0, Math.min(40, iframeDepth | 0));
+          pwaExitConfirmAt = 0;
+          appExitInProgress = false;
+          pushDebugLog('info', 'umitResetBackHistoryAfterTv: TV İzle iframe girdisi=' + (iframeDepth | 0) + ', historyLen=' + history.length, null, true);
+          window.pwaSyncNavHistoryToStore();
+          // Tüketim bittikten sonra (senkronizasyon bayrağı ≤1.2 sn) üstteki girdi kök/guard değilse tek bir kök sentinel ekle
+          setTimeout(function() {
+            try {
+              if (pwaSyncingNavHistory) return;
+              const st = history.state || {};
+              if (!st.umitRootSentinel && !st.umitModalGuard) history.pushState({ umitRootSentinel: true }, '');
+              pwaExitConfirmAt = 0;
+            } catch (e) {}
+          }, 1400);
+        } catch (e) {}
       };
 
       let appExitInProgress = false;
@@ -66035,7 +66065,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
              sıfırlanır (closeTv(true)), odak iframe'den alınıp Store'a verilir. 'tv-close' ve 'go-home' arka arkaya gelir; ikincisi no-op. */
           try {
             const tvv = document.getElementById('tvView');
-            if (tvv && tvv.style.display !== 'none' && typeof closeTv === 'function') closeTv(true);
+            if (tvv && tvv.style.display !== 'none' && typeof closeTv === 'function') {
+              closeTv(true);
+              // [istek: "Store Dön"] TV İzle'nin bildirdiği iframe geçmiş derinliğiyle birlikte tüm geri geçmişini sıfırla
+              // (tv-close ile go-home art arda gelir; TV bu noktada artık gizli olduğundan ikincisi burayı atlar).
+              try { if (typeof window.umitResetBackHistoryAfterTv === 'function') window.umitResetBackHistoryAfterTv(d.depth); } catch (e) {}
+            }
           } catch (e) {}
           try { window.__tvVoiceOn = false; if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock(); } catch (e) {}
           const __tvTakeFocus = function () {
