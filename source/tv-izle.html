@@ -20466,7 +20466,7 @@ function toggleMute(){vid.muted=!vid.muted;updVolIcon(vid.muted?0:vid.volume);}
        takılma süresince kuyruğa girmiş kopya olaylar böylece düşer.
    (4) Basılı tutma gecikmesi 900 ms'ye, adım 400 ms'ye çıkarıldı: uzun/yavaş bırakılan tek basış artık
        otomatik tekrar sayılıp ikinci geçişi üretmez. */
-var ZAP_MIN_GAP=250, ZAP_HOLD_DELAY=900, ZAP_HOLD_STEP=400, ZAP_STREAM_GAP=700;
+var ZAP_MIN_GAP=110, ZAP_HOLD_DELAY=500, ZAP_HOLD_STEP=200, ZAP_STREAM_GAP=700;
 var __zk={t0:0,lastEv:0,zapTs:-1e9,seen:(typeof WeakSet==='function'?new WeakSet():null)};
 function __zapKeyOk(ev){
   if(!ev) return true;                       // olaysız çağrılar nextCh/prevCh içindeki __zapGate'e güvenir
@@ -20486,14 +20486,30 @@ function __zapKeyOk(ev){
 }
 window.__zapKeyOk=__zapKeyOk;
 var __zapLast=0, __zapEnd=0;
-function __zapGate(){
-  const n=Date.now();
-  if(n-__zapLast<ZAP_MIN_GAP||n-__zapEnd<ZAP_MIN_GAP) return false;
-  __zapLast=n; return true;
-}
+function __zapGate(){ return true; }
 function __zapDone(){ __zapEnd=Date.now(); }
-function nextCh(){if(!__zapGate())return;let n=curIdx+1;if(n>=channels.length)n=0;try{playIdx(n);}finally{__zapDone();}}
-function prevCh(){if(!__zapGate())return;let n=curIdx-1;if(n<0)n=channels.length-1;try{playIdx(n);}finally{__zapDone();}}
+/* [fix: "kumandada kanallar 2'şer atlıyor + tuşa basınca anlık tepki yok"] KÖK NEDEN: her basış senkron playIdx()
+   (stream yükleme) çalıştırıyordu; TV'de ana iş parçacığı yüzlerce ms donuyor, donma sırasında basılan tuşlar
+   kuyrukta birikip toplu işleniyor (2'şer atlama) ya da süre kapılarına takılıp yutuluyordu (tepkisizlik).
+   ÇÖZÜM: her basış yalnızca hafif bir sayacı (+1/-1) ilerletir ve kanal adını anında gösterir; asıl yayın,
+   son basıştan 180 ms sonra TEK SEFER açılır. Tek basış = tam 1 kanal, hızlı basışlar ardışık sayılır. */
+var __zapPend=-1, __zapTmr=null;
+function __zapStep(d){
+  if(!channels||!channels.length) return;
+  const base=(__zapPend>=0)?__zapPend:curIdx;
+  let n=base+d; if(n>=channels.length) n=0; else if(n<0) n=channels.length-1;
+  __zapPend=n;
+  try{ const c=channels[n]; if(c) toast((c.num?c.num+' · ':'')+c.name,'ch'); }catch(_){}
+  clearTimeout(__zapTmr);
+  __zapTmr=setTimeout(function(){
+    const t=__zapPend; __zapPend=-1; __zapTmr=null;
+    try{ const te=document.getElementById('toast'); if(te) te.style.display='none'; }catch(_){}
+    window.__zapInPlay=true;
+    try{ if(t>=0&&t!==curIdx) playIdx(t); }finally{ window.__zapInPlay=false; __zapDone(); }
+  },180);
+}
+function nextCh(){ __zapStep(1); }
+function prevCh(){ __zapStep(-1); }
 
 /* ══ MEDIA SESSION (araç konsolu / Bluetooth AVRCP / kulaklık / kilit
    ekranı medya tuşları) ══
@@ -20717,6 +20733,46 @@ function voiceFindChannelIdx(spokenName){
   return bestScore>0?best:-1;
 }
 
+
+/* [istek: "sesli komutta kanal numarasını söyleyince kanalı açsın: 46 ya da 46'yı aç"]
+   "46", "46'yı aç", "kanal 46", "46 numaralı kanalı aç", "kırk altı", "kırk altıyı aç" → numarası (num) o olan kanal. */
+const VOICE_UNITS={sıfır:0,bir:1,iki:2,üç:3,dört:4,beş:5,altı:6,yedi:7,sekiz:8,dokuz:9};
+const VOICE_TENS={on:10,yirmi:20,otuz:30,kırk:40,elli:50,altmış:60,yetmiş:70,seksen:80,doksan:90};
+function voiceNumWord(w){
+  const isNum=x=>(x in VOICE_UNITS)||(x in VOICE_TENS)||x==='yüz'||x==='bin';
+  if(isNum(w)) return w;
+  const sfx=['yı','yi','yu','yü','ya','ye','nı','ni','ı','i','u','ü','a','e'];
+  for(let i=0;i<sfx.length;i++){
+    if(w.length>sfx[i].length&&w.endsWith(sfx[i])){
+      let b=w.slice(0,-sfx[i].length);
+      if(isNum(b)) return b;
+      if(b.endsWith('d')&&isNum(b.slice(0,-1)+'t')) return b.slice(0,-1)+'t';
+    }
+  }
+  return null;
+}
+function voiceSpokenNumber(words){
+  let total=0,cur=0,any=false;
+  for(let i=0;i<words.length;i++){
+    const w=voiceNumWord(words[i]); if(w===null) return null;
+    any=true;
+    if(w==='yüz') cur=(cur||1)*100;
+    else if(w==='bin'){ total+=(cur||1)*1000; cur=0; }
+    else cur+=(w in VOICE_UNITS)?VOICE_UNITS[w]:VOICE_TENS[w];
+  }
+  return any?total+cur:null;
+}
+function voiceParseChannelNumber(text){
+  const DROP={'kanal':1,'kanalı':1,'kanala':1,'kanalına':1,'numaralı':1,'numara':1,'numarası':1,'numarayı':1,'lütfen':1,'bana':1};
+  const VERB={'aç':1,'ac':1,'geç':1,'izle':1,'git':1,'göster':1,'getir':1};
+  const w=(text||'').split(/\s+/).filter(x=>x&&!DROP[x]);
+  while(w.length&&VERB[w[w.length-1]]) w.pop();
+  if(!w.length) return null;
+  const m=w.join(' ').match(/^(\d{1,4})\s*(?:y[ıiuü]|[ıiuü]|y[ae]|[ae]|nu|nü)?$/);
+  if(m) return parseInt(m[1],10);
+  return voiceSpokenNumber(w);
+}
+
 function voiceApplySeek(seconds,forward){
   if(mediaMode==='live'){
     // Canlı yayında gerçek "sarma" yok — DVR olmayan bir yayında ileri/geri
@@ -20807,6 +20863,17 @@ function voiceHandleCommand(rawText){
     } else {
       toast(n+'. liste bulunamadı','warn');
     }
+    return;
+  }
+
+  // Kanal numarasıyla açma: "46", "46'yı aç", "kanal 46", "kırk altı"
+  const __chNum=voiceParseChannelNumber(text);
+  if(__chNum!=null){
+    let __i=-1;
+    try{ const f=filtered.find(c=>c.num===__chNum); if(f) __i=f.__ri; }catch(e){}
+    if(__i<0) __i=channels.findIndex(c=>c.num===__chNum);
+    if(__i>=0){ playIdx(__i); toast(__chNum+' · '+channels[__i].name+' açılıyor','ok'); }
+    else toast('Kanal '+__chNum+' bulunamadı','err');
     return;
   }
 
@@ -21013,6 +21080,7 @@ function voiceCommandList(){
     {cmd:'"sonraki" / "ileri"', desc:'Sonraki kanala geçer'},
     {cmd:'"önceki" / "geri"', desc:'Önceki kanala geçer'},
     {cmd:'"<kanal adı> aç"', desc:'Örn: "atv aç", "trt 1\'e geç"'},
+    {cmd:'"46" / "46\'yı aç"', desc:'Numarası söylenen kanalı açar (kırk altı da olur)'},
     {cmd:'"duraklat"', desc:'Oynatmayı duraklatır'},
     {cmd:'"oynat" / "devam et"', desc:'Duraklatılan yayını sürdürür'},
     {cmd:'"sesi kapat" / "sesi aç"', desc:'Sesi kapatır/açar'},
@@ -22360,7 +22428,8 @@ document.addEventListener('keydown',ev=>{
      sayılmaz; sayaç da sıfırlanır. */
   const dpadVoiceGuard=(typeof voiceBusy==='function'&&voiceBusy(1500))||(ev.key==='ArrowRight'&&mediaMode==='live');
   if(dpadVoiceGuard&&['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key)){ dpadLastKey=null; dpadLastTime=0; }
-  if(!dpadVoiceGuard && !dpadFocusInPanel && !cpVisibleForDp && !ev.repeat && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key)){
+  const __fsLiveZap=(mediaMode==='live'&&(ev.key==='ArrowUp'||ev.key==='ArrowDown')&&(!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback')));
+  if(!dpadVoiceGuard && !dpadFocusInPanel && !cpVisibleForDp && !__fsLiveZap && !ev.repeat && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(ev.key)){
     const nowDp=Date.now();
     if(dpadLastKey===ev.key && (nowDp-dpadLastTime)<1200){
       ev.preventDefault();
@@ -23605,6 +23674,7 @@ function showChTransition(ch){
 
 function playIdx(idx){
   if(idx<0||idx>=channels.length)return;
+  if(!window.__zapInPlay&&__zapTmr){ clearTimeout(__zapTmr); __zapTmr=null; __zapPend=-1; }
   closeFmtModal(); // [istek] başka bir yayın açılıyorsa "Desteklenmeyen Format" modalı kapansın
   curPlayItem=null; // canlı yayına dönünce VOD ilerleme takibi durur
   if(curFit!=='contain')setFit('contain',true); // [fix: "video zoom şeklinde açılıyor"] VOD/önceki kanaldan kalma Kırp/Doldur modu yeni kanala taşınmasın
