@@ -1,6 +1,37 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script id="umit-side-nav-fix">
+/* [fix: "Kategori ara kutusunu kumanda atlıyor"] Kenar çubuğunda ↑/↓ artık DOM sırasına göre (YENİ → Kategori ara → kategoriler)
+   tek adım ilerler. En erken pencere-capture dinleyicisi: diğer motorların önbellek/konum hesabından etkilenmez.
+   Kenarlarda (ilk öğede ↑, son öğede ↓) hiçbir şey yapmaz; mevcut motor devralır (üst menü vb.). */
+(function(){
+  if(window.__umitSideNavFix) return; window.__umitSideNavFix=true;
+  var KC={19:'ArrowUp',20:'ArrowDown',38:'ArrowUp',40:'ArrowDown'}, lastK='', lastT=0;
+  function kn(ev){ var k=ev.key; if(!k||k==='Unidentified'||k==='Dead') k=KC[ev.keyCode]||k; return k; }
+  function vis(el){
+    var r=el.getBoundingClientRect(); if(r.width<=0||r.height<=0) return false;
+    var cs=getComputedStyle(el); return cs.visibility!=='hidden'&&cs.display!=='none';
+  }
+  window.addEventListener('keydown',function(ev){
+    try{
+      var k=kn(ev); if(k!=='ArrowUp'&&k!=='ArrowDown') return;
+      if(ev.ctrlKey||ev.altKey||ev.metaKey||ev.shiftKey) return;
+      var ae=document.activeElement; if(!ae||!ae.closest) return;
+      var sb=ae.closest('#sidebar'); if(!sb) return;
+      if(window.__umitVkOpen&&window.__umitVkOpen()) return;
+      var its=[]; sb.querySelectorAll('.catbtn,.cat-search-inp').forEach(function(e){ if(vis(e)) its.push(e); });
+      var i=its.indexOf(ae); if(i<0) return;
+      var ni=i+(k==='ArrowDown'?1:-1); if(ni<0||ni>=its.length) return;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      var now=Date.now();
+      if(!ev.repeat&&lastK===k&&now-lastT<70) return;   /* kumandanın çift keydown'u */
+      lastK=k; lastT=now;
+      var t=its[ni]; t.focus({preventScroll:true}); if(t.scrollIntoView) t.scrollIntoView({block:'nearest'});
+    }catch(e){}
+  },true);
+})();
+</script>
 <script id="umit-setup-remote">
 /* [v9 — kurulum ekranı kumandası: "2'şer atlıyor + sürüklerken odak kaçıyor + UI donuyor"]
    KÖK NEDENLER: (1) Kumanda tek basışa ~100-500 ms sonra sahte otomatik tekrar (repeat) üretiyordu; eski süzgeç yalnız 90 ms'lik
@@ -11828,33 +11859,95 @@ function chFillPoolRow(d,ch,posIdx){
     }
   }
 }
+/* ── Ümit logosu: logosuz kanallarda artık uzaktan (raw.githubusercontent) HER kart için indirilmez.
+   [perf: "kanal logosu olmayanlar kendi logomuzu yavaş ekliyor, UI donuyor"] Eskiden her logosuz kart (ve her bozuk logo
+   URL'si) UMIT_SVG_URL'yi ağdan istiyordu → yüzlerce eşzamanlı istek + hata beklemeleri. Şimdi logo bir kez indirilir,
+   localStorage'a yazılır, blob URL olarak TÜM kartlarda paylaşılır (ağ yok, tek decode). Hazır olana kadar anında TV ikonu. */
+var __umitLogoLocal=null, __umitLogoTry=0;
+const __UMIT_LOGO_LS='umittv_logo_svg_v2';
+function __umitLogoFromText(txt){
+  try{
+    const doc=new DOMParser().parseFromString(txt,'image/svg+xml'), svg=doc.documentElement;
+    if(!svg||svg.nodeName.toLowerCase()!=='svg'||doc.querySelector('parsererror')) return null;
+    let x=0,y=0,w=0,h=0; const vb=(svg.getAttribute('viewBox')||'').trim().split(/[\s,]+/).map(parseFloat);
+    if(vb.length===4&&vb.every(isFinite)){x=vb[0];y=vb[1];w=vb[2];h=vb[3];}
+    else{w=parseFloat(svg.getAttribute('width'));h=parseFloat(svg.getAttribute('height'));if(!(w>0&&h>0))return null;}
+    const pad=Math.max(w,h)*0.05;
+    svg.setAttribute('viewBox',(x-pad)+' '+(y-pad)+' '+(w+2*pad)+' '+(h+2*pad));
+    svg.removeAttribute('width');svg.removeAttribute('height');svg.setAttribute('overflow','visible');
+    return URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)],{type:'image/svg+xml'}));
+  }catch(e){ return null; }
+}
+function __umitLogoApplyPending(){
+  try{
+    (chVirtState.pool||[]).forEach(function(d){
+      if(!d.__needLogo||!d._els) return; d.__needLogo=false;
+      const img=d._els.logoWrap.querySelector('img[data-fallback]'), ico=d._els.logoWrap.querySelector('.ico');
+      if(img){ img.onerror=null; img.onload=null; img.src=__umitLogoLocal; img.style.display=''; img.style.visibility=''; }
+      if(ico) ico.style.display='none';
+    });
+  }catch(e){}
+}
+function __umitLogoInit(){
+  if(__umitLogoLocal) return;
+  const got=function(txt,save){
+    const u=__umitLogoFromText(txt); if(!u) return false;
+    __umitLogoLocal=u; __umitLogoApplyPending();
+    if(save&&txt.length<600000){ try{ localStorage.setItem(__UMIT_LOGO_LS,txt); }catch(e){} }
+    return true;
+  };
+  let cached=null; try{ cached=localStorage.getItem(__UMIT_LOGO_LS); }catch(e){}
+  if(cached&&got(cached,false)) return;
+  if(++__umitLogoTry>4) return;
+  try{
+    const ctl=window.AbortController?new AbortController():null;
+    const tm=setTimeout(function(){ try{ctl&&ctl.abort();}catch(e){} },8000);
+    fetch(UMIT_SVG_URL,{cache:'force-cache',signal:ctl?ctl.signal:undefined})
+      .then(function(r){ return r.ok?r.text():Promise.reject(); })
+      .then(function(t){ clearTimeout(tm); if(!got(t,true)) setTimeout(__umitLogoInit,15000); })
+      .catch(function(){ clearTimeout(tm); setTimeout(__umitLogoInit,15000); });
+  }catch(e){}
+}
+setTimeout(__umitLogoInit,0);
 function chApplyLogo(d,ch){
   const els=d._els;
   d.__logoSeen=true; d.__logoHid=false;
   if(chLastLogoUrl.get(d)===ch.logo) return;
   chLastLogoUrl.set(d,ch.logo);
   let img=els.logoWrap.querySelector('img[data-fallback]');
-  let icoSpan=els.logoWrap.querySelector('.ico');
+  const icoSpan=els.logoWrap.querySelector('.ico');
   if(!img){
     img=document.createElement('img');
     img.setAttribute('data-fallback','1');
-    img.loading='lazy';
     img.decoding='async';
     img.draggable=false;
     els.logoWrap.insertBefore(img,els.logoWrap.firstChild);
   }
-  if(icoSpan) icoSpan.style.display='none';
-  img.style.display='';
-  img.style.visibility='';
-  img.onerror=null;
+  /* eager: lazy + 'complete' kontrolü ekran dışı havuz satırlarında yanlış fallback verirdi */
+  img.loading='eager';
+  clearTimeout(img.__fbTmr);
+  img.onerror=null; img.onload=null; d.__needLogo=false;
+  const useLocal=function(){
+    clearTimeout(img.__fbTmr); img.onerror=null; img.onload=null;
+    if(__umitLogoLocal){
+      if(img.getAttribute('src')!==__umitLogoLocal) img.src=__umitLogoLocal;
+      img.style.display=''; img.style.visibility='';
+      if(icoSpan) icoSpan.style.display='none';
+    }else{
+      d.__needLogo=true; img.style.display='none';
+      if(icoSpan) icoSpan.style.display='';
+    }
+  };
   if(ch.logo){
+    if(icoSpan) icoSpan.style.display='none';
+    img.style.display=''; img.style.visibility='';
+    img.onload=function(){ clearTimeout(img.__fbTmr); };
+    img.onerror=useLocal;
     img.src=ch.logo;
-    img.onerror=function(){
-      this.onerror=null;
-      this.src=UMIT_SVG_URL;
-    };
+    /* ölü/yavaş logo sunucusu: hata gelmesini beklemeden 3.5 sn sonra yerel logoya geç */
+    img.__fbTmr=setTimeout(function(){ if(!img.complete||!img.naturalWidth) useLocal(); },3500);
   }else{
-    img.src=UMIT_SVG_URL;
+    useLocal();
   }
 }
 
@@ -17745,8 +17838,11 @@ function closeFmtModal(){
   }
   function sideItems2(){
     __sideInit();
-    if(__sideC&&__sideMo){ let ok=true; for(let i=0;i<__sideC.length;i++){ if(!__sideC[i].isConnected){ ok=false; break; } } if(ok) return __sideC.slice(); }
-    const res=__sideItems2Calc(); if(__sideMo) __sideC=res; return res.slice();
+    if(__sideC&&__sideMo&&__sideC.length){ let ok=true; for(let i=0;i<__sideC.length;i++){ if(!__sideC[i].isConnected){ ok=false; break; } }
+      /* [fix] Kenar çubuğu gizliyken (tam ekran/panel kapalı) hesaplanan liste panel açılınca bayat kalıyordu */
+      if(ok){ const r0=__sideC[0].getBoundingClientRect(); if(r0.width<=0||r0.height<=0) ok=false; }
+      if(ok) return __sideC.slice(); }
+    const res=__sideItems2Calc(); if(__sideMo&&res.length) __sideC=res; return res.slice();
   }
   function __sideItems2Calc(){
     const out=[]; ['sidebar','mob-cats'].forEach(function(id){ focusables($(id)).forEach(function(e){ out.push(e); }); });
@@ -23050,8 +23146,12 @@ document.addEventListener('keydown',ev=>{
         const isFsNow=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
         const cp=document.getElementById('chpanel');
         if(isFsNow){
+          /* [fix: "tam ekranda sol tuş tek basışta liste açsın"] Basılı tutma ve kumandanın çift keydown'u artık listeyi
+             açıp hemen kapatmıyor (eskiden 2. olay "açıksa kapat" dalına düşüyordu). Açık listeyi Geri tuşu kapatır. */
+          if(ev.repeat) break;
+          { const __nl=Date.now(); if(__nl-(window.__fsLeftT||0)<300) break; window.__fsLeftT=__nl; }
           if(cp.classList.contains('fs-open')){
-            if(typeof closeFsChlist==='function')closeFsChlist();
+            if(window.__fsListFocusRetry) window.__fsListFocusRetry(true);
           } else if(typeof openFsChlist==='function'){
             // [fix: "kanal seçilmiyor"] Ok tuşuyla panel açılması da
             // "kumanda/klavye kullanıyorum" sinyali — genel d-pad grid
@@ -23063,10 +23163,8 @@ document.addEventListener('keydown',ev=>{
             // "kanal seçemiyorum" hissi yaşardı.
             document.documentElement.classList.add('tv-device');
             openFsChlist();
-            setTimeout(()=>{
-              const firstCard=document.querySelector('#chlist [data-ri]');
-              if(firstCard) firstCard.focus();
-            },200);
+            /* odak: openFsChlist oynayan kanala verir; ölçüm geç kalırsa panel içine girene kadar yeniden dener */
+            if(window.__fsListFocusRetry) window.__fsListFocusRetry();
           }
         } else {
           if(cp.classList.contains('open')){
@@ -35037,6 +35135,28 @@ html:root:root #ch-transition .ct-logo-inner{box-shadow:none!important;}
   }
   syncUI();
 })();
+</script>
+<style id="umit-fix-style-v2">
+/* [fix: "Kategori butonunda kayma"] TV düzeninde arama ikonu kutunun ORTASINA (left:50%) konup yazının üstüne biniyordu.
+   Artık sol kenarda, dikey ortalı; kutu TV için biraz daha yüksek ve okunur. */
+html.tv-device .cat-search-side{margin:2px 0 6px!important;}
+html.tv-device .cat-search-side .cat-search-ic{left:9px!important;top:50%!important;transform:translateY(-50%)!important;}
+html.tv-device .cat-search-side .cat-search-inp{height:34px!important;font-size:.68rem!important;text-indent:0!important;padding:0 6px 0 28px!important;box-sizing:border-box!important;}
+html.tv-device .cat-search-side .cat-search-inp::placeholder{font-size:.66rem;}
+html.tv-device #sidebar .catbtn-add{margin-bottom:2px;}
+</style>
+<script id="umit-fix-late-v2">
+/* Tam ekran kanal listesi açılışında odağı panel içine alır (en çok 10 deneme). İlk deneme panelin ölçümü oturduktan sonra. */
+window.__fsListFocusRetry=function(once){
+  var n=0;
+  (function step(){
+    var cp=document.getElementById('chpanel'); if(!cp||!cp.classList.contains('fs-open')) return;
+    var a=document.activeElement;
+    if(a&&a!==document.body&&cp.contains(a)&&a.getBoundingClientRect().width>0) return;
+    try{ if(window.__chpFocusPlaying&&window.__chpFocusPlaying()) return; }catch(e){}
+    if(++n<10) setTimeout(step,once?60:120);
+  })();
+};
 </script>
 </body>
 </html>
