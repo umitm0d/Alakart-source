@@ -30319,54 +30319,76 @@ TVX.openDiag=diagOpen;TVX.closeDiag=diagClose;
 
 /* [istek: "Sadece ekranda yayın açıkken tam ekranda uzun OK tuşuna basınca kanalı favorilere eklesin ya da çıkartsın"]
    Koşullar: canlı yayın oynuyor + TAM EKRAN + kanal paneli/modal kapalı + yazı alanı yok + odak boş (video/gövde).
-   Tam ekran dışında uzun OK eskisi gibi Hızlı Menü'yü açar. Bu modda hızlı menü uzun-OK'u devre dışıdır (çakışmasın).
-   Uzun basış = 600 ms basılı tutma; tekrar eden (repeat) olaylar yutulur, bırakınca sayaç sıfırlanır. */
+   Tam ekran dışında uzun OK eskisi gibi Hızlı Menü'yü açar.
+   [fix: "OK'a basılı tutunca favoriye eklemiyor"] Eski sürüm tek bir 600 ms zamanlayıcıya ve keyup'a güveniyordu; ama
+   (1) Store tuşu iframe'e yalnızca KEYDOWN olarak iletiyor (keyup yok), (2) bazı kumandalar basılı tutmada repeat
+   bayrağı olmayan ardışık keydown üretiyor, (3) ilk-yükleme filtreleri araya giren olayları yutuyor. Artık "basılı tutma"
+   = aynı OK tuşunun 450 ms'den sık aralıklarla gelen ardışık keydown'ları (repeat olsun olmasın); ilk basıştan 600 ms
+   sonra gelen ilk ardışık olayda tetiklenir. Gerçek keyup geliyorsa ayrıca zamanlayıcıyla da tetiklenir. */
 (function(){
-  var LP=600, tmr=null, fired=false, armed=false;
-  function isOkK(ev){ var k=ev.key,c=ev.keyCode; return k==='Enter'||k==='Select'||k==='OK'||c===13||c===23||c===66; }
+  var HOLD=600, GAP=450;
+  var t0=0, tLast=0, armed=false, fired=false, tmr=null, keyupSeen=false;
+  function isOkK(ev){
+    var k=ev.key, c=ev.keyCode;
+    try{ if(window.__umitKName) k=window.__umitKName(ev); }catch(e){}
+    return k==='Enter'||k==='Select'||k==='OK'||k==='DPadCenter'||c===13||c===23||c===66||c===96||c===160;
+  }
   function inFs(){ return !!(document.fullscreenElement||document.webkitFullscreenElement||document.documentElement.classList.contains('fs-fallback')); }
   function panelOpen(){ try{ return (typeof window.chPanelShown==='function')?!!window.chPanelShown():false; }catch(e){ return false; } }
   function eligible(){
     try{
       if(typeof mediaMode==='undefined'||mediaMode!=='live'||curIdx<0||!channels[curIdx]) return false;
       if(!inFs()) return false;
-      if(typeof vid==='undefined'||!vid||vid.paused&&vid.readyState<2) return false;
+      if(typeof vid==='undefined'||!vid||vid.readyState<2&&vid.paused) return false;
       var ae=document.activeElement, t=ae&&ae.tagName;
       if(t==='INPUT'||t==='TEXTAREA'||t==='SELECT'||(ae&&ae.isContentEditable)) return false;
-      if(ae&&ae!==document.body&&ae!==document.getElementById('app')&&ae!==document.getElementById('vid')&&ae!==document.getElementById('pw')) return false;
+      /* Odak oynatıcı düğmesi/liste öğesindeyse OK o öğeye aittir; yalnızca boş odakta (gövde/video/uygulama) çalışır */
+      if(ae&&ae!==document.body&&ae!==document.documentElement&&ae!==document.getElementById('app')&&ae!==document.getElementById('vid')&&ae!==document.getElementById('pw')){
+        var ov=document.getElementById('ov'), cp=document.getElementById('chpanel');
+        var inUi=(ov&&ov.contains(ae))||(cp&&cp.contains(ae))||ae.closest&&ae.closest('#sidebar,#topbar,.modal,[role="dialog"]');
+        if(inUi) return false;
+      }
       if(panelOpen()) return false;
       if(typeof qmOpen!=='undefined'&&qmOpen) return false;
       if(typeof modalOpen==='function'&&modalOpen()) return false;
-      if(document.querySelector('.x12-modal.show,.x13-modal.show,#voice-listen-modal.show,#voiceInfoPanel.show')) return false;
+      if(document.querySelector('.x12-modal.show,.x13-modal.show,#voice-listen-modal.show,#voiceInfoPanel.show,#umitVk.show')) return false;
       return true;
     }catch(e){ return false; }
   }
   function fire(){
-    tmr=null;
+    clearTimeout(tmr); tmr=null;
     if(!armed||fired) return;
     fired=true;
     try{
-      /* kısa basış paneli/menüyü açtıysa kapat; sadece favoriyi değiştir */
+      /* kısa basış paneli açtıysa kapat; yalnızca favori değişsin */
       try{ if(panelOpen()&&typeof closeFsChlist==='function') closeFsChlist(); }catch(_){}
-      if(typeof toggleFavCur==='function') toggleFavCur();
-    }catch(e){}
+      toggleFavCur();
+      window.__umitLongOkAt=Date.now();
+    }catch(e){ try{ toast('Favori değiştirilemedi','err'); }catch(_){} }
   }
   window.addEventListener('keydown',function(ev){
     if(!isOkK(ev)) return;
-    if(!ev.repeat){
-      fired=false; clearTimeout(tmr);
-      armed=eligible();
-      if(armed) tmr=setTimeout(fire,LP);
+    var now=Date.now();
+    var cont=armed&&(now-tLast)<GAP;           /* aynı basışın devamı mı? */
+    if(!cont){
+      /* yeni basış */
+      fired=false; clearTimeout(tmr); tmr=null;
+      armed=eligible(); t0=now; tLast=now;
+      if(armed&&keyupSeen) tmr=setTimeout(fire,HOLD);   /* keyup güvenilirse zamanlayıcı da yeterli */
       return;
     }
-    /* basılı tutma: bu modda sonraki katmanlara (Hızlı Menü vb.) sızmasın */
-    if(armed){ ev.preventDefault(); ev.stopImmediatePropagation(); }
+    tLast=now;
+    if(!armed) return;
+    /* basılı tutma sürüyor: sonraki katmanlara (Hızlı Menü, kanal listesi vb.) sızmasın */
+    if(ev.repeat||now-t0>=300){ ev.preventDefault(); ev.stopImmediatePropagation(); }   /* hızlı çift OK (ör. çift basış) etkilenmesin */
+    if(!fired&&now-t0>=HOLD) fire();
   },true);
   window.addEventListener('keyup',function(ev){
     if(!isOkK(ev)) return;
+    keyupSeen=true;
     clearTimeout(tmr); tmr=null;
     if(armed&&fired){ ev.preventDefault(); ev.stopImmediatePropagation(); }
-    armed=false;
+    armed=false; fired=false; t0=0;
   },true);
 })();
 
