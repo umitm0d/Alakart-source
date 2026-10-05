@@ -356,7 +356,7 @@ window.__umitPatchHlsLite=function(){
           lim(c,'maxBufferLength',15); lim(c,'maxMaxBufferLength',24); lim(c,'backBufferLength',10);
           lim(c,'maxBufferSize',20*1000*1000);
           if(c.capLevelToPlayerSize===undefined) c.capLevelToPlayerSize=true;
-          c.capLevelOnFPSDrop=true;
+          if(c.capLevelOnFPSDrop===undefined) c.capLevelOnFPSDrop=true;
         }
       }catch(e){ c=cfg; }
       return new H(c);
@@ -5668,6 +5668,23 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
 <style id="umit-toast-fs-css">
 html.fs-fallback #toast,#app:fullscreen #toast,#app:-webkit-full-screen #toast{z-index:2147483000!important;top:calc(16px + env(safe-area-inset-top,0px))}
 html.fs-fallback #chKbMove{z-index:2147483000}
+</style>
+<style id="umit-vod-tv-perf">
+/* [fix: "UI kasıyor"] VOD kontrol çubuğundaki backdrop-filter:blur her karede canlı videoyu yeniden bulanıklaştırıyor;
+   TV kutusu GPU'sunda UI + video kasmasının ana sebebi. TV/hafif modda tamamen kapatılır, yerine düz yarı saydam zemin. */
+html.tv-device.vod-skin #ov,html.tv-device.vod-skin #ov *,
+html.perf-lite.vod-skin #ov,html.perf-lite.vod-skin #ov *,
+html.umit-lite.vod-skin #ov,html.umit-lite.vod-skin #ov *{
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+}
+html.tv-device.vod-skin #ov .vs-top-btn,
+html.perf-lite.vod-skin #ov .vs-top-btn,
+html.umit-lite.vod-skin #ov .vs-top-btn{background:rgba(24,24,28,.78)!important;}
+html.tv-device.vod-skin #ov *,html.perf-lite.vod-skin #ov *,html.umit-lite.vod-skin #ov *{
+  animation:none!important;transition-duration:.1s!important;
+}
+html.tv-device.vod-skin #ov .vs-top-btn:focus,
+html.tv-device.vod-skin #ov .vs-top-btn:focus-visible{outline:3px solid var(--acc2,#f59e0b);outline-offset:2px;}
 </style>
 </head>
 <body>
@@ -16801,7 +16818,14 @@ function loadVodStream(url){
         // ayarları) birkaç saniye içinde gerçek bant genişliğine göre
         // kaliteyi yükseltmesine izin veriyor — VLC/ExoPlayer'ın "hızlı
         // başlat, sonra iyileştir" davranışıyla aynı mantık.
-        startLevel:0,
+        // [fix: "düşük çözünürlükte izletiyor"] startLevel:0 filmi hep en düşük
+        // kaliteden (240/360p) başlatıyordu ve ABR yükseltene kadar bulanık kalıyordu.
+        // Artık otomatik seçim + 4 Mbps başlangıç bant tahmini: ilk segment orta/yüksek
+        // kaliteden gelir, bağlantı gerçekten yetmezse ABR zaten aşağı iner.
+        startLevel:-1,
+        abrEwmaDefaultEstimate:4000000,
+        abrEwmaFastVoD:3.0,
+        abrEwmaSlowVoD:9.0,
         xhrSetup:function(xhr){
           xhr.withCredentials=false;
           try{xhr.setRequestHeader('User-Agent','Mozilla/5.0');}catch(e){}
@@ -18803,6 +18827,10 @@ function closeFmtModal(){
       const t=spatial(ae,k,items);
       if(t){ focusEl(t); return; }
       if(k==='ArrowUp'||k==='ArrowDown'){
+        /* [fix: "kumandayla gezerken kapanmasın"] Üst satırdaki (Geri/PiP/Bölümler/Ayarlar) butonlarda
+           ↑/↓ için gidilecek yer yoksa bar KAPANMAZ, odak yerinde kalır. Kapatma sadece Geri tuşu ve
+           boşta kalma süresiyle olur. Alt kontrol satırında eski davranış (↓ = kapat) korunur. */
+        if(ae.closest&&ae.closest('.vs-topbar,.ov-top')) return;
         try{ ae.blur(); if(typeof hideControls==='function') hideControls(); }catch(_){}
       }
       return;
@@ -23788,9 +23816,24 @@ function showControls(){
   clearTimeout(ovTimer);
   const isTv=document.documentElement.classList.contains('tv-device');
   const isFsNowSC=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
-  const delay=(isTv&&!isFsNowSC)?4500:(isTv?3000:6500);
+  let delay=(isTv&&!isFsNowSC)?4500:(isTv?3000:6500);
+  /* [fix: "kumanda ile üst butonlarda gezerken hemen kapanıyor"] VOD/film oynatıcısında odak
+     Geri/PiP/Ayarlar gibi bir #ov butonundaysa 3 sn çok kısaydı (kumandada her tuş arası ~1-2 sn).
+     Odak bar içindeyken 12 sn; her tuş basışı showControls()'u zaten çağırıp sayacı sıfırlıyor. */
+  try{
+    if(document.documentElement.classList.contains('vod-skin')){
+      const ov0=document.getElementById('ov'), ae0=document.activeElement;
+      delay=(ae0&&ov0&&ov0.contains(ae0))?12000:Math.max(delay,6000);
+    }
+  }catch(_){}
   ovTimer=setTimeout(()=>{
     if(window.__umOvHold){showControls();return;}
+    try{
+      if(document.documentElement.classList.contains('vod-skin')&&window.__umitLastKeyAt&&(Date.now()-window.__umitLastKeyAt)<2500){
+        const ov1=document.getElementById('ov'), ae1=document.activeElement;
+        if(ae1&&ov1&&ov1.contains(ae1)){ showControls(); return; }
+      }
+    }catch(_){}
     // Odak hâlâ kontrol barının içindeyse (kumanda kullanıcısı bir
     // butonda duruyor) barı görünmezken odaklı bırakmamak için önce
     // odağı bırakıyoruz, sonra gizliyoruz — böylece "kapanmayan" bar
