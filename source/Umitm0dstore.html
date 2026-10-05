@@ -17829,7 +17829,8 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
     function umitOpenThemePicker() {
       const modal = document.getElementById('themePickerModal');
       if (!modal) return;
-      document.documentElement.classList.add('umit-theme-open');
+      /* [perf/TV] html'e sınıf eklemek (kural TV'de uygulanmasa bile) tüm DOM'u stil geçersiz kılıp TVBox'ta modal açılışını donduruyordu */
+      if (!document.documentElement.classList.contains('tv-device')) document.documentElement.classList.add('umit-theme-open');
       umitRenderThemePicker();
       modal.style.display = 'flex';
       if (typeof lockBodyScroll === 'function') lockBodyScroll();
@@ -20408,9 +20409,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // 'show' class'ıyla açılan modal/overlay/panel elemanları + canlı yayın
       // izleme ekranı (kendi bayrağıyla yönetiliyor, class farklı olabilir).
       if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen) return true;
-      const candidates = document.querySelectorAll(
-        '.show, [class*="Modal"].show, [class*="Panel"].show, [class*="modal"].show, [class*="panel"].show, [class*="overlay"].show'
-      );
+      /* [perf] Seçici listesindeki her kural zaten '.show' içeriyordu (birleşimi = '.show'); öznitelik alt-dizi
+         eşleşmeli 5 ek seçici her tıklamada (kumanda OK) tüm DOM'u gereksiz yere taratıyordu. */
+      const candidates = document.querySelectorAll('.show');
       for (const el of candidates) {
         // Sadece gerçekten "kilit gerektiren" tam ekran/modal görünümleri say —
         // küçük UI parçacıklarının (ör. bir dropdown'ın 'show' class'ı) yanlış
@@ -64526,72 +64527,28 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // performans/TV modunda yükleme katmanını metninden bulur ve içindeki
       // (ilerleme çubuğu hariç) tüm sonsuz animasyon/filtre/gölge titreşimlerini durdurur.
       function tvInjectLiteLoaderFix(html) {
+        /* [perf: "uygulama açılırken ilk ~10 sn UI donuyor (TVBox)"] KÖK NEDEN: Eski sürüm, iframe'e enjekte ettiği
+           betikle ilk 30 sn boyunca (MutationObserver + 1 sn'lik interval) her 200 ms'de TV İzle belgesinin TÜM metin
+           düğümlerini TreeWalker + toLocaleLowerCase('tr-TR') ile tarayıp ("yükleniyor" ara) ve bulduğu katmandaki her
+           eleman için getComputedStyle (zorunlu stil/layout hesabı) çağırıyordu. TV İzle bu sırada kanal listesini kurup
+           DOM'u sürekli değiştirdiğinden her tarama tam stil hesabına mal oluyor, ana thread (Store UI dahil, aynı
+           süreçte) açılışta saniyelerce donuyordu. Yükleme katmanı TV İzle'de sabit #loading kimliğine sahip; gereken
+           tek şey katmandaki sonsuz animasyon/filtre/gölgeyi kapatmak. Bunu artık JS taraması yerine tek bir CSS
+           kuralıyla (sıfır çalışma zamanı maliyeti) yapıyoruz; ilerleme çubuğu (.ld-bar) eskisi gibi muaf. Hafif mod
+           (umit-lite) sınıfı da ilk boyamadan önce uygulanıyor (eskiden iframe hazır olunca mesajla geliyordu). */
         try {
           const code = '(' + function () {
-            function isLite() {
-              try {
-                var pd = parent.document;
-                return pd.body.classList.contains('low-perf') || pd.documentElement.classList.contains('tv-device');
-              } catch (e) { return false; }
-            }
-            var t0 = Date.now(), pending = false;
-            function isBar(el) {
-              var r = el.getBoundingClientRect();
-              return r.height <= 10 || /bar|prog|fill|track/i.test((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : ''));
-            }
-            function findOverlay() {
-              var w = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-              var n;
-              while ((n = w.nextNode())) {
-                var tx = (n.nodeValue || '').toLocaleLowerCase('tr-TR');
-                if (tx.indexOf('yükleniyor') < 0) continue;
-                var el = n.parentElement;
-                while (el && el !== document.body) {
-                  var cs = getComputedStyle(el), r = el.getBoundingClientRect();
-                  if ((cs.position === 'fixed' || cs.position === 'absolute') && r.width >= innerWidth * 0.9 && r.height >= innerHeight * 0.6) return el;
-                  el = el.parentElement;
-                }
-                return n.parentElement && n.parentElement.parentElement;
-              }
-              return null;
-            }
-            function calm() {
-              pending = false;
-              if (!isLite()) return;
-              var ov = findOverlay();
-              if (!ov) return;
-              var list = [ov].concat(Array.prototype.slice.call(ov.querySelectorAll('*')));
-              for (var i = 0; i < list.length; i++) {
-                var el = list[i];
-                if (el.dataset && el.dataset.umitCalm === '1') continue;
-                var cs = getComputedStyle(el);
-                var animated = cs.animationName && cs.animationName !== 'none';
-                var heavy = (cs.filter && cs.filter !== 'none') || (cs.backdropFilter && cs.backdropFilter !== 'none');
-                if (!animated && !heavy) continue;
-                if (el.dataset) el.dataset.umitCalm = '1';
-                if (animated && !isBar(el)) el.style.setProperty('animation', 'none', 'important');
-                if (heavy) { el.style.setProperty('filter', 'none', 'important'); el.style.setProperty('backdrop-filter', 'none', 'important'); }
-                el.style.setProperty('will-change', 'auto', 'important');
-                el.style.setProperty('transition', 'none', 'important');
-              }
-              // Logo katmanını sabit/pürüzsüz çiz (yeniden boyama titremesini engelle)
-              var imgs = ov.querySelectorAll('img, canvas, svg');
-              for (var j = 0; j < imgs.length; j++) {
-                imgs[j].style.setProperty('backface-visibility', 'hidden', 'important');
-                imgs[j].style.setProperty('image-rendering', 'auto', 'important');
-              }
-            }
-            function schedule() {
-              if (pending || Date.now() - t0 > 30000) return;
-              pending = true;
-              setTimeout(calm, 200);
-            }
-            function start() {
-              schedule();
-              try { new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] }); } catch (e) {}
-              var iv = setInterval(function () { if (Date.now() - t0 > 30000) clearInterval(iv); else schedule(); }, 1000);
-            }
-            if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
+            try {
+              var lite = false;
+              try { var pd = parent.document; lite = pd.body.classList.contains('low-perf') || pd.documentElement.classList.contains('tv-device'); } catch (e) {}
+              if (!lite) return;
+              var de = document.documentElement;
+              de.classList.add('umit-lite');
+              var st = document.createElement('style');
+              st.id = 'umitLiteLoaderCss';
+              st.textContent = '#loading,#loading *:not(.ld-bar):not(.ld-bar *){animation:none!important;transition:none!important;filter:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;will-change:auto!important;text-shadow:none!important}#loading img{backface-visibility:hidden}';
+              (document.head || de).appendChild(st);
+            } catch (e) {}
           }.toString() + ')();';
           const tag = '\x3cscript>' + code + '\x3c/script>';
           if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => m + tag);
