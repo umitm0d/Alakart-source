@@ -16587,17 +16587,28 @@ function closeDetailModal(fromPopstate){
   // bile klon üstte bağımsız uçmaya devam eder. Kart bulunamazsa
   // (recycle edilmiş/DOM dışı) false döner ve modal sadece normal
   // fade+slide ile kapanır — davranış hiç değişmez.
+  /* [fix: "Geri tuşuna basınca direkt geri dönsün (dizi/film detayında)"] TV kutusu/hafif modda afiş uçuş animasyonu + 320 ms solma
+     Geri'yi geç ve takılmış gösteriyordu; bu modlarda animasyonsuz anında kapanır. Her modda odak, detayı açan karta geri verilir
+     (eskiden odak kayboluyor, sonraki tuş listede başka karta atlıyordu). */
+  const __dmFast=(function(){ const c=document.documentElement.classList; return c.contains('tv-device')||c.contains('perf-lite')||c.contains('umit-lite'); })();
+  const __dmOrigin=dmCurOriginEl;
   try{ document.getElementById('detailModal').classList.remove('dm-fly'); }catch(_){}
-  flyPosterBackToOrigin(dmCurOriginEl);
+  if(!__dmFast) flyPosterBackToOrigin(dmCurOriginEl);
   // Kapanış animasyonu: '.dm-in' kaldırılınca CSS transition tersine
   // oynuyor (solma + aşağı kayma); transition süresi kadar bekleyip
   // GERÇEKTEN display:none yapıyoruz — aksi halde modal anında kaybolup
   // kapanış animasyonu hiç görünmezdi.
   dmEl.classList.remove('dm-in');
-  setTimeout(()=>{ if(!dmEl.classList.contains('dm-in')) dmEl.style.display='none'; },320);
+  if(__dmFast) dmEl.style.display='none';
+  else setTimeout(()=>{ if(!dmEl.classList.contains('dm-in')) dmEl.style.display='none'; },320);
   dmCurItem=null;
   dmCurOriginEl=null;
   umitOverlayClosed(fromPopstate);
+  try{
+    const __a=document.activeElement; if(__a&&__a!==document.body&&dmEl.contains(__a)) __a.blur();
+    const __playing=(mediaMode!=='live'&&!!curPlayItem);
+    if(!__playing&&__dmOrigin&&__dmOrigin.isConnected&&__dmOrigin.tabIndex>=0) __dmOrigin.focus({preventScroll:true});
+  }catch(_){}
 }
 
 function playVod(item,skipResumePrompt){
@@ -19038,9 +19049,42 @@ function closeFmtModal(){
     if(ae.type==='range'&&(k==='ArrowLeft'||k==='ArrowRight')) return;
     if(ok){
       if(isTextInput(ae)) return;
-      stop(); ae.click(); return;
+      stop();
+      const __act=(L.id==='detailModal'&&ae.closest&&ae.closest('#svActions')&&ae.dataset)?ae.dataset.act:null;
+      ae.click();
+      /* Favori/Listem/İzlendi/Yarıda Bırak düğmeleri tıklanınca #svActions yeniden çiziliyor; odak kaybolup ilk düğmeye (Devam Et) sıçrıyordu */
+      if(__act&&/^(fav|list|drop|allw|watched)$/.test(__act)){
+        const nb=$('svActions'), nt=nb&&nb.querySelector('[data-act="'+__act+'"]');
+        if(nt&&nt!==ae&&usable(nt)){ try{ nt.focus({preventScroll:true}); }catch(_){} }
+      }
+      return;
     }
     stop();
+    /* [fix: "Devam Et'ten Favori'ye bazen geçmiyor"] Konumsal arama, geniş "Devam Et" düğmesinin merkezine göre en hizalı adayı seçiyor ve
+       Favori/Listem'i atlayıp aşağıdaki "Bu sezonu izlendi" satırına sıçrıyordu. Aksiyon düğmeleri artık satır satır gezilir:
+       ↓↑ satır değiştirir (Devam Et → [Fragman] → Favori → İzlendi…), ←→ aynı satırdaki düğmeler arasında. */
+    if(L.id==='detailModal'&&ae.classList&&ae.classList.contains('sv-abtn')&&ae.closest&&ae.closest('#svActions')){
+      const box=$('svActions');
+      const rows=[];
+      Array.prototype.forEach.call(box.querySelectorAll('.sv-abtn'),function(b){
+        if(!usable(b)) return;
+        const key=(b.parentElement===box)?b:b.parentElement;
+        let r=null; for(let i=0;i<rows.length;i++){ if(rows[i].key===key){ r=rows[i]; break; } }
+        if(!r){ r={key:key,items:[]}; rows.push(r); }
+        r.items.push(b);
+      });
+      let ri=-1,ci=-1;
+      rows.forEach(function(r,i){ const j=r.items.indexOf(ae); if(j>=0){ ri=i; ci=j; } });
+      if(ri>=0){
+        if(k==='ArrowLeft'||k==='ArrowRight'){
+          const n=ci+(k==='ArrowRight'?1:-1);
+          if(n>=0&&n<rows[ri].items.length) focusEl(rows[ri].items[n]);
+          return;
+        }
+        if(k==='ArrowDown'&&ri<rows.length-1){ const r=rows[ri+1]; focusEl(r.items[Math.min(ci,r.items.length-1)]); return; }
+        if(k==='ArrowUp'&&ri>0){ const r=rows[ri-1]; focusEl(r.items[Math.min(ci,r.items.length-1)]); return; }
+      }
+    }
     let items=focusables(L.el), from=ae;
     /* [fix: "saat/izlendi düğmesine odak gidince bölümü izlemeye (karta) geri dönemiyor"] Kart, içindeki düğmeleri (sonra izle, izlendi, indir,
        devamını oku) kapsadığı için spatial() kart↔düğme geçişini atlıyordu: düğmeye girilince karta dönülemiyordu. Artık: karttan → ile düğmelere,
@@ -37589,6 +37633,84 @@ html:root:root:root.umit-lite .wtw-seg-btn{transition-property:opacity,transform
       window.openChLogoSheet(ch,ri);
     }catch(e){}
   },true);
+})();
+</script>
+
+<style id="umit-resume-longok-css">
+#resumeDelModal .rdm-btn:focus{outline:none;box-shadow:0 0 0 3px var(--acc);filter:brightness(1.15);}
+</style>
+<script id="umit-resume-longok">
+/* [istek: "Kumanda ile Kaldığın yerden kartlarında OK'a basılı tutunca silme modalı açılsın; Keşif'te de, Film/Dizi üstündeki rafta da"]
+   Dokunmatikteki uzun basma (discoverBindResumeLongPress) kumandada hiç çalışmıyordu (pointer olayı yok).
+   İki mod: (1) keyup geliyorsa kısa basış keyup'ta kartı açar, ~550 ms basılı tutuş silme modalını açar;
+   (2) Store içinde (yalnız keydown iletiliyor) ilk basış eskisi gibi detayı açar, tutuş devam ederse detay kapanıp silme modalı açılır.
+   Basılı tutma sürerken gelen tüm OK tekrarları yutulur (modaldaki düğmelere sızıp yanlışlıkla Sil/Vazgeç/Devam Et basmasın). */
+(function(){
+  if(window.__umitResumeLongOk) return; window.__umitResumeLongOk=true;
+  var HOLD=550, GAP=750;
+  var S={t0:0,tLast:0,card:null,done:false,tm:null,mode:''};
+  var keyupSeen=false, ctx=null;
+  function isOk(ev){ var k=ev.key,c=ev.keyCode; return k==='Enter'||k==='Select'||k==='OK'||k==='DPadCenter'||c===13||c===23||c===66||c===96||c===160; }
+  function cardOf(el){
+    var c=el&&el.closest?el.closest('[data-recent-idx]'):null;
+    return (c&&c.closest&&c.closest('.disc-row-resume'))?c:null;
+  }
+  function recOf(card){ try{ return discoverState.recent[parseInt(card.dataset.recentIdx,10)]||null; }catch(e){ return null; } }
+  function reset(){ clearTimeout(S.tm); S.tm=null; S.card=null; S.done=false; S.mode=''; }
+  function fire(){
+    var card=S.card; if(!card||S.done) return;
+    S.done=true; clearTimeout(S.tm); S.tm=null;
+    var rec=recOf(card); if(!rec) return;
+    ctx={idx:parseInt(card.dataset.recentIdx,10),scope:card.closest('#vodContinueRow')?'vodContinueRow':'discoverview'};
+    try{ var dm=document.getElementById('detailModal'); if(dm&&dm.style.display==='flex'&&typeof closeDetailModal==='function') closeDetailModal(); }catch(e){}
+    try{ if(navigator.vibrate) navigator.vibrate(30); }catch(e){}
+    openResumeDelModal(rec);
+    setTimeout(function(){ var b=document.querySelector('#resumeDelModal .rdm-btn'); if(b){ try{ b.focus({preventScroll:true}); }catch(e){} } },80);
+  }
+  window.addEventListener('keydown',function(ev){
+    if(!isOk(ev)) return;
+    var now=Date.now();
+    var stop=function(){ ev.preventDefault(); ev.stopImmediatePropagation(); };
+    if(S.card&&now-S.tLast>=GAP) reset();
+    /* süren basılı tutma: odak nerede olursa olsun OK tekrarlarını yut */
+    if(S.card){
+      S.tLast=now; stop();
+      if(S.mode==='store'&&!S.done&&now-S.t0>=HOLD) fire();
+      return;
+    }
+    var card=cardOf(document.activeElement);
+    if(!card||!recOf(card)) return;
+    S.card=card; S.t0=now; S.tLast=now; S.done=false;
+    if(keyupSeen){ S.mode='up'; stop(); S.tm=setTimeout(fire,HOLD); }
+    else{ S.mode='store'; }   /* ilk basış geçer: kısa basış eskisi gibi detayı açar */
+  },true);
+  window.addEventListener('keyup',function(ev){
+    if(!isOk(ev)) return;
+    keyupSeen=true;
+    if(S.mode==='up'&&S.card){
+      var c=S.card, done=S.done; reset();
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      if(!done&&c.isConnected){ try{ c.click(); }catch(e){} }
+    }else if(S.mode==='store'){ S.tLast=Date.now(); }
+  },true);
+  /* modal kapanınca (Vazgeç / Sil / Geri) odak aynı sıradaki karta dönsün */
+  var _close=window.closeResumeDelModal;
+  if(typeof _close==='function'){
+    window.closeResumeDelModal=function(){
+      var r=_close.apply(this,arguments), c=ctx; ctx=null;
+      if(c) setTimeout(function(){
+        try{
+          var ae=document.activeElement, m=document.getElementById('resumeDelModal');
+          if(ae&&ae!==document.body&&!(m&&m.contains(ae))) return;
+          var scope=document.getElementById(c.scope); if(!scope) return;
+          var cards=scope.querySelectorAll('[data-recent-idx]'); if(!cards.length) return;
+          var t=cards[Math.min(c.idx,cards.length-1)];
+          if(t&&t.tabIndex>=0){ t.focus({preventScroll:true}); t.scrollIntoView({block:'nearest',inline:'nearest'}); }
+        }catch(e){}
+      },220);
+      return r;
+    };
+  }
 })();
 </script>
 </body>
