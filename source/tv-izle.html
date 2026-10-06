@@ -11239,7 +11239,7 @@ function updContentTypeUI(){
   // yüzden hepsini tek tek gizlemek yerine #chlist'e bir class ekleyip
   // CSS ile tümünü birden gizliyoruz (bkz. #chlist.no-epg .chi-act-btn
   // [data-act="epg"]).
-  document.getElementById('chlist')?.classList.toggle('no-epg', !showEpg);
+  document.getElementById('chlist')?.classList.toggle('no-epg', false);   /* [istek] kanal kartlarında EPG alt butonu her zaman görünür */
   // Liste VOD/dizi içerecek şekilde değiştiyse açık kalmış EPG panelini kapat.
   if(!showEpg && epgOpen){
     epgOpen=false;
@@ -23887,18 +23887,25 @@ let chFlipAnimTimer=null;
 function openChFlipEpg(ch){
   ch = ch || chFlipTargetChannel();
   if(!ch){toast('Gösterilecek kanal yok','err');return;}
+  try{ const ae=document.activeElement; window.__chFlipFromEl=(ae&&ae.classList&&ae.classList.contains('chi-act-btn'))?ae:null; }catch(e){}
   document.getElementById('chFlipEpgChName').textContent=ch.name;
   renderChFlipEpgList(ch);
-  // [fix: "epgyi koyunca UI'de aşırı donma yaptı"] 3D bağlam (perspective/
-  // preserve-3d) sadece dönüş animasyonu SÜRERKEN (.flipping, ~600ms)
-  // eklenip transform bitince kaldırılıyor — böylece kanal listesi normal
-  // kaydırılırken kalıcı bir 3D compositor katmanında kalmıyor (donmanın
-  // asıl sebebi buydu).
+  // [fix: "epgyi koyunca UI'de aşırı donma yaptı"] 3D bağlam sadece dönüş animasyonu sürerken (.flipping) eklenir.
   const wrap=document.getElementById('chFlipWrap');
   clearTimeout(chFlipAnimTimer);
   wrap.classList.add('flipping');
   requestAnimationFrame(()=>wrap.classList.add('flipped'));
   chFlipAnimTimer=setTimeout(()=>wrap.classList.remove('flipping'),600);
+  /* [istek: kumanda dpad] Animasyon bitince odak EPG satırlarına geçer (önce henüz başlamamış ilk program, yoksa şu an yayındaki) */
+  setTimeout(function(){ try{ chFlipFocusItem(-1); }catch(e){} },420);
+}
+function chFlipFocusItem(idx){
+  const w=document.getElementById('chFlipWrap'); if(!w||!w.classList.contains('flipped')) return;
+  const items=document.querySelectorAll('#chFlipEpgList .fep-item'); if(!items.length){ const bk=document.getElementById('chFlipEpgBack'); if(bk) bk.focus({preventScroll:true}); return; }
+  let t=null;
+  if(idx>=0&&items[idx]) t=items[idx];
+  else t=document.querySelector('#chFlipEpgList .fep-item[data-future="1"]')||document.querySelector('#chFlipEpgList .fep-item.fep-now')||items[0];
+  if(t){ t.focus({preventScroll:true}); try{ t.scrollIntoView({block:'nearest'}); }catch(e){} }
 }
 function closeChFlipEpg(){
   const wrap=document.getElementById('chFlipWrap');
@@ -23907,8 +23914,17 @@ function closeChFlipEpg(){
   wrap.classList.add('flipping');
   requestAnimationFrame(()=>wrap.classList.remove('flipped'));
   chFlipAnimTimer=setTimeout(()=>wrap.classList.remove('flipping'),600);
+  /* odak, EPG'yi açan alt butona (yoksa oynayan karta) geri dönsün */
+  const from=window.__chFlipFromEl; window.__chFlipFromEl=null;
+  setTimeout(function(){
+    try{
+      if(from&&document.contains(from)&&from.getBoundingClientRect().width>0){ from.focus({preventScroll:true}); return; }
+      if(window.__chpFocusPlaying) window.__chpFocusPlaying();
+    }catch(e){}
+  },380);
 }
-function renderChFlipEpgList(ch){
+function epgNowMs(){ try{ return Date.now()-(getEpgHourOffset()||0)*3600000; }catch(e){ return Date.now(); } }
+function renderChFlipEpgList(ch,focusIdx){
   const el=document.getElementById('chFlipEpgList');
   el.innerHTML='';
   const items=epgUpco(ch.tvg_id,ch.name);
@@ -23916,89 +23932,125 @@ function renderChFlipEpgList(ch){
     el.innerHTML='<div class="fep-empty">Bu kanal için yayın rehberi bilgisi yok</div>';
     return;
   }
-  const now=Date.now();
-  items.forEach(p=>{
+  const now=epgNowMs();
+  const hint=document.createElement('div');
+  hint.className='fep-hint';
+  hint.innerHTML='<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 20a2 2 0 0 1-3.4 0"/></svg><span>Program seç (OK) → 10 dk kala bildirim, 2 dk kala kanal açılır</span>';
+  el.appendChild(hint);
+  items.forEach((p,i)=>{
     const isNow=p.start&&p.stop&&+p.start<=now&&+p.stop>now;
     const isFuture=p.start&&+p.start>now;
     const remKey=progReminderKey(ch,p);
     const hasReminder=isFuture && progReminders[remKey];
     const d=document.createElement('div');
     d.className='fep-item'+(isNow?' fep-now':'')+(hasReminder?' fep-reminded':'');
+    d.setAttribute('tabindex','0'); d.setAttribute('role','button');
+    if(isFuture) d.setAttribute('data-future','1');
     d.innerHTML=`
       <div class="fep-row1">
         <span class="fep-time">${fmt(p.start)}</span>
         <span class="fep-title">${e(p.title||'')}</span>
-        ${isNow?'<span class="fep-badge now">ŞİMDİ</span>':(hasReminder?'<span class="fep-badge reminder">HATIRLATICI</span>':'')}
+        ${isNow?'<span class="fep-badge now">ŞİMDİ</span>':(hasReminder?'<span class="fep-badge reminder"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px;margin-right:3px"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 20a2 2 0 0 1-3.4 0"/></svg>HATIRLATICI</span>':'')}
       </div>
       ${p.desc?`<div class="fep-desc">${e(p.desc)}</div>`:''}`;
     if(isFuture){
-      d.onclick=()=>toggleProgReminder(ch,p,d);
-      d.title='Bu programı seç: başlamasına 15 dk kala hatırlatılır';
+      d.onclick=()=>toggleProgReminder(ch,p,d,i);
+      d.title='Bu programı seç: 10 dk kala bildirim, 2 dk kala kanal açılır';
+    } else {
+      d.onclick=()=>toast(isNow?'Bu program şu an yayında':'Bu program bitti','info');
     }
     el.appendChild(d);
   });
+  if(typeof focusIdx==='number'&&focusIdx>=0){
+    const all=el.querySelectorAll('.fep-item'); const t=all[focusIdx]; if(t){ try{ t.focus({preventScroll:true}); }catch(e){} }
+  }
 }
 
-/* ══ PROGRAM HATIRLATICI (15 DK KALA) ══
-   [özellik: "epgde bir program seçildiğinde program vakti gelince 15 dk
-   sonra program başlıyor desin 15 dk doluncada programın olduğun kanala
-   geçilsin mi diye sorulsun"] progReminders: seçilen (program,kanal)
-   çiftlerini tutan basit bir obje — anahtar kanal+program başlangıcına
-   göre üretilir. Her 20 saniyede bir progReminderTick() tüm hatırlatıcıları
-   tarar; bir programın başlamasına ≤15dk (ve henüz başlamamışsa) kalmışsa
-   ve daha önce bu programa ait "15 dk kaldı" bildirimi gösterilmediyse
-   #progReminderModal açılır. "Kanala Geç" seçilirse playIdx ile o kanala
-   geçilir; "Kapat" seçilirse ya da modal yoksayılırsa sadece kapanır,
-   program başladığında (start geçtiğinde) hatırlatıcı otomatik temizlenir. */
-let progReminders={}; // key -> {chRi, chName, progTitle, progStart, progStop, notified}
-let progReminderPending=null; // {chRi} — o an modalda gösterilen hatırlatma
+/* ══ PROGRAM HATIRLATICI (10 DK BİLDİRİM + 2 DK KALA KANAL AÇMA) ══
+   [istek: "kumanda ile epg seçip hatırlat yapabileyim; 10 dk kala bildirim göstersin 10 saniye sonra kapansın; 2 dk kala
+   epg'de hatırla dediğimiz kanaldaki program açılsın"] progReminders: seçilen (program,kanal) çiftleri; localStorage'a
+   kaydedilir (uygulama yeniden açılsa da korunur). Her 5 sn'de progReminderTick():
+     • başlamasına ≤10 dk → 10 sn görünen üst bildirim (otomatik kapanır),
+     • başlamasına ≤2 dk  → ilgili kanal otomatik açılır ve hatırlatıcı silinir,
+     • program bittiyse hatırlatıcı temizlenir. */
+const PROG_REM_LS='umit_prog_reminders_v2';
+let progReminders=(function(){ try{ const o=JSON.parse(localStorage.getItem(PROG_REM_LS)||'{}'); return (o&&typeof o==='object')?o:{}; }catch(e){ return {}; } })();
+let progReminderPending=null;
+function progRemSave(){ try{ localStorage.setItem(PROG_REM_LS,JSON.stringify(progReminders)); }catch(e){} }
 function progReminderKey(ch,p){ return (ch.tvg_id||ch.name)+'|'+(+p.start||0); }
-function toggleProgReminder(ch,p,rowEl){
+function toggleProgReminder(ch,p,rowEl,rowIdx){
   const key=progReminderKey(ch,p);
   if(progReminders[key]){
     delete progReminders[key];
     toast('Hatırlatıcı kaldırıldı','info');
   } else {
-    progReminders[key]={chRi:ch.__ri,chName:ch.name,progTitle:p.title||'',progStart:+p.start,progStop:+p.stop,notified:false};
-    toast('Program başlamasına 15 dk kala hatırlatılacak','ok');
+    progReminders[key]={chKey:(ch.tvg_id||ch.name),chRi:ch.__ri,chName:ch.name,progTitle:p.title||'',progStart:+p.start,progStop:+p.stop,n10:false,n2:false};
+    toast('Hatırlatıcı kuruldu: 10 dk kala bildirim, 2 dk kala kanal açılır','ok');
   }
-  renderChFlipEpgList(ch);
+  progRemSave();
+  renderChFlipEpgList(ch,typeof rowIdx==='number'?rowIdx+1:-1);
+  progReminderTick();
+}
+function progRemFindRi(r){
+  try{
+    const i=channels.findIndex(c=>c&&((c.tvg_id||c.name)===r.chKey));
+    if(i>=0) return i;
+    if(typeof r.chRi==='number'&&channels[r.chRi]) return r.chRi;
+  }catch(e){}
+  return -1;
+}
+function progRemBanner(title,sub,kind){
+  try{
+    let b=document.getElementById('progRemBanner'); if(b) b.remove();
+    b=document.createElement('div'); b.id='progRemBanner'; b.setAttribute('role','status');
+    const ICON=kind==='open'
+      ?'<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>'
+      :'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 20a2 2 0 0 1-3.4 0"/></svg>';
+    b.innerHTML='<div class="prb-ic">'+ICON+'</div><div class="prb-tx"><b>'+e(title)+'</b><span>'+e(sub)+'</span></div>'+
+      '<button type="button" class="prb-x" aria-label="Kapat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button><i class="prb-bar"></i>';
+    (document.getElementById('app')||document.body).appendChild(b);
+    b.querySelector('.prb-x').onclick=function(){ b.remove(); };
+    requestAnimationFrame(function(){ b.classList.add('show'); });
+    clearTimeout(window.__progRemBT);
+    window.__progRemBT=setTimeout(function(){ b.classList.remove('show'); setTimeout(function(){ if(b.parentNode) b.remove(); },320); },10000);   /* 10 sn sonra kapanır */
+  }catch(err){}
 }
 function progReminderTick(){
-  const now=Date.now();
+  const now=epgNowMs();
+  let changed=false;
   for(const key in progReminders){
     const r=progReminders[key];
-    if(!r) continue;
-    if(now>=r.progStart){ delete progReminders[key]; continue; } // program başladı, hatırlatıcı anlamsız kaldı
+    if(!r){ delete progReminders[key]; changed=true; continue; }
+    if(r.progStop&&now>=r.progStop){ delete progReminders[key]; changed=true; continue; }   // program bitti
     const msLeft=r.progStart-now;
-    if(!r.notified && msLeft<=15*60*1000){
-      r.notified=true;
-      showProgReminderModal(key,r);
+    if(!r.n2 && msLeft<=2*60*1000){
+      r.n2=true; r.n10=true; changed=true;
+      const ri=progRemFindRi(r);
+      delete progReminders[key];
+      if(ri>=0){
+        try{ if(typeof mediaMode!=='undefined'&&mediaMode!=='live'&&typeof setMediaMode==='function') setMediaMode('live'); }catch(e){}
+        try{ playIdx(ri); }catch(e){}
+        progRemBanner('Program açılıyor',(r.progTitle||'Program')+' · '+r.chName,'open');
+      }
+      continue;
+    }
+    if(!r.n10 && msLeft<=10*60*1000){
+      r.n10=true; changed=true;
+      const m=Math.max(1,Math.ceil(msLeft/60000));
+      progRemBanner(m+' dk sonra başlıyor',(r.progTitle||'Program')+' · '+r.chName,'bell');
     }
   }
+  if(changed) progRemSave();
 }
-function showProgReminderModal(key,r){
-  progReminderPending=key;
-  document.getElementById('prmTitle').textContent='15 dk sonra program başlıyor';
-  document.getElementById('prmSub').textContent=`"${r.progTitle}" — ${r.chName}. Program başladığında bu kanala geçmek ister misin?`;
-  document.getElementById('progReminderModal').classList.add('show');
-}
+function showProgReminderModal(){}
 function dismissProgReminder(){
-  document.getElementById('progReminderModal').classList.remove('show');
+  try{ document.getElementById('progReminderModal').classList.remove('show'); }catch(e){}
   progReminderPending=null;
 }
-function acceptProgReminder(){
-  const key=progReminderPending;
-  const r=key&&progReminders[key];
-  document.getElementById('progReminderModal').classList.remove('show');
-  progReminderPending=null;
-  if(r && typeof r.chRi==='number' && channels[r.chRi]){
-    playIdx(r.chRi);
-    toast('Kanal değiştirildi: '+r.chName,'ok');
-  }
-  if(key) delete progReminders[key];
-}
-umitBgInterval(progReminderTick,20000,3);
+function acceptProgReminder(){ dismissProgReminder(); }
+umitBgInterval(progReminderTick,5000,3);
+setTimeout(function(){ try{ progReminderTick(); }catch(e){} },3000);
+
 
 /* ══ PROGRESS ══
    Canlı yayında bu çubuk EPG (yayın akışı) ilerlemesini gösterir — tıklanamaz.
@@ -38759,6 +38811,23 @@ html:root:root:root .cat-search-side .cat-search-inp:focus{
 html:root:root:root .cat-search-side .cat-search-inp::placeholder{text-align:left;opacity:.8;text-indent:0;}
 html:root:root:root .cat-search-side .cat-search-inp{min-width:0!important;max-width:100%!important;direction:ltr;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;line-height:34px;}
 html:root:root:root.umit-fs-on #sidebar .cat-search-side .cat-search-inp{padding-left:34px!important;text-indent:0!important;}
+/* ── EPG hatırlatıcı: satır odağı + bildirim ── */
+.fep-item{cursor:pointer;margin-bottom:8px;}
+.fep-item:focus,.fep-item:focus-visible{outline:none;border-color:#ffb347;box-shadow:0 0 0 2px rgba(255,179,71,.85),0 6px 18px rgba(0,0,0,.35);transform:scale(1.015);}
+.fep-hint{display:flex;align-items:center;gap:7px;font-size:.7rem;line-height:1.3;color:var(--text2);padding:2px 4px 10px;}
+.fep-hint svg{flex:none;color:var(--acc);}
+.fep-badge.reminder svg{display:inline-block;}
+#progRemBanner{position:fixed;left:50%;top:calc(14px + env(safe-area-inset-top,0px));z-index:100003;width:min(92vw,460px);box-sizing:border-box;display:flex;align-items:center;gap:12px;padding:12px 12px 14px 14px;border-radius:18px;color:var(--text,#fff);background:linear-gradient(135deg,rgba(46,22,14,.97),rgba(30,12,10,.97));border:1px solid rgba(255,154,31,.45);box-shadow:0 16px 44px rgba(0,0,0,.6);overflow:hidden;transform:translate(-50%,-140%);opacity:0;transition:transform .3s cubic-bezier(.16,.84,.3,1),opacity .25s;}
+#progRemBanner.show{transform:translate(-50%,0);opacity:1;}
+#progRemBanner .prb-ic{flex:none;width:42px;height:42px;border-radius:14px;display:flex;align-items:center;justify-content:center;color:#1a0a00;background:linear-gradient(135deg,#ffc933,#ff9a1f);}
+#progRemBanner .prb-ic svg{width:22px;height:22px;}
+#progRemBanner .prb-tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;}
+#progRemBanner .prb-tx b{font-size:.92rem;font-weight:800;}
+#progRemBanner .prb-tx span{font-size:.76rem;opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#progRemBanner .prb-x{flex:none;width:32px;height:32px;display:flex;align-items:center;justify-content:center;border:0;border-radius:10px;background:rgba(255,255,255,.08);color:inherit;cursor:pointer;}
+#progRemBanner .prb-x svg{width:16px;height:16px;}
+#progRemBanner .prb-bar{position:absolute;left:0;bottom:0;height:3px;width:100%;background:linear-gradient(90deg,#ffc933,#ff7a18);transform-origin:left;animation:prbBar 10s linear forwards;}
+@keyframes prbBar{from{transform:scaleX(1)}to{transform:scaleX(0)}}
 </style>
 <script id="umit-ime-back">
 /* [fix: "Kategori ara'da klavye açıkken Geri sidebar'ı kapatıyor; önce klavye kapansın"]
