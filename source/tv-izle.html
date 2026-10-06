@@ -9432,7 +9432,7 @@ function xtHttpsUpgradeUrl(u){
   }catch(e){ return null; }
 }
 const _tvInIframe=(function(){try{return window.self!==window.top;}catch(e){return true;}})();
-async function xtFetchJSONNet(apiUrl,reader){
+async function xtFetchJSONNet(apiUrl,reader,tmoMs){
   const isDirectDomain = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
   // [fix] about:srcdoc iframe'de location.protocol 'about:' döner — vodDirectFirstOk ile aynı
   // yöntemle (isSecureContext) ölçülüyor ki gömülüyken mixed-content doğru algılansın.
@@ -9457,7 +9457,7 @@ async function xtFetchJSONNet(apiUrl,reader){
      takılırsa liste dakikalarca gelmezdi. Şimdi ilk istek hemen, ikincisi 3 sn'de ya da ilki
      hata verir vermez, üçüncüsü 7 sn'de PARALEL başlar; ilk başarılı yanıt kazanır, kalanlar iptal
      edilir. Her istek en fazla 60 sn sürer. */
-  const STAG=forceProxyFirst?[0,1500,5000]:[0,3000,7000], TMO=60000;
+  const STAG=forceProxyFirst?[0,1500,5000]:[0,3000,7000], TMO=(tmoMs>0?tmoMs:60000);
   return await new Promise((resolve,reject)=>{
     let done=false, fails=0, lastErr=null; const started=[], ctrls=[], timers=[];
     const finish=(ok,v)=>{
@@ -9519,9 +9519,9 @@ function xtcSet(k,v){
   const rec={at:Date.now(),v:v}; xtcMem.set(k,rec);
   setTimeout(async()=>{ try{ const db=await xtcDb(); if(!db) return; db.transaction('c','readwrite').objectStore('c').put(rec,k); }catch(e){} },2500);
 }
-async function xtFetchJSON(apiUrl){
+async function xtFetchJSON(apiUrl,tmoMs){
   const cacheable=/[?&]action=get_(live_streams|vod_streams|series|live_categories|vod_categories|series_categories)(&|$)/.test(apiUrl);
-  if(!cacheable) return xtFetchJSONNet(apiUrl);
+  if(!cacheable) return xtFetchJSONNet(apiUrl,undefined,tmoMs);
   if(!window.__xtNoCache){
     const c=await xtcGet(apiUrl);
     if(c&&Date.now()-c.at<XTC_TTL){ vodDebugLog('xtFetchJSON[önbellek]: '+apiUrl,'info'); return c.v; }
@@ -9675,9 +9675,20 @@ async function xtLoadAll(xt){
 /* Bir dizinin sezon/bölüm listesini getirir (get_series_info). Sonuçlar
    dizi kartına tıklanınca istek üstüne (lazy) çekilir — tüm dizilerin
    bölümlerini baştan indirmek gereksiz yavaşlığa yol açar. */
+const xtSerInfoCache=new Map(); // [fix: "Bölümler yükleniyor... takılıyor"] aynı dizi tekrar açılınca ağa gitme
 async function xtFetchSeriesInfo(xt,seriesId){
+  const ck=String(xt.host)+'|'+String(xt.user)+'|'+String(seriesId);
+  const hit=xtSerInfoCache.get(ck);
+  if(hit&&Date.now()-hit.at<10*60*1000) return hit.v;
   const url=xtActionUrl(xt.host,xt.user,xt.pass,'get_series_info','series_id='+encodeURIComponent(seriesId));
-  const data=await xtFetchJSON(url);
+  // Eskiden her deneme 60 sn bekliyordu (ekran 'Bölümler yükleniyor...'da asılı kalıyordu).
+  // Şimdi 15 sn + bir kez daha 25 sn; olmazsa hata verilir ve 'Tekrar Dene' gösterilir.
+  let data=null, lastErr=null;
+  for(let a=0;a<2&&!data;a++){
+    try{ data=await xtFetchJSON(url,a===0?15000:25000); }
+    catch(err){ lastErr=err; vodDebugLog('get_series_info deneme '+(a+1)+' başarısız: '+(err&&err.message),'warn'); }
+  }
+  if(!data) throw (lastErr||new Error('Sunucu yanıt vermedi'));
   const baseUrl=xtNormHost(xt.host);
   const xtAbsUrl=(u)=>{
     if(!u) return '';
@@ -9689,7 +9700,8 @@ async function xtFetchSeriesInfo(xt,seriesId){
   const seasonsOut=[];
   const eps=data&&data.episodes||{};
   Object.keys(eps).sort((a,b)=>parseInt(a)-parseInt(b)).forEach(seasonNum=>{
-    const list=(eps[seasonNum]||[]).map(ep=>({
+    const rawList=eps[seasonNum];
+    const list=(Array.isArray(rawList)?rawList:(rawList&&typeof rawList==='object'?Object.values(rawList):[])).map(ep=>({
       id:ep.id,
       title:ep.title||('Bölüm '+ep.episode_num),
       episode_num:parseInt(ep.episode_num,10)||0,
@@ -9704,7 +9716,9 @@ async function xtFetchSeriesInfo(xt,seriesId){
     }));
     seasonsOut.push({season:parseInt(seasonNum,10),episodes:list});
   });
-  return {seasons:seasonsOut, info:data&&data.info||{}};
+  const __serRes={seasons:seasonsOut, info:data&&data.info||{}};
+  if(seasonsOut.length) xtSerInfoCache.set(ck,{at:Date.now(),v:__serRes});
+  return __serRes;
 }
 
 /* "Hesabı Kontrol Et" — kullanıcı bilgisini çekip aktif/maksimum eşzamanlı
@@ -14322,8 +14336,11 @@ function svSeriesModalInit(item,myToken){
   $('dmOverview').textContent='Yükleniyor...';
   const cb=$('svSpoilCb'); cb.checked=svSpoilOn();
   cb.onchange=()=>{try{localStorage.setItem('umittv_spoiler_guard',cb.checked?'1':'0');}catch(_){} if(openSeries) svShowSeason(openSeries.active);};
-  $('svSeasonsRoot').innerHTML='<div class="sv-empty">Bölümler yükleniyor...</div>';
   svRefreshHead();
+  const svLoadEps=()=>{
+  if(!svCtx||myToken!==dmFetchToken) return;
+  svCtx.seasonsErr=null;
+  { const rt=$('svSeasonsRoot'); if(rt) rt.innerHTML='<div class="sv-empty">Bölümler yükleniyor...</div>'; }
   (async()=>{
     if(item.m3uSeasons) return {seasons:item.m3uSeasons,info:{}};
     if(!curXtream) throw new Error('Bölüm bilgisi bu kaynak türü için desteklenmiyor');
@@ -14344,9 +14361,14 @@ function svSeriesModalInit(item,myToken){
     if(!svCtx||myToken!==dmFetchToken) return;
     svCtx.seasonsErr=x&&x.message||'hata';
     const root=$('svSeasonsRoot');
-    if(root) root.innerHTML=`<div class="sv-empty" style="color:var(--red);">Bölümler yüklenemedi: ${e(svCtx.seasonsErr)}</div>`;
+    if(root){
+      root.innerHTML=`<div class="sv-empty" style="color:var(--red);">Bölümler yüklenemedi: ${e(svCtx.seasonsErr)}<br><button type="button" id="svRetryBtn" class="sv-abtn" style="margin:12px auto 0;max-width:220px;">Tekrar Dene</button></div>`;
+      const rb=document.getElementById('svRetryBtn'); if(rb) rb.onclick=()=>{ svLoadEps(); svRefreshActions(); };
+    }
     svRefreshActions();
   });
+  };
+  svLoadEps();
   fetchTmdbInfo(item.name,true).then(info=>{
     if(!svCtx||myToken!==dmFetchToken) return;
     svCtx.tmdb=info||false; svRefreshHead(); svRenderSimilar();
@@ -15417,6 +15439,7 @@ function umitOverlayClosed(fromPopstate){
   const LAYERS=[
     {id:'umitVk',          open:()=>!!(window.__umitVkOpen&&window.__umitVkOpen()),   close:()=>{ try{ window.__umitVkClose&&window.__umitVkClose(false); }catch(e){} }},
     {id:'srchHist',        open:()=>!!(window.__umitSrchHistOpen&&window.__umitSrchHistOpen()), close:()=>{ try{ window.__umitSrchHistClose&&window.__umitSrchHistClose(); }catch(e){} }},
+    {id:'chLogoSheet',     open:()=>has('chLogoSheet','show'),     close:()=>call('closeChLogoSheet')},
     {id:'chKbMove',         open:()=>has('chKbMove','show'),         close:()=>{ try{ if(window.__chKb) window.__chKb.cancel(); }catch(e){} }},
     {id:'tvxQM',            open:()=>has('tvxQM','show'),             close:()=>{ try{ if(typeof TVX!=='undefined'&&TVX.closeMenu) TVX.closeMenu(); }catch(e){} }},
     {id:'voice-listen-modal',open:()=>has('voice-listen-modal','show'),close:()=>{ try{ voiceCloseListenModal(); }catch(e){ try{ voiceSetListeningUI(false); }catch(_){} } }},
@@ -26865,10 +26888,146 @@ function vsAudioChannelLabel(){
    içine <track kind="subtitles"> şeklinde eklenir ve otomatik "showing"
    moduna alınır — böylece aşağıdaki vsGetTextTracks/vsSelectSubtitle
    mekanizması bunu da native text track gibi görür. */
-let vsExtSubs=[]; // {label, url(blobURL), trackEl, lang, source}
+let vsExtSubs=[]; // {label, cues:[{s,e,h}], lang, source}
+/* ── [fix: "Alt yazı gözükmüyor"] ÖZEL ALTYAZI KATMANI ──
+   KÖK NEDEN: Altyazı native <track> + tarayıcının kendi cue çizimine
+   bağlıydı. Bu sayfa Store içinde iç içe iframe / WebView / tam ekran
+   (#app fullscreen) olarak çalışınca native cue çizimi çoğu cihazda hiç
+   görünmüyor (ya da blob <track> hiç yüklenmiyor). ÇÖZÜM: harici
+   altyazı (SRT/VTT) artık kendi ayrıştırıcımızla cue listesine çevrilir
+   ve #pw içindeki kendi katmanımızla (#vs-sub-ov) çizilir — native
+   <track>'a bağımlılık yok. Yerleşik (HLS) altyazılar da 'hidden' modda
+   okunup aynı katmanla çizilir. */
+let vsSubSelNative=-1, vsSubSelExt=-1, vsSubOvTimer=0, vsSubLastHtml='';
+(function(){
+  try{
+    const st=document.createElement('style'); st.id='vs-sub-ov-style';
+    st.textContent='#vs-sub-ov{position:absolute;left:0;width:100%;bottom:8%;z-index:7;pointer-events:none;display:none;justify-content:center;text-align:center;box-sizing:border-box;padding:0 3%;}'+
+      '#vs-sub-ov .vs-sub-line{display:inline-block;max-width:96%;color:#fff;font-weight:600;line-height:1.28;padding:.08em .5em;border-radius:6px;text-shadow:0 0 3px #000,0 0 5px #000,1px 1px 2px #000;-webkit-user-select:none;user-select:none;}';
+    document.head.appendChild(st);
+  }catch(e){}
+})();
+function vsSubOvEl(){
+  let ov=document.getElementById('vs-sub-ov');
+  if(!ov){
+    const pw=document.getElementById('pw'); if(!pw) return null;
+    ov=document.createElement('div'); ov.id='vs-sub-ov'; ov.innerHTML='<div class="vs-sub-line"></div>';
+    pw.appendChild(ov);
+  }
+  return ov;
+}
+function vsCueHtml(t){
+  t=String(t==null?'':t).replace(/\{\\[^}]*\}/g,'');
+  const un=function(x){ return x.replace(/&nbsp;/g,' ').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&'); };
+  const es=function(x){ return x.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); };
+  return t.split(/(<[^>]*>)/).map(function(part){
+    if(!part) return '';
+    if(part.charAt(0)==='<'&&part.charAt(part.length-1)==='>'){
+      const m=part.match(/^<(\/?)\s*(i|b|u)\s*>$/i);
+      return m?('<'+m[1]+m[2].toLowerCase()+'>'):'';
+    }
+    return es(un(part));
+  }).join('').replace(/\n/g,'<br>').trim();
+}
+/* SRT veya WebVTT metnini [{s,e,h}] cue listesine çevirir (saniye cinsinden). */
+function vsParseSubs(raw){
+  const txt=String(raw||'').replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
+  const re=/(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})/;
+  const tm=function(h,m,sec,f){ return parseInt(h||'0',10)*3600+parseInt(m,10)*60+parseInt(sec,10)+parseInt((f+'00').slice(0,3),10)/1000; };
+  const out=[];
+  txt.split(/\n{2,}/).forEach(function(b){
+    const ln=b.split('\n'); let i=0;
+    while(i<ln.length&&!re.test(ln[i])) i++;
+    if(i>=ln.length) return;
+    const m=ln[i].match(re);
+    const h=vsCueHtml(ln.slice(i+1).join('\n'));
+    if(!h) return;
+    out.push({s:tm(m[1],m[2],m[3],m[4]),e:tm(m[5],m[6],m[7],m[8]),h:h});
+  });
+  out.sort(function(a,b){ return a.s-b.s; });
+  return out;
+}
+function vsCueAt(cues,t){
+  let lo=0,hi=cues.length-1,k=-1;
+  while(lo<=hi){ const m=(lo+hi)>>1; if(cues[m].s<=t){ k=m; lo=m+1; } else hi=m-1; }
+  const out=[];
+  for(let i=k;i>=0&&i>k-4;i--){ if(cues[i].e>t) out.unshift(cues[i].h); }
+  return out.join('<br>');
+}
+function vsNativeCueAt(tr,t){
+  const cs=tr.cues, out=[];
+  for(let i=cs.length-1;i>=0&&out.length<3;i--){
+    const c=cs[i];
+    if(c.startTime<=t&&c.endTime>t){ const h=vsCueHtml(c.text); if(h) out.unshift(h); }
+    else if(c.startTime<t-40) break;
+  }
+  return out.join('<br>');
+}
+/* hls.js vb. bir yerleşik altyazıyı 'showing' yaptıysa onu devral:
+   native çizimi kapat (hidden), kendi katmanımızla çiz. */
+function vsSubSyncNative(){
+  if(vsSubSelExt>=0||vsSubSelNative>=0) return;
+  const tt=vid.textTracks; if(!tt) return;
+  for(let i=0;i<tt.length;i++){
+    const t=tt[i];
+    if((t.kind==='subtitles'||t.kind==='captions')&&t.mode==='showing'){ vsSubSelNative=i; try{ t.mode='hidden'; }catch(e){} break; }
+  }
+}
+function vsSubLayout(ov,line){
+  const pw=document.getElementById('pw'); if(!pw) return;
+  const pr=pw.getBoundingClientRect(), vr=vid.getBoundingClientRect();
+  if(!pr.width||!pr.height) return;
+  let l=vr.left-pr.left, t=vr.top-pr.top, w=vr.width, h=vr.height;
+  if(!(w>0&&h>0)){ l=0; t=0; w=pr.width; h=pr.height; }
+  let fit='contain'; try{ fit=getComputedStyle(vid).objectFit||'contain'; }catch(e){}
+  const vw=vid.videoWidth, vh=vid.videoHeight;
+  if((fit==='contain'||fit==='scale-down')&&vw&&vh){
+    const sc=Math.min(w/vw,h/vh), cw=vw*sc, chh=vh*sc;
+    l+=(w-cw)/2; t+=(h-chh)/2; w=cw; h=chh;
+  }
+  const L=Math.max(0,l), T=Math.max(0,t), R=Math.min(pr.width,l+w), B=Math.min(pr.height,t+h);
+  const cw2=R-L, ch2=B-T; if(!(cw2>0&&ch2>0)) return;
+  ov.style.left=L+'px'; ov.style.width=cw2+'px';
+  ov.style.bottom=Math.round((pr.height-B)+ch2*0.06)+'px';
+  const fs=Math.max(11,Math.min(44,ch2*0.058))*(vsSubScale/100);
+  line.style.fontSize=fs.toFixed(1)+'px';
+  line.style.background=vsSubBgOn?'rgba(0,0,0,.62)':'transparent';
+}
+function vsSubTick(){
+  try{
+    vsSubSyncNative();
+    const ov=vsSubOvEl(); if(!ov) return;
+    if(vsSubSelExt<0&&vsSubSelNative<0){
+      if(vsSubOvTimer){ clearInterval(vsSubOvTimer); vsSubOvTimer=0; }
+      ov.style.display='none'; vsSubLastHtml=''; return;
+    }
+    const line=ov.firstChild;
+    const t=(vid.currentTime||0)-(vsSubDelay||0);
+    let html='';
+    if(vsSubSelExt>=0&&vsExtSubs[vsSubSelExt]) html=vsCueAt(vsExtSubs[vsSubSelExt].cues,t);
+    else if(vsSubSelNative>=0){ const tr=vid.textTracks[vsSubSelNative]; if(tr&&tr.cues&&tr.cues.length) html=vsNativeCueAt(tr,t); }
+    if(html!==vsSubLastHtml){ vsSubLastHtml=html; line.innerHTML=html; }
+    if(html){ ov.style.display='flex'; vsSubLayout(ov,line); } else ov.style.display='none';
+  }catch(e){}
+}
+function vsSubTickStart(){
+  if(!vsSubOvTimer) vsSubOvTimer=setInterval(vsSubTick,150);
+  vsSubTick();
+}
+try{
+  vid.textTracks.addEventListener('change',function(){ vsSubSyncNative(); if(vsSubSelNative>=0||vsSubSelExt>=0) vsSubTickStart(); });
+  vid.textTracks.addEventListener('addtrack',function(){ vsSubSyncNative(); if(vsSubSelNative>=0||vsSubSelExt>=0) vsSubTickStart(); });
+}catch(e){}
+vid.addEventListener('emptied',function(){ vsSubSelNative=-1; vsSubLastHtml=''; vsSubTick(); });
 function vsGetTextTracks(){
+  vsSubSyncNative();
   const out=[]; const tt=vid.textTracks;
-  for(let i=0;i<tt.length;i++){ out.push({idx:i,label:tt[i].label||tt[i].language||('Altyazı '+(i+1)),active:tt[i].mode==='showing'}); }
+  for(let i=0;i<tt.length;i++){
+    const t=tt[i];
+    if(t.kind&&t.kind!=='subtitles'&&t.kind!=='captions') continue; // ID3/metadata parçaları listede görünmesin
+    out.push({idx:i,label:t.label||t.language||('Altyazı '+(i+1)),active:i===vsSubSelNative,ext:false});
+  }
+  vsExtSubs.forEach(function(x,k){ out.push({idx:1000+k,label:x.label,active:k===vsSubSelExt,ext:true,meta:x}); });
   return out;
 }
 function vsSubtitleTrackLabel(){
@@ -26884,8 +27043,8 @@ function vsSubtitleTrackLabel(){
 const VS_SUB_LANG_FLAGS={tr:'🇹🇷',en:'🇬🇧'};
 function vsSubtitleOptionsHtml(){
   const tracks=vsGetTextTracks();
-  const builtIn=tracks.filter(t=>!vsExtSubs.some(s=>s.label===t.label));
-  const ext=tracks.filter(t=>vsExtSubs.some(s=>s.label===t.label));
+  const builtIn=tracks.filter(t=>!t.ext);
+  const ext=tracks.filter(t=>t.ext);
   const noneActive=tracks.every(t=>!t.active);
 
   let html='<div class="vs-sub-sect">BUILT-IN SUBTITLES</div>';
@@ -26901,7 +27060,7 @@ function vsSubtitleOptionsHtml(){
   html+='<div class="vs-sub-sect">EXTERNAL SUBTITLES</div>';
   if(ext.length){
     ext.forEach(function(t){
-      const meta=vsExtSubs.find(s=>s.label===t.label);
+      const meta=t.meta;
       const flag=VS_SUB_LANG_FLAGS[(meta&&meta.lang)||'tr']||'🌐';
       const src=(meta&&meta.source)||'Dosya Yükle';
       html+='<button class="vs-sub-card'+(t.active?' on':'')+'" onclick="vsSelectSubtitle('+t.idx+')">'+
@@ -26966,6 +27125,7 @@ function vsApplySubStyle(){
   const size=(base*vsSubScale/100).toFixed(2);
   vsSubStyleEl().textContent=
     `#pw video::cue{font-size:${size}rem;background:${vsSubBgOn?'rgba(0,0,0,.6)':'transparent'};}`;
+  try{ vsSubTick(); }catch(e){}
 }
 vsApplySubStyle();
 vsApplySubStyle();
@@ -26980,16 +27140,9 @@ vid.addEventListener('loadedmetadata',function(){
    önceki offset varsa önce onu geri alır (kümülatif kaymayı önler). */
 let vsSubDelayApplied=0;
 function vsApplySubDelay(){
-  const tt=vid.textTracks; if(!tt) return;
-  const delta=vsSubDelay-vsSubDelayApplied;
-  if(Math.abs(delta)<0.001){ vsSubDelayApplied=vsSubDelay; return; }
-  for(let i=0;i<tt.length;i++){
-    const cues=tt[i].cues; if(!cues) continue;
-    for(let j=0;j<cues.length;j++){
-      try{ cues[j].startTime+=delta; cues[j].endTime+=delta; }catch(e){}
-    }
-  }
+  // Gecikme artık çizim anında uygulanıyor (vsSubTick: t - vsSubDelay); cue'lar değiştirilmez.
   vsSubDelayApplied=vsSubDelay;
+  try{ vsSubTick(); }catch(e){}
 }
 function vsSubOptionsPanelHtml(){
   return `
@@ -27029,15 +27182,13 @@ function vsOpenSubOptions(){
 }
 function vsSelectSubtitle(idx){
   const tt=vid.textTracks;
-  for(let i=0;i<tt.length;i++) tt[i].mode=(i===idx)?'showing':'disabled';
+  for(let i=0;i<tt.length;i++){ try{ tt[i].mode='disabled'; }catch(e){} }
+  vsSubSelNative=-1; vsSubSelExt=-1;
+  if(idx>=1000){ if(vsExtSubs[idx-1000]) vsSubSelExt=idx-1000; }
+  else if(idx>=0&&tt[idx]){ vsSubSelNative=idx; try{ tt[idx].mode='hidden'; }catch(e){} }
   vsOpenSub('sub'); vsRefreshMainValues();
-  // Yeni seçilen parçanın cue'ları ham (offsetsiz) zamanlarla geliyor —
-  // önceki oturumdan kalan gecikme ayarını bu yeni parçaya da uygula.
-  if(idx!==-1 && Math.abs(vsSubDelay)>0.001){
-    vsSubDelayApplied=0;
-    setTimeout(vsApplySubDelay,60); // cue listesi async doldurulabildiği için kısa gecikme
-  }
   vsApplySubStyle();
+  if(vsSubSelNative>=0||vsSubSelExt>=0) vsSubTickStart(); else vsSubTick();
   toast(idx===-1?'Altyazı kapatıldı':'Altyazı açıldı','ok');
 }
 
@@ -27050,42 +27201,25 @@ function srtToVtt(text){
   if(/^WEBVTT/i.test(t)) return t;
   return 'WEBVTT\n\n'+t.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g,'$1.$2');
 }
-/* Bir altyazı metnini (VTT'ye çevirip) <video>'ya <track> olarak ekler
-   ve otomatik gösterime alır. label kullanıcıya görünen isimdir. */
+/* Bir altyazı metnini (SRT/VTT) cue listesine çevirip kendi katmanımızla
+   gösterime alır. label kullanıcıya görünen isimdir. */
 function vsAddSubtitleTrack(label,rawText,lang,source){
   try{
-    const vtt=srtToVtt(rawText);
-    const blob=new Blob([vtt],{type:'text/vtt'});
-    const url=URL.createObjectURL(blob);
-    const tr=document.createElement('track');
-    tr.kind='subtitles'; tr.label=label; tr.srclang=lang||'tr'; tr.src=url;
-    vid.appendChild(tr);
-    vsExtSubs.push({label,url,trackEl:tr,lang:lang||'tr',source:source||'Dosya Yükle'});
-    // Yeni eklenen track'i hemen aktif et, diğerlerini kapat.
-    tr.addEventListener('load',function(){
-      const tt=vid.textTracks;
-      for(let i=0;i<tt.length;i++) tt[i].mode=(tt[i].label===label)?'showing':'disabled';
-      vsRefreshMainValues();
-    },{once:true});
-    // Bazı tarayıcılarda track 'load' eventi ateşlenmeyebilir; kısa
-    // gecikmeyle de mode'u showing'e zorla ayarlıyoruz (yedek yol).
-    setTimeout(function(){
-      const tt=vid.textTracks;
-      for(let i=0;i<tt.length;i++) tt[i].mode=(tt[i].label===label)?'showing':'disabled';
-      vsRefreshMainValues();
-    },300);
+    const cues=vsParseSubs(rawText);
+    if(!cues.length){ vodDebugLog('Altyazı ayrıştırılamadı (cue bulunamadı): '+label,'error'); return false; }
+    vsExtSubs.push({label,cues,lang:lang||'tr',source:source||'Dosya Yükle'});
+    const tt=vid.textTracks;
+    for(let i=0;i<tt.length;i++){ try{ tt[i].mode='disabled'; }catch(e){} }
+    vsSubSelNative=-1; vsSubSelExt=vsExtSubs.length-1;
+    vsSubTickStart(); vsRefreshMainValues();
+    vodDebugLog('Altyazı eklendi: '+label+' ('+cues.length+' satır)','ok');
     return true;
-  }catch(e){ vodDebugLog('Altyazı track eklenemedi: '+e,'error'); return false; }
+  }catch(e){ vodDebugLog('Altyazı eklenemedi: '+e,'error'); return false; }
 }
-/* VOD/bölüm kapanınca veya yeni içerik açılınca eski external altyazı
-   <track>'larını ve blob URL'lerini temizler — aksi halde bellek sızar
-   ve bir önceki içeriğin altyazısı yeni içerikte de listede kalır. */
+/* VOD/bölüm kapanınca veya yeni içerik açılınca harici altyazıları temizler. */
 function vsClearExtSubs(){
-  vsExtSubs.forEach(function(s){
-    try{ s.trackEl.remove(); }catch(e){}
-    try{ URL.revokeObjectURL(s.url); }catch(e){}
-  });
-  vsExtSubs=[];
+  vsExtSubs=[]; vsSubSelExt=-1;
+  try{ vsSubTick(); }catch(e){}
 }
 function vsHandleSubFile(file){
   if(!file) return;
@@ -27233,17 +27367,14 @@ async function vsExtractSrtFromZip(zipBuf){
 /* Türkçe altyazılarda sık görülen Windows-1254 / UTF-8 karışıklığını
    byte örüntüsüyle tespit edip doğru decode eder. */
 function vsDecodeSubBytes(bytes){
-  if(bytes[0]===0xEF&&bytes[1]===0xBB&&bytes[2]===0xBF) return new TextDecoder('utf-8',{fatal:false}).decode(bytes.slice(3));
-  let invalid=false;
-  const turkishWin1254=[0xFD,0xFE,0xF0,0xD0,0xDE,0xDD,0xDC,0xD6,0xFC,0xF6,0xE7,0xC7];
-  let count=0;
-  for(let j=0;j<Math.min(bytes.length,2000);j++){ if(turkishWin1254.indexOf(bytes[j])!==-1) count++; }
-  if(count>=2) invalid=true;
-  if(invalid){
-    try{ return new TextDecoder('windows-1254',{fatal:false}).decode(bytes); }catch(e){}
-    try{ return new TextDecoder('iso-8859-9',{fatal:false}).decode(bytes); }catch(e){}
-  }
-  return new TextDecoder('utf-8',{fatal:false}).decode(bytes);
+  if(bytes[0]===0xEF&&bytes[1]===0xBB&&bytes[2]===0xBF) bytes=bytes.slice(3);
+  if(bytes[0]===0xFF&&bytes[1]===0xFE){ try{ return new TextDecoder('utf-16le').decode(bytes.slice(2)); }catch(e){} }
+  if(bytes[0]===0xFE&&bytes[1]===0xFF){ try{ return new TextDecoder('utf-16be').decode(bytes.slice(2)); }catch(e){} }
+  // Önce katı UTF-8; geçersiz bayt varsa Türkçe Windows-1254'e düş (eski bayt-sayma tahmini yanlış eşleşebiliyordu).
+  try{ return new TextDecoder('utf-8',{fatal:true}).decode(bytes); }catch(e){}
+  try{ return new TextDecoder('windows-1254').decode(bytes); }catch(e){}
+  try{ return new TextDecoder('iso-8859-9').decode(bytes); }catch(e){}
+  return new TextDecoder('utf-8').decode(bytes);
 }
 let vsSubSearchToken=0;
 let vsSubSearchResults=[]; // {source,label,download} — indirme aşamasına kadar bekletilen adaylar
@@ -36748,6 +36879,110 @@ html:root:root:root.umit-lite .wtw-seg-btn{transition-property:opacity,transform
   vid.addEventListener('pause',function(){ clearTimeout(tmr); tmr=setTimeout(upd,180); });
   vid.addEventListener('seeked',function(){ if(vid.paused) upd(); });
   ['play','playing','emptied','loadstart','abort','ended','error'].forEach(function(n){ vid.addEventListener(n,hide); });
+})();
+</script>
+<script id="umit-chlogo-sheet">
+/* [istek: "logoların üzerine basınca yayın linki + logo linki gözüksün, kopyalanabilsin, butonlu"]
+   Kanal listesinde (#chlist) logoya DOKUNUNCA kanal oynamaz; link paneli açılır.
+   Panelde yayın linki + logo linki ve her birinin yanında Kopyala butonu vardır;
+   "Oynat" butonu kanalı açar. Sadece dokunmatik/fare tıklaması içindir:
+   klavye/kumanda (ev.detail===0) eski davranışta kalır. */
+(function(){
+  var cur=null;
+  var st=document.createElement('style');
+  st.textContent=
+  '#chLogoSheet{position:fixed;inset:0;z-index:100000;display:none;align-items:flex-end;justify-content:center;background:rgba(0,0,0,.66);-webkit-tap-highlight-color:transparent;}'+
+  '#chLogoSheet.show{display:flex;}'+
+  '#chLogoSheet .cls-card{width:100%;max-width:520px;max-height:88%;overflow:auto;background:var(--bg2,#2a0710);color:var(--text,#fff);border:1px solid var(--bord,rgba(255,255,255,.14));border-radius:18px 18px 0 0;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px));box-sizing:border-box;}'+
+  '@media(min-width:600px){#chLogoSheet{align-items:center;}#chLogoSheet .cls-card{border-radius:18px;}}'+
+  '#chLogoSheet .cls-head{display:flex;align-items:center;gap:12px;margin-bottom:12px;}'+
+  '#chLogoSheet .cls-img{width:52px;height:52px;object-fit:contain;border-radius:10px;background:rgba(255,255,255,.08);flex:none;}'+
+  '#chLogoSheet .cls-name{flex:1;min-width:0;font-weight:800;font-size:1.02rem;line-height:1.25;word-break:break-word;}'+
+  '#chLogoSheet .cls-x{flex:none;width:36px;height:36px;border-radius:10px;border:1px solid var(--bord,rgba(255,255,255,.18));background:rgba(255,255,255,.06);color:inherit;font-size:1.1rem;}'+
+  '#chLogoSheet .cls-lbl{font-size:.68rem;font-weight:800;letter-spacing:.08em;opacity:.7;margin:10px 0 5px;text-transform:uppercase;}'+
+  '#chLogoSheet .cls-row{display:flex;gap:8px;align-items:stretch;}'+
+  '#chLogoSheet .cls-url{flex:1;min-width:0;max-height:96px;overflow:auto;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,.35);border:1px solid var(--bord,rgba(255,255,255,.14));font-size:.74rem;line-height:1.35;word-break:break-all;-webkit-user-select:text;user-select:text;}'+
+  '#chLogoSheet .cls-btn{flex:none;min-width:92px;border-radius:10px;border:0;padding:0 12px;font-weight:800;font-size:.8rem;color:#1a0a00;background:linear-gradient(135deg,#ffc933,#ff9a1f);}'+
+  '#chLogoSheet .cls-btn.ok{background:#22c55e;color:#fff;}'+
+  '#chLogoSheet .cls-btn[disabled]{opacity:.4;}'+
+  '#chLogoSheet .cls-play{width:100%;margin-top:16px;height:46px;border-radius:12px;border:1px solid var(--bord,rgba(255,255,255,.2));background:rgba(255,255,255,.08);color:inherit;font-weight:800;font-size:.9rem;}';
+  document.head.appendChild(st);
+
+  function sheet(){
+    var m=document.getElementById('chLogoSheet'); if(m) return m;
+    m=document.createElement('div'); m.id='chLogoSheet';
+    m.innerHTML=
+      '<div class="cls-card" role="dialog" aria-modal="true">'+
+        '<div class="cls-head"><img class="cls-img" alt="" onerror="this.style.display=\'none\'"><div class="cls-name"></div><button type="button" class="cls-x" aria-label="Kapat">✕</button></div>'+
+        '<div class="cls-lbl">Yayın Linki</div>'+
+        '<div class="cls-row"><div class="cls-url" id="clsStream"></div><button type="button" class="cls-btn" id="clsCopyStream">Kopyala</button></div>'+
+        '<div class="cls-lbl">Logo Linki</div>'+
+        '<div class="cls-row"><div class="cls-url" id="clsLogo"></div><button type="button" class="cls-btn" id="clsCopyLogo">Kopyala</button></div>'+
+        '<button type="button" class="cls-play" id="clsPlay">▶ Kanalı Oynat</button>'+
+      '</div>';
+    (document.getElementById('app')||document.body).appendChild(m);
+    m.addEventListener('click',function(ev){ if(ev.target===m) window.closeChLogoSheet(); });
+    m.querySelector('.cls-x').addEventListener('click',function(){ window.closeChLogoSheet(); });
+    m.querySelector('#clsCopyStream').addEventListener('click',function(ev){ if(cur&&cur.ch.url) copy(cur.ch.url,ev.currentTarget); });
+    m.querySelector('#clsCopyLogo').addEventListener('click',function(ev){ if(cur&&cur.ch.logo) copy(cur.ch.logo,ev.currentTarget); });
+    m.querySelector('#clsPlay').addEventListener('click',function(){
+      var ri=cur&&cur.ri; window.closeChLogoSheet();
+      try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
+      try{ if(ri!=null) playIdx(ri); }catch(e){}
+    });
+    return m;
+  }
+  function note(msg,type){ try{ toast(msg,type); }catch(e){} }
+  function copy(text,btn){
+    var done=function(){
+      var o=btn.getAttribute('data-o')||btn.textContent; btn.setAttribute('data-o',o);
+      btn.textContent='✓ Kopyalandı'; btn.classList.add('ok');
+      setTimeout(function(){ btn.textContent=o; btn.classList.remove('ok'); },1400);
+      note('Kopyalandı','ok');
+    };
+    var fb=function(){
+      try{
+        var ta=document.createElement('textarea'); ta.value=text; ta.setAttribute('readonly','');
+        ta.style.cssText='position:fixed;left:-9999px;top:0;opacity:0;';
+        document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0,text.length);
+        var ok=document.execCommand('copy'); document.body.removeChild(ta);
+        if(ok) done(); else note('Kopyalanamadı — metne uzun basıp kopyalayın','err');
+      }catch(e){ note('Kopyalanamadı — metne uzun basıp kopyalayın','err'); }
+    };
+    try{
+      if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){ navigator.clipboard.writeText(text).then(done,fb); }
+      else fb();
+    }catch(e){ fb(); }
+  }
+  window.openChLogoSheet=function(ch,ri){
+    cur={ch:ch,ri:ri};
+    var m=sheet();
+    m.querySelector('.cls-name').textContent=ch.name||'Kanal';
+    var img=m.querySelector('.cls-img');
+    if(ch.logo){ img.style.display=''; img.src=ch.logo; } else { img.removeAttribute('src'); img.style.display='none'; }
+    m.querySelector('#clsStream').textContent=ch.url||'—';
+    m.querySelector('#clsLogo').textContent=ch.logo||'Bu kanalın logo linki yok';
+    m.querySelector('#clsCopyStream').disabled=!ch.url;
+    m.querySelector('#clsCopyLogo').disabled=!ch.logo;
+    m.classList.add('show');
+  };
+  window.closeChLogoSheet=function(){
+    var m=document.getElementById('chLogoSheet'); if(m) m.classList.remove('show');
+    cur=null;
+  };
+  // window + capture: kanal satırının kendi tıklama işleyicilerinden ÖNCE çalışır
+  window.addEventListener('click',function(ev){
+    try{
+      var t=ev.target; if(!t||!t.closest) return;
+      var lg=t.closest('#chlist .chi-logo'); if(!lg) return;
+      if(t.closest('.chi-act-btn')||t.closest('[data-fav-ri]')) return;   // kalp/kalem/klasör/EPG butonları eskisi gibi
+      if(ev.detail===0) return;                                             // klavye/kumanda kaynaklı sahte click → oynat
+      var row=lg.closest('[data-ri]'); if(!row) return;
+      var ri=parseInt(row.dataset.ri,10), ch=channels[ri]; if(!ch) return;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      window.openChLogoSheet(ch,ri);
+    }catch(e){}
+  },true);
 })();
 </script>
 </body>
