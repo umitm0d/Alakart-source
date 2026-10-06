@@ -8562,21 +8562,25 @@ function asSetCatLockPin(){
   };
   const save=()=>{
     const v=inp.value.trim();
-    if(v.length<4){ inp.classList.add('err'); msg.textContent='PIN en az 4 karakter olmalı'; inp.focus(); return; }
+    if(v.length<4){ inp.classList.add('err'); msg.textContent='PIN en az 4 karakter olmalı'; foc(); return; }
     apply(v);
   };
+  const REM=()=>!!(window.__umitRemoteSeen||document.documentElement.classList.contains('tv-device'));
+  const foc=()=>{ if(!REM()){ try{ inp.focus(); }catch(e){} } };   /* kumandada odak gezinti denetleyicisinde; sistem klavyesi açılmasın */
+  if(REM()){ try{ inp.setAttribute('inputmode','none'); }catch(e){} }
   function onKey(ev){
+    if(window.__umitVkOpen&&window.__umitVkOpen()) return;   /* sanal klavye kendi tuşlarını işler */
     if(ev.key==='Escape'||ev.key==='GoBack'){ ev.preventDefault(); ev.stopPropagation(); close(); }
     else if(ev.key==='Enter'&&document.activeElement===inp){ ev.preventDefault(); ev.stopPropagation(); save(); }
   }
   document.addEventListener('keydown',onKey,true);
   inp.addEventListener('input',()=>{ inp.classList.remove('err'); msg.textContent=''; });
-  eye.addEventListener('click',()=>{ const show=inp.type==='password'; inp.type=show?'text':'password'; eye.innerHTML=show?EYE_OFF:EYE; eye.setAttribute('aria-label',show?'PIN\'i gizle':'PIN\'i göster'); inp.focus(); });
+  eye.addEventListener('click',()=>{ const show=inp.type==='password'; inp.type=show?'text':'password'; eye.innerHTML=show?EYE_OFF:EYE; eye.setAttribute('aria-label',show?'PIN\'i gizle':'PIN\'i göster'); foc(); });
   m.querySelector('.pin-cancel').addEventListener('click',close);
   m.querySelector('.pin-ok').addEventListener('click',save);
   const rm=m.querySelector('.pin-rm'); if(rm) rm.addEventListener('click',()=>apply(''));
   m.addEventListener('click',ev=>{ if(ev.target===m) close(); });
-  setTimeout(()=>{ try{ inp.focus(); }catch(e){} },60);
+  setTimeout(()=>{ foc(); },60);
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -36774,7 +36778,7 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
   }
   var NVC={}, remCls=false;
   /* Ayarlardan/alt pencerelerden açılan, IDS dışındaki üst katmanlar (onay, liste seçici, kayıtlar, hatırlatıcılar...) */
-  var OVS=['umitPromptOv','umitCfm','m3uPickOv','recLibOv','dlFailModal','we-rlist-scrim'];
+  var OVS=['pinSetModal','umitPromptOv','umitCfm','m3uPickOv','recLibOv','dlFailModal','we-rlist-scrim'];
   function ovShown(e){
     if(!e||!e.isConnected) return false; var id=e.id;
     if(id==='we-rlist-scrim') return e.classList.contains('open');
@@ -36785,7 +36789,7 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
   function topOverlay(){ for(var i=0;i<OVS.length;i++){ var e=document.getElementById(OVS[i]); if(ovShown(e)) return e; } return null; }
   function isOv(m){ return !!m&&OVS.indexOf(m.id)>=0; }
   function isX(m){ return !!m&&/\bx1[23]-modal\b/.test(String(m.className||'')); }
-  function topModal(){ var b=topModalBase(); if(!b) return null; return topOverlay()||b; }
+  function topModal(){ var b=topModalBase(); if(!b){ var pn=document.getElementById('pinSetModal'); return (pn&&pn.isConnected)?pn:null; } return topOverlay()||b; }
   function isBackK(k,a){ return k==='GoBack'||k==='Escape'||(k==='Backspace'&&!(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'))); }
   function closeOv(o){
     if(!o) return;
@@ -36865,10 +36869,10 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
   function items(m){
     obsFor(m);
     var key=m.id||'_', c=NVC[key];
-    if(!c||c.dirty||!c.list){
+    if(!c||c.dirty||!c.list||c.m!==m){
       fixClickables(m);
       var full=itemsScan(m);
-      NVC[key]={dirty:false,list:full.map(function(i){ return {box:i.box,target:i.target}; })};
+      NVC[key]={dirty:false,m:m,list:full.map(function(i){ return {box:i.box,target:i.target}; })};
       return full;
     }
     var out=[];
@@ -36884,13 +36888,21 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
   }
   function itemsScan(m){
     var out=[], cache=new Map(), seen=new Set();
+    /* [fix: "ayarlarda kaydırma anahtarında takılıyor, en alttaki ayarlara gidemiyorum"] KÖK NEDEN: ilk taramada ekranın altına taşan
+       (henüz kaydırılmamış) öğeler, dıştaki overflow:hidden kartın (.as-card) ve .as-body'nin dikey sınırına göre 'kırpılmış' sayılıp
+       listeye hiç alınmıyordu; liste de kaydırınca yeniden taranmadığından Aşağı tuşu ilk ekrandaki son öğede (kaydırma anahtarı) kalıyordu.
+       ÇÖZÜM: dikey kaydırılabilir (auto/scroll) bir kapsayıcının içindeki öğe için, o kapsayıcıdan ve dışındaki kırpıcılardan gelen DİKEY
+       taşma 'ulaşılamaz' demek değildir (kaydırarak ulaşılır); yatay kırpma ve kapalı açılır bölümler (max-height:0) eskisi gibi elenir. */
     function clipOk(el,r){
+      var vscroll=false;
       for(var n=el.parentElement,i=0;n&&n!==m.parentElement&&i<30;n=n.parentElement,i++){
         var c=cache.get(n);
-        if(!c){ var cs=getComputedStyle(n); c={hide:cs.display==='none'||cs.visibility==='hidden',clip:(cs.overflowY==='hidden'||cs.overflowX==='hidden'),r:null}; cache.set(n,c); }
+        if(!c){ var cs=getComputedStyle(n); c={hide:cs.display==='none'||cs.visibility==='hidden',clip:(cs.overflowY==='hidden'||cs.overflowX==='hidden'),vs:(cs.overflowY==='auto'||cs.overflowY==='scroll')&&n.scrollHeight>n.clientHeight+2,r:null}; cache.set(n,c); }
         if(c.hide) return false;
-        if(c.clip){ if(!c.r) c.r=n.getBoundingClientRect(); var a=c.r;
-          if(r.bottom<=a.top+1||r.top>=a.bottom-1||r.right<=a.left+1||r.left>=a.right-1) return false; }
+        if(c.clip||c.vs){ if(!c.r) c.r=n.getBoundingClientRect(); var a=c.r;
+          if(c.clip&&(r.right<=a.left+1||r.left>=a.right-1)) return false;
+          if(!vscroll&&!c.vs&&c.clip&&(r.bottom<=a.top+1||r.top>=a.bottom-1)) return false; }
+        if(c.vs) vscroll=true;
         if(n===m) break;
       }
       return true;
@@ -36922,7 +36934,7 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
     if(cur&&m.contains(cur)){ found=list.filter(function(i){return i.box===cur;})[0]; }
     if(!found&&a&&m.contains(a)&&a!==m){ found=list.filter(function(i){return i.target===a||i.box.contains(a);})[0]; }
     if(found){ if(cur!==found.box) setHi(found); return {list:list,it:found}; }
-    var pt=lastByModal[m.id]; var it=pt?nearest(list,pt):list[0];
+    var pt=(m.id==='pinSetModal')?null:lastByModal[m.id]; var it=pt?nearest(list,pt):list[0];   /* PIN penceresi her açılışta PIN kutusundan başlar */
     setHi(it); return {list:list,it:it};
   }
   /* [v4.1 fix] Aşağı/Yukarı: eskiden "dikey boşluk + yatay kayma×2" puanıyla en yakın seçiliyordu; tam genişlikli başlıklar
@@ -36930,6 +36942,21 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
      "atlanıyor" ve kumandayla hiç seçilemiyordu. Şimdi: önce EN YAKIN SATIR seçilir, o satırda yatay olarak en uygun öğe alınır
      (sütun x'i, ←→ basılana kadar sabit tutulur). */
   var stickyX=null;
+  /* [istek: "ayarlara scroll ekle, televizyonda en sondaki ayarlara kadar gidebileyim"] Aşağı/Yukarı ile gidilecek odaklanabilir öğe kalmadığında
+     (ya da PageDown/PageUp) en yakın dikey kaydırılabilir kapsayıcı bir ekran boyu kaydırılır; böylece listenin sonu/başı her zaman görünür. */
+  function vScroller(el){
+    for(var a=el&&el.parentElement,i=0;a&&a!==document.body&&i<24;a=a.parentElement,i++){
+      var cs=getComputedStyle(a);
+      if((cs.overflowY==='auto'||cs.overflowY==='scroll')&&a.scrollHeight>a.clientHeight+2) return a;
+    }
+    return null;
+  }
+  function scrollMore(box,down,page){
+    var s=vScroller(box); if(!s) return false;
+    var before=s.scrollTop, step=Math.max(80,Math.round(s.clientHeight*(page?0.9:0.6)));
+    s.scrollTop=before+(down?step:-step);
+    return s.scrollTop!==before;
+  }
   function hdist(r,px){ return (px>=r.left&&px<=r.right)?0:Math.min(Math.abs(px-r.left),Math.abs(px-r.right)); }
   function move(m,dir){
     var e=ensure(m); if(!e) return;
@@ -36945,7 +36972,7 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
         else { if(y>=cy-2) return; if(r.bottom>c.top+2&&Math.abs(y-cy)<c.height*.5) return; }
         cand.push({it:it,r:r});
       });
-      if(!cand.length) return;
+      if(!cand.length){ scrollMore(e.it.box,dir==='ArrowDown',false); return; }
       var edge=(dir==='ArrowDown')?Math.min.apply(null,cand.map(function(o){return o.r.top;})):Math.max.apply(null,cand.map(function(o){return o.r.bottom;}));
       cand.forEach(function(o){
         if(dir==='ArrowDown'?(o.r.top>edge+tol):(o.r.bottom<edge-tol)) return;   // sadece en yakın satır
@@ -36963,6 +36990,7 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
       });
     }
     if(best){ lastMoveBox=best.box; setHi(best); }
+    else if(dir==='ArrowDown'||dir==='ArrowUp'){ scrollMore(e.it.box,dir==='ArrowDown',false); }
   }
   var lastMoveBox=null;
   function activate(m){
@@ -37003,6 +37031,7 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
       activate(m); return true;
     }
     if(k==='Tab'){ move(m,ev.shiftKey?'ArrowUp':'ArrowDown'); return true; }
+    if(k==='PageDown'||k==='PageUp'){ var pe=ensure(m); if(pe) scrollMore(pe.it.box,k==='PageDown',true); return true; }
     return false;
   }
   window.__umitEarlyKeys&&window.__umitEarlyKeys.push(onKey);
