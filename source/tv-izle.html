@@ -9699,7 +9699,7 @@ async function xtFetchJSON(apiUrl,tmoMs){
   if(!window.__xtNoCache){
     const c=await xtcGet(apiUrl);
     if(c&&Date.now()-c.at<XTC_TTL){ vodDebugLog('xtFetchJSON[önbellek]: '+apiUrl,'info'); return c.v; }
-    if(c&&c.v&&window.__umitFastStart&&Date.now()-c.at<XTC_STALE_MAX){
+    if(c&&c.v&&Date.now()-c.at<XTC_STALE_MAX){
       vodDebugLog('xtFetchJSON[hızlı açılış, eski önbellek]: '+apiUrl,'info');
       setTimeout(()=>{ xtFetchJSONNet(apiUrl).then(j=>xtcSet(apiUrl,j)).catch(()=>{}); },20000);
       return c.v;
@@ -9806,7 +9806,7 @@ async function xtLoadKind(kind,url,ctx,catsP,noCache){
     if(c&&Array.isArray(c.v)){
       const age=Date.now()-c.at;
       if(age<XTC_TTL){ vodDebugLog('xtLoadKind[önbellek]: '+url,'info'); return c.v; }
-      if(window.__umitFastStart&&age<XTC_STALE_MAX){
+      if(age<XTC_STALE_MAX){
         vodDebugLog('xtLoadKind[hızlı açılış, eski önbellek]: '+url,'info');
         setTimeout(function(){ xtNetKind(kind,url,ctx,catsP,true).catch(function(){}); },20000);
         return c.v;
@@ -10777,6 +10777,40 @@ function epgLater(pl){
     }).catch(function(){});
   }catch(e){}
 }
+/* ══ [istek: "listeleri IndexedDB'ye kaydetsin, bir dahaki girişte hızlı girsin; dizi/film logo ve linkleri özellikle"]
+   Ayrıştırılmış liste ANLIK GÖRÜNTÜSÜ (canlı + film + dizi: ad, logo/afiş, link, sezon/bölümler) IndexedDB'ye yazılır.
+   Sonraki açılışta ham M3U'yu indirip/ayrıştırmak yerine bu kopya anında okunur (ağ beklenmez); güncel liste arka planda
+   inip bir sonraki giriş için kopyayı yeniler. "Yenile" (window.__xtNoCache) kopyayı atlar. Yazma, nesneler değişmeden
+   ÖNCE (structured clone senkron) yapılır ki sonradan eklenen çalışma alanları kopyaya karışmasın. */
+const PLSNAP_MAX=30*24*3600*1000;
+let plSnapDb=null;
+async function plSnapGet(key){
+  if(window.__xtNoCache) return null;
+  try{
+    const db=await xtcDb(); if(!db) return null; plSnapDb=db;
+    const rec=await new Promise(res1=>{ let dn=false; const res=v=>{ if(dn)return; dn=true; res1(v); }; setTimeout(()=>res(null),2500);
+      try{ const r=db.transaction('c').objectStore('c').get('snap:'+key); r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null); }catch(e){ res(null); } });
+    const v=rec&&rec.v;
+    if(v&&Array.isArray(v.live)&&Array.isArray(v.vod)&&Array.isArray(v.series)&&Date.now()-rec.at<PLSNAP_MAX&&(v.live.length||v.vod.length||v.series.length)){
+      return {live:v.live,vod:v.vod,series:v.series,at:rec.at};
+    }
+  }catch(e){}
+  return null;
+}
+function plSnapSet(key,sp){
+  try{
+    const db=plSnapDb; if(!db||!sp) return;
+    if(!(sp.live&&sp.live.length)&&!(sp.vod&&sp.vod.length)&&!(sp.series&&sp.series.length)) return;
+    db.transaction('c','readwrite').objectStore('c').put({at:Date.now(),v:{live:sp.live||[],vod:sp.vod||[],series:sp.series||[]}},'snap:'+key);
+  }catch(e){ try{ console.warn('[snap] yazılamadı',e); }catch(_){} }
+}
+function plSnapRefresh(key,url,delay){
+  setTimeout(()=>{
+    try{
+      fetchM3UNet(url).then(chs=>{ try{ plSnapSet(key,splitEmbedVodFromChannels(chs)); }catch(_){} }).catch(()=>{});
+    }catch(_){}
+  },delay);
+}
 async function launch(_triedPlIdxs){
   if(actPl===null||!pls[actPl])return;
   const tried = _triedPlIdxs || new Set();
@@ -10811,22 +10845,42 @@ async function launch(_triedPlIdxs){
       // zincirine hiç gerek yok — dosya zaten elimizde).
       const txt=pl._localText;
       if(!txt) throw new Error('Yerel dosya bulunamadı (tarayıcı hafızasından silinmiş olabilir). Lütfen dosyayı tekrar ekleyin.');
-      pl.channels=await parseM3UAsync(txt,20,70);
-      if(!pl.channels.length)throw new Error('Kanal bulunamadı (boş/geçersiz M3U dosyası)');
-      setLd(72);setLdMsg('Kanallar hazırlanıyor...');epgLater(pl);await umitLdYield();
-      pl.loaded=true;
-      const split=splitEmbedVodFromChannels(pl.channels);
-      pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
+      const lKey='l:'+(pl.localId||pl.name)+':'+txt.length;
+      const lSnap=await plSnapGet(lKey);
+      if(lSnap){
+        pl.channels=lSnap.live; pl.vod=lSnap.vod; pl.series=lSnap.series;
+        setLd(72);setLdMsg('Kayıtlı liste açılıyor...');epgLater(pl);await umitLdYield();
+        pl.loaded=true;
+      }else{
+        pl.channels=await parseM3UAsync(txt,20,70);
+        if(!pl.channels.length)throw new Error('Kanal bulunamadı (boş/geçersiz M3U dosyası)');
+        setLd(72);setLdMsg('Kanallar hazırlanıyor...');epgLater(pl);await umitLdYield();
+        pl.loaded=true;
+        const split=splitEmbedVodFromChannels(pl.channels);
+        pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
+        plSnapSet(lKey,split);
+      }
     }catch(x){ return launchFallbackOrFail(pl,x,tried); }
   }else{
     try{
       setLd(20);
-      pl.channels=await fetchM3U(pl.url);
-      if(!pl.channels.length)throw new Error('Kanal bulunamadı');
-      setLd(72);setLdMsg('Kanallar hazırlanıyor...');epgLater(pl);await umitLdYield();
-      pl.loaded=true;
-      const split=splitEmbedVodFromChannels(pl.channels);
-      pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
+      const snapKey='u:'+pl.url;
+      const snap=await plSnapGet(snapKey);
+      if(snap){
+        pl.channels=snap.live; pl.vod=snap.vod; pl.series=snap.series;
+        setLd(72);setLdMsg('Kayıtlı liste açılıyor...');epgLater(pl);await umitLdYield();
+        pl.loaded=true;
+        const age=Date.now()-snap.at;
+        if(age>15*60*1000) plSnapRefresh(snapKey,pl.url,window.__umitFastStart?15000:8000);
+      }else{
+        pl.channels=await fetchM3U(pl.url);
+        if(!pl.channels.length)throw new Error('Kanal bulunamadı');
+        setLd(72);setLdMsg('Kanallar hazırlanıyor...');epgLater(pl);await umitLdYield();
+        pl.loaded=true;
+        const split=splitEmbedVodFromChannels(pl.channels);
+        pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
+        plSnapSet(snapKey,split);
+      }
     }catch(x){ return launchFallbackOrFail(pl,x,tried); }
   }
   setLd(80);setLdMsg('Liste hazırlanıyor...');await umitLdYield();
