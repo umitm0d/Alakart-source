@@ -37799,6 +37799,7 @@ const PhoneLink = {
       '.pl-btn.big{width:100%;margin-top:10px;padding:14px;border-radius:16px;font-size:15px;background:linear-gradient(135deg,#ea580c,#f97316);box-shadow:0 8px 22px rgba(234,88,12,.35)}' +
       '.pl-btn.ok{background:#16a34a!important;color:#fff!important;box-shadow:0 8px 22px rgba(22,163,74,.35)}' +
       '.pl-btn:focus,.pl-x:focus{outline:3px solid #fde68a;outline-offset:2px;transform:scale(1.04)}' +
+      '.pl-cd{margin-top:12px;font-size:12px;color:#bfa995;font-variant-numeric:tabular-nums}' +
       '.pl-stat{display:flex;align-items:center;justify-content:center;gap:9px;margin-top:18px;padding:11px 14px;border-radius:14px;font-size:13px;color:#cdb9a6;background:rgba(255,255,255,.04)}' +
       '.pl-stat i{width:9px;height:9px;border-radius:50%;background:#fb923c;animation:plPulse 1.4s ease-in-out infinite}' +
       '.pl-stat.ok{color:#86efac;background:rgba(22,163,74,.14)}.pl-stat.ok i{background:#22c55e;animation:none}' +
@@ -37813,16 +37814,30 @@ const PhoneLink = {
   async newCode() {
     const r = await fetch(this.W + '/api/code', { method: 'POST' });
     const c = await r.json();
+    // 3 sn pay: TV, sunucudan önce yenilesin
+    c.exp = Date.now() + (c.ttl || 600) * 1000 - 3000;
     localStorage.setItem(this.K, JSON.stringify(c));
     return c;
   },
 
+  fresh(c) { return !!(c && c.exp && Date.now() < c.exp); },
+
+  // Geri sayım; süre dolunca pull() yeni kod üretir
+  tick() {
+    const el = document.getElementById('pl-cd');
+    const c = this.saved();
+    if (!el || !c) return;
+    const s = Math.max(0, Math.ceil((c.exp - Date.now()) / 1000));
+    el.textContent = 'Kod ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + ' sonra yenilenir';
+    if (s <= 0 && !this._rot) { this._rot = true; Promise.resolve(this.pull()).finally(() => { this._rot = false; }); }
+  },
+
   async pull() {
     let c = this.saved();
-    if (!c) { c = await this.newCode(); this.show(c); }
+    if (!this.fresh(c)) { c = await this.newCode(); this.show(c); this.status('Yeni kod oluşturuldu', true); }
     try {
       const r = await fetch(this.W + '/api/pull?code=' + c.code + '&s=' + c.secret);
-      if (r.status === 404 || r.status === 403) { c = await this.newCode(); this.show(c); return; }
+      if (r.status === 404 || r.status === 403) { c = await this.newCode(); this.show(c); this.status('Yeni kod oluşturuldu', true); return; }
       const d = await r.json();
       if (d.items && d.items.length) this.apply(d.items);
     } catch (e) { /* ağ yok, sonraki turda tekrar dener */ }
@@ -37857,6 +37872,7 @@ const PhoneLink = {
     if (el) { el.innerHTML = ''; c.code.split('').forEach(ch => { const s = document.createElement('span'); s.textContent = ch; el.appendChild(s); }); }
     const u = document.getElementById('phonelink-url');
     if (u) { u.textContent = this.W.replace('https://', '') + '/p'; u.href = this.W + '/p?code=' + c.code; }
+    this.tick();
   },
 
   // Uygulamanın kumanda yöneticisi "üstte katman açık" bilgisini buradan alır;
@@ -37925,7 +37941,8 @@ const PhoneLink = {
     if (document.getElementById('phonelink-modal')) return;
     this.css();
     this.hook();
-    const c = this.saved() || await this.newCode();
+    let c = this.saved();
+    if (!this.fresh(c)) c = await this.newCode();
     this._prev = document.activeElement;
     const m = document.createElement('div');
     m.id = 'phonelink-modal';
@@ -37945,6 +37962,7 @@ const PhoneLink = {
         '<div class="pl-lbl">TV KODU</div>' +
         '<div class="pl-tiles" id="phonelink-code"></div>' +
         '<button class="pl-btn big" id="pl-cp-code">' + this.IC.copy + '<span>Kodu kopyala</span></button>' +
+        '<div class="pl-cd" id="pl-cd"></div>' +
         '<div class="pl-stat" id="pl-stat"><i></i><span>Telefondan bekleniyor…</span></div>' +
       '</div>';
     document.body.appendChild(m);
@@ -37963,10 +37981,12 @@ const PhoneLink = {
     document.getElementById('pl-cp-code').focus();
     this.pull();
     this.timer = setInterval(() => this.pull(), 5000);   // sadece pencere açıkken yoklar
+    this.cd = setInterval(() => this.tick(), 1000);
   },
 
   close() {
     clearInterval(this.timer); this.timer = null;
+    clearInterval(this.cd); this.cd = null;
     if (this._esc) { window.removeEventListener('keydown', this._esc, true); this._esc = null; }
     const m = document.getElementById('phonelink-modal');
     if (m) m.remove();
