@@ -1,6 +1,36 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script id="umit-classlist-noop">
+/* [perf: TVBox donma] classList.add/remove/toggle, DEĞİŞİKLİK OLMASA BİLE class attribute'unu yeniden yazıyor ve
+   o elemanı izleyen TÜM MutationObserver'ları tetikliyor (ör. playIdx'teki html.classList.remove('vod-skin'), 2 sn'lik
+   setInterval toggle'ları, ctrl-on senkronu). Her tetik <html> üzerinde zorunlu stil/layout hesabı (tam ekran katman
+   yöneticisi, back-loop, topbar ölçümü) demekti. Burada gerçek değişiklik yoksa işlem atlanır; geçersiz token'lı
+   çağrılar (hata fırlatması gerekenler) orijinale devredilir. Davranış aynı, gereksiz mutasyon yok. */
+(function(){
+  try{
+    var P=DOMTokenList.prototype, A=P.add, R=P.remove, T=P.toggle;
+    function ok(t){ return typeof t==='string' && t.length>0 && !/\s/.test(t); }
+    P.add=function(){
+      var n=arguments.length; if(!n) return A.apply(this,arguments);
+      for(var i=0;i<n;i++){ var t=arguments[i]; if(!ok(t)||!this.contains(t)) return A.apply(this,arguments); }
+    };
+    P.remove=function(){
+      var n=arguments.length; if(!n) return R.apply(this,arguments);
+      for(var i=0;i<n;i++){ var t=arguments[i]; if(!ok(t)) return R.apply(this,arguments); }
+      for(var j=0;j<n;j++){ if(this.contains(arguments[j])) return R.apply(this,arguments); }
+    };
+    P.toggle=function(t,f){
+      if(ok(t)){
+        var has=this.contains(t);
+        if(f===undefined||f===null) return T.call(this,t);
+        if(!!f===has) return has;
+      }
+      return T.apply(this,arguments);
+    };
+  }catch(e){}
+})();
+</script>
 <script id="umit-abort-quiet">
 /* [fix: konsolda sürekli "DOMException AbortError: The user aborted a request"]
    Yarışan proxy/direct istekleri, zaman aşımı ve kullanıcı geçişlerinde iptal edilen fetch'ler
@@ -396,9 +426,15 @@ html.umit-quiet .chi:focus,html.umit-quiet .chi:focus-visible,html.umit-quiet .c
     if(v.paused&&v.readyState>=3) return false;      /* kullanıcı duraklattı: arka plan işleri serbest */
     return true;
   }
+  var qT=0;
   function upd(){
     var n=calc(); if(n===q) return; q=n;
-    window.__umitQuiet=n; R.classList.toggle('umit-quiet',n);
+    window.__umitQuiet=n;
+    /* [perf: TVBox donma] 'html.umit-quiet *' kuralı sınıf değişince TÜM elemanları yeniden stillendirir. Kanal geçişinde
+       emptied/loadstart/playing olayları sınıfı art arda kapatıp açıyordu (zap başına 2 tam-ağaç stil hesabı). Artık
+       sınıf yalnızca durum 500 ms sabit kalınca uygulanır; window.__umitQuiet (arka plan işlerini durduran bayrak) anında güncellenir. */
+    clearTimeout(qT);
+    qT=setTimeout(function(){ R.classList.toggle('umit-quiet',q); },500);
   }
   ['loadstart','play','playing','waiting','stalled','canplay','pause','ended','emptied','error','abort'].forEach(function(t){
     document.addEventListener(t,function(e){ if(e.target&&e.target.id==='vid') upd(); },true);
@@ -6043,14 +6079,17 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
       });
     }finally{ busy=false; }
   }
-  function soon(){ clearTimeout(t); t=setTimeout(sync,0); }
+  /* [perf: TVBox donma] sync() her eleman için getComputedStyle okuyor; DOM değişiminden hemen sonra (setTimeout 0) çalışınca
+     stil kirli olduğundan ZORUNLU tam stil hesabı yaptırıyordu. Önce bir kare çizilsin (rAF), sonra çalışsın → stil temiz, okuma ucuz. */
+  function soon(){ clearTimeout(t); t=setTimeout(function(){ requestAnimationFrame(function(){ setTimeout(sync,0); }); },60); }
   window.__umitFsModalHost=sync;
   document.addEventListener('fullscreenchange',sync,true);
   document.addEventListener('webkitfullscreenchange',sync,true);
   function arm(){
     sync();
     try{
-      new MutationObserver(soon).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
+      var __fb=document.documentElement.classList.contains('fs-fallback');
+      new MutationObserver(function(){ var n=document.documentElement.classList.contains('fs-fallback'); if(n===__fb) return; __fb=n; soon(); }).observe(document.documentElement,{attributes:true,attributeFilter:['class']});   /* [perf] yalnızca tam ekran durumu değişince */
       new MutationObserver(soon).observe(document.body,{childList:true});   // tam ekranda sonradan eklenen pencereler (şifre, fragman…)
     }catch(e){}
   }
@@ -8550,7 +8589,7 @@ function asRenderThemeSwatches(){
     try{
       const tb=document.getElementById('topbar'); if(!tb) return;
       const h=Math.ceil(tb.getBoundingClientRect().height);
-      if(h>0) document.documentElement.style.setProperty('--tm-h',h+'px');
+      if(h>0 && h!==window.__umitTmH){ window.__umitTmH=h; document.documentElement.style.setProperty('--tm-h',h+'px'); } /* [perf] aynı değeri yazmak <html> altında tüm ağacı geçersiz kılıyordu */
     }catch(e){}
   }
   function wire(){
@@ -16133,7 +16172,9 @@ function umitOverlayClosed(fromPopstate){
 
   // Katmanların açılış/kapanışını izle (open fonksiyonlarına tek tek dokunmadan)
   let t=0;
-  function soon(){ if(t) return; t=setTimeout(function(){ t=0; sync(); },30); }
+  /* [perf: TVBox donma] topLayer() birçok katman için getComputedStyle+getBoundingClientRect okuyor; mutasyondan hemen sonra
+     çalışınca zorunlu stil/layout hesabı yaptırıyordu. Kare çizildikten sonra çalıştırılır (stil temiz → ucuz). */
+  function soon(){ if(t) return; t=setTimeout(function(){ requestAnimationFrame(function(){ setTimeout(function(){ t=0; sync(); },0); }); },30); }
   function watch(){
     if(!window.MutationObserver) return;
     const mo=new MutationObserver(soon);
@@ -20724,9 +20765,12 @@ function openEmbedPlayer(url,title){
 }
 function closeEmbedPlayer(){
   const frame=document.getElementById('embedFrame');
-  frame.style.display='none';
-  frame.src='about:blank';
-  vid.style.display='';
+  /* [perf: TVBox donma] Embed kullanılmıyorsa her kanal geçişinde iframe'i about:blank'a yönlendirmek boşuna navigasyon
+     (ve ağır iş) demekti; yalnızca gerçekten bir embed yüklüyse temizle. */
+  if(frame.style.display!=='none') frame.style.display='none';
+  var __fs=frame.getAttribute('src');
+  if(__fs && __fs!=='about:blank') frame.src='about:blank';
+  if(vid.style.display!=='') vid.style.display='';
 }
 
 /* UmiDoTiVi'deki _isWebEmbedUrl çözümleme akışının birebir uyarlaması:
@@ -25874,7 +25918,9 @@ function playIdx(idx){
   /* [istek: "en son izlenen kanalda başlasın"] 900 ms'lik erteleme sırasında uygulama kapatılırsa (kanal değiştirip hemen çıkış) son kanal
      kaydedilmiyordu; bekleyen kayıt sayfa gizlenirken/kapanırken hemen yazılır. */
   window.__umitPendLast={pl:_lazyPl,ch:ch};
-  try{ if(_lazyPl) umitSaveLastNow(_lazyPl,ch); }catch(e){}
+  /* [perf: TVBox donma] umitSaveLastNow (2x localStorage.setItem + Store senkron planlaması) her kanal geçişinde eşzamanlı
+     çalışıyordu; yavaş flash/WebView'da hızlı zaplamada takılma yapıyordu. Artık yalnızca son durulan kanal için 900 ms sonra
+     yazılır; uygulama kapanırsa bekleyen kayıt flushLast ile (pagehide/visibilitychange) yine anında yazılır. */
   if(!window.__umitPendLastHook){
     window.__umitPendLastHook=true;
     const flushLast=function(){ try{ const q=window.__umitPendLast; if(q&&q.ch){ try{recentChAdd(q.ch);}catch(e){} if(q.pl) umitSaveLastNow(q.pl,q.ch); window.__umitPendLast=null; } }catch(e){} try{ umitTvSyncStorageToStore(true); }catch(e){} };
@@ -25886,6 +25932,7 @@ function playIdx(idx){
   }
   window.__umitLazyChTmr=setTimeout(function(){
     try{recentChAdd(ch);}catch(e){}
+    try{ if(_lazyPl) umitSaveLastNow(_lazyPl,ch); }catch(e){}
     try{window.__umitPendLast=null;}catch(e){}
     try{updMediaSessionMeta(ch,epgNow(ch.tvg_id,ch.name));}catch(e){}
     try{updRecBtnVisibility();}catch(e){}
@@ -37661,891 +37708,4 @@ html:root:root #loading .ld-sweep{
 /* [fix: "TV'de izlerken altta ince turuncu çizgi oluyor"] Videonun altında kalan çizgi, alt durum çubuğunun (#sb)
    tema renkli (--acc %35) üst kenarlığıydı: "sabit" modda videonun hemen altında, "butonlarla kaybolsun" modunda ise
    gizliyken bile ekran dışına kayan çubuğun kenarlığı kesirli piksel yuvarlamasıyla alt kenarda ince çizgi gibi görünebiliyordu.
-   Kenarlık şeffaf yapılır (yükseklik değişmez, düzen kaymaz); gizli durumdaki çubuk tamamen kaldırılır. */
-#sb{border-top-color:transparent!important;box-shadow:none!important;}
-html[data-clock="withctrl"]:not(.ctrl-on) #sb{display:none!important;}
-html[data-clock="withctrl"] #sb{border-top-width:0!important;}
-</style>
-<style id="umit-v104-fixes">
-/* [istek] Yükleme çubuğu kaldırıldı; yalnızca logo + mesaj + 0→100 yüzde */
-html:root:root #loading .ld-bar,
-html:root:root #loading .ld-sweep{display:none!important;}
-html:root:root #loading #ldpct{display:block!important;font-size:clamp(2.2rem,9vmin,5rem)!important;color:var(--acc2,#fb923c)!important;margin-top:0!important;}
-/* [istek] Tam ekranda en altta tema renkli ince çizgi: kapalı EPG panelinin (height:0) 1px üst kenarlığıydı */
-#epg-panel:not(.open){border-top-width:0!important;border-top-color:transparent!important;}
-:fullscreen #epg-panel:not(.open),
-html.fs-fallback #epg-panel:not(.open){display:none!important;}
-:fullscreen #sb,html.fs-fallback #sb,html.vod-full #sb{display:none!important;}
-/* [istek] Yayın açılırken yüzde yerine 3 yazı sırayla dönsün */
-#pwPctA{display:none!important;}
-#pwMsgA{display:none;flex-shrink:0;text-align:center;max-width:88%;min-height:2.6em;align-items:center;justify-content:center;
-  font-weight:800;font-size:clamp(1rem,3vmin,1.9rem);line-height:1.3;letter-spacing:.02em;color:var(--acc2,#fb923c);
-  text-shadow:0 2px 14px rgba(0,0,0,.7);opacity:0;transition:opacity .45s ease;margin-top:calc(-1*clamp(6px,1.6vh,14px));}
-#pw.is-loading #pwMsgA{display:flex;}
-#pwMsgA.on{opacity:1;}
-/* Banner ses bilgisi ikonu: emoji yerine SVG */
-.ct-aud-ic{width:1.15em;height:1.15em;vertical-align:-.2em;flex-shrink:0;}
-</style>
-<script id="umit-pw-rotating-msg">
-(function(){
-  var MSG=['Açmaya çalışıyorum..','Açamazsam harici player kullan','Ümit seni mağdur etmez, yayın sağlamsa korkma'];
-  var pw=document.getElementById('pw'), el=document.getElementById('pwMsgA');
-  if(!pw||!el) return;
-  var i=0, t=0, t2=0, run=false;
-  function show(){
-    el.textContent=MSG[i%MSG.length]; el.classList.add('on');
-    t=setTimeout(function(){ el.classList.remove('on'); t2=setTimeout(function(){ i++; show(); },480); },2600);
-  }
-  function sync(){
-    var on=pw.classList.contains('is-loading');
-    if(on&&!run){ run=true; i=0; el.classList.remove('on'); clearTimeout(t); clearTimeout(t2); t2=setTimeout(show,50); }
-    else if(!on&&run){ run=false; clearTimeout(t); clearTimeout(t2); el.classList.remove('on'); }
-  }
-  try{ new MutationObserver(sync).observe(pw,{attributes:true,attributeFilter:['class']}); }catch(e){ setInterval(sync,300); }
-  sync();
-})();
-</script>
-<style id="umit-lite-v2">
-/* ═ UMIT-LITE-V2 (otomatik üretildi) — TVBox / zayıf cihaz önlemleri. Yalnızca html.tv-device | perf-lite | umit-lite iken devreye girer.
-   1) Tüm backdrop-filter / text-shadow / kalıcı will-change kapanır (video üstünde her karede yeniden hesaplanıyordu).
-   2) Süs amaçlı sonsuz animasyonlar (shimmer, nefes, parıltı) durur; yükleme çarkları ve ilerleme çubukları etkilenmez.
-   3) transition:all kullanan öğeler yalnızca opacity/transform/renk geçişi yapar (layout özelliği animasyonu yok). */
-html:root:root:root.tv-device *,
-html:root:root:root.perf-lite *,
-html:root:root:root.umit-lite *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important;will-change:auto!important;scroll-behavior:auto!important}
-html:root:root:root.tv-device .brand-badge,
-html:root:root:root.perf-lite .brand-badge,
-html:root:root:root.umit-lite .brand-badge,
-html:root:root:root.tv-device .pl-sel-play,
-html:root:root:root.perf-lite .pl-sel-play,
-html:root:root:root.umit-lite .pl-sel-play,
-html:root:root:root.tv-device #voiceCmdBtn.voice-listening,
-html:root:root:root.perf-lite #voiceCmdBtn.voice-listening,
-html:root:root:root.umit-lite #voiceCmdBtn.voice-listening,
-html:root:root:root.tv-device .pw-mini-live-dot,
-html:root:root:root.perf-lite .pw-mini-live-dot,
-html:root:root:root.umit-lite .pw-mini-live-dot,
-html:root:root:root.tv-device .icbtn.lg,
-html:root:root:root.perf-lite .icbtn.lg,
-html:root:root:root.umit-lite .icbtn.lg,
-html:root:root:root.tv-device .ct-logo-ring,
-html:root:root:root.perf-lite .ct-logo-ring,
-html:root:root:root.umit-lite .ct-logo-ring,
-html:root:root:root.tv-device .vcard-poster-inner,
-html:root:root:root.perf-lite .vcard-poster-inner,
-html:root:root:root.umit-lite .vcard-poster-inner,
-html:root:root:root.tv-device .disc-hero-skel,
-html:root:root:root.perf-lite .disc-hero-skel,
-html:root:root:root.umit-lite .disc-hero-skel,
-html:root:root:root.tv-device .epm-eq b,
-html:root:root:root.perf-lite .epm-eq b,
-html:root:root:root.umit-lite .epm-eq b,
-html:root:root:root.tv-device .vs-lock-hint,
-html:root:root:root.perf-lite .vs-lock-hint,
-html:root:root:root.umit-lite .vs-lock-hint,
-html:root:root:root.tv-device .extplay-ico,
-html:root:root:root.perf-lite .extplay-ico,
-html:root:root:root.umit-lite .extplay-ico,
-html:root:root:root.tv-device .vlm-icon,
-html:root:root:root.perf-lite .vlm-icon,
-html:root:root:root.umit-lite .vlm-icon,
-html:root:root:root.tv-device .x13-radio .art.pulse,
-html:root:root:root.perf-lite .x13-radio .art.pulse,
-html:root:root:root.umit-lite .x13-radio .art.pulse,
-html:root:root:root.tv-device #ov .prog-buf,
-html:root:root:root.perf-lite #ov .prog-buf,
-html:root:root:root.umit-lite #ov .prog-buf,
-html:root:root:root.tv-device #ov .prog-fill,
-html:root:root:root.perf-lite #ov .prog-fill,
-html:root:root:root.umit-lite #ov .prog-fill,
-html:root:root:root.tv-device #ov .prog-bar .prog-fill-knob,
-html:root:root:root.perf-lite #ov .prog-bar .prog-fill-knob,
-html:root:root:root.umit-lite #ov .prog-bar .prog-fill-knob,
-html:root:root:root.tv-device #ov .icbtn.lg,
-html:root:root:root.perf-lite #ov .icbtn.lg,
-html:root:root:root.umit-lite #ov .icbtn.lg,
-html:root:root:root.tv-device #ov .icbtn.lg::before,
-html:root:root:root.perf-lite #ov .icbtn.lg::before,
-html:root:root:root.umit-lite #ov .icbtn.lg::before,
-html:root:root:root.tv-device #pw-brand::before,
-html:root:root:root.perf-lite #pw-brand::before,
-html:root:root:root.umit-lite #pw-brand::before,
-html:root:root:root.tv-device #pw-brand img,
-html:root:root:root.perf-lite #pw-brand img,
-html:root:root:root.umit-lite #pw-brand img,
-html:root:root:root.tv-device #loading .ld-badge::after,
-html:root:root:root.perf-lite #loading .ld-badge::after,
-html:root:root:root.umit-lite #loading .ld-badge::after,
-html:root:root:root.tv-device #setup .brand-badge::after,
-html:root:root:root.perf-lite #setup .brand-badge::after,
-html:root:root:root.umit-lite #setup .brand-badge::after,
-html:root:root:root.tv-device .sbd.buf,
-html:root:root:root.perf-lite .sbd.buf,
-html:root:root:root.umit-lite .sbd.buf{animation:none!important}
-html:root:root:root.tv-device #rec-btn,
-html:root:root:root.perf-lite #rec-btn,
-html:root:root:root.umit-lite #rec-btn,
-html:root:root:root.tv-device .btn-launch,
-html:root:root:root.perf-lite .btn-launch,
-html:root:root:root.umit-lite .btn-launch,
-html:root:root:root.tv-device .btn-sec,
-html:root:root:root.perf-lite .btn-sec,
-html:root:root:root.umit-lite .btn-sec,
-html:root:root:root.tv-device .btn-tv,
-html:root:root:root.perf-lite .btn-tv,
-html:root:root:root.umit-lite .btn-tv,
-html:root:root:root.tv-device .btn-x,
-html:root:root:root.perf-lite .btn-x,
-html:root:root:root.umit-lite .btn-x,
-html:root:root:root.tv-device .cat-search-inp,
-html:root:root:root.perf-lite .cat-search-inp,
-html:root:root:root.umit-lite .cat-search-inp,
-html:root:root:root.tv-device .catbtn,
-html:root:root:root.perf-lite .catbtn,
-html:root:root:root.umit-lite .catbtn,
-html:root:root:root.tv-device .chi-act-btn,
-html:root:root:root.perf-lite .chi-act-btn,
-html:root:root:root.umit-lite .chi-act-btn,
-html:root:root:root.tv-device .chvt-btn,
-html:root:root:root.perf-lite .chvt-btn,
-html:root:root:root.umit-lite .chvt-btn,
-html:root:root:root.tv-device .dl-btn,
-html:root:root:root.perf-lite .dl-btn,
-html:root:root:root.umit-lite .dl-btn,
-html:root:root:root.tv-device .ecard,
-html:root:root:root.perf-lite .ecard,
-html:root:root:root.umit-lite .ecard,
-html:root:root:root.tv-device .ep-row,
-html:root:root:root.perf-lite .ep-row,
-html:root:root:root.umit-lite .ep-row,
-html:root:root:root.tv-device .mcatbtn,
-html:root:root:root.perf-lite .mcatbtn,
-html:root:root:root.umit-lite .mcatbtn,
-html:root:root:root.tv-device .mmtab,
-html:root:root:root.perf-lite .mmtab,
-html:root:root:root.umit-lite .mmtab,
-html:root:root:root.tv-device .pl-row,
-html:root:root:root.perf-lite .pl-row,
-html:root:root:root.umit-lite .pl-row,
-html:root:root:root.tv-device .pls-btn,
-html:root:root:root.perf-lite .pls-btn,
-html:root:root:root.umit-lite .pls-btn,
-html:root:root:root.tv-device .pls-refresh-standalone,
-html:root:root:root.perf-lite .pls-refresh-standalone,
-html:root:root:root.umit-lite .pls-refresh-standalone,
-html:root:root:root.tv-device .prm-btn,
-html:root:root:root.perf-lite .prm-btn,
-html:root:root:root.umit-lite .prm-btn,
-html:root:root:root.tv-device .sbtn,
-html:root:root:root.perf-lite .sbtn,
-html:root:root:root.umit-lite .sbtn,
-html:root:root:root.tv-device .src-tab,
-html:root:root:root.perf-lite .src-tab,
-html:root:root:root.umit-lite .src-tab,
-html:root:root:root.tv-device .sv-pill,
-html:root:root:root.perf-lite .sv-pill,
-html:root:root:root.umit-lite .sv-pill,
-html:root:root:root.tv-device .tb-src,
-html:root:root:root.perf-lite .tb-src,
-html:root:root:root.umit-lite .tb-src,
-html:root:root:root.tv-device .vcatbtn,
-html:root:root:root.perf-lite .vcatbtn,
-html:root:root:root.umit-lite .vcatbtn,
-html:root:root:root.tv-device .wtw-roll,
-html:root:root:root.perf-lite .wtw-roll,
-html:root:root:root.umit-lite .wtw-roll,
-html:root:root:root.tv-device .wtw-seg-btn,
-html:root:root:root.perf-lite .wtw-seg-btn,
-html:root:root:root.umit-lite .wtw-seg-btn{transition-property:opacity,transform,background-color,border-color,color,box-shadow!important}
-</style>
-<style id="umit-pause-css">
-#pw-pause{position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;gap:clamp(10px,2.4vh,22px);pointer-events:none;background:rgba(0,0,0,.52);}
-#pw.is-paused-vod #pw-pause{display:flex;animation:pwpIn .22s ease-out;}
-#pw-pause img{width:auto;max-width:min(46%,340px);height:auto;max-height:34%;object-fit:contain;filter:drop-shadow(0 0 16px rgba(249,115,22,.55));opacity:.95;}
-#pw-pause .pwp-txt{font-size:clamp(.95rem,2.6vh,1.6rem);font-weight:800;letter-spacing:.06em;color:#fff;text-shadow:0 2px 10px rgba(0,0,0,.8);padding:6px 16px;border-radius:999px;background:rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.18);}
-#main.pw-mini #pw-pause{display:none!important;}
-@keyframes pwpIn{from{opacity:0}to{opacity:1}}
-</style>
-<script id="umit-pause-ov">
-(function(){
-  var vid=document.getElementById('vid'), pw=document.getElementById('pw'), im=document.getElementById('pw-pause-img');
-  if(!vid||!pw) return;
-  try{ if(im&&typeof umitLogoReady==='function') umitLogoReady(function(u){ im.src=u; }); }catch(e){}
-  setTimeout(function(){ try{ if(im&&!im.getAttribute('src')){ var b=document.getElementById('pw-brand-img'); if(b&&b.getAttribute('src')) im.src=b.getAttribute('src'); } }catch(e){} },4000);
-  var tmr=0;
-  /* Yalnız film/dizi (süresi belli, VOD) videolarda; canlı yayında (süre sonsuz) görünmez */
-  function isVod(){ var d=vid.duration; return isFinite(d)&&d>0; }
-  function should(){ return vid.paused&&!vid.ended&&vid.readyState>=2&&vid.currentTime>0&&isVod()&&!!(vid.currentSrc||vid.src); }
-  function upd(){ pw.classList.toggle('is-paused-vod',should()); }
-  function hide(){ clearTimeout(tmr); pw.classList.remove('is-paused-vod'); }
-  /* pause olayı kaynak değişiminde de tetiklenir: kısa gecikmeyle hâlâ duraklatılmış mı diye doğrula */
-  vid.addEventListener('pause',function(){ clearTimeout(tmr); tmr=setTimeout(upd,180); });
-  vid.addEventListener('seeked',function(){ if(vid.paused) upd(); });
-  ['play','playing','emptied','loadstart','abort','ended','error'].forEach(function(n){ vid.addEventListener(n,hide); });
-})();
-</script>
-<script id="umit-chlogo-sheet">
-/* [istek: "logoların üzerine basınca yayın linki + logo linki gözüksün, kopyalanabilsin, butonlu"]
-   Kanal listesinde (#chlist) logoya DOKUNUNCA kanal oynamaz; link paneli açılır.
-   Panelde yayın linki + logo linki ve her birinin yanında Kopyala butonu vardır;
-   "Oynat" butonu kanalı açar. Sadece dokunmatik/fare tıklaması içindir:
-   klavye/kumanda (ev.detail===0) eski davranışta kalır. */
-(function(){
-  var cur=null;
-  var st=document.createElement('style');
-  st.textContent=
-  '#chLogoSheet{position:fixed;inset:0;z-index:100000;display:none;align-items:flex-end;justify-content:center;background:rgba(0,0,0,.66);-webkit-tap-highlight-color:transparent;}'+
-  '#chLogoSheet.show{display:flex;}'+
-  '#chLogoSheet .cls-card{width:100%;max-width:520px;max-height:88%;overflow:auto;background:var(--bg2,#2a0710);color:var(--text,#fff);border:1px solid var(--bord,rgba(255,255,255,.14));border-radius:18px 18px 0 0;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px));box-sizing:border-box;}'+
-  '@media(min-width:600px){#chLogoSheet{align-items:center;}#chLogoSheet .cls-card{border-radius:18px;}}'+
-  '#chLogoSheet .cls-head{display:flex;align-items:center;gap:12px;margin-bottom:12px;}'+
-  '#chLogoSheet .cls-img{width:52px;height:52px;object-fit:contain;border-radius:10px;background:rgba(255,255,255,.08);flex:none;}'+
-  '#chLogoSheet .cls-name{flex:1;min-width:0;font-weight:800;font-size:1.02rem;line-height:1.25;word-break:break-word;}'+
-  '#chLogoSheet .cls-x{flex:none;width:36px;height:36px;border-radius:10px;border:1px solid var(--bord,rgba(255,255,255,.18));background:rgba(255,255,255,.06);color:inherit;font-size:1.1rem;}'+
-  '#chLogoSheet .cls-lbl{font-size:.68rem;font-weight:800;letter-spacing:.08em;opacity:.7;margin:10px 0 5px;text-transform:uppercase;}'+
-  '#chLogoSheet .cls-row{display:flex;gap:8px;align-items:stretch;}'+
-  '#chLogoSheet .cls-url{flex:1;min-width:0;max-height:96px;overflow:auto;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,.35);border:1px solid var(--bord,rgba(255,255,255,.14));font-size:.74rem;line-height:1.35;word-break:break-all;-webkit-user-select:text;user-select:text;}'+
-  '#chLogoSheet .cls-btn{flex:none;min-width:92px;border-radius:10px;border:0;padding:0 12px;font-weight:800;font-size:.8rem;color:#1a0a00;background:linear-gradient(135deg,#ffc933,#ff9a1f);}'+
-  '#chLogoSheet .cls-btn.ok{background:#22c55e;color:#fff;}'+
-  '#chLogoSheet .cls-btn[disabled]{opacity:.4;}'+
-  '#chLogoSheet .cls-play{width:100%;margin-top:16px;height:46px;border-radius:12px;border:1px solid var(--bord,rgba(255,255,255,.2));background:rgba(255,255,255,.08);color:inherit;font-weight:800;font-size:.9rem;}';
-  document.head.appendChild(st);
-
-  function sheet(){
-    var m=document.getElementById('chLogoSheet'); if(m) return m;
-    m=document.createElement('div'); m.id='chLogoSheet';
-    m.innerHTML=
-      '<div class="cls-card" role="dialog" aria-modal="true">'+
-        '<div class="cls-head"><img class="cls-img" alt="" onerror="this.style.display=\'none\'"><div class="cls-name"></div><button type="button" class="cls-x" aria-label="Kapat">✕</button></div>'+
-        '<div class="cls-lbl">Yayın Linki</div>'+
-        '<div class="cls-row"><div class="cls-url" id="clsStream"></div><button type="button" class="cls-btn" id="clsCopyStream">Kopyala</button></div>'+
-        '<div class="cls-lbl">Logo Linki</div>'+
-        '<div class="cls-row"><div class="cls-url" id="clsLogo"></div><button type="button" class="cls-btn" id="clsCopyLogo">Kopyala</button></div>'+
-        '<button type="button" class="cls-play" id="clsPlay">▶ Kanalı Oynat</button>'+
-      '</div>';
-    (document.getElementById('app')||document.body).appendChild(m);
-    m.addEventListener('click',function(ev){ if(ev.target===m) window.closeChLogoSheet(); });
-    m.querySelector('.cls-x').addEventListener('click',function(){ window.closeChLogoSheet(); });
-    m.querySelector('#clsCopyStream').addEventListener('click',function(ev){ if(cur&&cur.ch.url) copy(cur.ch.url,ev.currentTarget); });
-    m.querySelector('#clsCopyLogo').addEventListener('click',function(ev){ if(cur&&cur.ch.logo) copy(cur.ch.logo,ev.currentTarget); });
-    m.querySelector('#clsPlay').addEventListener('click',function(){
-      var ri=cur&&cur.ri; window.closeChLogoSheet();
-      try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
-      try{ if(ri!=null) playIdx(ri); }catch(e){}
-    });
-    return m;
-  }
-  function note(msg,type){ try{ toast(msg,type); }catch(e){} }
-  function copy(text,btn){
-    var done=function(){
-      var o=btn.getAttribute('data-o')||btn.textContent; btn.setAttribute('data-o',o);
-      btn.textContent='✓ Kopyalandı'; btn.classList.add('ok');
-      setTimeout(function(){ btn.textContent=o; btn.classList.remove('ok'); },1400);
-      note('Kopyalandı','ok');
-    };
-    var fb=function(){
-      try{
-        var ta=document.createElement('textarea'); ta.value=text; ta.setAttribute('readonly','');
-        ta.style.cssText='position:fixed;left:-9999px;top:0;opacity:0;';
-        document.body.appendChild(ta); ta.select(); ta.setSelectionRange(0,text.length);
-        var ok=document.execCommand('copy'); document.body.removeChild(ta);
-        if(ok) done(); else note('Kopyalanamadı — metne uzun basıp kopyalayın','err');
-      }catch(e){ note('Kopyalanamadı — metne uzun basıp kopyalayın','err'); }
-    };
-    try{
-      if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){ navigator.clipboard.writeText(text).then(done,fb); }
-      else fb();
-    }catch(e){ fb(); }
-  }
-  window.openChLogoSheet=function(ch,ri){
-    cur={ch:ch,ri:ri};
-    var m=sheet();
-    m.querySelector('.cls-name').textContent=ch.name||'Kanal';
-    var img=m.querySelector('.cls-img');
-    if(ch.logo){ img.style.display=''; img.src=ch.logo; } else { img.removeAttribute('src'); img.style.display='none'; }
-    m.querySelector('#clsStream').textContent=ch.url||'—';
-    m.querySelector('#clsLogo').textContent=ch.logo||'Bu kanalın logo linki yok';
-    m.querySelector('#clsCopyStream').disabled=!ch.url;
-    m.querySelector('#clsCopyLogo').disabled=!ch.logo;
-    m.classList.add('show');
-  };
-  window.closeChLogoSheet=function(){
-    var m=document.getElementById('chLogoSheet'); if(m) m.classList.remove('show');
-    cur=null;
-  };
-  // window + capture: kanal satırının kendi tıklama işleyicilerinden ÖNCE çalışır
-  window.addEventListener('click',function(ev){
-    try{
-      var t=ev.target; if(!t||!t.closest) return;
-      var lg=t.closest('#chlist .chi-logo'); if(!lg) return;
-      if(t.closest('.chi-act-btn')||t.closest('[data-fav-ri]')) return;   // kalp/kalem/klasör/EPG butonları eskisi gibi
-      if(ev.detail===0) return;                                             // klavye/kumanda kaynaklı sahte click → oynat
-      var row=lg.closest('[data-ri]'); if(!row) return;
-      var ri=parseInt(row.dataset.ri,10), ch=channels[ri]; if(!ch) return;
-      ev.preventDefault(); ev.stopImmediatePropagation();
-      window.openChLogoSheet(ch,ri);
-    }catch(e){}
-  },true);
-})();
-</script>
-
-<style id="umit-resume-longok-css">
-#resumeDelModal .rdm-btn:focus{outline:none;box-shadow:0 0 0 3px var(--acc);filter:brightness(1.15);}
-</style>
-<script id="umit-resume-longok">
-/* [istek: "Kumanda ile Kaldığın yerden kartlarında OK'a basılı tutunca silme modalı açılsın; Keşif'te de, Film/Dizi üstündeki rafta da"]
-   Dokunmatikteki uzun basma (discoverBindResumeLongPress) kumandada hiç çalışmıyordu (pointer olayı yok).
-   İki mod: (1) keyup geliyorsa kısa basış keyup'ta kartı açar, ~550 ms basılı tutuş silme modalını açar;
-   (2) Store içinde (yalnız keydown iletiliyor) ilk basış eskisi gibi detayı açar, tutuş devam ederse detay kapanıp silme modalı açılır.
-   Basılı tutma sürerken gelen tüm OK tekrarları yutulur (modaldaki düğmelere sızıp yanlışlıkla Sil/Vazgeç/Devam Et basmasın). */
-(function(){
-  if(window.__umitResumeLongOk) return; window.__umitResumeLongOk=true;
-  var HOLD=550, GAP=750;
-  var S={t0:0,tLast:0,card:null,done:false,tm:null,mode:''};
-  var keyupSeen=false, ctx=null;
-  function isOk(ev){ var k=ev.key,c=ev.keyCode; return k==='Enter'||k==='Select'||k==='OK'||k==='DPadCenter'||c===13||c===23||c===66||c===96||c===160; }
-  function cardOf(el){
-    var c=el&&el.closest?el.closest('[data-recent-idx]'):null;
-    return (c&&c.closest&&c.closest('.disc-row-resume'))?c:null;
-  }
-  function recOf(card){ try{ return discoverState.recent[parseInt(card.dataset.recentIdx,10)]||null; }catch(e){ return null; } }
-  function reset(){ clearTimeout(S.tm); S.tm=null; S.card=null; S.done=false; S.mode=''; }
-  function fire(){
-    var card=S.card; if(!card||S.done) return;
-    S.done=true; clearTimeout(S.tm); S.tm=null;
-    var rec=recOf(card); if(!rec) return;
-    ctx={idx:parseInt(card.dataset.recentIdx,10),scope:card.closest('#vodContinueRow')?'vodContinueRow':'discoverview'};
-    try{ var dm=document.getElementById('detailModal'); if(dm&&dm.style.display==='flex'&&typeof closeDetailModal==='function') closeDetailModal(); }catch(e){}
-    try{ if(navigator.vibrate) navigator.vibrate(30); }catch(e){}
-    openResumeDelModal(rec);
-    setTimeout(function(){ var b=document.querySelector('#resumeDelModal .rdm-btn'); if(b){ try{ b.focus({preventScroll:true}); }catch(e){} } },80);
-  }
-  window.addEventListener('keydown',function(ev){
-    if(!isOk(ev)) return;
-    var now=Date.now();
-    var stop=function(){ ev.preventDefault(); ev.stopImmediatePropagation(); };
-    if(S.card&&now-S.tLast>=GAP) reset();
-    /* süren basılı tutma: odak nerede olursa olsun OK tekrarlarını yut */
-    if(S.card){
-      S.tLast=now; stop();
-      if(S.mode==='store'&&!S.done&&now-S.t0>=HOLD) fire();
-      return;
-    }
-    var card=cardOf(document.activeElement);
-    if(!card||!recOf(card)) return;
-    S.card=card; S.t0=now; S.tLast=now; S.done=false;
-    if(keyupSeen){ S.mode='up'; stop(); S.tm=setTimeout(fire,HOLD); }
-    else{ S.mode='store'; }   /* ilk basış geçer: kısa basış eskisi gibi detayı açar */
-  },true);
-  window.addEventListener('keyup',function(ev){
-    if(!isOk(ev)) return;
-    keyupSeen=true;
-    if(S.mode==='up'&&S.card){
-      var c=S.card, done=S.done; reset();
-      ev.preventDefault(); ev.stopImmediatePropagation();
-      if(!done&&c.isConnected){ try{ c.click(); }catch(e){} }
-    }else if(S.mode==='store'){ S.tLast=Date.now(); }
-  },true);
-  /* modal kapanınca (Vazgeç / Sil / Geri) odak aynı sıradaki karta dönsün */
-  var _close=window.closeResumeDelModal;
-  if(typeof _close==='function'){
-    window.closeResumeDelModal=function(){
-      var r=_close.apply(this,arguments), c=ctx; ctx=null;
-      if(c) setTimeout(function(){
-        try{
-          var ae=document.activeElement, m=document.getElementById('resumeDelModal');
-          if(ae&&ae!==document.body&&!(m&&m.contains(ae))) return;
-          var scope=document.getElementById(c.scope); if(!scope) return;
-          var cards=scope.querySelectorAll('[data-recent-idx]'); if(!cards.length) return;
-          var t=cards[Math.min(c.idx,cards.length-1)];
-          if(t&&t.tabIndex>=0){ t.focus({preventScroll:true}); t.scrollIntoView({block:'nearest',inline:'nearest'}); }
-        }catch(e){}
-      },220);
-      return r;
-    };
-  }
-})();
-</script>
-<script id="umit-qr">
-/* Minimal QR kodu üreticisi (bayt modu, düzeltme seviyesi M, sürüm 1-10) — harici kütüphane gerektirmez */
-const UmitQR = (function () {
-  const ECC = [-1,10,16,26,18,24,16,18,22,22,26];
-  const BLK = [-1,1,1,1,2,2,4,4,4,5,5];
-  function rawModules(v) {
-    let r = (16 * v + 128) * v + 64;
-    if (v >= 2) { const n = Math.floor(v / 7) + 2; r -= (25 * n - 10) * n - 55; if (v >= 7) r -= 36; }
-    return r;
-  }
-  function gfMul(x, y) { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; }
-  function rsDiv(d) {
-    const r = new Array(d).fill(0); r[d - 1] = 1; let root = 1;
-    for (let i = 0; i < d; i++) { for (let j = 0; j < d; j++) { r[j] = gfMul(r[j], root); if (j + 1 < d) r[j] ^= r[j + 1]; } root = gfMul(root, 2); }
-    return r;
-  }
-  function rsRem(data, div) {
-    const r = div.map(() => 0);
-    data.forEach(b => { const f = b ^ r.shift(); r.push(0); div.forEach((c, i) => { r[i] ^= gfMul(c, f); }); });
-    return r;
-  }
-  function utf8(s) { return Array.from(unescape(encodeURIComponent(s)), c => c.charCodeAt(0)); }
-  function make(text) {
-    const bytes = utf8(text);
-    let ver = 1;
-    for (; ver <= 10; ver++) {
-      const cap = Math.floor(rawModules(ver) / 8) - ECC[ver] * BLK[ver];
-      if (4 + (ver < 10 ? 8 : 16) + bytes.length * 8 <= cap * 8) break;
-    }
-    if (ver > 10) return null;
-    const dataCap = Math.floor(rawModules(ver) / 8) - ECC[ver] * BLK[ver];
-    const bits = [];
-    const put = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1); };
-    put(4, 4); put(bytes.length, ver < 10 ? 8 : 16); bytes.forEach(b => put(b, 8));
-    put(0, Math.min(4, dataCap * 8 - bits.length));
-    while (bits.length % 8) bits.push(0);
-    for (let p = 0xEC; bits.length < dataCap * 8; p ^= 0xEC ^ 0x11) put(p, 8);
-    const data = [];
-    for (let i = 0; i < bits.length; i += 8) { let b = 0; for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j]; data.push(b); }
-    // bloklar + RS
-    const nb = BLK[ver], el = ECC[ver], raw = Math.floor(rawModules(ver) / 8);
-    const ns = nb - raw % nb, sl = Math.floor(raw / nb), div = rsDiv(el);
-    const blocks = []; let k = 0;
-    for (let i = 0; i < nb; i++) {
-      const dat = data.slice(k, k + sl - el + (i < ns ? 0 : 1)); k += dat.length;
-      const ecc = rsRem(dat, div);
-      if (i < ns) dat.push(0);
-      blocks.push(dat.concat(ecc));
-    }
-    const all = [];
-    for (let i = 0; i < blocks[0].length; i++) blocks.forEach((b, j) => { if (i !== sl - el || j >= ns) all.push(b[i]); });
-    // matris
-    const size = ver * 4 + 17;
-    const mod = Array.from({ length: size }, () => new Array(size).fill(false));
-    const fn = Array.from({ length: size }, () => new Array(size).fill(false));
-    const set = (x, y, d) => { mod[y][x] = d; fn[y][x] = true; };
-    for (let i = 0; i < size; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
-    [[3, 3], [size - 4, 3], [3, size - 4]].forEach(c => {
-      for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
-        const d = Math.max(Math.abs(dx), Math.abs(dy)), x = c[0] + dx, y = c[1] + dy;
-        if (x >= 0 && x < size && y >= 0 && y < size) set(x, y, d !== 2 && d !== 4);
-      }
-    });
-    let ap = [];
-    if (ver > 1) {
-      const n = Math.floor(ver / 7) + 2, step = Math.ceil((ver * 4 + 4) / (n * 2 - 2)) * 2;
-      ap = [6]; for (let p = size - 7; ap.length < n; p -= step) ap.splice(1, 0, p);
-    }
-    ap.forEach((cy, i) => ap.forEach((cx, j) => {
-      if ((i === 0 && j === 0) || (i === 0 && j === ap.length - 1) || (i === ap.length - 1 && j === 0)) return;
-      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
-    }));
-    const fmt = m => {
-      const d = (0 << 3) | m; let r = d;
-      for (let i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537);
-      const b = ((d << 10) | r) ^ 0x5412, g = i => ((b >>> i) & 1) !== 0;
-      for (let i = 0; i <= 5; i++) set(8, i, g(i));
-      set(8, 7, g(6)); set(8, 8, g(7)); set(7, 8, g(8));
-      for (let i = 9; i < 15; i++) set(14 - i, 8, g(i));
-      for (let i = 0; i < 8; i++) set(size - 1 - i, 8, g(i));
-      for (let i = 8; i < 15; i++) set(8, size - 15 + i, g(i));
-      set(8, size - 8, true);
-    };
-    fmt(0);
-    if (ver >= 7) {
-      let r = ver; for (let i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25);
-      const b = (ver << 12) | r;
-      for (let i = 0; i < 18; i++) { const d = ((b >>> i) & 1) !== 0, a = size - 11 + i % 3, c = Math.floor(i / 3); set(a, c, d); set(c, a, d); }
-    }
-    let i = 0;
-    for (let right = size - 1; right >= 1; right -= 2) {
-      if (right === 6) right = 5;
-      for (let v = 0; v < size; v++) for (let j = 0; j < 2; j++) {
-        const x = right - j, y = ((right + 1) & 2) === 0 ? size - 1 - v : v;
-        if (!fn[y][x] && i < all.length * 8) { mod[y][x] = ((all[i >>> 3] >>> (7 - (i & 7))) & 1) !== 0; i++; }
-      }
-    }
-    const MASK = [
-      (x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, (x, y) => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
-      (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0,
-      (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0
-    ];
-    const apply = m => { for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!fn[y][x] && MASK[m](x, y)) mod[y][x] = !mod[y][x]; };
-    const penalty = () => {
-      let p = 0, dark = 0;
-      const lines = [];
-      for (let y = 0; y < size; y++) { lines.push(mod[y].map(v => v ? '1' : '0').join('')); }
-      for (let x = 0; x < size; x++) { let s = ''; for (let y = 0; y < size; y++) s += mod[y][x] ? '1' : '0'; lines.push(s); }
-      lines.forEach(s => {
-        (s.match(/0+|1+/g) || []).forEach(r => { if (r.length >= 5) p += 3 + r.length - 5; });
-        ['10111010000', '00001011101'].forEach(pt => { let k = s.indexOf(pt); while (k >= 0) { p += 40; k = s.indexOf(pt, k + 1); } });
-      });
-      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-        if (mod[y][x]) dark++;
-        if (x < size - 1 && y < size - 1 && mod[y][x] === mod[y][x + 1] && mod[y][x] === mod[y + 1][x] && mod[y][x] === mod[y + 1][x + 1]) p += 3;
-      }
-      const t = size * size; p += (Math.ceil(Math.abs(dark * 20 - t * 10) / t) - 1) * 10;
-      return p;
-    };
-    let best = 0, bp = Infinity;
-    for (let m = 0; m < 8; m++) { apply(m); fmt(m); const p = penalty(); if (p < bp) { bp = p; best = m; } apply(m); }
-    apply(best); fmt(best);
-    return { size, mod };
-  }
-  // SVG üretir: beyaz zemin + 4 modül sessiz bölge, keskin kenarlı
-  function svg(text) {
-    const q = make(text); if (!q) return '';
-    const n = q.size + 8; let d = '';
-    for (let y = 0; y < q.size; y++) for (let x = 0; x < q.size; x++) if (q.mod[y][x]) d += 'M' + (x + 4) + ' ' + (y + 4) + 'h1v1h-1z';
-    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + n + ' ' + n + '" shape-rendering="crispEdges" role="img" aria-label="QR kod">' +
-      '<rect width="' + n + '" height="' + n + '" fill="#fff"/><path d="' + d + '" fill="#000"/></svg>';
-  }
-  return { make, svg };
-})();
-</script>
-<script id="umit-phonelink">
-/* ÜmitTV PhoneLink — TV tarafı (v2: modern arayüz, SVG ikonlar, kopyala butonları) */
-const PhoneLink = {
-  W: 'https://link.umittv.workers.dev',
-  K: 'umittv_phonelink',
-  timer: null,
-
-  IC: {
-    phone: '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18h2"/></svg>',
-    copy: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M5 15V6.5A2.5 2.5 0 0 1 7.5 4H16"/></svg>',
-    check: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
-    close: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
-    ext: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>',
-    link: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1"/><path d="M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></svg>'
-  },
-
-  css() {
-    if (document.getElementById('phonelink-css')) return;
-    const s = document.createElement('style');
-    s.id = 'phonelink-css';
-    s.textContent =
-      '#phonelink-modal{position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;padding:18px;' +
-      'background:rgba(8,5,3,.74);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);font-family:inherit;animation:plFade .18s ease}' +
-      '#phonelink-modal *{box-sizing:border-box}' +
-      '.pl-card{position:relative;width:100%;max-width:420px;padding:30px 20px 20px;border-radius:28px;text-align:center;color:#fff;' +
-      'background:linear-gradient(165deg,#2c1b0d 0%,#170f08 65%);border:1px solid rgba(251,146,60,.30);' +
-      'box-shadow:0 30px 80px rgba(0,0,0,.65),0 0 0 1px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.08);animation:plPop .24s cubic-bezier(.2,.9,.3,1.15)}' +
-      '.pl-x{position:absolute;top:12px;right:12px;width:38px;height:38px;border-radius:12px;border:0;display:flex;align-items:center;justify-content:center;' +
-      'background:rgba(255,255,255,.07);color:#e7d5c4;cursor:pointer}' +
-      '.pl-ico{width:58px;height:58px;margin:0 auto 12px;border-radius:18px;display:flex;align-items:center;justify-content:center;color:#fff;' +
-      'background:linear-gradient(135deg,#ea580c,#fb923c);box-shadow:0 10px 28px rgba(234,88,12,.45)}' +
-      '.pl-card h3{margin:0;font-size:19px;font-weight:800;letter-spacing:.2px}' +
-      '.pl-sub{margin:6px 0 18px;font-size:13px;color:#bfa995}' +
-      '.pl-lbl{margin:16px 0 8px;font-size:11px;font-weight:700;letter-spacing:2px;color:#d9a679;text-align:left}' +
-      '.pl-linkbox{padding:12px;border-radius:16px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.09)}' +
-      '.pl-linkrow{display:flex;align-items:center;gap:9px;padding:2px 4px 12px}' +
-      '.pl-linkrow>svg{flex:none;color:#fb923c}' +
-      '.pl-url{flex:1;min-width:0;text-align:left;font-size:15px;font-weight:700;color:#fff;text-decoration:none;word-break:break-all}' +
-      '.pl-btns{display:flex;gap:8px}.pl-btns .pl-btn{flex:1;white-space:nowrap}' +
-      '.pl-tiles{display:flex;gap:7px}' +
-      '.pl-tiles span{flex:1;min-width:0;height:62px;display:flex;align-items:center;justify-content:center;border-radius:14px;' +
-      'font-size:clamp(24px,8vw,32px);font-weight:900;font-variant-numeric:tabular-nums;background:rgba(255,255,255,.06);border:1px solid rgba(251,146,60,.35);' +
-      'box-shadow:inset 0 -2px 0 rgba(251,146,60,.5)}' +
-      '.pl-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:0;cursor:pointer;font:inherit;font-weight:700;color:#fff;' +
-      'transition:transform .12s,background .15s,box-shadow .15s}' +
-      '.pl-btn:active{transform:scale(.96)}' +
-      '.pl-btn.sm{padding:9px 12px;border-radius:12px;font-size:13px;background:rgba(251,146,60,.16);color:#fdba74}' +
-      '.pl-btn.big{width:100%;margin-top:10px;padding:14px;border-radius:16px;font-size:15px;background:linear-gradient(135deg,#ea580c,#f97316);box-shadow:0 8px 22px rgba(234,88,12,.35)}' +
-      '.pl-btn.ok{background:#16a34a!important;color:#fff!important;box-shadow:0 8px 22px rgba(22,163,74,.35)}' +
-      '.pl-btn:focus,.pl-x:focus{outline:3px solid #fde68a;outline-offset:2px;transform:scale(1.04)}' +
-      '.pl-cd{margin-top:12px;font-size:12px;color:#bfa995;font-variant-numeric:tabular-nums}' +
-      '.pl-stat{display:flex;align-items:center;justify-content:center;gap:9px;margin-top:18px;padding:11px 14px;border-radius:14px;font-size:13px;color:#cdb9a6;background:rgba(255,255,255,.04)}' +
-      '.pl-stat i{width:9px;height:9px;border-radius:50%;background:#fb923c;animation:plPulse 1.4s ease-in-out infinite}' +
-      '.pl-stat.ok{color:#86efac;background:rgba(22,163,74,.14)}.pl-stat.ok i{background:#22c55e;animation:none}' +
-      '.pl-qrbox{display:flex;flex-direction:column;align-items:center;gap:10px;margin:0 0 4px}' +
-      '.pl-qr{width:var(--plq,clamp(130px,min(58vw,32vh),360px));max-width:100%;aspect-ratio:1;padding:0;border-radius:18px;overflow:hidden;background:#fff;' +
-      'box-shadow:0 0 0 4px rgba(251,146,60,.55),0 14px 36px rgba(0,0,0,.55)}' +
-      '.pl-qr svg{display:block;width:100%;height:100%;image-rendering:pixelated}' +
-      '.pl-qrcap{font-size:13px;font-weight:700;color:#fdba74;letter-spacing:.3px}' +
-      '.pl-card{max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px);overflow-y:auto;scrollbar-width:none}.pl-card::-webkit-scrollbar{display:none}' +
-      '@media(max-width:759px) and (orientation:portrait){.pl-ico{display:none}.pl-card{padding:16px 14px 14px;border-radius:22px}' +
-      '.pl-card h3{font-size:17px;padding:0 34px}.pl-sub{margin:4px 0 10px;font-size:12px}.pl-lbl{margin:10px 0 6px}' +
-      '.pl-linkrow{padding:0 4px 8px}.pl-btn.sm{padding:7px 10px}.pl-tiles span{height:clamp(40px,6vh,56px);font-size:clamp(20px,6.5vw,28px)}' +
-      '.pl-btn.big{padding:11px;margin-top:8px}.pl-cd{margin-top:8px}.pl-stat{margin-top:10px;padding:8px 12px}}' +
-      '@media(orientation:landscape){.pl-card{max-width:min(860px,100%);padding:22px 24px 18px}' +
-      '.pl-body{display:grid;grid-template-columns:auto minmax(0,1fr);gap:28px;align-items:center;text-align:left}' +
-      '.pl-info .pl-lbl:first-child{margin-top:0}.pl-qrbox{margin:0}.pl-qr{--plq:var(--plq-l,clamp(120px,56vh,360px))}.pl-qr{width:var(--plq)}}' +
-      '@media(orientation:landscape) and (max-height:560px){.pl-ico,.pl-sub{display:none}.pl-card{padding:12px 18px 10px;border-radius:20px}' +
-      '.pl-card h3{font-size:16px;margin-bottom:8px}.pl-body{gap:18px}.pl-lbl{margin:8px 0 5px}.pl-linkrow{padding:0 4px 6px}' +
-      '.pl-btn.sm{padding:6px 10px}.pl-tiles span{height:40px;font-size:22px}.pl-btn.big{padding:9px;margin-top:6px}' +
-      '.pl-cd{margin-top:6px}.pl-stat{margin-top:8px;padding:6px 10px}.pl-qrcap{font-size:12px}.pl-x{top:6px;right:6px;width:32px;height:32px}}' +
-      '@keyframes plPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.7)}}' +
-      '@keyframes plFade{from{opacity:0}to{opacity:1}}' +
-      '@keyframes plPop{from{opacity:0;transform:translateY(14px) scale(.96)}to{opacity:1;transform:none}}';
-    document.head.appendChild(s);
-  },
-
-  // Kart ekrana (dikey/yatay fark etmez) sığmıyorsa QR'ı sığana kadar küçültür
-  fit() {
-    const card = document.querySelector('#phonelink-modal .pl-card'), q = document.getElementById('phonelink-qr');
-    if (!card || !q) return;
-    q.style.removeProperty('--plq'); q.style.removeProperty('width');
-    let w = q.offsetWidth, n = 0;
-    while (card.scrollHeight > card.clientHeight + 1 && w > 96 && n++ < 40) {
-      w -= 10; q.style.setProperty('--plq', w + 'px'); q.style.width = w + 'px';
-    }
-  },
-
-  saved() { try { return JSON.parse(localStorage.getItem(this.K)); } catch (e) { return null; } },
-
-  async newCode() {
-    const r = await fetch(this.W + '/api/code', { method: 'POST' });
-    const c = await r.json();
-    // 3 sn pay: TV, sunucudan önce yenilesin
-    c.exp = Date.now() + (c.ttl || 600) * 1000 - 3000;
-    localStorage.setItem(this.K, JSON.stringify(c));
-    return c;
-  },
-
-  fresh(c) { return !!(c && c.exp && Date.now() < c.exp); },
-
-  // Geri sayım; süre dolunca pull() yeni kod üretir
-  tick() {
-    const el = document.getElementById('pl-cd');
-    const c = this.saved();
-    if (!el || !c) return;
-    const s = Math.max(0, Math.ceil((c.exp - Date.now()) / 1000));
-    el.textContent = 'Kod ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + ' sonra yenilenir';
-    if (s <= 0 && !this._rot) { this._rot = true; Promise.resolve(this.pull()).finally(() => { this._rot = false; }); }
-  },
-
-  async pull() {
-    let c = this.saved();
-    if (!this.fresh(c)) { c = await this.newCode(); this.show(c); this.status('Yeni kod oluşturuldu', true); }
-    try {
-      const r = await fetch(this.W + '/api/pull?code=' + c.code + '&s=' + c.secret);
-      if (r.status === 404 || r.status === 403) { c = await this.newCode(); this.show(c); this.status('Yeni kod oluşturuldu', true); return; }
-      const d = await r.json();
-      if (d.items && d.items.length) this.apply(d.items);
-    } catch (e) { /* ağ yok, sonraki turda tekrar dener */ }
-  },
-
-  apply(items) {
-    let n = 0;
-    items.forEach(it => {
-      if (!it.url || pls.some(p => p.url === it.url)) return;   // aynı link varsa atla
-      pls.push({ name: it.name || 'Liste ' + (pls.length + 1), url: it.url, epg: it.epg || '',
-                 channels: [], epgData: {}, loaded: false });
-      n++;
-    });
-    if (!n) { this.status('Bu liste zaten ekli', true); return; }
-    actPl = pls.length - 1;
-    savePls(); renderSaved(); updLaunch();
-    toast(n + ' liste telefondan eklendi!', 'ok');
-    this.status(n + ' liste eklendi', true);
-  },
-
-  status(txt, ok) {
-    const s = document.getElementById('pl-stat');
-    if (!s) return;
-    s.className = 'pl-stat' + (ok ? ' ok' : '');
-    s.innerHTML = '<i></i><span></span>';
-    s.lastChild.textContent = txt;
-    if (ok) setTimeout(() => this.status('Telefondan bekleniyor…', false), 3500);
-  },
-
-  show(c) {
-    const el = document.getElementById('phonelink-code');
-    if (el) { el.innerHTML = ''; c.code.split('').forEach(ch => { const s = document.createElement('span'); s.textContent = ch; el.appendChild(s); }); }
-    const q = document.getElementById('phonelink-qr');
-    if (q) { try { q.innerHTML = UmitQR.svg(this.W + '/p?code=' + c.code); } catch (e) { q.innerHTML = ''; } }
-    const u = document.getElementById('phonelink-url');
-    if (u) { u.textContent = this.W.replace('https://', '') + '/p'; u.href = this.W + '/p?code=' + c.code; }
-    this.tick();
-  },
-
-  // Uygulamanın kumanda yöneticisi "üstte katman açık" bilgisini buradan alır;
-  // bunu bildirmezsek ok tuşları odağı arkadaki listeye kaçırır.
-  hook() {
-    const cur = window.__umitUiLayerOpen;
-    if (cur && cur.__pl) return;
-    const f = function () {
-      if (document.getElementById('phonelink-modal')) return true;
-      try { return cur ? !!cur() : false; } catch (e) { return false; }
-    };
-    f.__pl = true;
-    window.__umitUiLayerOpen = f;
-  },
-
-  key(ev) {
-    const m = document.getElementById('phonelink-modal');
-    if (!m) return;
-    const k = ev.key, c = ev.keyCode;
-    const back = k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || k === 'XF86Back' || k === 'Back' ||
-                 k === 'Backspace' || c === 4 || c === 27 || c === 8;
-    const ok = k === 'Enter' || k === 'Select' || k === 'OK' || k === 'DPadCenter' || c === 13 || c === 23 || c === 66;
-    const dir = (k === 'ArrowDown' || c === 20) ? 1 : (k === 'ArrowRight' || c === 22) ? 1 :
-                (k === 'ArrowUp' || c === 19) ? -1 : (k === 'ArrowLeft' || c === 21) ? -1 : 0;
-    if (!back && !ok && !dir) return;
-    ev.preventDefault(); ev.stopImmediatePropagation();
-    if (ev.repeat) return;
-    if (back) { this.close(); return; }
-    const list = ['pl-x', 'pl-cp-url', 'pl-open-url', 'pl-cp-code'].map(id => document.getElementById(id)).filter(Boolean);
-    let i = list.indexOf(document.activeElement);
-    if (ok) { (list[i] || list[list.length - 1]).click(); return; }
-    i = i < 0 ? list.length - 1 : Math.max(0, Math.min(list.length - 1, i + dir));
-    list[i].focus({ preventScroll: true });
-  },
-
-  link() { const c = this.saved(); return this.W + '/p' + (c ? '?code=' + c.code : ''); },
-
-  // Tarayıcıda aç; pencere engellenirse bağlantıyı panoya kopyalar
-  openUrl(btn) {
-    const u = this.link();
-    let w = null;
-    try { w = window.open(u, '_blank'); } catch (e) {}
-    if (w) { try { w.opener = null; } catch (_) {} }
-    else this.copy(u, btn);
-  },
-
-  async copy(text, btn) {
-    let ok = false;
-    try { await navigator.clipboard.writeText(text); ok = true; }
-    catch (e) {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = text; ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
-        document.body.appendChild(ta); ta.focus(); ta.select();
-        ok = document.execCommand('copy'); ta.remove();
-      } catch (_) {}
-    }
-    const old = btn.innerHTML, oldCls = btn.className;
-    btn.className = oldCls + (ok ? ' ok' : '');
-    btn.innerHTML = this.IC.check + '<span>' + (ok ? 'Kopyalandı' : 'Kopyalanamadı') + '</span>';
-    try { btn.focus({ preventScroll: true }); } catch (_) {}
-    setTimeout(() => { btn.className = oldCls; btn.innerHTML = old; }, 1600);
-  },
-
-  async open() {
-    if (document.getElementById('phonelink-modal')) return;
-    this.css();
-    this.hook();
-    let c = this.saved();
-    if (!this.fresh(c)) c = await this.newCode();
-    this._prev = document.activeElement;
-    const m = document.createElement('div');
-    m.id = 'phonelink-modal';
-    m.innerHTML =
-      '<div class="pl-card" role="dialog" aria-modal="true" aria-label="Telefondan liste ekle">' +
-        '<button class="pl-x" id="pl-x" aria-label="Kapat">' + this.IC.close + '</button>' +
-        '<div class="pl-ico">' + this.IC.phone + '</div>' +
-        '<h3>Telefondan Liste Ekle</h3>' +
-        '<div class="pl-sub">QR kodu telefonla okut, M3U linkini gönder (kod otomatik dolar)</div>' +
-        '<div class="pl-body"><div class="pl-qrbox"><div class="pl-qr" id="phonelink-qr"></div>' +
-          '<div class="pl-qrcap">Telefon kamerasıyla QR kodu okut</div></div><div class="pl-info">' +
-        '<div class="pl-lbl">YA DA ADRES</div>' +
-        '<div class="pl-linkbox"><div class="pl-linkrow">' + this.IC.link +
-          '<a class="pl-url" id="phonelink-url" target="_blank" rel="noopener" tabindex="-1"></a></div>' +
-          '<div class="pl-btns">' +
-            '<button class="pl-btn sm" id="pl-cp-url">' + this.IC.copy + '<span>Kopyala</span></button>' +
-            '<button class="pl-btn sm" id="pl-open-url">' + this.IC.ext + '<span>Tarayıcıda aç</span></button>' +
-          '</div></div>' +
-        '<div class="pl-lbl">TV KODU</div>' +
-        '<div class="pl-tiles" id="phonelink-code"></div>' +
-        '<button class="pl-btn big" id="pl-cp-code">' + this.IC.copy + '<span>Kodu kopyala</span></button>' +
-        '<div class="pl-cd" id="pl-cd"></div>' +
-        '<div class="pl-stat" id="pl-stat"><i></i><span>Telefondan bekleniyor…</span></div>' +
-        '</div></div>' +
-      '</div>';
-    document.body.appendChild(m);
-    this.show(c);
-    this._fit = () => this.fit();
-    window.addEventListener('resize', this._fit); window.addEventListener('orientationchange', this._fit);
-    setTimeout(this._fit, 30); setTimeout(this._fit, 300);
-
-    m.addEventListener('click', e => { if (e.target === m) this.close(); });
-    document.getElementById('pl-x').onclick = () => this.close();
-    // adres kopyalanırken kod otomatik dolu gelsin diye ?code= eklenir
-    document.getElementById('pl-cp-url').onclick = e => this.copy(this.link(), e.currentTarget);
-    document.getElementById('pl-open-url').onclick = e => this.openUrl(e.currentTarget);
-    document.getElementById('pl-cp-code').onclick = e =>
-      this.copy((this.saved() || c).code, e.currentTarget);
-    this._esc = e => this.key(e);
-    window.addEventListener('keydown', this._esc, true);
-
-    document.getElementById('pl-cp-code').focus();
-    this.pull();
-    this.timer = setInterval(() => this.pull(), 5000);   // sadece pencere açıkken yoklar
-    this.cd = setInterval(() => this.tick(), 1000);
-  },
-
-  close() {
-    clearInterval(this.timer); this.timer = null;
-    clearInterval(this.cd); this.cd = null;
-    if (this._esc) { window.removeEventListener('keydown', this._esc, true); this._esc = null; }
-    if (this._fit) { window.removeEventListener('resize', this._fit); window.removeEventListener('orientationchange', this._fit); this._fit = null; }
-    const m = document.getElementById('phonelink-modal');
-    if (m) m.remove();
-    // odağı açan butona geri ver (kumandayla devam edilebilsin)
-    const p = this._prev; this._prev = null;
-    if (p && document.contains(p)) { try { p.focus({ preventScroll: true }); } catch (_) {} }
-  }
-};
-
-</script>
-<script id="umit-vk-mode">
-/* ÜmitTV — Sanal klavye modu (Otomatik / Her zaman / Kapalı)
-   Cihazın kendi klavyesi açılıp odağı bozuyorsa "Her zaman" seç: tüm yazı kutularında
-   cihaz klavyesi bastırılır, uygulamanın sanal klavyesi açılır (dokunma/fare/OK fark etmez). */
-(function () {
-  var K = 'umitVk';                       // uygulamanın kendi anahtarı: '1' her zaman, '0' kapalı, yok = otomatik
-  var embedded = false; try { embedded = window.self !== window.top; } catch (e) { embedded = true; }
-  var noTouch = !(navigator.maxTouchPoints > 0);
-
-  function mode() { try { return localStorage.getItem(K); } catch (e) { return null; } }
-  // Otomatik modda dokunmatiği olmayan cihaz (TV kutusu) kumanda kullanıyor demektir
-  function auto() { return mode() === null && !embedded && noTouch; }
-  function force() { return mode() === '1' || auto(); }
-  function sync() { if (auto()) window.__umitRemoteSeen = true; }
-  sync();
-
-  function isTxt(t) {
-    if (!t || t.tagName !== 'INPUT') return false;
-    var ty = (t.type || 'text').toLowerCase();
-    return ['text', 'password', 'url', 'search', 'email', 'tel', 'number'].indexOf(ty) >= 0;
-  }
-  function inVk(t) { return !!(t.closest && t.closest('#umitVk')); }
-  // Salt-okunur + inputmode=none: cihaz klavyesi açılmaz. focusout'ta uygulama eski haline döndürür.
-  function lock(t) {
-    try {
-      t.setAttribute('inputmode', 'none');
-      if (!t.readOnly) { t.readOnly = true; t.__roRem = true; t.__vkRO = true; }
-    } catch (e) {}
-  }
-  function pre(e) { if (force() && isTxt(e.target) && !inVk(e.target)) lock(e.target); }
-  ['pointerdown', 'touchstart', 'mousedown'].forEach(function (n) { document.addEventListener(n, pre, true); });
-  document.addEventListener('focusin', pre, true);
-  document.addEventListener('click', function (e) {
-    if (!force()) return;
-    var t = e.target; if (!isTxt(t) || inVk(t)) return;
-    if (window.__umitVkOpen && window.__umitVkOpen()) return;
-    if (window.__umitVkShow) {
-      lock(t);
-      try { t.focus({ preventScroll: true }); } catch (_) {}
-      window.__umitVkShow(t);
-    }
-  }, true);
-
-  var LBL = { null: 'Otomatik', '1': 'Her zaman açık', '0': 'Kapalı' };
-  function label() {
-    var el = document.getElementById('vk-mode-lbl');
-    if (el) el.textContent = 'Sanal klavye: ' + LBL[mode()];
-  }
-  window.UmitVkMode = {
-    cycle: function () {
-      var next = mode() === null ? '1' : (mode() === '1' ? '0' : null);
-      try { if (next === null) localStorage.removeItem(K); else localStorage.setItem(K, next); } catch (e) {}
-      sync(); label();
-      try { toast('Sanal klavye: ' + LBL[next], 'info'); } catch (e) {}
-    }
-  };
-  label();
-})();
-
-</script>
-</body>
-</html>
- 
+   Kenarlık şeffaf yapılır (yükseklik değişmez, düzen kaymaz);                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          
