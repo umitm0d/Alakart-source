@@ -6048,6 +6048,22 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
   setInterval(function(){ if(!document.hidden&&streamOn()&&!layerOpen()) pushGuard(); },1200);
 })();
 </script>
+<script id="umit-series-prefetch">
+/* Dizi kartına dokunur dokunmaz (veya kumandayla 0,45 sn odaklanınca) get_series_info isteği başlar; detay
+   açıldığında liste çoğu zaman hazır olur. */
+(function(){
+  var tm=0;
+  function cardItem(t){
+    var c=t&&t.closest&&t.closest('.vcard'); if(!c||!c._item||c._isVod) return null; return c._item;
+  }
+  function go(t){ var it=cardItem(t); if(it&&window.xtPrefetchSeries) window.xtPrefetchSeries(it); }
+  document.addEventListener('pointerdown',function(e){ go(e.target); },true);
+  document.addEventListener('touchstart',function(e){ go(e.target); },{capture:true,passive:true});
+  function dwell(e){ clearTimeout(tm); var t=e.target; tm=setTimeout(function(){ go(t); },450); }
+  document.addEventListener('focusin',dwell,true);
+  document.addEventListener('mouseover',dwell,true);
+})();
+</script>
 <style id="umit-toast-fs-css">
 html.fs-fallback #toast,#app:fullscreen #toast,#app:-webkit-full-screen #toast{z-index:2147483000!important;top:calc(16px + env(safe-area-inset-top,0px))}
 html.fs-fallback #chKbMove{z-index:2147483000}
@@ -9561,7 +9577,7 @@ function xtHttpsUpgradeUrl(u){
   }catch(e){ return null; }
 }
 const _tvInIframe=(function(){try{return window.self!==window.top;}catch(e){return true;}})();
-async function xtFetchJSONNet(apiUrl,reader,tmoMs){
+async function xtFetchJSONNet(apiUrl,reader,tmoMs,stagOverride){
   const isDirectDomain = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
   // [fix] about:srcdoc iframe'de location.protocol 'about:' döner — vodDirectFirstOk ile aynı
   // yöntemle (isSecureContext) ölçülüyor ki gömülüyken mixed-content doğru algılansın.
@@ -9586,7 +9602,7 @@ async function xtFetchJSONNet(apiUrl,reader,tmoMs){
      takılırsa liste dakikalarca gelmezdi. Şimdi ilk istek hemen, ikincisi 3 sn'de ya da ilki
      hata verir vermez, üçüncüsü 7 sn'de PARALEL başlar; ilk başarılı yanıt kazanır, kalanlar iptal
      edilir. Her istek en fazla 60 sn sürer. */
-  const STAG=forceProxyFirst?[0,1500,5000]:[0,3000,7000], TMO=(tmoMs>0?tmoMs:60000);
+  const STAG=(stagOverride&&stagOverride.length>=3)?stagOverride:(forceProxyFirst?[0,1500,5000]:[0,3000,7000]), TMO=(tmoMs>0?tmoMs:60000);
   return await new Promise((resolve,reject)=>{
     let done=false, fails=0, lastErr=null; const started=[], ctrls=[], timers=[];
     const finish=(ok,v)=>{
@@ -9805,19 +9821,14 @@ async function xtLoadAll(xt){
    dizi kartına tıklanınca istek üstüne (lazy) çekilir — tüm dizilerin
    bölümlerini baştan indirmek gereksiz yavaşlığa yol açar. */
 const xtSerInfoCache=new Map(); // [fix: "Bölümler yükleniyor... takılıyor"] aynı dizi tekrar açılınca ağa gitme
-async function xtFetchSeriesInfo(xt,seriesId){
-  const ck=String(xt.host)+'|'+String(xt.user)+'|'+String(seriesId);
-  const hit=xtSerInfoCache.get(ck);
-  if(hit&&Date.now()-hit.at<10*60*1000) return hit.v;
-  const url=xtActionUrl(xt.host,xt.user,xt.pass,'get_series_info','series_id='+encodeURIComponent(seriesId));
-  // Eskiden her deneme 60 sn bekliyordu (ekran 'Bölümler yükleniyor...'da asılı kalıyordu).
-  // Şimdi 15 sn + bir kez daha 25 sn; olmazsa hata verilir ve 'Tekrar Dene' gösterilir.
-  let data=null, lastErr=null;
-  for(let a=0;a<2&&!data;a++){
-    try{ data=await xtFetchJSON(url,a===0?15000:25000); }
-    catch(err){ lastErr=err; vodDebugLog('get_series_info deneme '+(a+1)+' başarısız: '+(err&&err.message),'warn'); }
-  }
-  if(!data) throw (lastErr||new Error('Sunucu yanıt vermedi'));
+const xtSerInfoPending=new Map(); // sürmekte olan istekler (önden yükleme + modal aynı isteği paylaşır)
+/* [fix: "Bölümler yükleniyor'da kalıyor, hemen yüklesin"]
+   KÖK NEDEN: Büyük dizilerin (ör. Chicago P.D.) get_series_info yanıtı sunucudan yavaş geliyor; eski kod her
+   denemeyi 15 sn'de İPTAL edip baştan başlıyordu (konsoldaki AbortError'lar) — yani yavaş ama çalışan istek hiç
+   bitemiyordu. ÇÖZÜM: (1) üç yol (doğrudan/proxy1/proxy2) 0-0,5-1,2 sn'de neredeyse aynı anda yarışır ve istekler
+   45 sn'ye kadar iptal edilmeden beklenir; (2) sonuç kalıcı önbelleğe (IndexedDB) yazılır — daha önce açılan dizi
+   ANINDA gelir, güncellemesi arka planda yapılır; (3) karta dokunur dokunmaz / odaklanınca istek önceden başlar. */
+function xtParseSeriesInfo(xt,data){
   const baseUrl=xtNormHost(xt.host);
   const xtAbsUrl=(u)=>{
     if(!u) return '';
@@ -9845,10 +9856,59 @@ async function xtFetchSeriesInfo(xt,seriesId){
     }));
     seasonsOut.push({season:parseInt(seasonNum,10),episodes:list});
   });
-  const __serRes={seasons:seasonsOut, info:data&&data.info||{}};
-  if(seasonsOut.length) xtSerInfoCache.set(ck,{at:Date.now(),v:__serRes});
-  return __serRes;
+  return {seasons:seasonsOut, info:data&&data.info||{}};
 }
+function xtSerKey(xt,seriesId){ return String(xt.host)+'|'+String(xt.user)+'|'+String(seriesId); }
+function xtSerInfoNet(xt,seriesId){
+  const ck=xtSerKey(xt,seriesId);
+  let p=xtSerInfoPending.get(ck); if(p) return p;
+  p=(async()=>{
+    const url=xtActionUrl(xt.host,xt.user,xt.pass,'get_series_info','series_id='+encodeURIComponent(seriesId));
+    let data=null, lastErr=null;
+    for(let a=0;a<2&&!data;a++){
+      try{ data=await xtFetchJSONNet(url,undefined,a===0?45000:60000,[0,500,1200]); }
+      catch(err){ lastErr=err; vodDebugLog('get_series_info deneme '+(a+1)+' başarısız: '+(err&&err.message),'warn'); }
+    }
+    if(!data) throw (lastErr||new Error('Sunucu yanıt vermedi'));
+    const res=xtParseSeriesInfo(xt,data);
+    if(res.seasons.length){ xtSerInfoCache.set(ck,{at:Date.now(),v:res}); try{ xtcSet('serinfo|'+ck,res); }catch(e){} }
+    return res;
+  })();
+  xtSerInfoPending.set(ck,p);
+  const clr=()=>{ xtSerInfoPending.delete(ck); };
+  p.then(clr,clr);
+  return p;
+}
+async function xtFetchSeriesInfo(xt,seriesId,onFresh){
+  const ck=xtSerKey(xt,seriesId);
+  const hit=xtSerInfoCache.get(ck);
+  if(hit&&Date.now()-hit.at<10*60*1000) return hit.v;       // taze bellek önbelleği
+  let stale=hit?hit.v:null;
+  if(!stale && !window.__xtNoCache){                         // kalıcı önbellek (önceki oturumlardan)
+    try{
+      const c=await xtcGet('serinfo|'+ck);
+      if(c&&c.v&&c.v.seasons&&c.v.seasons.length&&Date.now()-c.at<30*24*3600*1000) stale=c.v;
+    }catch(e){}
+  }
+  const net=xtSerInfoNet(xt,seriesId);
+  if(stale){                                                 // anında göster, arkadan güncelle
+    net.then(v=>{ try{ onFresh&&onFresh(v,stale); }catch(e){} }).catch(()=>{});
+    return stale;
+  }
+  return net;
+}
+/* Karta dokunulunca / odaklanınca (kumanda) bölüm listesini önceden istemeye başla */
+window.xtPrefetchSeries=function(item){
+  try{
+    if(!item||item.m3uSeasons||typeof curXtream==='undefined'||!curXtream) return;
+    const ck=xtSerKey(curXtream,item.id), hit=xtSerInfoCache.get(ck);
+    if((hit&&Date.now()-hit.at<10*60*1000)||xtSerInfoPending.has(ck)) return;
+    xtcGet('serinfo|'+ck).then(c=>{
+      if(c&&c.v&&c.v.seasons&&c.v.seasons.length&&Date.now()-c.at<10*60*1000) return;   // taze kopya zaten var
+      xtSerInfoNet(curXtream,item.id).catch(()=>{});
+    }).catch(()=>{});
+  }catch(e){}
+};
 
 /* "Hesabı Kontrol Et" — kullanıcı bilgisini çekip aktif/maksimum eşzamanlı
    bağlantı sayısını (kaç kişi ile sınırlı) ve hesap durumunu gösterir. */
@@ -14491,7 +14551,15 @@ function svSeriesModalInit(item,myToken){
   (async()=>{
     if(item.m3uSeasons) return {seasons:item.m3uSeasons,info:{}};
     if(!curXtream) throw new Error('Bölüm bilgisi bu kaynak türü için desteklenmiyor');
-    return await xtFetchSeriesInfo(curXtream,item.id);
+    return await xtFetchSeriesInfo(curXtream,item.id,(v,old)=>{
+      /* arka plan güncellemesi: bölüm sayısı değiştiyse açık listeyi yenile */
+      if(!svCtx||myToken!==dmFetchToken||!openSeries) return;
+      const cnt=x=>(x&&x.seasons||[]).reduce((n,z)=>n+((z.episodes||[]).length),0);
+      if(cnt(v)===cnt(old)) return;
+      const act=openSeries.active;
+      svCtx.xt=v; openSeries={series:item,seasons:v.seasons,info:v.info||{}};
+      renderSeriesDetail(act!=null?act:(v.seasons.length?v.seasons[0].season:1));
+    });
   })().then(r=>{
     if(!svCtx||myToken!==dmFetchToken) return;
     svCtx.xt=r;
