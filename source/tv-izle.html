@@ -770,6 +770,127 @@ window.__umitPatchHlsLite=function(){
 })();
 </script>
 <meta charset="UTF-8">
+<script id="umit-persist-order">
+/* [istek: "Kategori/kanal sıralaması uygulama kapanıp açılınca kayboluyor; IndexedDB + çerezlere de kaydet"]
+   Sıralama anahtarları her yazıldığında localStorage'a ek olarak IndexedDB'ye ve (küçükse) çereze yansıtılır.
+   Açılışta localStorage boşsa önce çerezden (senkron), sonra IndexedDB'den (asenkron) geri yüklenir;
+   IndexedDB'den bir şey geri geldiyse sayfa BİR kez yenilenir ki uygulama kayıtlı sırayla başlasın. */
+(function(){
+  if(window.__umitPersistOrder) return; window.__umitPersistOrder=true;
+  var KEYS=['umittv_cat_order','umittv_vcat_order','umittv_ch_sort','umittv_ch_sortn','umittv_ch_numov','umittv_ch_numovn','umittv_user_cats','umittv_ch_actnav'];
+  var DB='umittv_persist', ST='kv', db=null, dbQ=[];
+  function isKey(k){ return KEYS.indexOf(k)>=0; }
+  var ls; try{ ls=window.localStorage; ls.getItem('x'); }catch(e){ ls=null; }
+  /* ---- çerez (senkron, ~3.5KB'a kadar) ---- */
+  function ckName(k){ return 'ut_'+k.replace('umittv_',''); }
+  function ckSet(k,v){ try{
+    var enc=encodeURIComponent(v);
+    if(enc.length>3500){ ckDel(k); return; }
+    document.cookie=ckName(k)+'='+enc+'; max-age=315360000; path=/; SameSite=Lax';
+  }catch(e){} }
+  function ckDel(k){ try{ document.cookie=ckName(k)+'=; max-age=0; path=/'; }catch(e){} }
+  function ckGet(k){ try{
+    var n=ckName(k)+'=', p=document.cookie.split(';');
+    for(var i=0;i<p.length;i++){ var c=p[i].replace(/^\s+/,''); if(c.indexOf(n)===0) return decodeURIComponent(c.slice(n.length)); }
+  }catch(e){} return null; }
+  /* ---- IndexedDB ---- */
+  function openDb(cb){
+    try{
+      var r=indexedDB.open(DB,1);
+      r.onupgradeneeded=function(){ try{ r.result.createObjectStore(ST); }catch(e){} };
+      r.onsuccess=function(){ db=r.result; cb&&cb(db); };
+      r.onerror=r.onblocked=function(){ cb&&cb(null); };
+    }catch(e){ cb&&cb(null); }
+  }
+  function idbPut(k,v){ if(!db){ dbQ.push([k,v]); return; }
+    try{ var t=db.transaction(ST,'readwrite'); if(v==null) t.objectStore(ST).delete(k); else t.objectStore(ST).put(v,k); }catch(e){} }
+  function mirror(k){ if(!ls||!isKey(k)) return; var v=null; try{ v=ls.getItem(k); }catch(e){}
+    if(v==null){ ckDel(k); idbPut(k,null); } else { ckSet(k,v); idbPut(k,v); } }
+  function mirrorAll(){ KEYS.forEach(function(k){ if(!ready){ try{ if(ls.getItem(k)==null) return; }catch(e){ return; } } mirror(k); }); }
+  /* ---- localStorage yazımlarını yakala ---- */
+  try{
+    var P=Storage.prototype, sI=P.setItem, rI=P.removeItem, cl=P.clear;
+    P.setItem=function(k,v){ var r=sI.apply(this,arguments); try{ if(this===ls&&isKey(String(k))) mirror(String(k)); }catch(e){} return r; };
+    P.removeItem=function(k){ var r=rI.apply(this,arguments); try{ if(this===ls&&isKey(String(k))) mirror(String(k)); }catch(e){} return r; };
+    P.clear=function(){ var r=cl.apply(this,arguments); try{ if(this===ls) mirrorAll(); }catch(e){} return r; };
+  }catch(e){}
+  /* ---- açılışta geri yükleme ---- */
+  var restored=false, ready=false;
+  if(ls){
+    KEYS.forEach(function(k){ try{
+      if(ls.getItem(k)===null){ var c=ckGet(k); if(c!=null){ ls.setItem(k,c); restored=true; } }
+    }catch(e){} });
+  }
+  openDb(function(d){
+    if(!d){ ready=true; return; }
+    var q=dbQ; dbQ=[];
+    try{
+      var t=d.transaction(ST,'readonly'), s=t.objectStore(ST), got={}, pend=KEYS.length;
+      KEYS.forEach(function(k){
+        var g=s.get(k);
+        g.onsuccess=function(){ if(g.result!=null) got[k]=g.result; if(--pend===0) fin(); };
+        g.onerror=function(){ if(--pend===0) fin(); };
+      });
+      function fin(){
+        var need=false;
+        if(ls){ Object.keys(got).forEach(function(k){ try{
+          if(ls.getItem(k)===null){ ls.setItem(k,got[k]); need=true; }
+        }catch(e){} }); }
+        q.forEach(function(x){ idbPut(x[0],x[1]); });   /* bekleyen yazımlar */
+        ready=true; mirrorAll();                         /* localStorage'daki güncel hali IDB+çereze yaz */
+        if(need){
+          var done=false; try{ done=sessionStorage.getItem('umit_persist_rl')==='1'; sessionStorage.setItem('umit_persist_rl','1'); }catch(e){}
+          if(!done){ try{ location.reload(); }catch(e){} }
+        }
+      }
+    }catch(e){}
+  });
+  /* ---- periyodik / kapanırken yedekle ---- */
+  try{ setInterval(mirrorAll,10000); }catch(e){}
+  window.addEventListener('pagehide',mirrorAll);
+  document.addEventListener('visibilitychange',function(){ if(document.visibilityState==='hidden') mirrorAll(); });
+  try{ if(navigator.storage&&navigator.storage.persist) navigator.storage.persist(); }catch(e){}
+})();
+</script>
+<style id="umit-actnav-css">
+#chActNavBtn{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex-shrink:0;}
+#chActNavBtn .chan-tick{width:15px;height:15px;border-radius:4px;border:2px solid currentColor;display:inline-block;position:relative;flex-shrink:0;box-sizing:border-box;}
+#chActNavBtn.on .chan-tick{background:var(--acc,#f97316);border-color:var(--acc,#f97316);}
+#chActNavBtn.on .chan-tick::after{content:"";position:absolute;left:3px;top:0;width:4px;height:8px;border:solid var(--on-acc,#fff);border-width:0 2px 2px 0;transform:rotate(45deg);}
+</style>
+<script id="umit-actnav">
+/* [istek: "Kumanda ile kanal değiştirirken alt butonlara gitmesin; kanal listesinin üzerine 'alt butonları kullan' özelliği (tikli = şimdiki gibi, tiksiz = kumanda sadece kanalları gezsin)"]
+   Tikli (varsayılan): kumandada → / OK ile kartın alt butonlarına (bilgi/düzenle/kategori/EPG/favori) girilir.
+   Tiksiz: bu butonlar kumanda gezinmesinden çıkar (usable() false döner, tabindex=-1); dokunma/fare ile yine çalışırlar. */
+(function(){
+  var KEY='umittv_ch_actnav';
+  function read(){ try{ return localStorage.getItem(KEY)!=='0'; }catch(e){ return true; } }
+  window.__chActNavOff=!read();
+  window.__chActTab=function(){ return window.__chActNavOff?'-1':'0'; };
+  function paint(){
+    var on=!window.__chActNavOff;
+    document.documentElement.classList.toggle('umit-actnav-off',!on);
+    var b=document.getElementById('chActNavBtn');
+    if(b){ b.classList.toggle('on',on); b.setAttribute('aria-checked',on?'true':'false');
+      b.title=on?'Açık: kumanda kartların alt butonlarına girer (kapatmak için tıkla)':'Kapalı: kumanda sadece kanalları gezer (açmak için tıkla)'; }
+    var t=window.__chActTab();
+    document.querySelectorAll('#chlist .chi-act-btn:not(.chi-drag-h)').forEach(function(x){ x.setAttribute('tabindex',t); });
+  }
+  window.toggleChActNav=function(){
+    window.__chActNavOff=!window.__chActNavOff;
+    try{ localStorage.setItem(KEY,window.__chActNavOff?'0':'1'); }catch(e){}
+    var ae=document.activeElement;
+    paint();
+    /* odak kapanan bir alt butondaysa karta dön */
+    try{ if(window.__chActNavOff&&ae&&ae.classList&&ae.classList.contains('chi-act-btn')){
+      var c=ae.closest('.chi'); if(c) c.focus({preventScroll:true}); } }catch(e){}
+    try{ if(typeof toast==='function') toast(window.__chActNavOff?'Alt butonlar kumandada kapalı':'Alt butonlar kumandada açık','ok'); }catch(e){}
+  };
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',paint); else paint();
+})();
+</script>
+
+
 <script>
 /* [fix: "ÜmitMod Store içinde son izlenen kanal/kaldığı yerden devam
    hatırlanmıyor, her açılışta sıfırlanıyor"]
@@ -6158,6 +6279,7 @@ html.tv-device #tvxSeek,html.perf-lite #tvxSeek,html.umit-lite #tvxSeek{backgrou
           <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></svg>
         </button>
         <button id="chViewToggle" class="chvt-btn" onclick="toggleChView()" title="Görünümü Değiştir"></button>
+        <button id="chActNavBtn" class="chvt-btn on" type="button" role="checkbox" aria-checked="true" onclick="toggleChActNav()" title="Alt butonları kumandada kullan"><span class="chan-tick"></span><span>Alt Butonlar</span></button>
         <button id="fsQuickPlBtn" class="chvt-btn" onclick="toggleFsQuickPlMenu()" title="Hızlı Liste Değiştir" style="display:none;">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v2H4V6zm0 5h16v2H4v-2zm0 5h10v2H4v-2z"/></svg>
           <span id="fsQuickPlLabel">Liste</span>
@@ -12301,12 +12423,12 @@ function chCreatePoolRow(){
       <div class="chi-n"></div>
       <div class="ltag" data-ltag>CANLI</div>
       <div class="chi-actions">
-        <button class="chi-act-btn chi-drag-h" data-act="drag" tabindex="0" title="Sırala (kumanda: OK ile taşıma modu)" aria-label="Sırala"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 4h2v2H9V4zm4 0h2v2h-2V4zM9 9h2v2H9V9zm4 0h2v2h-2V9zm-4 5h2v2H9v-2zm4 0h2v2h-2v-2zm-4 5h2v2H9v-2zm4 0h2v2h-2v-2z"/></svg></button>
-        <button class="chi-act-btn" data-act="recdel" tabindex="0" title="Son izlenenlerden sil" style="display:none;"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
-        <button class="chi-act-btn" data-act="rename" tabindex="0" title="Yeniden Adlandır">${SVG_PENCIL}</button>
-        <button class="chi-act-btn" data-act="catpick" tabindex="0" title="Kategoriye Ekle">${SVG_FOLDER}</button>
-        <button class="chi-act-btn" data-act="epg" tabindex="0" title="Yayın Rehberi (EPG)">${SVG_EPG_ICO}</button>
-        <button class="chi-act-btn chi-fav" data-act="fav" tabindex="0" title="Favoriye ekle">
+        <button class="chi-act-btn chi-drag-h" data-act="drag" tabindex="${window.__chActTab?window.__chActTab():0}" title="Sırala (kumanda: OK ile taşıma modu)" aria-label="Sırala"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M9 4h2v2H9V4zm4 0h2v2h-2V4zM9 9h2v2H9V9zm4 0h2v2h-2V9zm-4 5h2v2H9v-2zm4 0h2v2h-2v-2zm-4 5h2v2H9v-2zm4 0h2v2h-2v-2z"/></svg></button>
+        <button class="chi-act-btn" data-act="recdel" tabindex="${window.__chActTab?window.__chActTab():0}" title="Son izlenenlerden sil" style="display:none;"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
+        <button class="chi-act-btn" data-act="rename" tabindex="${window.__chActTab?window.__chActTab():0}" title="Yeniden Adlandır">${SVG_PENCIL}</button>
+        <button class="chi-act-btn" data-act="catpick" tabindex="${window.__chActTab?window.__chActTab():0}" title="Kategoriye Ekle">${SVG_FOLDER}</button>
+        <button class="chi-act-btn" data-act="epg" tabindex="${window.__chActTab?window.__chActTab():0}" title="Yayın Rehberi (EPG)">${SVG_EPG_ICO}</button>
+        <button class="chi-act-btn chi-fav" data-act="fav" tabindex="${window.__chActTab?window.__chActTab():0}" title="Favoriye ekle">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
         </button>
       </div>
@@ -18106,6 +18228,7 @@ function closeFmtModal(){
   }
   function usable(el,ignoreOpacity,cache){
     if(!el||!el.isConnected) return false;
+    if(window.__chActNavOff&&el.classList&&el.classList.contains('chi-act-btn')&&el.closest&&el.closest('#chlist')) return false;
     const r=el.getBoundingClientRect(); if(r.width<=0||r.height<=0) return false;
     if(cache) return chainOk(el,ignoreOpacity,cache);
     for(let n=el,i=0;n&&n!==document.documentElement&&i<40;n=n.parentElement,i++){
