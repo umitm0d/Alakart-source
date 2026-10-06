@@ -1,6 +1,21 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script id="umit-abort-quiet">
+/* [fix: konsolda sürekli "DOMException AbortError: The user aborted a request"]
+   Yarışan proxy/direct istekleri, zaman aşımı ve kullanıcı geçişlerinde iptal edilen fetch'ler
+   yakalanmadan kalıp "Uncaught (in promise)" olarak basılıyordu. İptal bir hata değil,
+   beklenen durum: sessizce yut. Gerçek hatalar etkilenmez. */
+(function(){
+  function isAbort(r){ try{ return !!r && (r.name==='AbortError' || (r.code===20 && /abort/i.test(String(r.message||r.name||'')))); }catch(e){ return false; } }
+  window.addEventListener('unhandledrejection',function(ev){
+    if(isAbort(ev.reason)){ ev.preventDefault(); ev.stopImmediatePropagation(); }
+  },true);
+  window.addEventListener('error',function(ev){
+    if(isAbort(ev.error)){ ev.preventDefault(); ev.stopImmediatePropagation(); }
+  },true);
+})();
+</script>
 <script id="umit-hist-depth">
 /* [istek: "Store Dön → Store'a dönünce bütün geri geçmişini sil"] Bu sayfa Store içindeki iframe'de history.pushState ile
    (tam ekran/katman/Geri koruma girdileri) üst sayfanın geçmişine girdi ekliyor; Store bunları sayamıyordu. Her pushState
@@ -10350,6 +10365,7 @@ const SXE_RE=/\bS\s*(\d{1,2})\s*[\s.:xXeEbB]{0,2}\s*(?:B|E)\s*(\d{1,3})\b/i;
    çalışır; "Bölüm" kelimesi 'ü' ile bittiği için sonundaki \b HİÇBİR ZAMAN eşleşmiyordu ("N. Bölüm" kalıbı ölüydü).
    Harf-sonrası kontrolü Türkçe harfleri de kapsayan lookahead ile değiştirildi. */
 const BOLUM_ONLY_RE=/(\d{1,4})\s*\.?\s*Bölüm(?![A-Za-zÇĞİıÖŞÜçğöşü])|(?<![A-Za-zÇĞİıÖŞÜçğöşü])Bölüm\s*(\d{1,4})\b/i;
+const KEYEP_RE=/^(.+?)\s*[-–—:]?\s*(?:(\d{1,2})\s*\.?\s*Sezon\s*[-–—:]?\s*)?(Özel|Ozel|İlk|Ilk|Son|Final|Sezon\s*Final[i]?)\s*Bölüm(?:ü)?(?![A-Za-zÇĞİıÖŞÜçğöşü])\s*(\d{1,3})?\s*$/i;
 const SEZON_RE=/^(.+?)\s*[-–—:]\s*(?:(\d{1,2})\s*\.\s*Sezon|Sezon\s*(\d{1,2}))(?:\s*[-–—:]\s*(.+))?$/i;
 /* [fix: \"Bazı diziler canlı yayında görünüyor\"] \"Supergirl - 2.S Dublaj - Pilot\",
    \"Rick and Morty - 6.S Altyazı - ...\" kalıbı (sezon numarası ÖNCE, \"S\" harfi
@@ -10359,6 +10375,19 @@ const SEZON_S_RE=/^(.+?)\s*[-–—:]\s*(\d{1,2})\s*\.?\s*S(?:ezon)?(?![A-Za-zÇ
 function matchSeasonEpisode(name,group){
   const m=name.match(SXE_RE);
   if(m) return {season:parseInt(m[1],10),episode:parseInt(m[2],10)};
+  /* [istek: "Özel Bölüm / İlk Bölüm / Son Bölüm / Final Bölüm yazanları dizi olarak ekle"]
+     İlk → 1. Bölüm, Son/Final → sezonun EN SON bölümü, Özel → ayrı "<Dizi> - Özel" kartı (listenin başında). */
+  if(!isFilmGroup(group)){
+    const kn=name.replace(/\s*⭐\s*[\d.]+\s*$/,'').trim().match(KEYEP_RE);
+    if(kn){
+      const w=kn[3].toLocaleLowerCase('tr-TR').replace(/\s+/g,'');
+      const kind=/^(özel|ozel)/.test(w)?'ozel':(/^(ilk|ılk)/.test(w)?'ilk':'son');
+      const sz=kn[2]?parseInt(kn[2],10):0;
+      const base=kn[1].trim().replace(/\s*[-–—:]\s*$/,'');
+      if(kind==='ozel') return {season:1,episode:0,auto:true,kind:'ozel',seriesName:base+' - Özel',title:'Özel Bölüm'+(kn[4]?' '+kn[4]:'')};
+      return {season:sz||(kind==='ilk'?1:0),episode:kind==='ilk'?1:0,explicit:true,kind:kind,seriesName:base};
+    }
+  }
   // [istek: "bazı dizileri 2 kere kartlıyor" — "Ziyaretçiler: Bölüm 3 -
   // The Strangers: Chapter 3" gibi FİLM başlıkları, içinde geçen "Bölüm N"
   // kelimesi yüzünden yanlışlıkla dizi bölümü sanılıp hem VOD hem dizi
@@ -10439,11 +10468,14 @@ function splitEmbedVodFromChannels(chs){
       }
       const s=seriesMap.get(key);
       if(!s.poster && c.logo) s.poster=c.logo;
+      if(se.kind==='ilk'){ (s.firsts||(s.firsts=[])).push({season:se.season,id:'m3u_ep_'+i,url:c.url}); return; }
+      if(se.kind==='son'){ (s.finals||(s.finals=[])).push({season:se.season,id:'m3u_ep_'+i,url:c.url}); return; }
       if(!s.seasons.has(se.season)) s.seasons.set(se.season,[]);
+      if(se.kind==='ozel') s.ozel=true;
       if(se.auto) se.episode=s.seasons.get(se.season).length+1;
       s.seasons.get(se.season).push({
         id:'m3u_ep_'+i,
-        title:se.auto&&se.title?se.title:'Bölüm '+se.episode,
+        title:se.kind==='ozel'?('Özel Bölüm '+se.episode):(se.auto&&se.title?se.title:'Bölüm '+se.episode),
         episode_num:se.episode,
         season:se.season,
         url:c.url
@@ -10462,7 +10494,27 @@ function splitEmbedVodFromChannels(chs){
       live.push(c);
     }
   });
-  const series=Array.from(seriesMap.values()).map(s=>({
+  /* Son/Final bölümleri: sezonun (belirtilmediyse en son sezonun) en sonuna, bir sonraki bölüm numarasıyla ekle */
+  seriesMap.forEach(s=>{
+    if(s.firsts) s.firsts.forEach(f=>{
+      if(!s.seasons.has(f.season)) s.seasons.set(f.season,[]);
+      const l=s.seasons.get(f.season);
+      if(!l.some(x=>x.episode_num===1)) l.push({id:f.id,title:'Bölüm 1',episode_num:1,season:f.season,url:f.url});
+    });
+  });
+  seriesMap.forEach(s=>{
+    if(!s.finals) return;
+    s.finals.forEach(f=>{
+      let sn=f.season; if(!sn){ const ks=Array.from(s.seasons.keys()); sn=ks.length?Math.max.apply(null,ks):1; }
+      if(!s.seasons.has(sn)) s.seasons.set(sn,[]);
+      const l=s.seasons.get(sn); const n=l.reduce((m,x)=>Math.max(m,x.episode_num||0),0)+1;
+      l.push({id:f.id,title:'Bölüm '+n+' (Final)',episode_num:n,season:sn,url:f.url});
+    });
+  });
+  /* Özel kartlar listenin en başında */
+  const _all=Array.from(seriesMap.values());
+  const _ordered=_all.filter(x=>x.ozel).concat(_all.filter(x=>!x.ozel));
+  const series=_ordered.map(s=>({
     id:s.id,
     name:s.name,
     poster:s.poster,
