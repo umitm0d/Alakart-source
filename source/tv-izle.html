@@ -9577,7 +9577,7 @@ function xtHttpsUpgradeUrl(u){
   }catch(e){ return null; }
 }
 const _tvInIframe=(function(){try{return window.self!==window.top;}catch(e){return true;}})();
-async function xtFetchJSONNet(apiUrl,reader,tmoMs,stagOverride){
+async function xtFetchJSONNet(apiUrl,reader,tmoMs,stagOverride,trace){
   const isDirectDomain = DIRECT_DOMAINS.some(d=>apiUrl.includes(d));
   // [fix] about:srcdoc iframe'de location.protocol 'about:' döner — vodDirectFirstOk ile aynı
   // yöntemle (isSecureContext) ölçülüyor ki gömülüyken mixed-content doğru algılansın.
@@ -9613,18 +9613,22 @@ async function xtFetchJSONNet(apiUrl,reader,tmoMs,stagOverride){
     const run=(k)=>{
       if(done||started[k]||!attempts[k]) return; started[k]=true;
       const {label,fn}=attempts[k]; const ac=new AbortController(); ctrls.push(ac);
+      try{ trace&&trace(label,'bekliyor'); }catch(_){}
       const to=setTimeout(()=>{ try{ac.abort();}catch(e){} },TMO); timers.push(to);
       (async()=>{
         try{
           const r=await fn(ac.signal);
+          try{ trace&&trace(label,'indiriyor'); }catch(_){}
           if(!r.ok){ vodDebugLog('xtFetchJSON['+label+']: HTTP '+r.status+' → '+apiUrl,'warn'); throw new Error('HTTP '+r.status); }
           const j=await (reader?reader(r):r.json());
           if(done) return;
           vodDebugLog('xtFetchJSON['+label+']: başarılı','info');
+          try{ trace&&trace(label,'tamam'); }catch(_){}
           finish(true,j);
         }catch(err){
           if(done) return;
           vodDebugLog('xtFetchJSON['+label+']: HATA '+(err&&err.message?err.message:err),'error');
+          try{ trace&&trace(label,(err&&err.name==='AbortError')?'zaman aşımı':String(err&&err.message||err).slice(0,40)); }catch(_){}
           lastErr=err; fails++;
           if(fails>=attempts.length) finish(false,new Error(lastErr?lastErr.message:'Sunucuya ulaşılamadı'));
           else{ for(let q=0;q<attempts.length;q++){ if(!started[q]){ run(q); break; } } }
@@ -9859,19 +9863,34 @@ function xtParseSeriesInfo(xt,data){
   return {seasons:seasonsOut, info:data&&data.info||{}};
 }
 function xtSerKey(xt,seriesId){ return String(xt.host)+'|'+String(xt.user)+'|'+String(seriesId); }
+const xtSerTrace=new Map();   // ck -> {t0,routes:{label:durum},note}
 function xtSerInfoNet(xt,seriesId){
   const ck=xtSerKey(xt,seriesId);
   let p=xtSerInfoPending.get(ck); if(p) return p;
+  const tr={t0:Date.now(),routes:{},note:''}; xtSerTrace.set(ck,tr);
   p=(async()=>{
     const url=xtActionUrl(xt.host,xt.user,xt.pass,'get_series_info','series_id='+encodeURIComponent(seriesId));
-    let data=null, lastErr=null;
-    for(let a=0;a<2&&!data;a++){
-      try{ data=await xtFetchJSONNet(url,undefined,a===0?45000:60000,[0,500,1200]); }
-      catch(err){ lastErr=err; vodDebugLog('get_series_info deneme '+(a+1)+' başarısız: '+(err&&err.message),'warn'); }
+    let res=null, lastErr=null;
+    const TM=[25000,40000,40000];
+    for(let a=0;a<3&&!res;a++){
+      try{
+        tr.note=a?('deneme '+(a+1)+'/3'):'';
+        const data=await xtFetchJSONNet(url,undefined,TM[a],[0,500,1200],function(l,st){ tr.routes[l]=st; });
+        const r=xtParseSeriesInfo(xt,data);
+        const n=r.seasons.reduce(function(m,z){ return m+z.episodes.length; },0);
+        if(!n){
+          /* Sunucu yanıt verdi ama bölüm yok (boş/hatalı yanıt, bağlantı limiti, geçici hata): "yükleniyor"da bırakma */
+          const keys=(data&&typeof data==='object')?Object.keys(data).slice(0,4).join(','):typeof data;
+          throw new Error('Sunucu bölüm listesi döndürmedi (yanıt: '+(keys||'boş')+')');
+        }
+        res=r;
+      }catch(err){
+        lastErr=err; vodDebugLog('get_series_info deneme '+(a+1)+' başarısız: '+(err&&err.message),'warn');
+        if(a<2) await new Promise(function(r){ setTimeout(r,800); });
+      }
     }
-    if(!data) throw (lastErr||new Error('Sunucu yanıt vermedi'));
-    const res=xtParseSeriesInfo(xt,data);
-    if(res.seasons.length){ xtSerInfoCache.set(ck,{at:Date.now(),v:res}); try{ xtcSet('serinfo|'+ck,res); }catch(e){} }
+    if(!res) throw (lastErr||new Error('Sunucu yanıt vermedi'));
+    xtSerInfoCache.set(ck,{at:Date.now(),v:res}); try{ xtcSet('serinfo|'+ck,res); }catch(e){}
     return res;
   })();
   xtSerInfoPending.set(ck,p);
@@ -9879,6 +9898,16 @@ function xtSerInfoNet(xt,seriesId){
   p.then(clr,clr);
   return p;
 }
+window.xtSerStatusText=function(seriesId){
+  try{
+    if(typeof curXtream==='undefined'||!curXtream) return '';
+    const tr=xtSerTrace.get(xtSerKey(curXtream,seriesId)); if(!tr) return '';
+    const sec=Math.round((Date.now()-tr.t0)/1000);
+    const names={proxy1:'proxy1',proxy2:'proxy2',direct:'doğrudan'};
+    const parts=Object.keys(tr.routes).map(function(k){ return (names[k]||k)+': '+tr.routes[k]; });
+    return sec+' sn'+(tr.note?' · '+tr.note:'')+(parts.length?' · '+parts.join(' · '):'');
+  }catch(e){ return ''; }
+};
 async function xtFetchSeriesInfo(xt,seriesId,onFresh){
   const ck=xtSerKey(xt,seriesId);
   const hit=xtSerInfoCache.get(ck);
@@ -14547,7 +14576,15 @@ function svSeriesModalInit(item,myToken){
   const svLoadEps=()=>{
   if(!svCtx||myToken!==dmFetchToken) return;
   svCtx.seasonsErr=null;
-  { const rt=$('svSeasonsRoot'); if(rt) rt.innerHTML='<div class="sv-empty">Bölümler yükleniyor...</div>'; }
+  { const rt=$('svSeasonsRoot');
+    if(rt){
+      rt.innerHTML='<div class="sv-empty">Bölümler yükleniyor...<br><small id="svLdTick" style="opacity:.65;font-size:.72rem;"></small></div>';
+      const tk=setInterval(function(){
+        const el=document.getElementById('svLdTick');
+        if(!el||!svCtx||myToken!==dmFetchToken){ clearInterval(tk); return; }
+        el.textContent=(window.xtSerStatusText&&window.xtSerStatusText(item.id))||'';
+      },1000);
+    } }
   (async()=>{
     if(item.m3uSeasons) return {seasons:item.m3uSeasons,info:{}};
     if(!curXtream) throw new Error('Bölüm bilgisi bu kaynak türü için desteklenmiyor');
