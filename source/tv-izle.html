@@ -12533,7 +12533,7 @@ function chFillPoolRow(d,ch,posIdx){
     const __nt=(window.performance&&performance.now)?performance.now():Date.now();
     if(d.__logoSeen&&window.__chNavT&&(__nt-window.__chNavT)<160){
       clearTimeout(d.__logoTmr);
-      const __im0=els.logoWrap.querySelector('img[data-fallback]'); if(__im0) __im0.style.visibility='hidden';
+      chLogoPh(d);
       d.__logoHid=true;
       d.__logoTmr=setTimeout(function(){ try{ if(d.dataset.ri===String(ri)&&d.style.display!=='none') chApplyLogo(d,ch); }catch(e){} },170);
     }else{
@@ -12604,7 +12604,7 @@ setTimeout(__umitLogoInit,0);
    en fazla 2'şer 2'şer, EN YENİ (ekranda görünen) satır önce olacak şekilde yüklenir; satır arada başka kanala geçtiyse
    boşuna indirilmez. Normal cihazlarda davranış aynı (sınırsız). */
 const __chLq=[]; let __chLqBusy=0; const __logoDone=new Set();
-function chLogoLimit(){ const c=document.documentElement.classList; return (c.contains('umit-lite')||c.contains('perf-lite')||c.contains('tv-device'))?6:99; }
+function chLogoLimit(){ const c=document.documentElement.classList; return (c.contains('umit-lite')||c.contains('perf-lite')||c.contains('tv-device'))?10:99; }
 function chLogoPump(lim){
   while(__chLqBusy<lim && __chLq.length){
     const it=__chLq.pop();
@@ -12612,7 +12612,7 @@ function chLogoPump(lim){
     __chLqBusy++;
     let fin=false, tm=0;
     const rel=function(){ if(fin) return; fin=true; clearTimeout(tm); __chLqBusy--; setTimeout(function(){ chLogoPump(lim); },30); };
-    tm=setTimeout(rel,7000);
+    tm=setTimeout(rel,4000);
     try{ it.start(rel); }catch(e){ rel(); }
   }
 }
@@ -12620,6 +12620,18 @@ function chLogoEnqueue(d,url,start,lim){
   __chLq.push({d:d,url:url,start:start});
   if(__chLq.length>400) __chLq.splice(0,__chLq.length-400); /* eskiden 60: hızlı kaydırmada sıradan düşen satırın logosu hiç yüklenmeyip boş kalıyordu */
   chLogoPump(lim);
+}
+/* Kart logosu yüklenirken BOŞ kalmasın: yerel Ümit logosu hazırsa onu, değilse TV ikonunu göster */
+function chLogoPh(d){
+  try{
+    const w=d._els&&d._els.logoWrap; if(!w) return;
+    const img=w.querySelector('img[data-fallback]'), ico=w.querySelector('.ico');
+    if(__umitLogoLocal&&img){
+      img.onload=null; img.onerror=null;
+      if(img.getAttribute('src')!==__umitLogoLocal) img.src=__umitLogoLocal;
+      img.style.display=''; img.style.visibility=''; if(ico) ico.style.display='none'; d.__needLogo=false;
+    }else{ if(img) img.style.display='none'; if(ico) ico.style.display=''; d.__needLogo=true; }
+  }catch(e){}
 }
 function chApplyLogo(d,ch){
   const els=d._els;
@@ -12659,22 +12671,40 @@ function chApplyLogo(d,ch){
     }
   };
   if(ch.logo){
-    if(icoSpan) icoSpan.style.display='none';
-    img.style.display=''; img.style.visibility='';
+    /* [istek: "Bazı logolar gözükmüyor, boş durmasın; yayın logosu varsa hızlı göstersin"]
+       Eskiden sıradaki/yüklenen kartta img gizlenip TV ikonu da kapatıldığı için kart BOŞ kalıyordu.
+       Şimdi: gerçek logo önbellekteyse anında; değilse hemen yedek (Ümit) logo/TV ikonu gösterilir, gerçek logo
+       ayrı bir Image() ile yüklenir ve HAZIR olunca (geç gelse bile) yerine geçer. Yanlış kanalın logosu asla kalmaz. */
+    img.__real=false;
     const __lim=chLogoLimit();
+    const __same=function(){ return chLastLogoUrl.get(d)===ch.logo; };
     const __start=function(rel){
-      img.onload=function(){ clearTimeout(img.__fbTmr); try{ if(__logoDone.size>4000) __logoDone.clear(); __logoDone.add(ch.logo); }catch(e){} if(rel) rel(); };
-      img.onerror=function(){ useLocal(); if(rel) rel(); };
-      img.src=ch.logo;
-      /* ölü/yavaş logo sunucusu: hata gelmesini beklemeden 2 sn sonra yerel logoya geç */
-      img.__fbTmr=setTimeout(function(){ if(!img.complete||!img.naturalWidth) useLocal(); if(rel) rel(); },6500);
+      const pre=new Image(); pre.decoding='async';
+      let relDone=false;
+      const __rel=function(){ if(relDone) return; relDone=true; if(rel) rel(); };
+      pre.onload=function(){
+        clearTimeout(img.__fbTmr); try{ if(__logoDone.size>4000) __logoDone.clear(); __logoDone.add(ch.logo); }catch(e){}
+        __rel();
+        if(!__same()) return;                       /* kart bu arada başka kanala geçti */
+        img.__real=true; d.__needLogo=false;
+        img.onload=null; img.onerror=null;
+        img.src=ch.logo; img.style.display=''; img.style.visibility='';
+        if(icoSpan) icoSpan.style.display='none';
+      };
+      pre.onerror=function(){ __rel(); if(__same()&&!img.__real) useLocal(); };
+      pre.src=ch.logo;
+      /* yavaş sunucu: sırayı serbest bırak ama geç gelirse yine göster (pre.onload yukarıda aktif kalır) */
+      img.__fbTmr=setTimeout(function(){ __rel(); if(__same()&&!img.__real) chLogoPh(d); },4500);
     };
-    if(__lim>=99||__logoDone.has(ch.logo)){ __start(null); }
-    else{
-      /* sıradayken önceki kanalın logosu görünmesin */
-      try{ img.removeAttribute('src'); }catch(e){}
-      img.style.visibility='hidden';
-      chLogoEnqueue(d,ch.logo,__start,__lim);
+    if(__logoDone.has(ch.logo)){
+      /* önbellekte: gerçek logo anında */
+      img.style.display=''; img.style.visibility=''; if(icoSpan) icoSpan.style.display='none';
+      img.onerror=function(){ useLocal(); };
+      img.src=ch.logo; img.__real=true;
+    }else{
+      chLogoPh(d);                                   /* boş yerine hemen yedek logo */
+      if(__lim>=99){ __start(null); }
+      else chLogoEnqueue(d,ch.logo,__start,__lim);
     }
   }else{
     useLocal();
