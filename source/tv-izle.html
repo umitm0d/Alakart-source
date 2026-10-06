@@ -527,8 +527,9 @@ window.__umitPatchHlsLite=function(){
     /* olay ZAMANI (ev.timeStamp): ana iş parçacığı kanal açarken takılsa bile (sıraya girmiş ikinci olay)
        işleme anına değil gerçek basış zamanına bakılır */
     var now=(typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now();
-    if(last[k]&&now-last[k]<140){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
-    last[k]=now;
+    var wall=Date.now(); window.__earlyWall=window.__earlyWall||{};
+    if((last[k]&&now-last[k]<260)||(window.__earlyWall[k]&&wall-window.__earlyWall[k]<260)){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+    last[k]=now; window.__earlyWall[k]=wall;
   },true);
   /* [perf] Basılı tutulan ok/kanal tuşları: bir adım işlenip kare çizilene kadar sonraki tekrarlar atılır (yavaş TV'de olay kuyruğu birikip UI kilitlenmesin) */
   var rbusy=false;
@@ -6028,7 +6029,14 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
   }
   function toggle(){
     lastToggle=Date.now();
-    try{ doFullscreen(); }catch(e){}
+    /* [istek: Geri ile tam ekran ↔ normal ekran animasyonlu döngü] Düz doFullscreen() yerine animasyonlu yollar:
+       tam ekrandaysa küçülerek normale, normaldeyse büyüyerek tam ekrana. */
+    try{
+      try{ var a=document.activeElement; if(a&&a!==document.body&&a.blur) a.blur(); }catch(e){}
+      if(isFs()){ (window.umitAnimExitFullscreen||doFullscreen)(); }
+      else if(typeof window.umitAnimFullscreen==='function'){ window.umitAnimFullscreen(); }
+      else doFullscreen();
+    }catch(e){ try{ doFullscreen(); }catch(_){} }
   }
   function isTyping(){
     var ae=document.activeElement;
@@ -13590,6 +13598,12 @@ function toggleMenu(){
 function setMediaMode(mode){
   try{ setTimeout(()=>{ if(window.__umitMeasureTm) window.__umitMeasureTm(); },80); setTimeout(()=>{ if(window.__umitMeasureTm) window.__umitMeasureTm(); },400); }catch(_){}
   const prevMode=mediaMode;
+  /* [istek: "Diziler/Filmler/Keşfet'e geçişte mini player olmasın"] Mini oynatıcı kapalı (window.UMIT_MINI_ENABLED=true yapılırsa
+     eski davranış geri gelir). Oynayan VOD/dizi sekme değişince mini'ye küçülmez, düzgünce kapatılır; canlı yayın zaten durdurulur. */
+  if(window.UMIT_MINI_ENABLED!==true && mode!=='live' && prevMode!=='live' && curPlayItem){
+    window.__umitDiziFromLive=false;
+    try{ closeVodPlayer(); }catch(_){}
+  }
   // [özellik: "yayın açıkken keşif/dizi/filmlere basıldığında video mini
   // pencereye geçsin"] Bir VOD/dizi bölümü ÇALARKEN (curPlayItem dolu,
   // mevcut mod canlı değil) kullanıcı başka bir VOD sekmesine (Keşfet/
@@ -13606,8 +13620,10 @@ function setMediaMode(mode){
   // curPlayItem'ı gibi) mini-player'a küçülebiliyor; "Canlı TV" sekmesine
   // (mode==='live') geçilirse hâlâ devreye girmiyor, çünkü o zaten kendi
   // akışını (aynı/farklı kanal) başlatacağından mini-player anlamsız olurdu.
-  const hasLivePlaying = prevMode==='live' && curIdx>=0;
-  const hasVodPlaying = prevMode!=='live' && curPlayItem;
+  /* [istek: "Televizyondan Diziler/Filmlere geçişte canlı yayın mini player olmasın"] Canlı yayın artık mini'ye küçülmez:
+     eski akış yayını durdurur (HLS destroy) ve tam VOD listesini gösterir. VOD mini davranışı aynen korunur. */
+  const hasLivePlaying = false;
+  const hasVodPlaying = window.UMIT_MINI_ENABLED===true && prevMode!=='live' && curPlayItem;
   // [bugfix: "mini player sekmeler arası geçişlerde kayboluyor"]
   // Yukarıdaki hasLivePlaying/hasVodPlaying+!pipActive şartı SADECE
   // mini-player'a İLK küçülme anını yakalıyordu (Canlı/VOD oynarken
@@ -13622,7 +13638,7 @@ function setMediaMode(mode){
   // "mini'yi koru" dalına giriyoruz — pipShrinkToMini() zaten pipActive
   // ise no-op olduğundan burada sadece mediaMode ve grid görünümünü
   // güncelliyoruz, oynatım/mini kutu hiç dokunulmadan sürüyor.
-  const isSwitchingBetweenNonLiveTabs = pipActive && mode!=='live';
+  const isSwitchingBetweenNonLiveTabs = window.UMIT_MINI_ENABLED===true && pipActive && !pipIsLive && mode!=='live';
   if(mode!=='live' && ((hasLivePlaying||hasVodPlaying) && !pipActive || isSwitchingBetweenNonLiveTabs)){
     if(!pipActive) pipShrinkToMini(hasLivePlaying);
     mediaMode=mode;
@@ -16755,6 +16771,7 @@ function closeVodPlayer(fromPopstate){
    (closeVodPlayer/curPlayItem) çalıştırıp canlı state'i bozardı. */
 let pipIsLive=false;
 function pipShrinkToMini(fromLive){
+  if(window.UMIT_MINI_ENABLED!==true) return;   /* mini player kapalı */
   if(pipActive) return;
   if(fromLive){ if(curIdx<0) return; }
   else{ if(mediaMode==='live' || !curPlayItem) return; }
@@ -19702,6 +19719,21 @@ function closeFmtModal(){
           else { N.k=k; N.t0=ts; }
         }else{                                         // repeat
           if(ts-N.t0<400||ts-N.last<90) ok2=false;
+        }
+        /* [fix: "kumanda gezerken çift çift atlıyor (kart + buton)"] Yukarıdaki süzgeç olay zaman damgasına (ev.timeStamp/__origTs) bakıyor;
+           Store'dan iletilen tuşlarda damga farklı saat tabanından gelince aynı basışın 2. kopyası süzgeçten geçiyordu. Ayrıca kumanda
+           keyup/repeat bayrağı vermeden ~150-400 ms sonra ikinci keydown üretiyor. Burada saat tabanından bağımsız DUVAR SAATİ (Date.now)
+           ile ikinci kez süzülür: aynı yönün 260 ms içindeki repeat'siz 2. olayı atılır; basılı tutma ilk 450 ms'den sonra, adımlar arası ≥100 ms. */
+        if(ok2){
+          const wn=Date.now();
+          const W=window.__navWall||(window.__navWall={k:'',t:0,t0:0});
+          if(!ev.repeat){
+            if(W.k===k&&wn-W.t<260) ok2=false;
+            else { W.k=k; W.t=wn; W.t0=wn; }
+          }else{
+            if(W.k!==k||wn-W.t0<450||wn-W.t<100) ok2=false;
+            else W.t=wn;
+          }
         }
         if(!ok2){ stop(); return; }
         N.last=ts;
