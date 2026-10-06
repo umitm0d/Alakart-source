@@ -5919,6 +5919,70 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
   });
 })();
 </script>
+<script id="umit-fs-modal-host">
+/* [fix: "Tam ekranda Klasör'e basınca işlevsiz oluyor ve UI donuyor"]
+   KÖK NEDEN: Tam ekran #app üzerinde (requestFullscreen) çalışıyor; tarayıcı tam ekranda YALNIZCA o öğenin
+   alt ağacını çiziyor. Klasör tarayıcı, kategori seçici, ayarlar vb. pencereler #app'in DIŞINDA (body altında)
+   olduğundan .show alıyor ama ekranda hiç görünmüyordu; katman yöneticisi ise pencereyi "açık" saydığı için
+   kumanda/Geri tuşlarını ona yönlendirip arayüzü kilitliyordu. CSS-fallback tam ekranda da #app z-index:9999
+   olduğu için aynı pencereler arkada kalıyordu.
+   ÇÖZÜM: Tam ekran (gerçek ya da fallback) sürerken body altındaki position:fixed katmanlar tam ekran
+   öğesinin içine taşınır; çıkışta tam eski yerlerine (işaretçi yorum düğümü ile) geri konur. */
+(function(){
+  if(window.__umitFsModalHost) return;
+  var moved=new Map();   // eleman -> özgün yerini tutan yorum düğümü
+  var busy=false, t=0;
+  var SKIP={SCRIPT:1,STYLE:1,LINK:1,IFRAME:1,NOSCRIPT:1,TEMPLATE:1,VIDEO:1,AUDIO:1,CANVAS:1};
+  function fsEl(){ return document.fullscreenElement||document.webkitFullscreenElement||null; }
+  function host(){
+    var f=fsEl();
+    if(f){ return (SKIP[f.tagName]||f===document.body||f===document.documentElement)?null:f; }
+    if(document.documentElement.classList.contains('fs-fallback')) return document.getElementById('app');
+    return null;
+  }
+  function isOverlay(el){
+    if(el.nodeType!==1||SKIP[el.tagName]) return false;
+    if(el.id==='app'||el.id==='loading') return false;
+    try{ return getComputedStyle(el).position==='fixed'; }catch(e){ return false; }
+  }
+  function restoreAll(){
+    moved.forEach(function(mk,el){
+      try{
+        if(mk.parentNode){ mk.parentNode.insertBefore(el,mk); mk.parentNode.removeChild(mk); }
+        else document.body.appendChild(el);
+      }catch(e){}
+    });
+    moved.clear();
+  }
+  function sync(){
+    if(busy) return; busy=true;
+    try{
+      var h=host();
+      if(!h || !h.isConnected){ restoreAll(); return; }
+      /* başka bir öğe tam ekran olduysa önce eskileri geri koy */
+      moved.forEach(function(mk,el){ if(el.parentNode!==h){ try{ if(mk.parentNode){ mk.parentNode.insertBefore(el,mk); mk.parentNode.removeChild(mk);} }catch(e){} moved.delete(el); } });
+      Array.prototype.slice.call(document.body.children).forEach(function(el){
+        if(moved.has(el)||!isOverlay(el)||el.contains(h)) return;
+        var mk=document.createComment('umit-fs-host:'+(el.id||el.className||el.tagName));
+        try{ el.parentNode.insertBefore(mk,el); h.appendChild(el); moved.set(el,mk); }
+        catch(e){ try{ if(mk.parentNode) mk.parentNode.removeChild(mk); }catch(_){} }
+      });
+    }finally{ busy=false; }
+  }
+  function soon(){ clearTimeout(t); t=setTimeout(sync,0); }
+  window.__umitFsModalHost=sync;
+  document.addEventListener('fullscreenchange',sync,true);
+  document.addEventListener('webkitfullscreenchange',sync,true);
+  function arm(){
+    sync();
+    try{
+      new MutationObserver(soon).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
+      new MutationObserver(soon).observe(document.body,{childList:true});   // tam ekranda sonradan eklenen pencereler (şifre, fragman…)
+    }catch(e){}
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',arm); else arm();
+})();
+</script>
 <style id="umit-toast-fs-css">
 html.fs-fallback #toast,#app:fullscreen #toast,#app:-webkit-full-screen #toast{z-index:2147483000!important;top:calc(16px + env(safe-area-inset-top,0px))}
 html.fs-fallback #chKbMove{z-index:2147483000}
@@ -10090,7 +10154,7 @@ function ghAddSelected(){
 // listesine (live[]) ekleniyordu. "MOVIE"/"MOVIES" (ve olası çoğul/kısa
 // biçimleri) da artık film grubu sayılıyor.
 const FILM_GROUP_RE=/F[İI]LM|MOVIES?/;
-const DIZI_GROUP_RE=/D[İI]Z[İI]|SER[İI]ES?/;
+const DIZI_GROUP_RE=/D[İI]Z[İI]|SER[İI]ES?|TV\s*SHOWS?|SEZON|SEASON/;
 function isFilmGroup(group){return FILM_GROUP_RE.test((group||'').toUpperCase());}
 function isDiziGroup(group){return DIZI_GROUP_RE.test((group||'').toUpperCase());}
 /* Bölüm başlıklarında görülen "S1 B01", "S01E01", "1. Sezon 2. Bölüm" gibi
@@ -10133,12 +10197,30 @@ function matchSeasonEpisode(name,group){
     const z=name.replace(/\s*⭐\s*[\d.]+\s*$/,'').match(SEZON_RE);
     if(z) return {season:parseInt(z[2]||z[3],10),episode:0,auto:true,seriesName:z[1].trim(),title:(z[4]||'').trim()};
   }
+  /* [fix: "Dizileri canlı gösteriyor"] Grup adı Dizi/Series olmayan listelerde (ör. NETFLIX, BLUTV, "Yabancı"
+     gibi platform grupları) yaygın olan ve yukarıdaki kalıplara uymayan bölüm adlandırmaları da dizi sayılır:
+     "Show 1x05", "Show - Sezon 2 Bölüm 3", "Show Season 1 Episode 4", "Show - 1. Sezon 2. Bölüm",
+     "Show S01 - Ep 02". Film grubunda olanlara dokunulmaz (sahte pozitif riski). */
+  if(!isFilmGroup(group)){
+    const nm=name.replace(/\s*⭐\s*[\d.]+\s*$/,'').trim();
+    let x=nm.match(/^(.+?)\s*[-–—:]?\s*\b(\d{1,2})\s*x\s*(\d{1,3})\b(?!\s*\d)/i);
+    if(x && !/\b\d{3,4}\s*x\s*\d{3,4}\b/i.test(nm)) return {season:parseInt(x[2],10),episode:parseInt(x[3],10),explicit:true,seriesName:x[1].trim()};
+    x=nm.match(/^(.+?)\s*[-–—:]?\s*(?:Sezon|Season)\s*(\d{1,2})\s*[-–—:,.]?\s*(?:B[öoÖO]l[üuÜU]m|Episode|Ep\.?|E)\s*(\d{1,3})\b/i);
+    if(x) return {season:parseInt(x[2],10),episode:parseInt(x[3],10),explicit:true,seriesName:x[1].trim()};
+    x=nm.match(/^(.+?)\s*[-–—:]?\s*(\d{1,2})\s*\.?\s*(?:Sezon|Season)\s*[-–—:,.]?\s*(\d{1,3})\s*\.?\s*(?:B[öoÖO]l[üuÜU]m|Episode|Ep\.?)/i);
+    if(x) return {season:parseInt(x[2],10),episode:parseInt(x[3],10),explicit:true,seriesName:x[1].trim()};
+    x=nm.match(/^(.+?)\s*[-–—:]?\s*\bS\s*(\d{1,2})\s*[-–—:.,]?\s*(?:Ep\.?|Episode|Bölüm|Bolum)\s*(\d{1,3})\b/i);
+    if(x) return {season:parseInt(x[2],10),episode:parseInt(x[3],10),explicit:true,seriesName:x[1].trim()};
+  }
   if(!isDiziGroup(group)) return null;
   const b=name.match(BOLUM_ONLY_RE);
   if(b) return {season:1,episode:parseInt(b[1]||b[2],10)};
   // Grup adı açıkça Dizi/Series ama kalıp tanınmadıysa: "Dizi Adı - Bölüm Adı"
   const fb=name.replace(/\s*⭐\s*[\d.]+\s*$/,'').match(/^(.+?)\s+[-–—]\s+(.+)$/);
   if(fb) return {season:1,episode:0,auto:true,seriesName:fb[1].trim(),title:fb[2].trim()};
+  /* Son çare: grup açıkça Dizi/Series ise hiçbir kalıp tutmasa bile CANLI listede bırakma — tek bölümlü dizi olarak al */
+  const solo=name.replace(/\s*⭐\s*[\d.]+\s*$/,'').trim();
+  if(solo && !/KANAL|CHANNEL|CANLI|LIVE|7\/24|24\/7|\bTV\b/i.test((group||'').toUpperCase())) return {season:1,episode:0,auto:true,seriesName:solo,title:solo};
   return null;
 }
 function splitEmbedVodFromChannels(chs){
@@ -10151,7 +10233,7 @@ function splitEmbedVodFromChannels(chs){
       // dizi bölümü: "NCIS: Los Angeles - S1 B01 ⭐ 7.5" -> seri adı + rating ayrıştır
       // "Altı Üstü İstanbul – 1. Bölüm" gibi BOLUM_ONLY_RE eşleşmelerinde de
       // aynı şekilde "– N. Bölüm" kısmı isimden çıkarılır.
-      const stripped=se.auto?se.seriesName:c.name
+      const stripped=(se.auto||se.explicit)?se.seriesName:c.name
         .replace(/⭐\s*[\d.]+\s*$/,'')
         .replace(SXE_RE,'')
         .replace(BOLUM_ONLY_RE,'')
@@ -19463,6 +19545,7 @@ let fbOpenFolderId=null;
 function openFolderBrowser(){
   try{
     fbOpenFolderId=null;
+    try{ window.__umitFsModalHost&&window.__umitFsModalHost(); }catch(_){}
     const modal=document.getElementById('folderBrowserModal');
     if(!modal){
       console.error('[folderBrowser] #folderBrowserModal DOM\'da bulunamadı');
