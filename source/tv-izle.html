@@ -6167,6 +6167,10 @@ html #sidebar .catbtn,html #sidebar .cat-search-side{max-width:100%!important;bo
 /* TV overscan: ekranın kenar/köşelerinde kesilmesin diye panelin dış kenarına küçük güvenli pay */
 html.tv-device #chpanel{box-sizing:border-box!important;padding-left:max(6px,env(safe-area-inset-left,0px))!important;padding-bottom:max(6px,env(safe-area-inset-bottom,0px))!important;}
 </style>
+<style id="umit-player-noring">
+/* [fix: "Geri'ye basınca video etrafında sarı odak oluşuyor"] Oynatıcı kutusu/video odak alınca tarayıcı halkası çizilmesin. */
+#pw:focus,#pw:focus-visible,#vid:focus,#vid:focus-visible,video:focus,video:focus-visible,#main:focus,#main:focus-visible,#app:focus,#app:focus-visible,#ov:focus,#ov:focus-visible,body:focus,html:focus{outline:none!important;box-shadow:none!important;}
+</style>
 </head>
 <body>
 
@@ -15890,7 +15894,7 @@ function umitOverlayClosed(fromPopstate){
     {id:'fsQuickPlMenu',    open:()=>{ const e=$('fsQuickPlMenu'); return !!e&&e.style.display==='block'; }, close:()=>call('closeFsQuickPlMenu')},
     {id:'chFlipWrap',       open:()=>has('chFlipWrap','flipped'),     close:()=>call('closeChFlipEpg')},
     // Kanal listesi / sidebar (tam ekran listesi veya mobil/TV paneli)
-    {id:'chpanel',          open:()=>(has('chpanel','open')&&!(document.documentElement.classList.contains('tv-device')&&!document.fullscreenElement&&!document.webkitFullscreenElement&&!document.documentElement.classList.contains('fs-fallback')))||has('chpanel','fs-open'),
+    {id:'chpanel',          open:()=>{ if(has('chpanel','fs-open')) return true; if(!has('chpanel','open')) return false; try{ const fs=!!document.fullscreenElement||!!document.webkitFullscreenElement||document.documentElement.classList.contains('fs-fallback'); if(!fs&&getComputedStyle($('chpanel')).position==='static') return false; }catch(e){} return true; },
                             close:()=>{ try{ const a=document.activeElement; if(a&&a!==document.body&&$('chpanel')&&$('chpanel').contains(a)) a.blur(); }catch(e){}
                                         call('closeMobileMenu'); if(has('chpanel','fs-open')) call('closeFsChlist'); }}
   ];
@@ -19202,7 +19206,7 @@ function closeFmtModal(){
          Geri tuşu tam ekrandan çıkarır (VOD oynatıcıdaki davranışla aynı). */
       if(!typing){
         const fsLive=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
-        if(fsLive&&typeof doFullscreen==='function'){ stop(); doFullscreen(); return; }
+        if(fsLive&&typeof doFullscreen==='function'){ stop(); (window.umitAnimExitFullscreen||doFullscreen)(); return; }
       }
       return;
     }
@@ -24944,6 +24948,34 @@ document.addEventListener('fullscreenchange',function(){
 /* [istek: "kanal listesinde seçili kanalda 2. kez OK'a basınca yayın animasyonla büyüyüp tam
    ekran olsun"] FLIP animasyonu: oynatıcının eski konumu kaydedilir, doFullscreen() sonrası
    yeni konumdan eskisine dönük transform'dan 'none'a animasyon yapılır. */
+/* [istek: "Geri ile tam ekran ↔ normal ekran geçişleri kusursuz animasyonlu olsun"] Tam ekrandan çıkış: yayın kutusu tam ekran
+   boyutundan normal konumuna yalnızca transform ile (GPU, yerleşim yok) küçülür; ağır çizimler animasyon bitene dek ertelenir. */
+window.umitAnimExitFullscreen=function(){
+  const pw=document.getElementById('pw');
+  const isFs=()=>!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
+  if(!isFs()||window.__umitExpanding||!pw||!pw.animate){ doFullscreen(); return; }
+  const r0=pw.getBoundingClientRect();
+  window.__umitFsAnim=true;
+  let done=false;
+  const fin=function(){ if(done) return; done=true; window.__umitFsAnim=false;
+    try{ pw.style.willChange=''; }catch(e){}
+    try{ if(typeof chVirtState!=='undefined') chVirtState.cols=0; }catch(e){}
+    try{ if(typeof hideControls==='function') hideControls(); }catch(e){} };
+  setTimeout(fin,900);
+  try{ doFullscreen(); }catch(e){ fin(); return; }
+  requestAnimationFrame(function(){ requestAnimationFrame(function(){
+    try{
+      const r1=pw.getBoundingClientRect();
+      if(r0.width<40||r1.width<40||Math.abs(r1.width-r0.width)<4&&Math.abs(r1.height-r0.height)<4){ fin(); return; }
+      pw.style.willChange='transform';
+      const a=pw.animate([
+        {transformOrigin:'0 0',transform:'translate('+(r0.left-r1.left)+'px,'+(r0.top-r1.top)+'px) scale('+(r0.width/r1.width)+','+(r0.height/r1.height)+')'},
+        {transformOrigin:'0 0',transform:'none'}
+      ],{duration:260,easing:'cubic-bezier(.22,.8,.2,1)'});
+      a.onfinish=fin; a.oncancel=fin;
+    }catch(e){ fin(); }
+  }); });
+};
 window.umitAnimFullscreen=function(){
   const already=!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback');
   if(already) return false;
@@ -35382,7 +35414,7 @@ function tvKeyName(ev){
         ev.preventDefault(); ev.stopImmediatePropagation();
         if(ev.repeat) return;
         lastBackAt=Date.now();
-        try{ doFullscreen(); }catch(e){}
+        try{ (window.umitAnimExitFullscreen||doFullscreen)(); }catch(e){}
         return;
       }
       /* canlı TV ekranında, üstte katman yokken Geri uygulamadan çıkarmasın (çıkış yalnızca ev ikonuyla) */
@@ -35429,7 +35461,7 @@ function tvKeyName(ev){
         if(isFsNow()&&playingChannel()&&!layerOpen()&&!window.__umitExpanding&&Date.now()-(window.__umitFsUserExit||0)>900&&Date.now()-lastFsAt>600){
           try{ ev.stopImmediatePropagation(); }catch(e){}
           lastBackAt=Date.now();
-          doFullscreen();
+          (window.umitAnimExitFullscreen||doFullscreen)();
         }
       }catch(e){}
       restoreGuard(); return;
