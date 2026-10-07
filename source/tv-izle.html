@@ -35958,63 +35958,122 @@ function tvKeyName(ev){
 })();
 </script>
 <script id="umit-update">
-/* [istek: "Tek TV İzle kullanımda sayfa (Pages) güncellendi mi? Uygulama yenilensin mi diye sorgu modalı çıksın;
-   kumanda d-pad destekli, seçilen tema renkli; gömülüyken (Store iframe) modal gözükmesin"]
-   - Sunucudaki sayfanın imzası (ETag / Last-Modified / Content-Length; yoksa içerik özeti) localStorage'daki son
-     onaylanan imza ile karşılaştırılır. Fark varsa "Yenile / Sonra" modalı açılır.
-   - Yenile: önbellek atlanarak sayfa yeniden yüklenir. Sonra: bu oturumda bir daha sorulmaz (sonraki açılışta yine sorar).
-   - Modal renkleri tema değişkenlerinden (--acc, --bg2, --bord...) gelir; ok tuşları/OK/Geri ile yönetilir. */
+/* [istek: "Tek TV İzle kullanımında sayfa güncellendi mi? Yenilensin mi modalı; kumanda d-pad destekli; gömülüyken görünmesin"]
+   v2 — yanlış alarm + tam ekran düzeltmesi:
+   - İmza artık İÇERİK özeti (SHA-256); ETag/Content-Length gibi CDN'e göre değişen başlıklara güvenilmez.
+   - Sayfa ağdan taze yüklendiyse (ya da bu oturumda sunucuyla aynıysa) sürüm sessizce "güncel" kabul edilir;
+     modal yalnızca sayfa ÖNBELLEKTEN eski geldiyse veya oturum sırasında sunucu değiştiyse açılır.
+   - Sunucudan gelen cevap doğrulanır (200 + HTML + bu sayfanın işareti + </html>); hata/captive portal sayfası güncelleme sayılmaz.
+   - Kontrol 1 sn'de bir değil 5 dk'da bir (ucuz HEAD ön kontrolü; içerik ancak başlık değişirse indirilir).
+   - Tam ekran/video oynarken de açılır (tam ekran öğesinin içine konur). "Sonra" aynı oturumda tekrar sormaz. */
 (function(){
   var embedded=false; try{ embedded=window.parent&&window.parent!==window; }catch(e){ embedded=true; }
   if(embedded) return;                                   // Store içindeyken hiç çalışmaz
   if(!/^https?:$/.test(location.protocol)) return;       // file:// vb.: sunucu yok
-  var KEY='umit_page_sig', URL_=location.href.split('#')[0].split('?')[0];
-  var pendingSig=null, dismissed=null, busy=false, noHead=false, lastGet=0;
+  if(window.__umitUpdInit) return; window.__umitUpdInit=true;
 
-  function hash(t){ var h=5381; for(var i=0;i<t.length;i++){ h=((h<<5)+h+t.charCodeAt(i))|0; } return 'h'+(h>>>0)+'_'+t.length; }
-  async function serverSig(){
-    var u=URL_+'?_='+Date.now();
+  var KEY='umit_page_sig2', DKEY='umit_upd_dismissed';
+  try{ localStorage.removeItem('umit_page_sig'); }catch(e){}   // eski (başlık tabanlı) imza atılır
+  var PAGE=location.origin+location.pathname;                   // imza için sorgusuz adres
+  var RELOAD_URL=location.href.split('#')[0];                   // HTTP önbelleğindeki gerçek girdi
+  var CHECK_MS=5*60*1000, MIN_GAP=60*1000;
+  var base=null, baseHdr=null, pendingSig=null, dismissed=null, busy=false, lastRun=0, retryT=0, initTries=0;
+  try{ dismissed=sessionStorage.getItem(DKEY); }catch(e){}
+
+  function hashBytes(buf){ var u=new Uint8Array(buf),h=5381; for(var i=0;i<u.length;i++){ h=((h<<5)+h+u[i])|0; } return 'd'+(h>>>0)+'_'+u.length; }
+  async function digest(buf){
     try{
-      var r=await fetch(u,{method:'HEAD',cache:'no-store'});
-      if(r.ok){
-        var sig=(r.headers.get('etag')||'')+'|'+(r.headers.get('last-modified')||'')+'|'+(r.headers.get('content-length')||'');
-        if(sig!=='||') return sig;
+      if(window.crypto&&crypto.subtle&&crypto.subtle.digest){
+        var d=new Uint8Array(await crypto.subtle.digest('SHA-256',buf)),s='';
+        for(var i=0;i<d.length;i++) s+=(d[i]<16?'0':'')+d[i].toString(16);
+        return 's'+s;
       }
     }catch(e){}
-    noHead=true;                                            // HEAD imza vermiyor: tam GET'i saniyede bir değil 30 sn'de bir yap
-    if(Date.now()-lastGet<30000) return null;
-    lastGet=Date.now();
+    return hashBytes(buf);
+  }
+  /* Sunucudaki sayfayı indirir ve DOĞRULAR; geçersizse null */
+  async function fetchPage(){
+    var ctl=('AbortController' in window)?new AbortController():null, to=0;
+    if(ctl) to=setTimeout(function(){ try{ ctl.abort(); }catch(e){} },25000);
     try{
-      var g=await fetch(u,{cache:'no-store'}); if(!g.ok) return null;
-      return hash(await g.text());
+      var r=await fetch(PAGE+'?_='+Date.now(),{cache:'no-store',signal:ctl?ctl.signal:undefined});
+      if(!r.ok) return null;
+      if(r.redirected){ try{ if(new URL(r.url).origin!==location.origin) return null; }catch(e){ return null; } }
+      var ct=(r.headers.get('content-type')||'').toLowerCase();
+      if(ct&&ct.indexOf('html')<0) return null;
+      var buf=await r.arrayBuffer();
+      if(buf.byteLength<20000) return null;
+      var txt=new TextDecoder('utf-8').decode(buf);
+      if(txt.indexOf('id="umit-update"')<0||txt.lastIndexOf('</html>')<0) return null;   // bu sayfa değil / yarım indi
+      return {sig:await digest(buf)};
+    }catch(e){ return null; }
+    finally{ if(to) clearTimeout(to); }
+  }
+  /* Ucuz ön kontrol: başlık imzası (W/ ve içerik uzunluğu CDN'e göre değiştiği için dışarıda) */
+  async function headSig(){
+    try{
+      var r=await fetch(PAGE+'?_='+Date.now(),{method:'HEAD',cache:'no-store'});
+      if(!r.ok) return null;
+      var s=(r.headers.get('etag')||'').replace(/^W\//,'')+'|'+(r.headers.get('last-modified')||'');
+      return s==='|'?null:s;
     }catch(e){ return null; }
   }
+  /* Bu sayfa ağdan mı (ya da sunucuyla doğrulanarak mı) geldi? Önbellekten geldiyse false */
+  function loadedFresh(){
+    try{
+      var n=performance.getEntriesByType('navigation')[0];
+      if(n&&typeof n.transferSize==='number'){
+        if(n.transferSize>0) return true;
+        if(n.transferSize===0&&n.decodedBodySize>0) return false;
+      }
+    }catch(e){}
+    return true;      // bilinmiyor: yanlış alarm vermemek için taze say
+  }
+  function save(sig){ try{ localStorage.setItem(KEY,sig); }catch(e){} }
   function isFs(){ return !!document.fullscreenElement||!!document.webkitFullscreenElement||document.documentElement.classList.contains('fs-fallback'); }
   function other(){ return !!document.getElementById('phonelink-modal'); }
 
-  async function check(){
-    if(busy||document.hidden||pendingSig||document.getElementById('umit-upd')) return;
-    busy=true;
+  async function init(){
+    var pg=await fetchPage();
+    if(!pg){ if(++initTries<6) setTimeout(init,60000); return; }
+    base=pg.sig; baseHdr=await headSig();
+    var stored=null; try{ stored=localStorage.getItem(KEY); }catch(e){}
+    var comparable=stored&&stored.charAt(0)===base.charAt(0);
+    if(loadedFresh()||!comparable||stored===base){ save(base); return; }   // çalışan sürüm güncel
+    if(base===dismissed) return;
+    pendingSig=base; tryShow();       // önbellekten ESKİ sayfa açılmış ve sunucu daha yeni
+  }
+  async function check(force){
+    if(busy||document.hidden||pendingSig||!base) return;
+    var now=Date.now(); if(!force&&now-lastRun<MIN_GAP) return;
+    lastRun=now; busy=true;
     try{
-      var sig=await serverSig(); if(!sig) return;
-      var stored=null; try{ stored=localStorage.getItem(KEY); }catch(e){}
-      if(!stored){ try{ localStorage.setItem(KEY,sig); }catch(e){} return; }   // ilk çalıştırma: temel imza
-      if(stored===sig||sig===dismissed) return;
-      pendingSig=sig; tryShow();
+      var h=await headSig();
+      if(h&&baseHdr&&h===baseHdr) return;               // başlıklar aynı → değişiklik yok
+      var pg=await fetchPage(); if(!pg) return;
+      if(pg.sig===base||pg.sig===dismissed){ if(h) baseHdr=h; return; }
+      pendingSig=pg.sig; tryShow();
     } finally { busy=false; }
   }
   function tryShow(){
-    if(!pendingSig) return;
-    if(isFs()||other()||document.hidden){ setTimeout(tryShow,20000); return; }   // tam ekran/başka pencere: sonra tekrar dene
-    if(document.getElementById('umit-upd')) return;
+    clearTimeout(retryT);
+    if(!pendingSig||document.getElementById('umit-upd')) return;
+    if(document.hidden||other()||!document.body){ retryT=setTimeout(tryShow,15000); return; }   // tam ekran artık engel DEĞİL
     show(pendingSig);
+  }
+  /* Tam ekranda yalnızca tam ekran öğesinin alt ağacı çizilir → modal onun içine konur */
+  function modalHost(){
+    var f=document.fullscreenElement||document.webkitFullscreenElement;
+    if(f&&f!==document.documentElement&&f!==document.body&&!/^(VIDEO|AUDIO|CANVAS|IFRAME)$/.test(f.tagName)) return f;
+    if(document.documentElement.classList.contains('fs-fallback')) return document.getElementById('app')||document.body;
+    return document.body;
   }
 
   function css(){
     if(document.getElementById('umit-upd-css')) return;
     var st=document.createElement('style'); st.id='umit-upd-css';
     st.textContent=
-      '#umit-upd{position:fixed;inset:0;z-index:99998;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(0,0,0,.72);'+
+      '#umit-upd{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(0,0,0,.72);'+
       '-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);animation:uuFade .18s ease}'+
       '#umit-upd *{box-sizing:border-box}'+
       '.uu-card{width:100%;max-width:440px;padding:26px 22px 20px;border-radius:24px;text-align:center;color:var(--text,#fff);'+
@@ -36029,6 +36088,7 @@ function tvKeyName(ev){
       'border:1.5px solid var(--bord,rgba(255,255,255,.2));background:var(--bg4,rgba(255,255,255,.08));color:var(--text,#fff)}'+
       '.uu-btn.pri{border-color:transparent;background:linear-gradient(135deg,var(--acc,#f97316),var(--acc2,#fbbf24));color:var(--on-acc,#fff)}'+
       '.uu-btn:active{transform:scale(.96)}'+
+      '.uu-btn:disabled{opacity:.7}'+
       '.uu-btn:focus,.uu-btn:focus-visible{outline:3px solid var(--acc3,#fde68a);outline-offset:3px;transform:scale(1.05)}'+
       '@keyframes uuFade{from{opacity:0}to{opacity:1}}@keyframes uuPop{from{opacity:0;transform:translateY(12px) scale(.96)}to{opacity:1;transform:none}}';
     document.head.appendChild(st);
@@ -36044,12 +36104,17 @@ function tvKeyName(ev){
     if(keyFn){ window.removeEventListener('keydown',keyFn,true); keyFn=null; }
     var p=prevFocus; prevFocus=null; if(p&&document.contains(p)){ try{ p.focus({preventScroll:true}); }catch(e){} }
   }
-  async function refresh(sig){
+  async function refresh(){
     var b=document.getElementById('uu-yes'); if(b){ b.disabled=true; b.textContent='Yenileniyor…'; }
-    try{ localStorage.setItem(KEY,sig); }catch(e){}
+    var pg=await fetchPage();
+    if(!pg){                                              // çevrimdışı / geçersiz cevap: sayfayı bozma
+      if(b){ b.disabled=false; b.textContent='Yenile'; }
+      try{ toast('Güncelleme indirilemedi, bağlantını kontrol et','err'); }catch(e){}
+      return;
+    }
+    save(pg.sig);
     try{ if(window.caches){ var ks=await caches.keys(); await Promise.all(ks.map(function(k){ return caches.delete(k); })); } }catch(e){}
-    try{ await fetch(URL_+'?_='+Date.now(),{cache:'reload'}); }catch(e){}
-    try{ await fetch(URL_,{cache:'reload'}); }catch(e){}     // HTTP önbelleğindeki asıl girdiyi yenile
+    try{ await fetch(RELOAD_URL,{cache:'reload'}); }catch(e){}   // HTTP önbelleğindeki asıl girdiyi yenile
     location.reload();
   }
   function show(sig){
@@ -36060,10 +36125,10 @@ function tvKeyName(ev){
       '<div class="uu-ico"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg></div>'+
       '<h3>Güncelleme mevcut</h3><p>Uygulamanın yeni bir sürümü yayınlandı. Şimdi yenilensin mi?</p>'+
       '<div class="uu-btns"><button class="uu-btn pri" id="uu-yes" type="button">Yenile</button><button class="uu-btn" id="uu-no" type="button">Sonra</button></div></div>';
-    document.body.appendChild(m);
+    modalHost().appendChild(m);
     var yes=document.getElementById('uu-yes'), no=document.getElementById('uu-no');
-    yes.onclick=function(){ refresh(sig); };
-    no.onclick=function(){ dismissed=sig; pendingSig=null; close(); };
+    yes.onclick=function(){ refresh(); };
+    no.onclick=function(){ dismissed=sig; pendingSig=null; try{ sessionStorage.setItem(DKEY,sig); }catch(e){} close(); };
     keyFn=function(ev){
       var k=ev.key,c=ev.keyCode;
       var back=k==='Escape'||k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Backspace'||c===4||c===27||c===8;
@@ -36079,10 +36144,20 @@ function tvKeyName(ev){
     window.addEventListener('keydown',keyFn,true);
     yes.focus({preventScroll:true});
   }
+  /* Tam ekrana girip çıkılırken modal görünür kalsın */
+  function rehost(){
+    var m=document.getElementById('umit-upd'); if(!m) return;
+    var h=modalHost(); if(m.parentNode!==h){ try{ h.appendChild(m); var y=document.getElementById('uu-yes'); if(y) y.focus({preventScroll:true}); }catch(e){} }
+    hook();
+  }
+  document.addEventListener('fullscreenchange',function(){ setTimeout(rehost,120); });
+  document.addEventListener('webkitfullscreenchange',function(){ setTimeout(rehost,120); });
 
-  setTimeout(check,8000);                                          // açılıştan kısa süre sonra
-  setInterval(check,1000);                                         // her saniye (hafif HEAD isteği; önceki istek bitmeden yenisi başlamaz)
-  document.addEventListener('visibilitychange',function(){ if(!document.hidden) setTimeout(check,1500); });
+  function start(){ setTimeout(init,4000); }
+  if(document.readyState==='complete') start(); else window.addEventListener('load',start);
+  setInterval(function(){ check(false); },CHECK_MS);
+  document.addEventListener('visibilitychange',function(){ if(!document.hidden){ setTimeout(function(){ check(false); tryShow(); },1500); } });
+  window.addEventListener('online',function(){ setTimeout(function(){ if(!base) init(); else check(false); },2000); });
 })();
 </script>
 <style id="umit-exit-css">
