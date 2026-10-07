@@ -13,8 +13,14 @@
   if(window.umitImgCache) return;
   try{ if(localStorage.getItem('umitImgCache')==='0') return; }catch(e){}
   if(typeof indexedDB==='undefined'||typeof fetch!=='function') return;
-  var DB='umitImgCacheDB',ST='imgs',RF='refs',MAX_ITEMS=6000,MAX_BYTES=300*1024*1024,MAX_ONE=3*1024*1024,MEM_MAX=1500;
-  var REFRESH_MS=12*3600*1000,REFRESH_BUDGET=500,refreshed=0;
+  var DB='umitImgCacheDB',ST='imgs',RF='refs',MAX_ITEMS=8000,MAX_ONE=3*1024*1024,MEM_MAX=1500;
+  var REFRESH_BUDGET=500,refreshed=0,lastRefreshAt=0,lastChangedN=0,lastUnchangedN=0,failN=0;
+  function ls(k,d){ try{ var v=localStorage.getItem(k); return v==null?d:v; }catch(e){ return d; } }
+  function maxBytes(){ var m=parseInt(ls('umitImgMaxMB','300'),10); if(!(m>=20)) m=300; return m*1024*1024; }
+  function refreshMs(){ var h=parseFloat(ls('umitImgRefreshH','12')); if(!(h>0)) h=12; return h*3600*1000; }
+  function cellular(){ try{ var c=navigator.connection; return !!(c&&c.type==='cellular'); }catch(e){ return false; } }
+  /* arka plan indirme/yenileme: veri tasarrufu açıksa ya da 'yalnız Wi-Fi' seçiliyken mobil veride yapılmaz */
+  function bgAllowed(){ return online()&&!saveData()&&!(ls('umitImgWifiOnly','0')==='1'&&cellular()); }
   var dbP=null,known=new Set(),mem=new Map(),memN=new Set(),inflight=new Set(),bad=new Map(),q=[],busy=0,puts=0,keysLoaded=false,gaveUp=false;
   var rq=[],rbusy=0,rqSet=new Set(),changed=new Set(),curOwner=null,lazy=new Set(),lazyT=null;
   function remote(u){ return typeof u==='string'&&/^https?:\/\//i.test(u)&&u.indexOf(location.origin+'/')!==0; }
@@ -83,7 +89,7 @@
         var c=ev.target.result;
         if(c){ var v=c.value; list.push({k:c.primaryKey,s:v.s||0}); total+=v.s||0; c.continue(); return; }
         meta(list.length,total);
-        if(list.length<=MAX_ITEMS&&total<=MAX_BYTES) return;
+        if(list.length<=MAX_ITEMS&&total<=maxBytes()) return;
         var del=Math.ceil(list.length*0.2),st=tx.objectStore(ST);
         for(var i=0;i<del&&i<list.length;i++){ st.delete(list[i].k); known.delete(list[i].k); mem.delete(list[i].k); memN.delete(list[i].k); }
       };
@@ -126,7 +132,7 @@
   function grab(u){
     return fetchBlob(u,false).then(function(b){
       return hashBlob(b).then(function(h){ return putRec({u:key(u),b:b,f:Date.now(),s:b.size,h:h,n:false}); });
-    },function(){ bad.set(key(u),Date.now()); });
+    },function(){ bad.set(key(u),Date.now()); failN++; });
   }
   function pump(){
     while(busy<3&&q.length){
@@ -159,7 +165,7 @@
   /* ── arka plan yenileme ── */
   function queueRefresh(u){
     var k=key(u);
-    if(rqSet.has(k)||refreshed>=REFRESH_BUDGET||!online()||saveData()) return;
+    if(rqSet.has(k)||refreshed>=REFRESH_BUDGET||!bgAllowed()) return;
     rqSet.add(k); rq.push(u); refreshed++;
     setTimeout(rpump,3000);
   }
@@ -184,9 +190,9 @@
                 var old=g.result;
                 var cmp=old&&old.h?Promise.resolve(old.h):(old&&old.b?hashBlob(old.b):Promise.resolve(''));
                 cmp.then(function(oh){
-                  if(old&&oh===nh){ putRec({u:k,b:old.b,f:Date.now(),s:old.s||old.b.size,h:nh,n:!!old.n}).then(res); return; }
+                  if(old&&oh===nh){ lastUnchangedN++; lastRefreshAt=Date.now(); putRec({u:k,b:old.b,f:Date.now(),s:old.s||old.b.size,h:nh,n:!!old.n}).then(res); return; }
                   /* içerik değişti: yeni kaydet; ekranda varsa hemen, yoksa bir sonraki gösterimde TEK sefer animasyon */
-                  var shown=isShown(k);
+                  var shown=isShown(k); lastChangedN++; lastRefreshAt=Date.now(); try{ umitDiagLog('Görsel değişti: '+k.slice(0,80)+(shown?' (ekranda, animasyonla)':' (sonraki gösterimde)')); }catch(e){}
                   putRec({u:k,b:nb,f:Date.now(),s:nb.size,h:nh,n:!shown}).then(function(){
                     mem.delete(k); memN.delete(k); if(!shown){ } 
                     changed.add(k); if(!window.__umitImgChT) window.__umitImgChT=setTimeout(applyChanged,400);
@@ -253,7 +259,7 @@
     img.__ub=r.url; D.set.call(img,r.url);
     var k=key(u);
     if(r.n){ animate(img); clearNew(k); }
-    if(!r.fromMem&&r.f&&Date.now()-r.f>REFRESH_MS) queueRefresh(u);
+    if(!r.fromMem&&r.f&&Date.now()-r.f>refreshMs()) queueRefresh(u);
     else if(r.fromMem&&!rqSet.has(k)&&!window.__umitRefChk) { /* bellekten gelenler için oturumda tek kontrol yeterli */ }
   }
   function fromCache(img,u){ getRec(u).then(function(r){ if(r) useRec(img,u,r); }); }
@@ -409,16 +415,24 @@
     dropOwner:dropOwner,
     prefetch:function(urls,max){
       try{
-        if(localStorage.getItem('umitImgPrefetch')==='0'||saveData()) return;
+        if(localStorage.getItem('umitImgPrefetch')==='0') return;
         var list=[],seen={}; (urls||[]).forEach(function(u){ if(list.length<(max||3000)&&remote(u)&&!seen[u]){ seen[u]=1; list.push(u); } });
         var i=0;
         var step=function(){
           if(i>=list.length) return;
+          if(!bgAllowed()){ setTimeout(step,15000); return; }
           if(q.length<6){ for(var n=0;n<12&&i<list.length;n++) enqueue(list[i++]); }
           setTimeout(step,1500);
         };
         (window.requestIdleCallback||function(f){ setTimeout(f,4000); })(function(){ loadKeys().then(step); });
       }catch(e){}
+    },
+    diag:function(){
+      var s=this.stats(),c=navigator.connection||{};
+      return {n:s.n||known.size,bytes:s.bytes||0,metaAt:s.t||0,known:known.size,mem:mem.size,queue:q.length+busy,refreshQ:rq.length+rbusy,refreshed:refreshed,
+        lastRefreshAt:lastRefreshAt,changed:lastChangedN,unchanged:lastUnchangedN,fail:failN,bg:bgAllowed(),owner:curOwner,
+        maxMB:Math.round(maxBytes()/1048576),refreshH:Math.round(refreshMs()/3600000),wifiOnly:ls('umitImgWifiOnly','0')==='1',
+        conn:(c.type||'?')+'/'+(c.effectiveType||'?')+(c.saveData?'/saveData':''),online:online()};
     },
     stats:function(){ try{ return JSON.parse(localStorage.getItem('umitImgCacheMeta')||'null')||{n:known.size,bytes:0}; }catch(e){ return {n:known.size,bytes:0}; } },
     clear:function(){
@@ -441,6 +455,14 @@ window.umitImgCacheClear=function(btn){
 };
 window.umitImgCacheLabel=function(){
   try{ var el=document.getElementById('as-imgcache-val'); if(!el||!window.umitImgCache) return; var s=window.umitImgCache.stats(); el.textContent=(s.n||0)+' görsel · '+((s.bytes||0)/1048576).toFixed(1)+' MB'; }catch(e){}
+};
+
+/* ── Tanı günlüğü (PiP + önbellek): localStorage 'umitDiagLog', son 40 satır ── */
+window.umitDiagLog=function(msg){
+  try{
+    var a=JSON.parse(localStorage.getItem('umitDiagLog')||'[]'); a.push(new Date().toLocaleTimeString('tr-TR')+'  '+String(msg).slice(0,220));
+    if(a.length>40) a=a.slice(-40); localStorage.setItem('umitDiagLog',JSON.stringify(a));
+  }catch(e){}
 };
 </script>
 <script id="umit-classlist-noop">
@@ -7938,7 +7960,22 @@ html.tv-device #sd-eps .sv-ib:focus,html.tv-device #sd-eps .sv-more:focus{outlin
             <span class="as-switch"></span>
           </label>
 
+          <label class="as-toggle-row as-row-as-toggle" for="as-pipfs-toggle">
+            <span class="as-toggle-ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z"/></svg></span>
+            <span class="as-toggle-txt">PiP için oynatınca tam ekran (telefon)</span>
+            <input type="checkbox" id="as-pipfs-toggle" onchange="asSetPipFs(this.checked)">
+            <span class="as-switch"></span>
+          </label>
+          <label class="as-toggle-row as-row-as-toggle" for="as-imgwifi-toggle">
+            <span class="as-toggle-ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z"/></svg></span>
+            <span class="as-toggle-txt">Logo/afiş arka plan indirmesi yalnızca Wi-Fi'da</span>
+            <input type="checkbox" id="as-imgwifi-toggle" onchange="asSetImgWifi(this.checked)">
+            <span class="as-switch"></span>
+          </label>
+          <button class="as-row" onclick="asCycleImgMax()"><span class="as-row-t">Görsel önbelleği boyut sınırı<br><small id="as-imgmax-val" style="opacity:.65">300 MB</small></span><span class="as-chev">›</span></button>
+          <button class="as-row" onclick="asCycleImgRefresh()"><span class="as-row-t">Görsel yenileme sıklığı<br><small id="as-imgref-val" style="opacity:.65">12 saat</small></span><span class="as-chev">›</span></button>
           <button class="as-row" onclick="umitImgCacheClear()"><span class="as-row-t">Görsel önbelleğini temizle<br><small id="as-imgcache-val" style="opacity:.65">logolar/afişler</small></span><span class="as-chev">›</span></button>
+          <button class="as-row" onclick="umitShowDiag()"><span class="as-row-t">Tanı (PiP ve önbellek durumu)<br><small style="opacity:.65">hata nedenleri, günlük, kopyala</small></span><span class="as-chev">›</span></button>
 
           <div class="as-row-inline" style="flex-direction:column;align-items:stretch;gap:6px;padding:10px 4px;">
             <span class="as-row-lbl">User-Agent (proxy üzerinden akışlarda)</span>
@@ -8723,7 +8760,7 @@ function openAppSettings(){
   if(recentFavT) recentFavT.checked=getShowRecentFavHistory();
   const contRowDiscT=document.getElementById('as-continuerow-discover-toggle');
   if(contRowDiscT) contRowDiscT.checked=getContinueRowOnlyDiscover();
-  try{ umitImgCacheLabel(); }catch(_){}
+  try{ umitSettingsSync(); }catch(_){}
   const autoPipT=document.getElementById('as-autopip-toggle');
   if(autoPipT) autoPipT.checked=(appSettings.autoPip!==false);
   const uaEl=document.getElementById('as-ua-input'); if(uaEl) uaEl.value=appSettings.userAgent||''; asSyncUaSeg();
@@ -8868,6 +8905,123 @@ function asSetAutoPip(on){
   saveAppSettings();
   try{localStorage.setItem('umitAutoPip',on?'1':'0');}catch(e){}
 }
+
+/* ══ Görsel önbelleği + PiP ek ayarları + Tanı paneli ══ */
+const UMIT_IMG_MAX_OPTS=[100,300,600,1000], UMIT_IMG_REF_OPTS=[6,12,24,168];
+function umitLsGet(k,d){ try{ var v=localStorage.getItem(k); return v==null?d:v; }catch(e){ return d; } }
+function umitRefLabel(h){ return h>=168?'7 gün':h+' saat'; }
+function umitSettingsSync(){
+  try{ umitImgCacheLabel(); }catch(e){}
+  try{ var a=document.getElementById('as-pipfs-toggle'); if(a) a.checked=umitLsGet('umitPipFs','0')==='1'; }catch(e){}
+  try{ var b=document.getElementById('as-imgwifi-toggle'); if(b) b.checked=umitLsGet('umitImgWifiOnly','0')==='1'; }catch(e){}
+  try{ var m=document.getElementById('as-imgmax-val'); if(m) m.textContent=umitLsGet('umitImgMaxMB','300')+' MB'; }catch(e){}
+  try{ var r=document.getElementById('as-imgref-val'); if(r) r.textContent=umitRefLabel(parseFloat(umitLsGet('umitImgRefreshH','12'))); }catch(e){}
+}
+function asSetPipFs(on){ try{ localStorage.setItem('umitPipFs',on?'1':'0'); }catch(e){} try{ umitDiagLog('PiP için tam ekran: '+(on?'açık':'kapalı')); }catch(e){} }
+function asSetImgWifi(on){ try{ localStorage.setItem('umitImgWifiOnly',on?'1':'0'); }catch(e){} }
+function asCycleImgMax(){
+  var cur=parseInt(umitLsGet('umitImgMaxMB','300'),10), i=UMIT_IMG_MAX_OPTS.indexOf(cur), nx=UMIT_IMG_MAX_OPTS[(i+1)%UMIT_IMG_MAX_OPTS.length];
+  try{ localStorage.setItem('umitImgMaxMB',String(nx)); }catch(e){} umitSettingsSync();
+  try{ toast('Görsel önbelleği sınırı: '+nx+' MB','ok'); }catch(e){}
+}
+function asCycleImgRefresh(){
+  var cur=parseFloat(umitLsGet('umitImgRefreshH','12')), i=UMIT_IMG_REF_OPTS.indexOf(cur), nx=UMIT_IMG_REF_OPTS[(i+1)%UMIT_IMG_REF_OPTS.length];
+  try{ localStorage.setItem('umitImgRefreshH',String(nx)); }catch(e){} umitSettingsSync();
+  try{ toast('Görseller '+umitRefLabel(nx)+'de bir kontrol edilir','ok'); }catch(e){}
+}
+function umitDiagText(){
+  const L=[], d=document, v=d.getElementById('vid'), ic=window.umitImgCache&&window.umitImgCache.diag?window.umitImgCache.diag():null;
+  const yn=function(x){ return x?'evet':'hayır'; };
+  let emb=false; try{ emb=window.parent&&window.parent!==window; }catch(e){ emb=true; }
+  const ua=navigator.userAgent||'';
+  L.push('── Ortam ──');
+  L.push('Saat: '+new Date().toLocaleString('tr-TR'));
+  L.push('Store içinde (iframe): '+yn(emb)+' · güvenli bağlam: '+yn(window.isSecureContext)+' · WebView: '+yn(/; wv\)|Version\/[\d.]+ Chrome/.test(ua)));
+  L.push('Tarayıcı: '+(ua.match(/(Chrome|Firefox|Safari)\/[\d.]+/g)||[]).slice(0,2).join(' ')+' · Android '+((ua.match(/Android ([\d.]+)/)||[])[1]||'?'));
+  L.push('── PiP ──');
+  L.push('pictureInPictureEnabled: '+String(d.pictureInPictureEnabled)+' · requestPictureInPicture: '+yn(v&&typeof v.requestPictureInPicture==='function')+' · disablePictureInPicture: '+yn(v&&v.disablePictureInPicture));
+  L.push('PiP açık: '+yn(d.pictureInPictureElement)+' · video oynuyor: '+yn(v&&!v.paused)+' · readyState: '+(v?v.readyState:'-'));
+  L.push('Ayar — Otomatik PiP: '+umitLsGet('umitAutoPip','1')+' · PiP için tam ekran: '+umitLsGet('umitPipFs','0'));
+  L.push('Normal ekranda PiP desteklenmiyor (öğrenildi): '+yn(umitLsGet('umitPipNS','0')==='1'));
+  L.push('Son otomatik PiP hatası: '+(umitLsGet('umitPipErr','-')));
+  L.push('Son PiP uyarısı: '+(umitLsGet('umitPipLast','-')));
+  L.push('Store handler: '+(umitLsGet('umitPipFired','HİÇ TETİKLENMEDİ'))+' · Store PiP: '+(umitLsGet('umitPipTop','-')));
+  L.push('Tam ekran: '+yn(d.fullscreenElement||d.documentElement.classList.contains('fs-fallback')));
+  L.push('── Görsel önbelleği ──');
+  if(ic){
+    L.push('Kayıtlı: '+ic.n+' görsel · '+(ic.bytes/1048576).toFixed(1)+' MB (sınır '+ic.maxMB+' MB) · bellekte '+ic.mem);
+    L.push('İndirme kuyruğu: '+ic.queue+' · yenileme kuyruğu: '+ic.refreshQ+' · oturumda kontrol: '+ic.refreshed+' · başarısız: '+ic.fail);
+    L.push('Son yenileme: '+(ic.lastRefreshAt?new Date(ic.lastRefreshAt).toLocaleTimeString('tr-TR'):'henüz yok')+' · değişen: '+ic.changed+' · aynı kalan: '+ic.unchanged);
+    L.push('Yenileme sıklığı: '+umitRefLabel(ic.refreshH)+' · yalnız Wi-Fi: '+yn(ic.wifiOnly)+' · arka plan izinli: '+yn(ic.bg));
+    L.push('Bağlantı: '+ic.conn+' · çevrimiçi: '+yn(ic.online)+' · aktif liste: '+(ic.owner?String(ic.owner).slice(0,60):'-'));
+  }else L.push('Önbellek kapalı ya da kullanılamıyor (IndexedDB yok).');
+  L.push('── Günlük (son kayıtlar) ──');
+  try{ const a=JSON.parse(localStorage.getItem('umitDiagLog')||'[]'); if(a.length) a.slice(-25).forEach(function(x){ L.push(x); }); else L.push('(boş)'); }catch(e){ L.push('(okunamadı)'); }
+  return L.join('\n');
+}
+function umitCloseDiag(){ const o=document.getElementById('umitDiagOv'); if(o) o.remove(); window.removeEventListener('keydown',umitDiagKey,true); }
+function umitDiagKey(ev){
+  const k=ev.key,c=ev.keyCode;
+  if(k==='Escape'||k==='GoBack'||k==='BrowserBack'||c===4||c===27||c===111){ ev.preventDefault(); ev.stopImmediatePropagation(); umitCloseDiag(); }
+}
+function umitShowDiag(){
+  umitCloseDiag();
+  const o=document.createElement('div'); o.id='umitDiagOv';
+  o.style.cssText='position:fixed;inset:0;z-index:2147483600;background:rgba(0,0,0,.88);display:flex;flex-direction:column;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom));box-sizing:border-box;';
+  const pre=document.createElement('pre'); pre.id='umitDiagTxt';
+  pre.style.cssText='flex:1;overflow:auto;margin:0 0 10px;padding:12px;border-radius:12px;background:#12100c;color:#f5e9d8;border:1px solid rgba(249,115,22,.35);font:12px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word;-webkit-user-select:text;user-select:text;';
+  pre.textContent=umitDiagText();
+  const bar=document.createElement('div'); bar.style.cssText='display:flex;gap:8px;flex-wrap:wrap;';
+  const mk=function(t,fn,pri){ const b=document.createElement('button'); b.type='button'; b.textContent=t; b.tabIndex=0;
+    b.style.cssText='flex:1 1 auto;min-width:110px;padding:12px 10px;border-radius:12px;border:1px solid rgba(255,255,255,.18);font:600 14px system-ui,sans-serif;color:#fff;background:'+(pri?'linear-gradient(135deg,#f97316,#fb923c)':'rgba(255,255,255,.08)')+';';
+    b.addEventListener('click',fn); return b; };
+  const refresh=function(){ pre.textContent=umitDiagText(); pre.scrollTop=0; };
+  bar.appendChild(mk('PiP\'i şimdi dene',function(){
+    const v=document.getElementById('vid');
+    if(!v||typeof v.requestPictureInPicture!=='function'){ try{umitDiagLog('Test: requestPictureInPicture yok');}catch(e){} refresh(); return; }
+    v.requestPictureInPicture().then(function(){ try{umitDiagLog('Test: PiP açıldı');}catch(e){} refresh(); })
+      .catch(function(err){ try{ umitDiagLog('Test: PiP reddedildi — '+(err&&err.name)+': '+(err&&err.message)); }catch(e){} refresh(); });
+  },true));
+  bar.appendChild(mk('Kopyala',function(){
+    const t=umitDiagText();
+    const fb=function(){ try{ const r=document.createRange(); r.selectNodeContents(pre); const sel=getSelection(); sel.removeAllRanges(); sel.addRange(r); document.execCommand('copy'); sel.removeAllRanges(); toast('Kopyalandı','ok'); }catch(e){ toast('Kopyalanamadı — metni uzun basıp seçin','warn'); } };
+    try{ if(navigator.clipboard&&navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(function(){ toast('Kopyalandı','ok'); },fb); else fb(); }catch(e){ fb(); }
+  }));
+  bar.appendChild(mk('Yenile',refresh));
+  bar.appendChild(mk('Günlüğü temizle',function(){ try{ localStorage.removeItem('umitDiagLog'); localStorage.removeItem('umitPipErr'); localStorage.removeItem('umitPipLast'); }catch(e){} refresh(); }));
+  bar.appendChild(mk('Kapat',umitCloseDiag));
+  o.appendChild(pre); o.appendChild(bar);
+  (document.fullscreenElement&&document.fullscreenElement.id==='app'?document.fullscreenElement:document.body).appendChild(o);
+  window.addEventListener('keydown',umitDiagKey,true);
+  try{ bar.firstChild.focus({preventScroll:true}); }catch(e){}
+}
+/* Telefonda (opsiyonel) oynatınca otomatik tam ekran: Android Chrome sistem PiP'i yalnızca tam ekranda + Ana ekran ile açar */
+(function(){
+  let last=0;
+  function isPhoneNow(){
+    try{
+      const ua=(navigator.userAgent||'').toLowerCase();
+      if(/\b(android tv|googletv|aftb|aftm|aftn|aft[a-z]|smarttv|smart-tv|tv box|tvbox|bravia|hbbtv|netcast|viera|tizen|web0s|webos)\b/.test(ua)) return false;
+      if(window.__umitTouchSeen) return true;
+      let coarse=false; try{ coarse=!!(window.matchMedia&&matchMedia('(pointer:coarse)').matches); }catch(e){}
+      return (navigator.maxTouchPoints||0)>0&&coarse;
+    }catch(e){ return false; }
+  }
+  function init(){
+    const v=document.getElementById('vid'); if(!v||v.__pipFsSet) return; v.__pipFsSet=true;
+    v.addEventListener('playing',function(){
+      try{
+        if(umitLsGet('umitPipFs','0')!=='1'||!isPhoneNow()) return;
+        if(document.fullscreenElement||document.documentElement.classList.contains('fs-fallback')) return;
+        if(!(navigator.userActivation&&navigator.userActivation.isActive)) return;   /* tam ekran dokunuş ister */
+        if(Date.now()-last<4000) return; last=Date.now();
+        try{ umitDiagLog('PiP için otomatik tam ekran'); }catch(e){}
+        (window.umitAnimFullscreen||doFullscreen)();
+      }catch(e){}
+    });
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init); else init();
+})();
 
 /* ══════════════════════════════════════════════════════════════
    KATEGORİ YÖNETİMİ MODALI (Gizle/Kilitle/Sırala)
@@ -10756,7 +10910,14 @@ function umitTagPl(pl){
   (pl.channels||[]).forEach(function(c){ if(c&&c.logo) urls.push(c.logo); });
   (pl.vod||[]).forEach(function(v){ if(v){ add(v.poster); if(v.logo) urls.push(v.logo); } });
   (pl.series||[]).forEach(function(v){ if(v){ add(v.poster); if(v.logo) urls.push(v.logo); } });
-  ic.tag(id,urls).then(function(){ ic.prefetch((pl.channels||[]).map(function(c){return c&&c.logo;}),3000); });
+  ic.tag(id,urls).then(function(){
+    /* sıra: ilk satırlardaki afişler → kanal logoları → kalan afişler (internet gidince boş kart kalmasın) */
+    const px=function(arr,a,b){ const o=[]; (arr||[]).slice(a,b).forEach(function(v){ const u=v&&v.poster; if(!u||typeof u!=='string') return; let p=u; try{ if(typeof vcPosterUrl==='function') p=vcPosterUrl(u)||u; }catch(e){} o.push(p); }); return o; };
+    const logos=(pl.channels||[]).map(function(c){return c&&c.logo;});
+    const list=px(pl.vod,0,150).concat(px(pl.series,0,150),logos,px(pl.vod,150,600),px(pl.series,150,600));
+    ic.prefetch(list,4200);
+    try{ umitDiagLog('Önbellek: '+logos.filter(Boolean).length+' logo + afişler sıraya alındı'); }catch(e){}
+  });
 }
 function delPl(ev,i){ev.stopPropagation();const rm=pls[i];if(rm&&(rm.brand||rm.url==='https://umit.umittv.workers.dev/iptv.m3u')){toast('Otomatik eklenen liste silinemez','warn');return;}if(rm&&rm.isLocal&&rm.localId)deleteLocalM3uContent(rm.localId);try{if(rm&&window.umitImgCache){window.umitImgCache.dropOwner(umitPlOwner(rm)).then(function(n){try{if(n>0)toast(n+' görsel önbellekten silindi','ok');}catch(e){}});}}catch(e){}pls.splice(i,1);if(actPl>=pls.length)actPl=pls.length-1;if(actPl<0)actPl=null;savePls();renderSaved();updLaunch();}
 
@@ -33928,14 +34089,15 @@ umitBgInterval(inject,4000,5);
     if(ext&&getComputedStyle(ext).display!=='none') return false;
     return true;
   }
-  function why(m){ try{localStorage.setItem('umitPipErr',m);}catch(e){} }
+  function why(m){ try{localStorage.setItem('umitPipErr',m);}catch(e){} try{umitDiagLog('[Otomatik PiP] '+m);}catch(e){} }
   function tryPip(n){
     var v=vidEl();
     if(busy||!canTry(v)) return;
     busy=true;
+    try{umitDiagLog('[Otomatik PiP] deneniyor (deneme '+((n||0)+1)+', '+document.visibilityState+')');}catch(e){}
     var p;
     try{p=v.requestPictureInPicture();}catch(e){p=Promise.reject(e);}
-    p.then(function(){busy=false;window.__autoPipActive=true;try{localStorage.removeItem('umitPipErr');}catch(e){}})
+    p.then(function(){busy=false;window.__autoPipActive=true;try{localStorage.removeItem('umitPipErr');umitDiagLog('[Otomatik PiP] açıldı');}catch(e){}})
      .catch(function(err){
        busy=false;
        try{localStorage.setItem('umitPipErr',(err&&err.name||'Hata')+': '+(err&&err.message||'')+' (readyState='+v.readyState+')');}catch(e){}
@@ -36373,7 +36535,7 @@ function tvKeyName(ev){
       return (navigator.maxTouchPoints||0)>0&&coarse;
     }catch(e){ return false; }
   }
-  function pipWarn(m){ try{ if(typeof toast==='function'){ toast(m,'warn'); try{ clearTimeout(toastT); toastT=setTimeout(function(){ var el=document.getElementById('toast'); if(el) el.style.display='none'; },7000); }catch(e2){} } }catch(e){} try{ localStorage.setItem('umitPipLast',m+' @'+new Date().toLocaleTimeString()); }catch(e3){} }
+  function pipWarn(m){ try{ umitDiagLog('[Geri/PiP] '+m); }catch(e0){} try{ if(typeof toast==='function'){ toast(m,'warn'); try{ clearTimeout(toastT); toastT=setTimeout(function(){ var el=document.getElementById('toast'); if(el) el.style.display='none'; },7000); }catch(e2){} } }catch(e){} try{ localStorage.setItem('umitPipLast',m+' @'+new Date().toLocaleTimeString()); }catch(e3){} }
   /* Telefonda Geri → sistem PiP. true = PiP denemesi başladı (tam ekrana geçme); false = eski davranış sürsün */
   function phonePip(){
     try{
