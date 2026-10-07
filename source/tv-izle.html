@@ -8325,6 +8325,7 @@ html.tv-device #sd-eps .sv-ib:focus,html.tv-device #sd-eps .sv-more:focus{outlin
       <div class="as-ttl">AYARLAR</div>
     </div>
     <div class="as-body">
+      <button class="as-row" id="umit-remote-login-btn" onclick="umitRemoteLogin()"><span class="as-row-t">Telefon kumandası (TV girişi)</span><span class="as-chev">›</span></button>
       <!-- PERFREC:BEGIN (geçici – silinecek) -->
       <button class="as-row" id="perfrec-open-btn" onclick="perfRecOpen()"><span class="as-row-t">Performans Kaydı (geçici test)</span><span class="as-chev">›</span></button>
       <!-- PERFREC:END -->
@@ -36451,8 +36452,8 @@ setTimeout(inject,1500);setTimeout(inject,5000);
    Durum ve kanal listesi 'remote-state' / 'remote-list' ile Store'a geri gider. */
 (function(){
   var inF=false; try{ inF=window.parent&&window.parent!==window; }catch(e){}
-  if(!inF) return;
-  function P(t,d){ try{ window.parent.postMessage({source:'umitmod-tv',type:t,data:d},'*'); }catch(e){} }
+  /* Store iframe'i dışında (TV İzle tek başına): mesajlar Store'a değil, tek başına kumanda modülüne gider */
+  function P(t,d){ if(!inF){ try{ if(window.__umitRemoteOut) window.__umitRemoteOut(t,d); }catch(e){} return; } try{ window.parent.postMessage({source:'umitmod-tv',type:t,data:d},'*'); }catch(e){} }
   function state(){
     /* [fix] Eskiden burada cur() çağrılıyordu ama cur() başka bir IIFE'nin (x14) özel
        fonksiyonu — bu kapsamdan erişilemediği için hep ReferenceError verip kanal adı
@@ -36783,6 +36784,7 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     }catch(e){ A(c.k,0,'hata'); P('remote-err',String(c.a)+': '+(e&&e.message||e)); }
     sendState();
   }
+  window.__umitRunRemote=run;
   window.addEventListener('message',function(e){
     var d=e.data; if(!d||d.source!=='umitmod-store') return;
     if(d.type==='remote-cmd') run(d.data);
@@ -41841,6 +41843,144 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
 })();
 </script>
 <!-- PERFREC:END -->
+<!-- REMOTE-STANDALONE:BEGIN -->
+<script id="umitRemoteStandalone">
+/* ── 📱 TELEFON KUMANDASI — TEK BAŞINA (Store olmadan) ──
+   TV İzle Store iframe'i içinde değilken kendi Firebase oturumunu açar: TV QR girişi (Store ile aynı worker akışı),
+   sonra users/{uid}/remote altında alıcı olur. Komutlar window.__umitRunRemote ile doğrudan çalışır, durum ve
+   kanal listesi Store'un okuduğu aynı yollara yazılır. Giriş yalnızca Ayarlar → Telefon kumandası ile istenir;
+   daha önce girildiyse oturum kalıcıdır ve otomatik devam eder. */
+(function(){
+  var inF=false; try{ inF=window.parent&&window.parent!==window; }catch(e){}
+  if(inF||window.__umitRemoteStandaloneInit) return; window.__umitRemoteStandaloneInit=true;
+  var WORKER='https://store.umitm0d.workers.dev';
+  var TV_AUTH='https://umitm0d.github.io/Alakart/Umitm0dPremiumApp';
+  var CFG={apiKey:"AIzaSyDoG6Y9hYmPs97jJEuhGpUU58q4eycTvZ0",authDomain:"umitstore-4ed52.firebaseapp.com",databaseURL:"https://umitstore-4ed52-default-rtdb.europe-west1.firebasedatabase.app",projectId:"umitstore-4ed52"};
+  var SDK='https://www.gstatic.com/firebasejs/10.13.0/';
+  var DEV=null; try{ DEV=localStorage.getItem('umitmod_devid_tv'); if(!DEV){ DEV='tv'+Math.random().toString(36).slice(2,10); localStorage.setItem('umitmod_devid_tv',DEV); } }catch(e){ DEV='tv'+Math.random().toString(36).slice(2,10); }
+  var db=null, auth=null, base=null, uid=null, receiving=false, wantLogin=false;
+  var pending={}, offset=0, offReady=false, sid=null, pollT=0, expAt=0;
+  var overlay=null, qrEl=null, stEl=null;
+
+  function loadJs(src){ return new Promise(function(res,rej){ var s=document.createElement('script'); s.src=src; s.onload=res; s.onerror=function(){ rej(new Error('yüklenemedi')); }; document.head.appendChild(s); }); }
+  function ensureOverlay(){
+    if(overlay) return;
+    overlay=document.createElement('div'); overlay.id='umitRmtLogin';
+    overlay.style.cssText='position:fixed;inset:0;z-index:2147483000;background:#06060a;display:none;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:#e6edf3;font-family:system-ui,sans-serif;text-align:center;padding:20px;box-sizing:border-box;';
+    overlay.innerHTML='<div style="font-size:20px;font-weight:700">Telefon kumandası</div>'+
+      '<div id="umitRmtQr" style="background:#fff;padding:10px;border-radius:12px;min-width:260px;min-height:260px;display:flex;align-items:center;justify-content:center"></div>'+
+      '<div id="umitRmtSt" style="max-width:560px;font-size:15px;line-height:1.5;color:#c9d1d9"></div>'+
+      '<div style="display:flex;gap:12px"><button id="umitRmtRetry" style="background:#1f6feb;color:#fff;border:0;border-radius:10px;padding:12px 22px;font-size:16px">Yenile</button>'+
+      '<button id="umitRmtClose" style="background:#21262d;color:#c9d1d9;border:0;border-radius:10px;padding:12px 22px;font-size:16px">Kapat</button></div>';
+    document.body.appendChild(overlay);
+    qrEl=document.getElementById('umitRmtQr'); stEl=document.getElementById('umitRmtSt');
+    document.getElementById('umitRmtRetry').onclick=function(){ startQr(); };
+    document.getElementById('umitRmtClose').onclick=function(){ hideLogin(); };
+  }
+  function showLogin(msg){ ensureOverlay(); overlay.style.display='flex'; if(stEl) stEl.textContent=msg||''; try{ document.getElementById('umitRmtClose').focus(); }catch(e){} }
+  function hideLogin(){ wantLogin=false; clearInterval(pollT); if(overlay) overlay.style.display='none'; }
+
+  function startQr(){
+    if(!auth){ showLogin('Bileşenler yükleniyor, birkaç saniye sonra tekrar dene.'); return; }
+    clearInterval(pollT); sid=null;
+    showLogin('Kod hazırlanıyor…');
+    loadJs('https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js').catch(function(){}).then(function(){
+      return fetch(WORKER,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'createTvSession',deviceId:DEV,deviceName:'TV İzle'})});
+    }).then(function(r){ return r.json().catch(function(){ return null; }).then(function(d){ return {st:r.status,d:d}; }); })
+    .then(function(x){
+      if(!x.d||!x.d.ok||!x.d.sessionId){ showLogin('Kod oluşturulamadı (HTTP '+x.st+'). Yenile’ye bas.'); return; }
+      sid=x.d.sessionId;
+      var url=TV_AUTH+'?session='+encodeURIComponent(sid);
+      qrEl.innerHTML='';
+      if(typeof QRCode!=='undefined'){ try{ new QRCode(qrEl,{text:url,width:240,height:240}); }catch(e){ qrEl.textContent=url; } }
+      else qrEl.textContent=url;
+      showLogin('Telefonunda Ümit Mod hesabınla bu kodu onayla. Kod açılmazsa telefondaki kamerayla tara.');
+      poll();
+    }).catch(function(e){ showLogin('Sunucuya ulaşılamadı: '+(e&&e.message||e)+'. Yenile’ye bas.'); });
+  }
+  function poll(){
+    clearInterval(pollT); expAt=Date.now()+5*60*1000;
+    pollT=setInterval(function(){
+      if(!sid||document.hidden) return;
+      if(Date.now()>expAt){ clearInterval(pollT); sid=null; showLogin('Kodun süresi doldu. Yenile’ye bas.'); return; }
+      fetch(WORKER,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'checkTvSession',sessionId:sid,deviceId:DEV,deviceName:'TV İzle'})})
+      .then(function(r){ if(r.status===429) return null; return r.json().catch(function(){ return null; }); })
+      .then(function(d){
+        if(!d) return;
+        if(d.ok&&d.status==='approved'&&d.token){ clearInterval(pollT); sid=null; showLogin('Onaylandı, giriş yapılıyor…'); return auth.signInWithCustomToken(d.token); }
+        if(d.status==='expired'){ clearInterval(pollT); sid=null; showLogin('Kodun süresi doldu. Yenile’ye bas.'); }
+      }).catch(function(){});
+    },2500);
+  }
+
+  function startReceiver(){
+    if(receiving||!base) return; receiving=true;
+    var d=base.child('devs/'+DEV);
+    d.set({lbl:'TV',at:firebase.database.ServerValue.TIMESTAMP}).catch(function(e){ receiving=false; showLogin('Kumanda kaydı reddedildi: '+(e&&e.code||e)); });
+    d.onDisconnect().remove();
+    db.ref('.info/serverTimeOffset').on('value',function(s){ offset=s.val()||0; offReady=true; });
+    base.child('cmd/'+DEV).on('child_added',function(s){
+      var c=s.val(); s.ref.remove();
+      if(!c||!c.a) return;
+      if(offReady&&Date.now()+offset-(c.ts||0)>60000) return;
+      c.k=s.key; pending[c.k]=c.a;
+      try{ if(typeof window.__umitRunRemote==='function') window.__umitRunRemote(c); }catch(e){}
+    });
+  }
+  function stopReceiver(){ receiving=false; base=null; try{ if(db) db.ref().off(); }catch(e){} }
+
+  function onUser(u){
+    if(!u){ stopReceiver(); uid=null; if(wantLogin) startQr(); return; }
+    uid=u.uid;
+    db.ref('users/'+uid+'/approved').once('value').then(function(s){
+      if(s.val()!==true){ if(wantLogin) showLogin('Bu hesap onaylı üye değil.'); return; }
+      base=db.ref('users/'+uid+'/remote');
+      startReceiver();
+      if(wantLogin){ wantLogin=false; showLogin('Bağlı. Telefon kumandası açık.'); setTimeout(hideLogin,1500); }
+    }).catch(function(e){ if(wantLogin) showLogin('Firebase hatası: '+(e&&e.code||e)); });
+  }
+
+  /* Store alıcısı (TV İzle içindeki umitRemoteReceiver) durum/liste/ack mesajlarını buraya yönlendirir */
+  window.__umitRemoteOut=function(t,d){
+    if(!base||!receiving) return;
+    var TS=firebase.database.ServerValue.TIMESTAMP;
+    try{
+      if(t==='remote-state'&&d){ d.lbl='TV'; d.at=TS; base.child('state/'+DEV).update(d).catch(function(){}); }
+      else if(t==='remote-list'&&d){
+        base.child('list/'+DEV).set({names:String(d.names||'').slice(0,300000),n:(d.n|0),nos:String(d.nos||'').slice(0,40000),cg:String(d.cg||'').slice(0,40000),cats:String(d.cats||'').slice(0,4000),cs:String(d.cs||'').slice(0,120000),ca:(d.ca|0),at:TS}).catch(function(){});
+      }
+      else if(t==='remote-vres'&&d){ var vs=''; try{ vs=JSON.stringify(d); }catch(e){} if(vs&&vs.length<=100000) base.child('vres/'+DEV).set({k:String(d.k||'').slice(0,64),d:vs,at:TS}).catch(function(){}); }
+      else if(t==='remote-ack'&&d){
+        var a=pending[d.k]; delete pending[d.k]; if(!a) return;
+        if((a==='vq'||a==='sinfo')&&d.ok) return;
+        base.child('state/'+DEV+'/rx').set({a:a,st:d.ok?'ok':(d.why||'fail'),at:TS}).catch(function(){});
+      }
+      else if(t==='remote-err'){ base.child('state/'+DEV+'/err').set(String(d||'').slice(0,100)).catch(function(){}); }
+    }catch(e){}
+  };
+
+  window.umitRemoteLogin=function(){
+    wantLogin=true; ensureOverlay();
+    if(auth&&auth.currentUser&&receiving){ overlay.style.display='flex'; showLogin('Zaten bağlı. Telefon kumandası açık.'); return; }
+    if(auth&&auth.currentUser){ onUser(auth.currentUser); showLogin('Bağlanıyor…'); return; }
+    startQr();
+  };
+
+  function boot(){
+    loadJs(SDK+'firebase-app-compat.js')
+      .then(function(){ return loadJs(SDK+'firebase-database-compat.js'); })
+      .then(function(){ return loadJs(SDK+'firebase-auth-compat.js'); })
+      .then(function(){
+        if(!firebase.apps.length) firebase.initializeApp(CFG);
+        db=firebase.database(); auth=firebase.auth();
+        auth.onAuthStateChanged(onUser);
+      }).catch(function(e){ console.warn('Telefon kumandası SDK yüklenemedi',e); });
+  }
+  /* Açılışta TV'yi yavaşlatmamak için SDK'yı biraz gecikmeli yükle */
+  setTimeout(boot,4000);
+})();
+</script>
+<!-- REMOTE-STANDALONE:END -->
 </body>
 </html>
  
