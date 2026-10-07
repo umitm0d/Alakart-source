@@ -62,8 +62,14 @@
   if(window.umitImgCache) return;
   try{ if(localStorage.getItem('umitImgCache')==='0') return; }catch(e){}
   if(typeof indexedDB==='undefined'||typeof fetch!=='function') return;
-  var DB='umitImgCacheDB',ST='imgs',RF='refs',MAX_ITEMS=6000,MAX_BYTES=300*1024*1024,MAX_ONE=3*1024*1024,MEM_MAX=1500;
-  var REFRESH_MS=12*3600*1000,REFRESH_BUDGET=500,refreshed=0;
+  var DB='umitImgCacheDB',ST='imgs',RF='refs',MAX_ITEMS=8000,MAX_ONE=3*1024*1024,MEM_MAX=1500;
+  var REFRESH_BUDGET=500,refreshed=0,lastRefreshAt=0,lastChangedN=0,lastUnchangedN=0,failN=0;
+  function ls(k,d){ try{ var v=localStorage.getItem(k); return v==null?d:v; }catch(e){ return d; } }
+  function maxBytes(){ var m=parseInt(ls('umitImgMaxMB','300'),10); if(!(m>=20)) m=300; return m*1024*1024; }
+  function refreshMs(){ var h=parseFloat(ls('umitImgRefreshH','12')); if(!(h>0)) h=12; return h*3600*1000; }
+  function cellular(){ try{ var c=navigator.connection; return !!(c&&c.type==='cellular'); }catch(e){ return false; } }
+  /* arka plan indirme/yenileme: veri tasarrufu açıksa ya da 'yalnız Wi-Fi' seçiliyken mobil veride yapılmaz */
+  function bgAllowed(){ return online()&&!saveData()&&!(ls('umitImgWifiOnly','0')==='1'&&cellular()); }
   var dbP=null,known=new Set(),mem=new Map(),memN=new Set(),inflight=new Set(),bad=new Map(),q=[],busy=0,puts=0,keysLoaded=false,gaveUp=false;
   var rq=[],rbusy=0,rqSet=new Set(),changed=new Set(),curOwner=null,lazy=new Set(),lazyT=null;
   function remote(u){ return typeof u==='string'&&/^https?:\/\//i.test(u)&&u.indexOf(location.origin+'/')!==0; }
@@ -132,7 +138,7 @@
         var c=ev.target.result;
         if(c){ var v=c.value; list.push({k:c.primaryKey,s:v.s||0}); total+=v.s||0; c.continue(); return; }
         meta(list.length,total);
-        if(list.length<=MAX_ITEMS&&total<=MAX_BYTES) return;
+        if(list.length<=MAX_ITEMS&&total<=maxBytes()) return;
         var del=Math.ceil(list.length*0.2),st=tx.objectStore(ST);
         for(var i=0;i<del&&i<list.length;i++){ st.delete(list[i].k); known.delete(list[i].k); mem.delete(list[i].k); memN.delete(list[i].k); }
       };
@@ -175,7 +181,7 @@
   function grab(u){
     return fetchBlob(u,false).then(function(b){
       return hashBlob(b).then(function(h){ return putRec({u:key(u),b:b,f:Date.now(),s:b.size,h:h,n:false}); });
-    },function(){ bad.set(key(u),Date.now()); });
+    },function(){ bad.set(key(u),Date.now()); failN++; });
   }
   function pump(){
     while(busy<3&&q.length){
@@ -208,7 +214,7 @@
   /* ── arka plan yenileme ── */
   function queueRefresh(u){
     var k=key(u);
-    if(rqSet.has(k)||refreshed>=REFRESH_BUDGET||!online()||saveData()) return;
+    if(rqSet.has(k)||refreshed>=REFRESH_BUDGET||!bgAllowed()) return;
     rqSet.add(k); rq.push(u); refreshed++;
     setTimeout(rpump,3000);
   }
@@ -233,9 +239,9 @@
                 var old=g.result;
                 var cmp=old&&old.h?Promise.resolve(old.h):(old&&old.b?hashBlob(old.b):Promise.resolve(''));
                 cmp.then(function(oh){
-                  if(old&&oh===nh){ putRec({u:k,b:old.b,f:Date.now(),s:old.s||old.b.size,h:nh,n:!!old.n}).then(res); return; }
+                  if(old&&oh===nh){ lastUnchangedN++; lastRefreshAt=Date.now(); putRec({u:k,b:old.b,f:Date.now(),s:old.s||old.b.size,h:nh,n:!!old.n}).then(res); return; }
                   /* içerik değişti: yeni kaydet; ekranda varsa hemen, yoksa bir sonraki gösterimde TEK sefer animasyon */
-                  var shown=isShown(k);
+                  var shown=isShown(k); lastChangedN++; lastRefreshAt=Date.now(); try{ umitDiagLog('Görsel değişti: '+k.slice(0,80)+(shown?' (ekranda, animasyonla)':' (sonraki gösterimde)')); }catch(e){}
                   putRec({u:k,b:nb,f:Date.now(),s:nb.size,h:nh,n:!shown}).then(function(){
                     mem.delete(k); memN.delete(k); if(!shown){ } 
                     changed.add(k); if(!window.__umitImgChT) window.__umitImgChT=setTimeout(applyChanged,400);
@@ -302,7 +308,7 @@
     img.__ub=r.url; D.set.call(img,r.url);
     var k=key(u);
     if(r.n){ animate(img); clearNew(k); }
-    if(!r.fromMem&&r.f&&Date.now()-r.f>REFRESH_MS) queueRefresh(u);
+    if(!r.fromMem&&r.f&&Date.now()-r.f>refreshMs()) queueRefresh(u);
     else if(r.fromMem&&!rqSet.has(k)&&!window.__umitRefChk) { /* bellekten gelenler için oturumda tek kontrol yeterli */ }
   }
   function fromCache(img,u){ getRec(u).then(function(r){ if(r) useRec(img,u,r); }); }
@@ -458,16 +464,24 @@
     dropOwner:dropOwner,
     prefetch:function(urls,max){
       try{
-        if(localStorage.getItem('umitImgPrefetch')==='0'||saveData()) return;
+        if(localStorage.getItem('umitImgPrefetch')==='0') return;
         var list=[],seen={}; (urls||[]).forEach(function(u){ if(list.length<(max||3000)&&remote(u)&&!seen[u]){ seen[u]=1; list.push(u); } });
         var i=0;
         var step=function(){
           if(i>=list.length) return;
+          if(!bgAllowed()){ setTimeout(step,15000); return; }
           if(q.length<6){ for(var n=0;n<12&&i<list.length;n++) enqueue(list[i++]); }
           setTimeout(step,1500);
         };
         (window.requestIdleCallback||function(f){ setTimeout(f,4000); })(function(){ loadKeys().then(step); });
       }catch(e){}
+    },
+    diag:function(){
+      var s=this.stats(),c=navigator.connection||{};
+      return {n:s.n||known.size,bytes:s.bytes||0,metaAt:s.t||0,known:known.size,mem:mem.size,queue:q.length+busy,refreshQ:rq.length+rbusy,refreshed:refreshed,
+        lastRefreshAt:lastRefreshAt,changed:lastChangedN,unchanged:lastUnchangedN,fail:failN,bg:bgAllowed(),owner:curOwner,
+        maxMB:Math.round(maxBytes()/1048576),refreshH:Math.round(refreshMs()/3600000),wifiOnly:ls('umitImgWifiOnly','0')==='1',
+        conn:(c.type||'?')+'/'+(c.effectiveType||'?')+(c.saveData?'/saveData':''),online:online()};
     },
     stats:function(){ try{ return JSON.parse(localStorage.getItem('umitImgCacheMeta')||'null')||{n:known.size,bytes:0}; }catch(e){ return {n:known.size,bytes:0}; } },
     clear:function(){
@@ -490,6 +504,14 @@ window.umitImgCacheClear=function(btn){
 };
 window.umitImgCacheLabel=function(){
   try{ var el=document.getElementById('as-imgcache-val'); if(!el||!window.umitImgCache) return; var s=window.umitImgCache.stats(); el.textContent=(s.n||0)+' görsel · '+((s.bytes||0)/1048576).toFixed(1)+' MB'; }catch(e){}
+};
+
+/* ── Tanı günlüğü (PiP + önbellek): localStorage 'umitDiagLog', son 40 satır ── */
+window.umitDiagLog=function(msg){
+  try{
+    var a=JSON.parse(localStorage.getItem('umitDiagLog')||'[]'); a.push(new Date().toLocaleTimeString('tr-TR')+'  '+String(msg).slice(0,220));
+    if(a.length>40) a=a.slice(-40); localStorage.setItem('umitDiagLog',JSON.stringify(a));
+  }catch(e){}
 };
 </script>
 <script id="umitGateOkFast">
