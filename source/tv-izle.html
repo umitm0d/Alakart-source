@@ -4509,6 +4509,9 @@ html.vod-skin #umitMediaBtnBar{display:none!important;}
   background:var(--scrim);backdrop-filter:blur(10px);padding:20px;
 }
 #chinfo-modal.show{display:flex;animation:ctIn .2s ease;}
+/* [fix: kumanda odağı görünsün] */
+#chinfo-modal .fmt-btn:focus,#chinfo-modal .fmt-btn:focus-visible{outline:3px solid var(--acc3,#fde68a);outline-offset:3px;transform:scale(1.03);}
+#chinfo-modal .chinfo-chk-row:focus-within{outline:3px solid var(--acc3,#fde68a);outline-offset:2px;}
 .chinfo-chk-row{
   display:flex;align-items:center;gap:9px;margin-bottom:16px;
   padding:10px 12px;background:var(--bg3);border:1px solid var(--bord);
@@ -13780,6 +13783,7 @@ function onLiveTabClick(){
 function focusChpanelForTv(){
   if(!document.documentElement.classList.contains('tv-device'))return;
   requestAnimationFrame(()=>{
+    const ci=document.getElementById('chinfo-modal'); if(ci&&ci.classList.contains('show')) return;   /* bilgi modalı açıkken odağı çalma */
     const first=document.getElementById('chViewToggle')
       || document.querySelector('#mob-cats button')
       || document.querySelector('#chpanel-toolbar button');
@@ -20111,6 +20115,19 @@ function closeFmtModal(){
 function maybeShowChInfoModal(){
   try{ if(localStorage.getItem(CHINFO_KEY)==='1') return; }catch(e){}
   document.getElementById('chinfo-modal')?.classList.add('show');
+  /* [fix: "Anladım'a kumanda ile odak gitmiyor"] Panel açılışındaki odak (focusChpanelForTv) modalın ARKASINDAki butona
+     gidiyordu. Modal açılınca odak "Anladım"a alınır; arkadan odak çalan gecikmeli işlere karşı kısa aralıklarla doğrulanır. */
+  [60,250,600].forEach(function(ms){
+    setTimeout(function(){
+      try{
+        const m=document.getElementById('chinfo-modal');
+        if(!m||!m.classList.contains('show')) return;
+        const ae=document.activeElement;
+        if(ae&&m.contains(ae)) return;
+        const b=m.querySelector('.fmt-btn'); if(b) b.focus({preventScroll:true});
+      }catch(e){}
+    },ms);
+  });
 }
 function closeChInfoModal(){
   try{
@@ -35828,6 +35845,27 @@ function tvKeyName(ev){
       return setupShown||!playingChannel();
     }catch(e){ return false; }
   }
+  /* [istek: "Sadece telefonda Geri tuşuna basınca video PiP'e geçsin; TV aynı kalsın"]
+     Telefon = tv-device değil + dokunmatik. Oynayan yayın varken (tam ekran değil, üstte katman yok) Geri → sistem PiP.
+     TV'de, PiP desteklenmiyorsa ya da PiP açılamazsa eski davranış (tam ekrana geç) aynen sürer. */
+  function isPhone(){ try{ return !root.classList.contains('tv-device')&&(navigator.maxTouchPoints||0)>0; }catch(e){ return false; } }
+  function phonePip(){
+    try{
+      if(!isPhone()) return false;
+      const v=document.getElementById('vid');
+      if(!v||v.paused||v.ended||v.readyState<2) return false;
+      if(document.pictureInPictureElement) return false;
+      if(!document.pictureInPictureEnabled||v.disablePictureInPicture||typeof v.requestPictureInPicture!=='function') return false;
+      let p; try{ p=v.requestPictureInPicture(); }catch(e){ return false; }
+      if(p&&p.catch) p.catch(function(err){
+        let inFrame=false; try{ inFrame=!!(window.parent&&window.parent!==window); }catch(e){ inFrame=true; }
+        try{ localStorage.setItem('umitPipErr',(err&&err.name||'Hata')+': '+(err&&err.message||'')+' (geri)'); }catch(e){}
+        if(inFrame&&err&&err.name==='NotAllowedError'){ try{ window.parent.postMessage({source:'umittv-iframe',type:'tv-request-pip'},'*'); }catch(e){} return; }
+        goFs();      // PiP açılamadı → eski davranış
+      });
+      return true;
+    }catch(e){ return false; }
+  }
   function goFs(){
     try{
       try{ const a=document.activeElement; if(a&&a!==document.body) a.blur(); }catch(e){}
@@ -35894,7 +35932,7 @@ function tvKeyName(ev){
     ev.preventDefault(); ev.stopImmediatePropagation();
     if(ev.repeat) return;
     lastBackAt=Date.now();
-    goFs();
+    if(!phonePip()) goFs();
   },true);
   // 2) Donanım Geri (keydown gelmeyen WebView) → popstate
   /* [fix: "Geri: tam ekran→normal→tam ekran→normal→TV İzle'den atıyor"] KÖK SEBEP: guard her Geri'de tüketilip
@@ -35935,7 +35973,7 @@ function tvKeyName(ev){
     }
     try{ ev.stopImmediatePropagation(); }catch(e){}
     lastBackAt=Date.now();
-    goFs();
+    if(!phonePip()) goFs();
     restoreGuard();
   },true);
   /* Başka bir Geri yöneticisi popstate'i yutup guard girdimizi tüketmişse (state=null ama biz "var" sanıyoruz) onarım */
