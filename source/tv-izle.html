@@ -1,6 +1,232 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script id="umit-imgcache">
+/* [özellik: "logolar/afişler/kanal logoları IndexedDB'de kalsın, internet gidince logosuz görünmesin"]
+   Kalıcı görsel önbelleği (IndexedDB 'umitImgCacheDB'). Store ve TV İzle aynı origin'de olduğundan DB ortaktır.
+   - img.src atamaları (new Image() dahil) ve <img> hata/yüklenme olayları izlenir.
+   - Daha önce kaydedilmiş görsel varsa ağa gitmeden blob'dan gösterilir; yoksa normal yüklenir ve arka planda kaydedilir.
+   - Ağ/hata olursa (internet yok) görsel IndexedDB'den gelir.
+   - CORS izin vermeyen sitelerde wsrv.nl üzerinden okunabilir kopya alınır. Kapatmak: localStorage.umitImgCache='0'
+   - Not: çerezler 4 KB ile sınırlıdır, görsel tutamaz; özet bilgi (adet/boyut) localStorage'da ('umitImgCacheMeta'). */
+(function(){
+  if(window.umitImgCache) return;
+  try{ if(localStorage.getItem('umitImgCache')==='0') return; }catch(e){}
+  if(typeof indexedDB==='undefined'||typeof fetch!=='function') return;
+  var DB='umitImgCacheDB',ST='imgs',MAX_ITEMS=6000,MAX_BYTES=300*1024*1024,MAX_ONE=3*1024*1024,MEM_MAX=1500;
+  var dbP=null,known=new Set(),mem=new Map(),inflight=new Set(),bad=new Map(),q=[],busy=0,puts=0,keysLoaded=false;
+  function remote(u){ return typeof u==='string'&&/^https?:\/\//i.test(u)&&u.indexOf(location.origin+'/')!==0; }
+  function key(u){ var i=u.indexOf('#'); return i<0?u:u.slice(0,i); }
+  function open(){
+    if(dbP) return dbP;
+    dbP=new Promise(function(res){
+      try{
+        var r=indexedDB.open(DB,1);
+        r.onupgradeneeded=function(){ var d=r.result; if(!d.objectStoreNames.contains(ST)){ var s=d.createObjectStore(ST,{keyPath:'u'}); s.createIndex('f','f'); } };
+        r.onsuccess=function(){ res(r.result); };
+        r.onerror=r.onblocked=function(){ res(null); };
+      }catch(e){ res(null); }
+    });
+    return dbP;
+  }
+  function loadKeys(){
+    return open().then(function(db){
+      if(!db){ keysLoaded=true; return; }
+      return new Promise(function(res){
+        try{
+          var rq=db.transaction(ST,'readonly').objectStore(ST).getAllKeys();
+          rq.onsuccess=function(){ (rq.result||[]).forEach(function(k){ known.add(k); }); keysLoaded=true; res(); };
+          rq.onerror=function(){ keysLoaded=true; res(); };
+        }catch(e){ keysLoaded=true; res(); }
+      });
+    });
+  }
+  function getBlobURL(u){
+    var k=key(u),m=mem.get(k); if(m) return Promise.resolve(m);
+    return open().then(function(db){
+      if(!db) return null;
+      return new Promise(function(res){
+        try{
+          var rq=db.transaction(ST,'readonly').objectStore(ST).get(k);
+          rq.onsuccess=function(){
+            var rec=rq.result; if(!rec||!rec.b){ res(null); return; }
+            try{
+              var b=URL.createObjectURL(rec.b);
+              if(mem.size>=MEM_MAX) mem.delete(mem.keys().next().value);
+              mem.set(k,b); known.add(k); res(b);
+            }catch(e){ res(null); }
+          };
+          rq.onerror=function(){ res(null); };
+        }catch(e){ res(null); }
+      });
+    });
+  }
+  function meta(n,bytes){ try{ localStorage.setItem('umitImgCacheMeta',JSON.stringify({n:n,bytes:bytes,t:Date.now()})); }catch(e){} }
+  function prune(db){
+    try{
+      var tx=db.transaction(ST,'readwrite'),idx=tx.objectStore(ST).index('f'),list=[],total=0;
+      idx.openCursor().onsuccess=function(ev){
+        var c=ev.target.result;
+        if(c){ var v=c.value; list.push({k:c.primaryKey,s:v.s||0}); total+=v.s||0; c.continue(); return; }
+        meta(list.length,total);
+        if(list.length<=MAX_ITEMS&&total<=MAX_BYTES) return;
+        var del=Math.ceil(list.length*0.2),st=tx.objectStore(ST);
+        for(var i=0;i<del&&i<list.length;i++){ st.delete(list[i].k); known.delete(list[i].k); mem.delete(list[i].k); }
+      };
+    }catch(e){}
+  }
+  function put(u,blob){
+    var k=key(u);
+    return open().then(function(db){
+      if(!db) return;
+      return new Promise(function(res){
+        try{
+          var tx=db.transaction(ST,'readwrite');
+          tx.objectStore(ST).put({u:k,b:blob,f:Date.now(),s:blob.size});
+          tx.oncomplete=function(){ known.add(k); if(++puts%40===0) prune(db); res(); };
+          tx.onerror=tx.onabort=function(){ res(); };
+        }catch(e){ res(); }
+      });
+    });
+  }
+  function tryFetch(u){
+    var ctl=typeof AbortController!=='undefined'?new AbortController():null,tm=setTimeout(function(){ try{ctl&&ctl.abort();}catch(e){} },12000);
+    return fetch(u,{mode:'cors',credentials:'omit',referrerPolicy:'no-referrer',signal:ctl?ctl.signal:undefined})
+      .then(function(r){ clearTimeout(tm); if(!r.ok) throw 0; return r.blob(); })
+      .then(function(b){ if(!b||!b.size||b.size>MAX_ONE) throw 0; if(b.type&&b.type.indexOf('image/')!==0) throw 0; return b; },function(e){ clearTimeout(tm); throw e; });
+  }
+  function viaProxy(u){
+    if(/^https?:\/\/(wsrv\.nl|images\.weserv\.nl)\//i.test(u)) return Promise.reject(0);
+    return tryFetch('https://wsrv.nl/?url='+encodeURIComponent(u.replace(/^https?:\/\//i,''))+'&w=320&output=webp&q=80');
+  }
+  function grab(u){
+    return tryFetch(u).catch(function(){ return viaProxy(u); }).then(function(b){ return put(u,b); },function(){ bad.set(key(u),Date.now()); });
+  }
+  function pump(){
+    while(busy<3&&q.length){
+      (function(u){
+        busy++;
+        grab(u).then(function(){},function(){}).then(function(){ busy--; inflight.delete(key(u)); pump(); });
+      })(q.shift());
+    }
+  }
+  function enqueue(u){
+    if(!remote(u)) return;
+    var k=key(u); if(known.has(k)||inflight.has(k)) return;
+    var b=bad.get(k); if(b&&Date.now()-b<600000) return;
+    if(navigator.onLine===false) return;
+    inflight.add(k); q.push(u); pump();
+  }
+  /* ── img.src köprüsü ── */
+  var P=HTMLImageElement.prototype,D=Object.getOwnPropertyDescriptor(P,'src');
+  function fromCache(img,u){
+    getBlobURL(u).then(function(b){ if(b&&img.__uo===u&&!img.__ub){ img.__ub=b; D.set.call(img,b); } });
+  }
+  function listen(img){
+    if(img.__uL) return; img.__uL=1;
+    img.addEventListener('load',function(){ if(img.__uo&&!img.__ub) enqueue(img.__uo); });
+    img.addEventListener('error',function(){ if(img.__uo&&!img.__ub) fromCache(img,img.__uo); });
+  }
+  function hook(img,v){
+    v=(v==null)?'':String(v);
+    img.__pend=null;
+    if(!remote(v)){ img.__uo=null; img.__ub=null; return D.set.call(img,v); }
+    var k=key(v); img.__uo=v; img.__ub=null; listen(img);
+    var m=mem.get(k);
+    if(m){ img.__ub=m; return D.set.call(img,m); }
+    if(known.has(k)){
+      img.__pend=v;
+      getBlobURL(v).then(function(b){
+        if(img.__pend!==v) return; img.__pend=null;
+        if(b){ img.__ub=b; D.set.call(img,b); } else D.set.call(img,v);
+      });
+      return;
+    }
+    D.set.call(img,v);
+  }
+  if(D&&D.set&&D.get){
+    Object.defineProperty(P,'src',{configurable:true,enumerable:D.enumerable,
+      get:function(){ var c=D.get.call(this); return (this.__uo&&this.__ub&&c===this.__ub)?this.__uo:c; },
+      set:function(v){ try{ hook(this,v); }catch(e){ D.set.call(this,v); } }});
+    var SA=Element.prototype.setAttribute;
+    P.setAttribute=function(n,v){
+      if(String(n).toLowerCase()==='src'){ try{ hook(this,v); return; }catch(e){} }
+      return SA.apply(this,arguments);
+    };
+  }
+  /* innerHTML ile üretilen <img>'ler (setter'dan geçmez): yüklenince kaydet, hata verince önbellekten sun */
+  document.addEventListener('load',function(ev){
+    var t=ev.target; if(!t||t.tagName!=='IMG'||t.__uL||t.__ub) return;
+    var u=t.getAttribute('src'); if(remote(u)){ t.__uo=u; enqueue(u); }
+  },true);
+  document.addEventListener('error',function(ev){
+    var t=ev.target; if(!t||t.tagName!=='IMG'||t.__uL||t.__ub) return;
+    var u=t.getAttribute('src'); if(remote(u)){ t.__uo=u; fromCache(t,u); }
+  },true);
+  /* innerHTML ile eklenen kayıtlı görselleri ağa gitmeden blob'a çevir */
+  try{
+    var pend=[],sched=false;
+    var flush=function(){
+      sched=false; var l=pend.splice(0);
+      l.forEach(function(img){
+        if(img.__uL||img.__ub||!img.isConnected) return;
+        var u=img.getAttribute('src'); if(!remote(u)) return;
+        var k=key(u); if(!(known.has(k)||mem.has(k))) return;
+        img.__uo=u; getBlobURL(u).then(function(b){ if(b&&img.getAttribute('src')===u&&!img.__ub){ img.__ub=b; D.set.call(img,b); } });
+      });
+    };
+    new MutationObserver(function(ms){
+      for(var i=0;i<ms.length;i++){
+        var a=ms[i].addedNodes;
+        for(var j=0;j<a.length;j++){
+          var n=a[j]; if(n.nodeType!==1) continue;
+          if(n.tagName==='IMG') pend.push(n);
+          else if(n.querySelectorAll){ var im=n.querySelectorAll('img[src]'); for(var x=0;x<im.length&&x<200;x++) pend.push(im[x]); }
+        }
+      }
+      if(pend.length&&!sched){ sched=true; (window.requestAnimationFrame||setTimeout)(flush); }
+    }).observe(document.documentElement,{childList:true,subtree:true});
+  }catch(e){}
+  /* ── dış API ── */
+  window.umitImgCache={
+    /* background-image gibi yerler için: url → Promise<kullanılacak url> */
+    url:function(u){ if(!remote(u)) return Promise.resolve(u); enqueue(u); return getBlobURL(u).then(function(b){ return b||u; }); },
+    prefetch:function(urls,max){
+      try{
+        if(localStorage.getItem('umitImgPrefetch')==='0') return;
+        var c=navigator.connection; if(c&&c.saveData) return;
+        var list=[],seen={}; (urls||[]).forEach(function(u){ if(list.length<(max||3000)&&remote(u)&&!seen[u]){ seen[u]=1; list.push(u); } });
+        var i=0;
+        var step=function(){
+          if(i>=list.length) return;
+          if(q.length<6){ for(var n=0;n<12&&i<list.length;n++) enqueue(list[i++]); }
+          setTimeout(step,1500);
+        };
+        var run=function(){ loadKeys().then(function(){ step(); }); };
+        (window.requestIdleCallback||function(f){ setTimeout(f,4000); })(run);
+      }catch(e){}
+    },
+    stats:function(){ try{ return JSON.parse(localStorage.getItem('umitImgCacheMeta')||'null')||{n:known.size,bytes:0}; }catch(e){ return {n:known.size,bytes:0}; } },
+    clear:function(){
+      return open().then(function(db){
+        if(!db) return;
+        return new Promise(function(res){
+          try{ var tx=db.transaction(ST,'readwrite'); tx.objectStore(ST).clear(); tx.oncomplete=function(){ known.clear(); mem.clear(); meta(0,0); res(); }; tx.onerror=function(){ res(); }; }catch(e){ res(); }
+        });
+      });
+    }
+  };
+  loadKeys();
+  try{ if(navigator.storage&&navigator.storage.persist) navigator.storage.persist().catch(function(){}); }catch(e){}
+})();
+
+window.umitImgCacheClear=function(btn){
+  try{ window.umitImgCache.clear().then(function(){ try{ if(typeof toast==='function') toast('Görsel önbelleği temizlendi','ok'); }catch(e){} umitImgCacheLabel(); }); }catch(e){}
+};
+window.umitImgCacheLabel=function(){
+  try{ var el=document.getElementById('as-imgcache-val'); if(!el||!window.umitImgCache) return; var s=window.umitImgCache.stats(); el.textContent=(s.n||0)+' görsel · '+((s.bytes||0)/1048576).toFixed(1)+' MB'; }catch(e){}
+};
+</script>
 <script id="umit-classlist-noop">
 /* [perf: TVBox donma] classList.add/remove/toggle, DEĞİŞİKLİK OLMASA BİLE class attribute'unu yeniden yazıyor ve
    o elemanı izleyen TÜM MutationObserver'ları tetikliyor (ör. playIdx'teki html.classList.remove('vod-skin'), 2 sn'lik
@@ -7496,6 +7722,8 @@ html.tv-device #sd-eps .sv-ib:focus,html.tv-device #sd-eps .sv-more:focus{outlin
             <span class="as-switch"></span>
           </label>
 
+          <button class="as-row" onclick="umitImgCacheClear()"><span class="as-row-t">Görsel önbelleğini temizle<br><small id="as-imgcache-val" style="opacity:.65">logolar/afişler</small></span><span class="as-chev">›</span></button>
+
           <div class="as-row-inline" style="flex-direction:column;align-items:stretch;gap:6px;padding:10px 4px;">
             <span class="as-row-lbl">User-Agent (proxy üzerinden akışlarda)</span>
             <input type="text" id="as-ua-input" class="as-input" list="as-ua-presets" placeholder="Boş = varsayılan (örn. VLC/3.0.20 LibVLC/3.0.20)" autocomplete="off" autocapitalize="off" spellcheck="false" onchange="asSetUserAgent(this.value)" onblur="asSetUserAgent(this.value)">
@@ -8279,6 +8507,7 @@ function openAppSettings(){
   if(recentFavT) recentFavT.checked=getShowRecentFavHistory();
   const contRowDiscT=document.getElementById('as-continuerow-discover-toggle');
   if(contRowDiscT) contRowDiscT.checked=getContinueRowOnlyDiscover();
+  try{ umitImgCacheLabel(); }catch(_){}
   const autoPipT=document.getElementById('as-autopip-toggle');
   if(autoPipT) autoPipT.checked=(appSettings.autoPip!==false);
   const uaEl=document.getElementById('as-ua-input'); if(uaEl) uaEl.value=appSettings.userAgent||''; asSyncUaSeg();
@@ -11167,6 +11396,7 @@ async function launch(_triedPlIdxs){
   setLd(80);setLdMsg('Liste hazırlanıyor...');await umitLdYield();
   channels=pl.channels; epgData=pl.epgData||{};
   vodList=pl.vod||[]; seriesList=pl.series||[];
+  try{ if(window.umitImgCache) window.umitImgCache.prefetch((channels||[]).map(function(c){return c&&c.logo;}),3000); }catch(_){}
   curXtream=pl.xtream||null;
   document.getElementById('srcnm').textContent=pl.name;
   updSrcConnBadge(pl);
