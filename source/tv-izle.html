@@ -33461,11 +33461,16 @@ umitBgInterval(inject,4000,5);
   function canTry(v){
     if(!v||!on()) return false;
     if(document.pictureInPictureElement||v.paused||v.ended) return false;
-    if(!document.pictureInPictureEnabled||v.disablePictureInPicture||typeof v.requestPictureInPicture!=='function') return false;
+    /* [fix] document.pictureInPictureEnabled WebView'larda yanlış/geç güncelleniyor → artık tek başına engel değil,
+       gerçekten deniyoruz. Sadece API hiç yoksa ya da video PiP'e kapatılmışsa vazgeçilir (nedeni kaydedilir). */
+    if(typeof v.requestPictureInPicture!=='function'){ why('requestPictureInPicture API yok (WebView)'); return false; }
+    if(v.disablePictureInPicture){ why('video disablePictureInPicture=true'); return false; }
+    if(document.pictureInPictureEnabled===false) why('pictureInPictureEnabled=false (yine de deneniyor)');
     var ext=document.getElementById('extplay-overlay');
     if(ext&&getComputedStyle(ext).display!=='none') return false;
     return true;
   }
+  function why(m){ try{localStorage.setItem('umitPipErr',m);}catch(e){} }
   function tryPip(n){
     var v=vidEl();
     if(busy||!canTry(v)) return;
@@ -33477,6 +33482,7 @@ umitBgInterval(inject,4000,5);
        busy=false;
        try{localStorage.setItem('umitPipErr',(err&&err.name||'Hata')+': '+(err&&err.message||'')+' (readyState='+v.readyState+')');}catch(e){}
        if(err&&err.name==='NotAllowedError'){try{if(window.parent&&window.parent!==window)window.parent.postMessage({source:'umittv-iframe',type:'tv-request-pip'},'*');}catch(e){} return;}
+       if(err&&err.name==='NotSupportedError'){ why('NotSupportedError: bu WebView/uygulama sistem PiP\'ini desteklemiyor (readyState='+v.readyState+', iframe='+(window.parent!==window)+')'); return; }
        if((n||0)<4) setTimeout(function(){tryPip((n||0)+1);},(n||0)===0?80:250);
      });
   }
@@ -33485,10 +33491,17 @@ umitBgInterval(inject,4000,5);
     if(!v||v.__autoPipSet) return;
     v.__autoPipSet=true;
     try{v.autoPictureInPicture=true;}catch(e){}
-    try{
-      if('mediaSession' in navigator)
-        navigator.mediaSession.setActionHandler('enterpictureinpicture',function(){tryPip(0);});
-    }catch(e){}
+    function regPipHandler(){
+      try{
+        if('mediaSession' in navigator)
+          navigator.mediaSession.setActionHandler('enterpictureinpicture',function(){ try{localStorage.setItem('umitPipFiredSelf',String(Date.now()));}catch(e){} tryPip(0); });
+      }catch(e){ why('enterpictureinpicture handler kaydedilemedi: '+(e&&e.name||e)); }
+    }
+    regPipHandler();
+    v.addEventListener('play',regPipHandler);
+    v.addEventListener('playing',regPipHandler);
+    v.addEventListener('loadedmetadata',regPipHandler);
+    setInterval(function(){ if(!v.paused) regPipHandler(); },5000);
     // [istek: \"sekmeden değiştirip geri dönünce PiP'ten çıksın, otomatik
     // kendi playerımızda oynasın\"] Sayfa gizlenince (otomatik) PiP'e geçilmiş
     // olabilir; geri dönüldüğünde (visible/focus/pageshow) PiP açıksa kapatıp
@@ -33508,7 +33521,7 @@ umitBgInterval(inject,4000,5);
       backFromPip();
       try{
         var er=localStorage.getItem('umitPipErr');
-        if(er&&!window.__pipErrShown&&!document.pictureInPictureElement&&typeof toast==='function'){window.__pipErrShown=1;toast('Otomatik PiP açılamadı — '+er+' | Store handler: '+(localStorage.getItem('umitPipFired')||'HİÇ TETİKLENMEDİ')+' | Store PiP: '+(localStorage.getItem('umitPipTop')||'-'),'warn');}
+        if(er&&!document.pictureInPictureElement&&typeof toast==='function'){toast('Otomatik PiP açılamadı — '+er+' | Store handler: '+(localStorage.getItem('umitPipFired')||'HİÇ TETİKLENMEDİ')+' | Store PiP: '+(localStorage.getItem('umitPipTop')||'-'),'warn');}
         localStorage.removeItem('umitPipErr');
       }catch(e){}
     });
