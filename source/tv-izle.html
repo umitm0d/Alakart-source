@@ -8429,6 +8429,7 @@ html.tv-device #sd-eps .sv-ib:focus,html.tv-device #sd-eps .sv-more:focus{outlin
       <div class="as-ttl">AYARLAR</div>
     </div>
     <div class="as-body">
+      <button class="as-row" id="umit-kumanda-pin-btn" onclick="umitKumandaShow()"><span class="as-row-t">TV kodu ile telefonu kumanda yap</span><span class="as-chev">›</span></button>
       <button class="as-row" id="umit-remote-login-btn" onclick="umitRemoteLogin()"><span class="as-row-t">Telefon kumandası (TV girişi)</span><span class="as-chev">›</span></button>
       <!-- PERFREC:BEGIN (geçici – silinecek) -->
       <button class="as-row" id="perfrec-open-btn" onclick="perfRecOpen()"><span class="as-row-t">Performans Kaydı (geçici test)</span><span class="as-chev">›</span></button>
@@ -12317,6 +12318,19 @@ function epgLater(pl){
    ÖNCE (structured clone senkron) yapılır ki sonradan eklenen çalışma alanları kopyaya karışmasın. */
 const PLSNAP_MAX=30*24*3600*1000;
 let plSnapDb=null;
+function plSnapReadRest(key){
+  return new Promise(function(resolve){
+    const empty={vod:[],series:[]}; let dn=false;
+    const done=function(v){ if(dn) return; dn=true; resolve(v); };
+    setTimeout(function(){ done(empty); },15000);
+    try{
+      const db=plSnapDb; if(!db){ done(empty); return; }
+      const r=db.transaction('c').objectStore('c').get('snapr:'+key);
+      r.onsuccess=function(){ const v=r.result&&r.result.v; done(v?{vod:v.vod||[],series:v.series||[]}:empty); };
+      r.onerror=function(){ done(empty); };
+    }catch(e){ done(empty); }
+  });
+}
 async function plSnapGet(key){
   if(window.__xtNoCache) return null;
   try{
@@ -12324,8 +12338,14 @@ async function plSnapGet(key){
     const rec=await new Promise(res1=>{ let dn=false; const res=v=>{ if(dn)return; dn=true; res1(v); }; setTimeout(()=>res(null),2500);
       try{ const r=db.transaction('c').objectStore('c').get('snap:'+key); r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null); }catch(e){ res(null); } });
     const v=rec&&rec.v;
-    if(v&&Array.isArray(v.live)&&Array.isArray(v.vod)&&Array.isArray(v.series)&&Date.now()-rec.at<PLSNAP_MAX&&(v.live.length||v.vod.length||v.series.length)){
-      return {live:v.live,vod:v.vod,series:v.series,at:rec.at};
+    /* Yeni biçim: canlı kanallar küçük kayıtta (hemen açılır), film/dizi ayrı kayıtta (arka planda gelir).
+       Eski biçim (tek kayıt, üçü birlikte) da aynen okunur. */
+    if(v&&Array.isArray(v.live)&&Date.now()-rec.at<PLSNAP_MAX){
+      if(v.rest===true){
+        if(v.live.length) return {live:v.live,vod:[],series:[],at:rec.at,rest:plSnapReadRest(key)};
+      }else if(Array.isArray(v.vod)&&Array.isArray(v.series)&&(v.live.length||v.vod.length||v.series.length)){
+        return {live:v.live,vod:v.vod,series:v.series,at:rec.at};
+      }
     }
   }catch(e){}
   return null;
@@ -12334,7 +12354,9 @@ function plSnapSet(key,sp){
   try{
     const db=plSnapDb; if(!db||!sp) return;
     if(!(sp.live&&sp.live.length)&&!(sp.vod&&sp.vod.length)&&!(sp.series&&sp.series.length)) return;
-    db.transaction('c','readwrite').objectStore('c').put({at:Date.now(),v:{live:sp.live||[],vod:sp.vod||[],series:sp.series||[]}},'snap:'+key);
+    const at=Date.now(), st=db.transaction('c','readwrite').objectStore('c');
+    st.put({at:at,v:{live:sp.live||[],rest:true}},'snap:'+key);
+    st.put({at:at,v:{vod:sp.vod||[],series:sp.series||[]}},'snapr:'+key);
   }catch(e){ try{ console.warn('[snap] yazılamadı',e); }catch(_){} }
 }
 function plSnapRefresh(key,url,delay){
@@ -12381,7 +12403,7 @@ async function launch(_triedPlIdxs){
       const lKey='l:'+(pl.localId||pl.name)+':'+txt.length;
       const lSnap=await plSnapGet(lKey);
       if(lSnap){
-        pl.channels=lSnap.live; pl.vod=lSnap.vod; pl.series=lSnap.series;
+        pl.channels=lSnap.live; pl.vod=lSnap.vod; pl.series=lSnap.series; if(lSnap.rest) pl.__restP=lSnap.rest;
         setLd(72);setLdMsg('Kayıtlı liste açılıyor...');epgLater(pl);await umitLdYield();
         pl.loaded=true;
       }else{
@@ -12400,7 +12422,7 @@ async function launch(_triedPlIdxs){
       const snapKey='u:'+pl.url;
       const snap=await plSnapGet(snapKey);
       if(snap){
-        pl.channels=snap.live; pl.vod=snap.vod; pl.series=snap.series;
+        pl.channels=snap.live; pl.vod=snap.vod; pl.series=snap.series; if(snap.rest) pl.__restP=snap.rest;
         setLd(72);setLdMsg('Kayıtlı liste açılıyor...');epgLater(pl);await umitLdYield();
         pl.loaded=true;
         const age=Date.now()-snap.at;
@@ -42099,7 +42121,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
 <script id="umitKumandaUi">
 /* 📱 TELEFON KUMANDASI ARAYÜZÜ — yalnızca ?kumanda=KOD ile açıldığında çalışır. Worker API'siyle konuşur. */
 (function(){
-  var CODE=window.__umitKumandaMode; if(!CODE) return;
+  var KMODE=!!window.__umitKumandaMode;
   var BASE='https://tvkumanda.sadecenjoy.workers.dev'; /* ← TV istemcisindeki BASE ile aynı olmalı */
   var CSS=''+
   '#umkRoot{position:fixed;inset:0;z-index:2147483600;overflow:auto;background:#0d0a08;color:#fff;font-family:system-ui,-apple-system,sans-serif;padding:14px;box-sizing:border-box}'+
@@ -42121,6 +42143,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
 
   var root=document.createElement('div'); root.id='umkRoot';
   root.innerHTML=
+   '<div class="row" style="justify-content:flex-end;margin:0 0 6px"><button id="umk-bX">✕ Kapat</button></div>'+
    '<h1>ÜmitTV Kumanda</h1>'+
    '<div class="card" id="umk-cConn">'+
      '<input id="umk-code" maxlength="6" placeholder="TV kodu" autocomplete="off" autocapitalize="characters">'+
@@ -42278,7 +42301,19 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     }).catch(function(){ setErr('Kamera izni verilmedi.'); });
   };
 
-  if(code) connect(code); else showConnected(false);
+  $('bX').onclick=function(){ stopScan(); root.style.display='none'; };
+  window.umitKumandaShow=function(c){
+    root.style.display='block';
+    try{ document.querySelectorAll('video,audio').forEach(function(m){ m.pause(); }); }catch(e){}
+    if(c) connect(c); else if(code) connect(code); else showConnected(false);
+    setTimeout(function(){ try{ $('code').focus(); }catch(e){} },50);
+  };
+  if(KMODE){
+    $('bX').style.display='none';
+    if(code) connect(code); else showConnected(false);
+  }else{
+    root.style.display='none';
+  }
 })();
 </script>
 <!-- KUMANDA-UI:END -->
