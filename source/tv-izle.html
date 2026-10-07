@@ -9811,6 +9811,43 @@ function findLastPlIdx(){
   if(!saved)return -1;
   return pls.findIndex(p=>plKeyOf(p)===saved);
 }
+/* [fix: "dizi izlerken güncelleme geldi, güncelleyince canlı yayından başladı"]
+   KÖK NEDEN: film/dizi geri yükleme fonksiyonu (__umitRestoreLastVod) dosyanın EN SONUNDAKİ script'te tanımlıydı. Açılışta launch() bu
+   script'ler çalışmadan ÖNCE başlangıç kararını verebiliyordu (özellikle yavaş TV kutusunda sayfa ayrıştırılırken) → fonksiyon henüz yok,
+   kayıt hiç denenmeden canlı kanal açılıyordu. Artık geri yükleme burada (ana script'te) ve başlangıç, sayfa tamamen yüklenene
+   (DOMContentLoaded) kadar bekletiliyor. Kayıt ayrıca oynatma sırasında ilerleme kaydıyla birlikte yedekten de yazılır. */
+function umitRestoreLastVodNow(pl){
+  const why=(m)=>{ try{ umitDiagLog('Son izlenen film/dizi açılmadı: '+m); }catch(e){} return false; };
+  let r=null;
+  try{ r=JSON.parse(localStorage.getItem('umittv_lastvod')||'null'); }catch(e){ return false; }
+  if(!r) return why('kayıt yok');
+  if(r.pl!==plKeyOf(pl)) return why('liste farklı');
+  try{ const la=parseInt(localStorage.getItem('umittv_lastlive_at')||'0',10)||0; if(la&&r.at&&la>r.at) return why('sonradan canlı izlenmiş'); }catch(e){}
+  try{
+    if(r.k==='vod'&&r.item){ if(!hasResumableProgress('vod',r.item.id)) return why('film ilerlemesi yok'); playVod(r.item,true); return true; }
+    if(r.k==='ep'&&r.ep&&r.series){ if(!hasResumableProgress('ep',r.ep.id)) return why('bölüm ilerlemesi yok'); playEpisode(r.ep,r.series,true); return true; }
+  }catch(e){ console.warn('Son film/dizi açılamadı',e); }
+  return false;
+}
+/* Oynayan film/bölümü "son izlenen" olarak yedekten yazar (playVod/playEpisode sarmalayıcısı çalışmasa bile kayıt olsun). */
+function umitNoteLastVod(){
+  if(!isLastChEnabled()||!curPlayItem||!curPlayItem.url) return;
+  try{
+    const c=curPlayItem, key=plKeyOf(pls[actPl]);
+    const old=JSON.parse(localStorage.getItem('umittv_lastvod')||'null');
+    const oid=old&&(old.k==='ep'?(old.ep&&old.ep.id):(old.item&&old.item.id));
+    if(old&&old.pl===key&&String(oid)===String(c.id)) return;
+    let rec;
+    if(c.kind==='ep'){
+      let nm=c.name||''; const sn=c.seriesName||'';
+      if(sn&&nm.indexOf(sn+' — ')===0) nm=nm.slice(sn.length+3);
+      const m=nm.match(/^(\d+)\.\s*(.*)$/);
+      rec={k:'ep',ep:{id:c.id,url:c.url,episode_num:m?m[1]:'',title:m?m[2]:nm},series:{id:c.seriesId,name:sn,poster:c.seriesPoster||c.poster||''}};
+    }else rec={k:'vod',item:{id:c.id,name:c.name,url:c.url,poster:c.poster||''}};
+    rec.pl=key; rec.at=Date.now();
+    localStorage.setItem('umittv_lastvod',JSON.stringify(rec));
+  }catch(e){}
+}
 /* Başlangıç sekmesi tercihi: 'live' (varsayılan) | 'series' (Diziler) | 'vod' (Filmler) */
 function umitStartMode(){
   try{ const v=localStorage.getItem('umittv_startmode'); return (v==='series'||v==='vod')?v:'live'; }catch(e){ return 'live'; }
@@ -11857,7 +11894,7 @@ async function launch(_triedPlIdxs){
   // arıyor — başka bir listeden kalma eşleşme burada anlamsız/yanlış
   // olurdu), 0. kanal yerine kaydedilen kanaldan devam edilir; bulunamazsa
   // (ilk açılış, kanal listeden kalkmış vb.) eskisi gibi ilk kanal açılır.
-  setTimeout(()=>{
+  setTimeout(()=>{ const __startNow=()=>{
     hideLoad();showApp();
     if(channels.length){
       const lastIdx=findLastChIdx(channels);
@@ -11865,7 +11902,7 @@ async function launch(_triedPlIdxs){
       /* [istek: "açılışta son izlenen canlı/dizi/film ile başlasın; ayarlardan açılıp kapatılabilsin; istersen Canlı TV / Diziler / Filmler ile başlasın"]
          Anahtar AÇIK: son izlenen (canlı kanal, dizi bölümü ya da film) kaldığı yerden açılır.
          Anahtar KAPALI ya da kayıtlı son izlenen yoksa: ayarlardaki başlangıç sekmesi (Canlı TV / Diziler / Filmler) açılır. */
-      if(isLastChEnabled()){ try{ __vodDone=!!(window.__umitRestoreLastVod&&window.__umitRestoreLastVod(pl)); }catch(_){} }
+      if(isLastChEnabled()){ try{ __vodDone=!!umitRestoreLastVodNow(pl); }catch(_){} }
       if(!__vodDone){
         let __si=lastIdx>=0?lastIdx:0; if(isDiziCh(channels[__si])){ const __k=channels.findIndex(c=>!isDiziCh(c)); if(__k>=0) __si=__k; }
         const __sm=umitStartMode();
@@ -11874,6 +11911,9 @@ async function launch(_triedPlIdxs){
       }
     }
     window.__umitFastStart=false;
+  };
+  /* Sayfa (tüm script'ler: playVod/playEpisode sarmalayıcıları vb.) tamamen yüklenmeden başlangıç kararı verme */
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',__startNow,{once:true}); else __startNow();
   },window.__umitFastStart?0:350);
 }
 
@@ -21628,6 +21668,7 @@ vid.addEventListener('timeupdate',()=>{
   if(sec%5!==0 || sec===_lastProgSaveSec) return; // her ~5 sn'de bir, ve sadece bir kez yaz
   { const _pn=Date.now(); if(_pn-(window.__umitProgAt||0)<10000) return; window.__umitProgAt=_pn; } // tüm ilerleme tablosunu yazmak TV kutusunda pahalı: ≥10 sn aralık
   _lastProgSaveSec=sec;
+  try{ umitNoteLastVod(); }catch(e){}
   saveProgress(curPlayItem.kind,curPlayItem.id,vid.currentTime,vodDuration(),{name:curPlayItem.name,poster:curPlayItem.poster,seriesId:curPlayItem.seriesId,seriesName:curPlayItem.seriesName,seriesPoster:curPlayItem.seriesPoster,plName:(typeof actPl==='number'&&pls[actPl]?pls[actPl].name:'')});
 });
 vid.addEventListener('pause',()=>{
