@@ -13616,7 +13616,13 @@ window.umitBuildFsRow=umitBuildFsRow;
   /* tv-device / tvx-fs-* sınıfları sonradan eklenince (TV algılama, ayar değişimi) temel boyut değişir → yeniden hesapla */
   try{
     let t=null;
-    new MutationObserver(()=>{ clearTimeout(t); t=setTimeout(umitFsApply,60); }).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
+    /* [perf: "kanal listesi açılırken / tam ekran geçişlerinde kasma"] umitFsApply kök font-size'ı kaldırıp okuyup geri yazar → her çağrı
+       TÜM sayfanın iki kez yeniden stillenmesi demek. Eskiden <html> üzerindeki HER sınıf değişiminde (fs-fallback, umit-fs-on, fs-flip,
+       umit-fs-snap, umit-fs-list... tek geçişte 4-5 kez) çalışıyordu. Artık yalnızca kök yazı boyutunu etkileyen sınıflar
+       (tv-device, umit-lite, tvx-fs-*) değişince çalışır. */
+    const __fsSig=()=>Array.prototype.filter.call(document.documentElement.classList,c=>c==='tv-device'||c==='umit-lite'||c.indexOf('tvx-fs')===0).sort().join(',');
+    let __fsS=__fsSig();
+    new MutationObserver(()=>{ const n=__fsSig(); if(n===__fsS) return; __fsS=n; clearTimeout(t); t=setTimeout(umitFsApply,60); }).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
   }catch(e){}
   window.addEventListener('DOMContentLoaded',umitFsApply);
   window.addEventListener('load',umitFsApply);
@@ -14764,10 +14770,16 @@ function syncMobCatsVisibility(){
   // şerit sorunu tekrarlanmaz.
   const mc=document.getElementById('mob-cats');
   if(!mc)return;
-  const sidebar=document.getElementById('sidebar');
-  const sidebarVisible = sidebar && getComputedStyle(sidebar).display!=='none';
+  /* [perf: "tam ekrana giriş/çıkışta kasma"] Tam ekranda sonuç her zaman 'none' → getComputedStyle (zorunlu stil/yerleşim hesabı)
+     hiç okunmaz; değer değişmediyse yazılmaz (gereksiz stil geçersizleştirme yok). */
   const inFs = !!document.fullscreenElement || document.documentElement.classList.contains('fs-fallback');
-  mc.style.display = (!sidebarVisible && !inFs) ? 'flex' : 'none';
+  let __v='none';
+  if(!inFs){
+    const sidebar=document.getElementById('sidebar');
+    const sidebarVisible = sidebar && getComputedStyle(sidebar).display!=='none';
+    if(!sidebarVisible) __v='flex';
+  }
+  if(mc.style.display!==__v) mc.style.display=__v;
 }
 window.addEventListener('resize',syncMobCatsVisibility);
 window.addEventListener('orientationchange',()=>setTimeout(syncMobCatsVisibility,50));
@@ -17175,8 +17187,22 @@ function umitOverlayClosed(fromPopstate){
   const has=(id,c)=>{ const e=$(id); return !!e && e.classList.contains(c); };
   const call=(n,a)=>{ try{ if(typeof window[n]==='function') return window[n](a); }catch(e){} };
   // Ekranda gerçekten görünür mü (display/visibility/opacity + boyut)
+  /* [perf: "Geri ile tam ekrandan çıkışta kasma"] Aynı kare/kısa süre içinde katman sorguları (tam ekran korumaları + Geri yöneticisi)
+     her seferinde getComputedStyle+getBoundingClientRect ile zorunlu yerleşim yaptırıyordu. Sonuç 60 ms önbelleğe alınır;
+     katman öğelerinde herhangi bir class/style değişimi (MutationObserver) önbelleği anında geçersiz kılar. */
+  const __sc={t:0,m:new Map()};
   function shown(id){
+    const now=performance.now();
+    if(now-__sc.t>60){ __sc.m.clear(); __sc.t=now; }
+    if(__sc.m.has(id)) return __sc.m.get(id);
+    const r=__shown(id); __sc.m.set(id,r); return r;
+  }
+  function __shown(id){
     const e=$(id); if(!e) return false;
+    if(e.hidden||e.style.display==='none') return false;
+    /* hızlı yol: bu modallar CSS'te display:none, yalnızca '.show' sınıfı (ya da satır içi display) ile açılır →
+       ikisi de yoksa kapalıdır; getComputedStyle (zorunlu stil hesabı) hiç okunmaz */
+    if(e.style.display==='' && !e.classList.contains('show')) return false;
     const cs=getComputedStyle(e);
     if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity)===0) return false;
     const r=e.getBoundingClientRect();
@@ -17329,12 +17355,12 @@ function umitOverlayClosed(fromPopstate){
   function soon(){ if(t) return; t=setTimeout(function(){ requestAnimationFrame(function(){ setTimeout(function(){ t=0; sync(); },0); }); },30); }
   function watch(){
     if(!window.MutationObserver) return;
-    const mo=new MutationObserver(soon);
+    const mo=new MutationObserver(function(){ __sc.t=0; soon(); });
     LAYERS.forEach(function(L){
       const e=$(L.id); if(e) mo.observe(e,{attributes:true,attributeFilter:['class','style']});
     });
     // Sonradan oluşturulan katmanlar (şifre penceresi, fragman vb.)
-    new MutationObserver(soon).observe(document.body,{childList:true});
+    new MutationObserver(function(){ __sc.t=0; soon(); }).observe(document.body,{childList:true});
   }
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',watch); else watch();
   setInterval(function(){ if(!document.hidden && Date.now()-(window.__umitLastKeyAt||0)>1200) sync(); },4000);   // güvence: gözlemcinin kaçırdığı (iç içe oluşturulan) katmanlar için
@@ -26409,14 +26435,19 @@ function doFullscreen(){
    API'siz standalone, vs.) kartların doğru genişlikle yeniden çizilmesini
    buradan tek noktadan garanti ediyoruz.*/
 document.addEventListener('fullscreenchange',function(){
-  const remeasure=()=>{
+  /* [perf] 280 ms'deki ikinci geçiş yalnızca panel genişliği ilk ölçümden sonra gerçekten değiştiyse çalışır
+     (eskiden her tam ekran girişi/çıkışında liste iki kez baştan ölçülüp çiziliyordu). */
+  const remeasure=(second)=>{
+    const __l=document.getElementById('chlist'), __w=__l?__l.clientWidth:0;
+    if(second===true && __w===window.__chRmW && chVirtState.cols) return;
+    window.__chRmW=__w;
     chVirtState.cols=0;
     if(window.__umitFsAnim) return;   /* geçiş animasyonu sürerken ağır çizim yapma */
     if(typeof chPanelShown==='function' && !chPanelShown()) return;   /* liste görünmüyorsa açılırken zaten ölçülüyor */
     if(typeof chVirtRenderNow==='function')chVirtRenderNow(true);
   };
-  requestAnimationFrame(remeasure);
-  setTimeout(remeasure,280);
+  requestAnimationFrame(function(){ remeasure(false); });
+  setTimeout(function(){ remeasure(true); },280);
 });
 
 
@@ -38518,7 +38549,7 @@ html.fs-flip #app:-webkit-full-screen #topbar,html.fs-flip #app:-webkit-full-scr
   },true);
   try{
     var cp=document.getElementById('chpanel'), was=cp&&cp.classList.contains('fs-open');
-    if(cp) new MutationObserver(function(){ var n=cp.classList.contains('fs-open'); if(n!==was){ was=n; flip(700); } }).observe(cp,{attributes:true,attributeFilter:['class']});
+    if(cp) new MutationObserver(function(){ var n=cp.classList.contains('fs-open'); if(n!==was){ was=n; if(!n) flip(700); /* [perf] AÇILIŞTA koruma gerekmiyor: fs-flip eklenip kalkması 750 öğelik ek bir stil yeniden hesabıydı (liste açılırken kasma) */ } }).observe(cp,{attributes:true,attributeFilter:['class']});
     var wf=r.classList.contains('fs-fallback');
     new MutationObserver(function(){ var n=r.classList.contains('fs-fallback'); if(n!==wf){ wf=n; flip(800); } }).observe(r,{attributes:true,attributeFilter:['class']});
   }catch(e){}
