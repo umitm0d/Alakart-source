@@ -1,6 +1,12 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<!-- [perf: "yayınlar hemen açılsın"] hls.js ve proxy sunucularına bağlantı (DNS+TLS) sayfa açılır açılmaz hazırlanır -->
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preload" as="script" href="https://cdn.jsdelivr.net/npm/hls.js@1.7.1/dist/hls.min.js">
+<link rel="preconnect" href="https://ank.umitm0d1.workers.dev" crossorigin>
+<link rel="dns-prefetch" href="https://proxy1.umittv.workers.dev">
+<link rel="dns-prefetch" href="https://amk.umitm0d1.workers.dev">
 <script id="umit-imgcache">
 /* [özellik: kalıcı görsel önbelleği v2] IndexedDB 'umitImgCacheDB' (Store ve TV İzle aynı origin → ortak).
    - Önbellekte olan logo/afiş ağa gitmeden gösterilir (açılışta anahtar listesi yüklenene kadar kısa süre beklenir).
@@ -965,7 +971,19 @@ window.__umitPatchHlsLite=function(){
       }catch(e){}
     }
     function pinLite(inst){
-      try{ regCap(inst); inst.__umitLiteDone=1; inst.on(H.Events.MANIFEST_PARSED,function(){ inst.__umitLiteCap(); }); }catch(e){}
+      try{ regCap(inst); inst.__umitLiteDone=1; inst.on(H.Events.MANIFEST_PARSED,function(){ inst.__umitLiteCap(); try{ var L=inst.levels; if(L&&L.length>1) inst.startLevel=fastLevel(L,inst.autoLevelCapping>=0?inst.autoLevelCapping:L.length-1); }catch(e){} }); }catch(e){}
+    }
+    /* [perf: "yayınlar hemen açılsın, kasma olmasın"] İlk parça en yüksek kaliteden değil, ~480-540p civarı hafif seviyeden
+       indirilir (ilk kare çok daha çabuk gelir); ABR ilk ölçümden sonra tavana (en çok 1080p) kendiliğinden yükseltir. */
+    function fastLevel(L,cap){
+      var pick=-1,ph=-1,low=0,lowH=1e9,i,h;
+      for(i=0;i<L.length;i++){
+        h=L[i].height||0;
+        if(h&&h<lowH){lowH=h;low=i;}
+        if(h&&h<=540&&h>ph){pick=i;ph=h;}
+      }
+      if(pick<0) pick=low;
+      return (cap>=0&&cap<pick)?cap:pick;
     }
     function pinHighest(inst){
       regCap(inst);
@@ -983,7 +1001,7 @@ window.__umitPatchHlsLite=function(){
             if(best<0) best=low;            /* hepsi tavanın üstündeyse en düşük olanı seç */
             /* Sabitleme YOK: yüksek seviyeden başla, tavanı koy, ABR açık kalsın → internet yetmezse kendiliğinden aşağı iner,
                düzelince tekrar yukarı çıkar. */
-            try{ inst.startLevel=best; }catch(e){}
+            try{ inst.startLevel=fastLevel(L,best); }catch(e){}
             try{ inst.autoLevelCapping=best; }catch(e){}
           }catch(e){}
         });
@@ -994,7 +1012,7 @@ window.__umitPatchHlsLite=function(){
       try{
         hi=wantHigh(cfg)&&!lite();
         if(lite()||hi){ c={}; for(var k0 in (cfg||{})) c[k0]=cfg[k0]; }
-        if(hi){ c.capLevelToPlayerSize=false; c.capLevelOnFPSDrop=false; c.startLevel=-1; if(!(c.abrEwmaDefaultEstimate>=8000000)) c.abrEwmaDefaultEstimate=8000000; /* ilk parça yüksek kaliteden gelsin; ölçüm gelince ABR gerçek hıza göre ayarlar */ }
+        if(hi){ c.capLevelToPlayerSize=false; c.capLevelOnFPSDrop=false; c.startLevel=-1; c.abrEwmaDefaultEstimate=3000000; /* [perf] 8 Mbps varsayımı ilk parçayı gereksiz ağır seçtiriyordu → geç açılış/kasma; 3 Mbps + hızlı başlangıç seviyesi */ /* ilk parça yüksek kaliteden gelsin; ölçüm gelince ABR gerçek hıza göre ayarlar */ }
         if(lite()){
           lim(c,'maxBufferLength',15); lim(c,'maxMaxBufferLength',24); lim(c,'backBufferLength',c.vodSeekFriendly?24:10); /* VOD: ±10 sn sarma geri tamponun içinde kalsın → ağ/flush yok */
           lim(c,'maxBufferSize',20*1000*1000);
@@ -22864,6 +22882,7 @@ function streamLoadImmediate(rawUrl){
       // fatal sayıyor, yayın proxy zincirine boşuna düşüyordu. Segment için
       // daha sabırlı (5 deneme, artan bekleme, en fazla 4sn); manifest
       // tarafı hızlı fallback için olduğu gibi kısa kaldı.
+      fragLoadingTimeOut:7000,   /* [perf] varsayılan 20 sn: takılı segmentte uzun donma → 7 sn'de yeniden dene */
       fragLoadingMaxRetry:5,
       fragLoadingRetryDelay:300,
       fragLoadingMaxRetryTimeout:4000,
@@ -39919,6 +39938,116 @@ html:root:root:root.umit-fs-on #sidebar .cat-search-side .cat-search-inp{padding
       if(!ev.repeat) closeIme();
     }catch(e){}
   },true);
+})();
+</script>
+
+<script id="umit-fastplay">
+/* [perf: "kasma donma olmasın"] Canlı yayında tampon boşalıp video 'waiting'de takılırsa:
+   3 sn → segment yüklemesini yeniden başlat, 7 sn → canlı kenara atla, 14 sn → yayını yerinde yeniden aç. Her 'playing'de sıfırlanır. */
+(function(){
+  var t1,t2,t3,vidEl=null;
+  function clr(){clearTimeout(t1);clearTimeout(t2);clearTimeout(t3);}
+  function live(){try{return typeof mediaMode!=='undefined'&&mediaMode==='live';}catch(e){return false;}}
+  function onWait(){
+    if(!live()||vidEl.seeking||vidEl.paused&&vidEl.readyState>=3) return;
+    clr();
+    t1=setTimeout(function(){try{ if(typeof hls!=='undefined'&&hls&&live()){ hls.startLoad(-1); } }catch(e){}},3000);
+    t2=setTimeout(function(){try{
+      if(typeof hls!=='undefined'&&hls&&live()&&vidEl.readyState<3){
+        var lp=hls.liveSyncPosition; if(lp&&isFinite(lp)&&lp>vidEl.currentTime+0.5) vidEl.currentTime=lp;
+        vidEl.play().catch(function(){});
+      }
+    }catch(e){}},7000);
+    t3=setTimeout(function(){try{
+      if(live()&&vidEl.readyState<3&&typeof curIdx!=='undefined'&&typeof channels!=='undefined'&&channels[curIdx]&&typeof streamLoadImmediate==='function'){
+        var u=channels[curIdx].url; if(u) streamLoadImmediate(u);
+      }
+    }catch(e){}},14000);
+  }
+  function init(){
+    vidEl=document.getElementById('vid'); if(!vidEl) return;
+    vidEl.addEventListener('waiting',onWait);
+    ['playing','emptied','pause'].forEach(function(ev){vidEl.addEventListener(ev,clr);});
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init); else init();
+})();
+</script>
+
+<style id="umit-fs-smooth-css">
+/* [perf: "tam ekran ↔ normal geçişinde yayın donmasın"] Geçiş sürerken (html.umit-fs-anim) yayın kutusu kendi GPU katmanına alınır;
+   video üstünü/çevresini yoran blur, gölge ve sonsuz animasyonlar geçici kapatılır. Geçiş bitince her şey eski haline döner. */
+html.umit-fs-anim #pw,html.umit-fs-anim #vid{will-change:transform;backface-visibility:hidden;-webkit-backface-visibility:hidden}
+html.umit-fs-anim *:not(video){-webkit-backdrop-filter:none!important;backdrop-filter:none!important;animation-play-state:paused!important}
+html.umit-fs-anim #topbar,html.umit-fs-anim #sidebar,html.umit-fs-anim #chpanel,html.umit-fs-anim #mmtabs{box-shadow:none!important;text-shadow:none!important;filter:none!important}
+</style>
+<script id="umit-fs-smooth">
+(function(){
+  var r=document.documentElement,gt=0;
+  function realFs(){return !!(document.fullscreenElement||document.webkitFullscreenElement);}
+  function inFs(){return realFs()||r.classList.contains('fs-fallback');}
+  function guard(ms){
+    r.classList.add('umit-fs-anim'); clearTimeout(gt);
+    gt=setTimeout(function(){ if(window.__umitFsAnim){guard(300);return;} r.classList.remove('umit-fs-anim'); },ms||800);
+  }
+  ['fullscreenchange','webkitfullscreenchange'].forEach(function(e){document.addEventListener(e,function(){guard(900);},true);});
+  window.addEventListener('keydown',function(ev){
+    if(!inFs()) return; var k=ev.key,c=ev.keyCode;
+    if(k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Escape'||c===4||c===27||c===111) guard(1000);
+  },true);
+  /* yayın kutusunu (#pw) hareket ettiren her animasyon (giriş: OK ile büyütme, çıkış: Geri ile küçültme) korumayı açar */
+  try{
+    var oa=Element.prototype.animate;
+    if(oa) Element.prototype.animate=function(){ try{ if(this.id==='pw') guard(700); }catch(e){} return oa.apply(this,arguments); };
+  }catch(e){}
+
+  /* Tam ekrandan çıkış: eski sürüm, gerçek Fullscreen API ile çıkışta tarayıcı boyutu geç değiştirdiği için çıkış anında
+     yayın kutusunun yeni konumunu ölçemiyor ve animasyonu atlıyordu (ani sıçrama + donma). Burada gerçek çıkış bitene
+     (fullscreenchange) kadar beklenip ölçüm ondan sonra yapılır; küçülme yalnızca transform ile (GPU) oynar. */
+  var oldExit=window.umitAnimExitFullscreen;
+  window.umitAnimExitFullscreen=function(){
+    var pw=document.getElementById('pw');
+    if(!inFs()||window.__umitExpanding||!pw||!pw.animate||window.__umitExitBusy){ return oldExit?oldExit.apply(this,arguments):doFullscreen(); }
+    var r0=pw.getBoundingClientRect();
+    if(r0.width<40||r0.height<40){ return oldExit?oldExit.apply(this,arguments):doFullscreen(); }
+    window.__umitExitBusy=true; window.__umitFsAnim=true; guard(1200);
+    var done=false,anim=null,real=realFs();
+    var ps=pw.style, oldZ=ps.zIndex, oldPos=ps.position;
+    function fin(){
+      if(done) return; done=true;
+      try{ anim&&anim.cancel(); }catch(e){}
+      try{ ps.zIndex=oldZ; ps.position=oldPos; ps.willChange=''; }catch(e){}
+      window.__umitFsAnim=false; window.__umitExitBusy=false;
+      try{ if(typeof chVirtState!=='undefined') chVirtState.cols=0; }catch(e){}
+      try{ if(typeof hideControls==='function') hideControls(); }catch(e){}
+      guard(300);
+    }
+    setTimeout(fin,1500);
+    function play(){
+      if(done) return;
+      requestAnimationFrame(function(){ requestAnimationFrame(function(){
+        if(done) return;
+        try{
+          var r1=pw.getBoundingClientRect();
+          if(r1.width<40||(Math.abs(r1.width-r0.width)<4&&Math.abs(r1.height-r0.height)<4)){ fin(); return; }
+          if(getComputedStyle(pw).position==='static') ps.position='relative';
+          ps.zIndex='2147483000'; ps.willChange='transform';
+          anim=pw.animate([
+            {transformOrigin:'0 0',transform:'translate('+(r0.left-r1.left)+'px,'+(r0.top-r1.top)+'px) scale('+(r0.width/r1.width)+','+(r0.height/r1.height)+')'},
+            {transformOrigin:'0 0',transform:'none'}
+          ],{duration:280,easing:'cubic-bezier(.22,.8,.2,1)'});
+          anim.onfinish=fin; anim.oncancel=fin;
+        }catch(e){ fin(); }
+      }); });
+    }
+    if(real){
+      var got=false;
+      var h=function(){ if(got) return; got=true; document.removeEventListener('fullscreenchange',h,true); document.removeEventListener('webkitfullscreenchange',h,true); play(); };
+      document.addEventListener('fullscreenchange',h,true); document.addEventListener('webkitfullscreenchange',h,true);
+      setTimeout(h,600);
+    }
+    try{ doFullscreen(); }catch(e){ fin(); return; }
+    if(!real) play();
+  };
 })();
 </script>
 </body>
