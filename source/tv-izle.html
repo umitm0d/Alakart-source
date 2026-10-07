@@ -15434,7 +15434,7 @@ function vodVirtRenderNow(forceMeasure){
     vodVirtState.cols=m.cols;
     vodVirtState.cardW=m.cardW;
     vodVirtState.gap=m.gap;
-    vodVirtState.rem=vcRemPx();
+    vodVirtState.rem=vcRemPx(); vodVirtState.gen=(vodVirtState.gen||0)+1;   /* kart önbelleğini geçersiz kıl */
     vodVirtState.rowH=Math.round(vodVirtState.cardW*1.5)+vcTitleAreaH(); // poster aspect-ratio 2/3 → h=w*1.5
   }
   const cols=Math.max(1,vodVirtState.cols);
@@ -15467,6 +15467,11 @@ function vodVirtRenderNow(forceMeasure){
   for(let i=startIdx;i<endIdx;i++){
     const slot=i%__P; __used.add(slot);
     const card=vodVirtState.pool[slot];
+    /* [perf: "kumanda geçişleri ağır"] Her tuşta/kaydırmada tampon dahil ~100 kartın tamamı yeniden dolduruluyordu. Aynı öğe aynı
+       konumdaysa (anahtar değişmediyse) kart hiç dokunulmadan bırakılır; yalnızca ekrana yeni giren kartlar doldurulur. */
+    const __vk=i+'|'+cols+'|'+vodVirtState.cardW+'|'+rowH+'|'+(vodVirtState.gen||0);
+    if(card._vk===__vk&&card._item===list[i]){ if(card.style.display==='none') card.style.display=''; continue; }
+    card._vk=__vk; card._vi=i;
     const row=Math.floor(i/cols), col=i%cols;
     card.style.display='';
     card.style.top=(row*rowH)+'px';
@@ -17889,6 +17894,7 @@ function flyPosterBackToOrigin(originCardEl){
 }
 
 function closeDetailModal(fromPopstate){
+  try{ vodVirtState.gen=(vodVirtState.gen||0)+1; setTimeout(function(){ try{ scheduleVodVirtRender(); }catch(e){} },380); }catch(e){}   /* favori/izlendi rozetleri tazelensin */
   try{ if(actorModalOpen()) closeActorModal(true); }catch(_){}
   dmFetchToken++; // devam eden TMDB isteklerini geçersiz kıl
   closeDmTrailer(); // açık fragman varsa arkada çalmaya devam etmesin
@@ -18075,6 +18081,7 @@ function umitEnsureVodViewRendered(n){
 }
 function umitAfterVodClose(){
   const de=document.documentElement;
+  try{ vodVirtState.gen=(vodVirtState.gen||0)+1; scheduleVodVirtRender(); }catch(e){}   /* izleme ilerlemesi/rozetler tazelensin */
   de.classList.remove('vod-full','umit-resume-fs'); window.__umitResumedVod=false;
   if(document.fullscreenElement||document.webkitFullscreenElement||de.classList.contains('fs-fallback')){
     window.__umitFsUserExit=Date.now();
@@ -20259,12 +20266,18 @@ function closeFmtModal(){
   function vCols(){
     try{
       const g=$('vodgrid');
-      if(g&&vodVirtState.cols&&vodVirtState.list&&vodVirtState.list.length){ const m=vcMeasure(g); if(m.cols!==vodVirtState.cols){ vodVirtState._chk=0; vodVirtRenderNow(true); } }
+      const __nw=Date.now();
+      if(g&&vodVirtState.cols&&vodVirtState.list&&vodVirtState.list.length&&__nw-(vodVirtState._vcT||0)>400){ vodVirtState._vcT=__nw; const m=vcMeasure(g); if(m.cols!==vodVirtState.cols){ vodVirtState._chk=0; vodVirtRenderNow(true); } }
       return Math.max(1,vodVirtState.cols||1);
     }catch(_){ return 1; }
   }
   function vPosOf(card){
-    try{ return card&&card._item ? vodVirtState.list.indexOf(card._item) : -1; }catch(_){ return -1; }
+    try{
+      if(!card||!card._item) return -1;
+      const L=vodVirtState.list, vi=card._vi;
+      if(typeof vi==='number'&&L[vi]===card._item) return vi;   /* O(1): 100 bin öğede indexOf her tuşta yavaştı */
+      return L.indexOf(card._item);
+    }catch(_){ return -1; }
   }
   function vFocusAt(pos){
     try{
@@ -20277,9 +20290,14 @@ function closeFmtModal(){
       const top=base+Math.floor(pos/cols)*rowH, viewH=wrap.clientHeight||500;
       if(top<wrap.scrollTop) wrap.scrollTop=Math.max(0,top-8);
       else if(top+rowH>wrap.scrollTop+viewH) wrap.scrollTop=top+rowH-viewH+8;
-      if(typeof vodVirtRenderNow==='function') vodVirtRenderNow();
-      const it=list[pos];
-      const el=vodVirtState.pool.find(function(c){ return c._item===it&&c.style.display!=='none'; });
+      const it=list[pos], __P=vodVirtState.pool.length;
+      /* hedef kart zaten havuzdaysa yeniden çizim beklemeden hemen odaklan (kaydırma olayı çizimi zaten zamanlıyor) */
+      let el=__P?vodVirtState.pool[pos%__P]:null;
+      if(!(el&&el._item===it&&el.style.display!=='none')){
+        if(typeof vodVirtRenderNow==='function') vodVirtRenderNow();
+        el=__P?vodVirtState.pool[pos%vodVirtState.pool.length]:null;
+        if(!(el&&el._item===it&&el.style.display!=='none')) el=vodVirtState.pool.find(function(c){ return c._item===it&&c.style.display!=='none'; });
+      }
       if(!el) return false;
       el.focus({preventScroll:true});
       return document.activeElement===el;
@@ -21010,11 +21028,17 @@ function closeFmtModal(){
     if(typing&&!__catInp&&(k==='ArrowLeft'||k==='ArrowRight')) return;
     if(ae.type==='range'&&(k==='ArrowLeft'||k==='ArrowRight')) return;
     stop();
-    const cands=[];
-    focusables(tb).forEach(function(e){ cands.push(e); });
-    focusables(vv,{exclude:'#vodgrid'}).forEach(function(e){ cands.push(e); });
-    visibleVCards().forEach(function(c){ cands.push(c); });
-    miniBtns().forEach(function(e){ cands.push(e); });
+    /* [perf] Aday listesi (üst menü + tüm görünür öğelerin getComputedStyle taraması) her tuşta kuruluyordu; kart→kart hareketi
+       (moveFromVCard) buna hiç ihtiyaç duymuyor. Artık yalnızca konumsal aramaya düşülünce kurulur. */
+    const cands=[]; let __cb=false;
+    const buildCands=function(){
+      if(__cb) return cands; __cb=true;
+      focusables(tb).forEach(function(e){ cands.push(e); });
+      focusables(vv,{exclude:'#vodgrid'}).forEach(function(e){ cands.push(e); });
+      visibleVCards().forEach(function(c){ cands.push(c); });
+      miniBtns().forEach(function(e){ cands.push(e); });
+      return cands;
+    };
     if(card&&!isCatBtn){
       if(miniOn()&&(k==='ArrowRight'||k==='ArrowDown')){
         const mp=vPosOf(card), mc=vCols(), mn=vodVirtState.list.length;
@@ -21028,7 +21052,7 @@ function closeFmtModal(){
         if(up>=0&&up<vCols()){ const bt=bandAboveCard(card); if(bt){ focusEl(bt); return; } }
       }
       if(moveFromVCard(card,k)) return;
-      const t=spatial(card,k,cands.filter(function(e){ return !vCardOf(e); }));
+      const t=spatial(card,k,buildCands().filter(function(e){ return !vCardOf(e); }));
       if(t) focusEl(t);
       return;
     }
@@ -21046,7 +21070,7 @@ function closeFmtModal(){
       const bs=bodyBands();
       if(bs.length){ const x0=cxOf(ae); const bt=pickInBand(bs[0],x0,false); vnav={el:bt,x:x0}; focusEl(bt); return; }
     }
-    const t=spatial(ae,k,cands);
+    const t=spatial(ae,k,buildCands());
     if(!t){
       // Altta kart yoksa (ör. üst menüdeyken) ızgaranın ilk görünür kartına in
       if(k==='ArrowDown'){ const vc=visibleVCards(); if(vc.length) focusEl(vc[0]); else if(typeof vodVirtState!=='undefined'&&vodVirtState.list&&vodVirtState.list.length) vFocusAt(0); }
@@ -21192,10 +21216,10 @@ function closeFmtModal(){
         const lag=(ts<1e11&&typeof performance!=='undefined'&&performance.now)?(performance.now()-ts):0;
         if(ev.repeat&&lag>250){ ok2=false; }           // donma sırasında birikmiş eski repeat
         else if(!ev.repeat||N.k!==k||ts-N.last>700){   // yeni basış
-          if(N.k===k&&ts-N.last>=0&&ts-N.last<140) ok2=false; // çift keydown
+          if(N.k===k&&ts-N.last>=0&&ts-N.last<110) ok2=false; // çift keydown
           else { N.k=k; N.t0=ts; }
         }else{                                         // repeat
-          if(ts-N.t0<400||ts-N.last<90) ok2=false;
+          if(ts-N.t0<280||ts-N.last<55) ok2=false;
         }
         /* [fix: "kumanda gezerken çift çift atlıyor (kart + buton)"] Yukarıdaki süzgeç olay zaman damgasına (ev.timeStamp/__origTs) bakıyor;
            Store'dan iletilen tuşlarda damga farklı saat tabanından gelince aynı basışın 2. kopyası süzgeçten geçiyordu. Ayrıca kumanda
@@ -21205,10 +21229,10 @@ function closeFmtModal(){
           const wn=Date.now();
           const W=window.__navWall||(window.__navWall={k:'',t:0,t0:0});
           if(!ev.repeat){
-            if(W.k===k&&wn-W.t<260) ok2=false;
+            if(W.k===k&&wn-W.t<170) ok2=false;
             else { W.k=k; W.t=wn; W.t0=wn; }
           }else{
-            if(W.k!==k||wn-W.t0<450||wn-W.t<100) ok2=false;
+            if(W.k!==k||wn-W.t0<300||wn-W.t<60) ok2=false;
             else W.t=wn;
           }
         }
