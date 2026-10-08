@@ -3678,7 +3678,7 @@ html.tv-device .voice-info-panel .vi-hint{font-size:.85rem}
      hesapladığından, CSS'teki bu değer JS'teki CH_LIST_ROW_H ile
      SENKRON tutulmalı (aşağıda CH_LIST_ROW_H=72 yapıldı). */
   position:absolute;left:8px;right:8px;width:auto!important;
-  height:72px;overflow:hidden;box-sizing:border-box;
+  height:104px;overflow:hidden;box-sizing:border-box;
   display:flex;flex-direction:row;align-items:center;gap:12px;
   padding:8px 10px;border-radius:var(--r2);
   background:var(--bg2);border:1px solid var(--bord);
@@ -6856,7 +6856,7 @@ html.tv-device.fs-fallback #chpanel.fs-open #chlist{
      satırları buna göre konumlandırır; ikisi senkron olmalı. */
   :fullscreen #chpanel.fs-open .chi.list,
   html.fs-fallback #chpanel.fs-open .chi.list{
-    height:92px;gap:8px;padding:8px 6px;
+    height:124px;gap:8px;padding:8px 6px;
   }
   :fullscreen #chpanel.fs-open .chi.list .chi-logo,
   html.fs-fallback #chpanel.fs-open .chi.list .chi-logo{
@@ -13873,6 +13873,74 @@ function epgUpco(id,name){
   const now=Date.now()-getEpgHourOffset()*3600000;
   return epgData[rid].filter(p=>p.stop&&+p.stop>now).slice(0,12);
 }
+
+/* ══ EPG DURUM ANALİZİ (yok / kesik / boşluk / eski) + BİLGİ TOAST'I ══
+   [istek: "EPG'si kesik olanlara da bilgi toastı olsun"] Kanalın EPG verisi eşleşmiyorsa, şu an program yoksa, rehber yakında bitiyorsa
+   (sonraki program yok / <2 sa) ya da programlar arasında boşluk varsa chEpgInfo() bunu st alanında döndürür. 'off' = listede hiç EPG yok. */
+const __epgInfC=new WeakMap();
+function __epgAny(){ for(const k in epgData) return true; return false; }
+function chEpgInfo(ch){
+  const o={st:'off',cur:null,next:null,pct:0,leftTxt:'',msg:'',short:''};
+  try{
+    if(!ch||!__epgAny()) return o;
+    const rid=resolveEpgId(ch.tvg_id,ch.name);
+    const arr=rid&&epgData[rid];
+    if(!arr||!arr.length){ o.st='none'; o.short='EPG YOK'; o.msg='Bu kanal için rehber (EPG) eşleşmesi bulunamadı'; return o; }
+    const off=getEpgHourOffset(), t=Date.now();
+    const c=__epgInfC.get(arr); if(c&&c.o===off&&t-c.t<15000) return c.v;
+    const now=t-off*3600000;
+    let cur=null,next=null,last=0;
+    for(let i=0;i<arr.length;i++){ const p=arr[i]; if(!p||!p.start||!p.stop) continue; const sx=+p.start,ex=+p.stop; if(ex>last) last=ex; if(sx<=now&&ex>now) cur=p; else if(sx>now&&(!next||sx<+next.start)) next=p; }
+    if(cur){
+      const sx=+cur.start,ex=+cur.stop; o.cur=cur; o.next=next;
+      o.pct=Math.max(0,Math.min(100,(now-sx)/Math.max(1,ex-sx)*100));
+      const m=Math.max(0,Math.ceil((ex-now)/60000));
+      o.leftTxt=m>=60?(Math.floor(m/60)+' sa'+(m%60?' '+(m%60)+' dk':'')+' kaldı'):(m+' dk kaldı');
+      if(!next||last-now<2*3600000){ o.st='cut'; o.short='KESİK'; o.msg='Rehber verisi '+fmt(new Date(last))+' itibarıyla bitiyor, sonrası yok'; }
+      else if(+next.start-ex>10*60000){ o.st='gap'; o.short='BOŞLUK'; o.msg='Rehberde '+fmt(cur.stop)+' – '+fmt(next.start)+' arası boşluk var'; }
+      else o.st='ok';
+    } else if(next){
+      o.st='gap'; o.next=next; o.short='BOŞLUK'; o.msg='Şu an için program bilgisi yok, sıradaki: '+fmt(next.start)+' '+(next.title||'');
+    } else {
+      o.st='expired'; o.short='ESKİ'; o.msg='Rehber verisi eski, son program '+fmt(new Date(last))+' itibarıyla bitmiş';
+    }
+    __epgInfC.set(arr,{t:t,o:off,v:o});
+  }catch(_e){}
+  return o;
+}
+window.chEpgInfo=chEpgInfo;
+const __epgNotifyAt=new Map();
+function chEpgNotify(ch,force){
+  if(!ch) return null;
+  const inf=chEpgInfo(ch);
+  if(inf.st==='ok'||inf.st==='off') return inf;
+  const k=(ch.tvg_id||ch.name)+'|'+inf.st, t=Date.now();
+  if(!force&&__epgNotifyAt.has(k)&&t-__epgNotifyAt.get(k)<20*60000) return inf;
+  __epgNotifyAt.set(k,t);
+  toast((ch.name||'Kanal')+': '+inf.msg,'warn');
+  try{ clearTimeout(toastT); toastT=setTimeout(function(){ var el=document.getElementById('toast'); if(el) el.style.display='none'; },4500); }catch(_e){}
+  return inf;
+}
+window.chEpgNotify=chEpgNotify;
+function chFillEpgRich(d,els,inf){
+  if(!els.prog) return;
+  if(!inf||inf.st==='off'){ els.prog.style.display='none'; els.next.style.display='none'; d.removeAttribute('data-epgst'); return; }
+  d.setAttribute('data-epgst',inf.st);
+  els.prog.style.display='flex';
+  if(inf.st==='ok'){ els.chip.style.display='none'; }
+  else{ els.chip.style.display=''; els.chip.dataset.st=inf.st; els.chipT.textContent=inf.short; els.chip.title=inf.msg; }
+  const cur=inf.cur;
+  if(cur){
+    els.bar.style.display=''; els.barI.style.width=Math.round(inf.pct)+'%';
+    els.t1.textContent=fmt(cur.start)+'–'+fmt(cur.stop);
+    els.t2.textContent=inf.leftTxt.replace(' kaldı',''); els.t2.classList.add('lf');
+  } else {
+    els.bar.style.display='none'; els.t1.textContent='';
+    els.t2.textContent=inf.next?('Sıradaki '+fmt(inf.next.start)):''; els.t2.classList.remove('lf');
+  }
+  if(cur&&inf.next){ els.next.style.display=''; els.next.textContent='Sonra '+fmt(inf.next.start)+' · '+(inf.next.title||''); }
+  else els.next.style.display='none';
+}
 /* [performans/donma-fix] toLocaleTimeString('tr-TR',...) her çağrıda tam
    bir Intl.DateTimeFormat çalıştırır — bu, Haftalık TV Rehberi'nde her
    program hücresi için 2 kez (başlangıç+bitiş), yüzlerce kanal × onlarca
@@ -14955,7 +15023,7 @@ const SVG_EPG_ICO='<svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 12h
    gelmiyor, logo/isim/EPG kart halinde görünsün"] Kanal listesi eskiden
    tek sütunlu bir satır listesiydi; artık Filmler/Diziler'deki (.vcard)
    ile birebir aynı grid-kart deseni kullanılıyor. */
-const CH_ROW_GAP=10, CH_TITLE_AREA_H=58; // .chi-inf (isim+EPG) için yaklaşık ekstra yükseklik — aksiyon butonları artık logonun üstünde (bkz. .chi.grid .chi-actions), ayrı satır yok. [fix: "kanal isimleri tam gözükmüyor"] 50->58: iki satırlık isim (.chi-nm line-clamp:2) + EPG satırı + aradaki gap'lerin toplamı 50px'te sınırda kırpılabiliyordu (uzun kanal adlarında ikinci satır kesiliyordu), 58px kesin pay bırakıyor.
+const CH_ROW_GAP=10, CH_TITLE_AREA_H=80; // .chi-inf (isim+EPG) için yaklaşık ekstra yükseklik — aksiyon butonları artık logonun üstünde (bkz. .chi.grid .chi-actions), ayrı satır yok. [fix: "kanal isimleri tam gözükmüyor"] 50->58: iki satırlık isim (.chi-nm line-clamp:2) + EPG satırı + aradaki gap'lerin toplamı 50px'te sınırda kırpılabiliyordu (uzun kanal adlarında ikinci satır kesiliyordu), 58px kesin pay bırakıyor.
  // görünür alan dışında tutulan ekstra satır sayısı (satır cinsinden)
 let chVirtState={raf:null,pool:[],cols:0,cardW:0,gap:0,rowH:0,ro:null};
 
@@ -15094,7 +15162,7 @@ function chCreatePoolRow(){
         </button>
       </div>
     </div>
-    <div class="chi-inf"><div class="chi-now2"><span class="n2-t">OYNUYOR</span><b class="n2-r"></b></div><div class="chi-nm"></div><div class="chi-ep" style="display:none;"></div></div>`;
+    <div class="chi-inf"><div class="chi-now2"><span class="n2-t">OYNUYOR</span><b class="n2-r"></b></div><div class="chi-nm"></div><div class="chi-ep" style="display:none;"></div><div class="chi-prog" style="display:none;"><span class="cp-chip" style="display:none;"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2L1 21h22L12 2zm1 15h-2v-2h2v2zm0-4h-2V9h2v4z"/></svg><b></b></span><span class="cp-tx cp-t1"></span><span class="cp-bar"><i></i></span><span class="cp-tx cp-t2"></span></div><div class="chi-next" style="display:none;"></div></div>`;
   d._els={
     n:d.querySelector('.chi-n'),
     logoWrap:d.querySelector('.chi-logo'),
@@ -15109,7 +15177,15 @@ function chCreatePoolRow(){
     nowT:d.querySelector('.chi-now-t'),
     nowR:d.querySelector('.chi-now-r'),
     n2T:d.querySelector('.n2-t'),
-    n2R:d.querySelector('.n2-r')
+    n2R:d.querySelector('.n2-r'),
+    prog:d.querySelector('.chi-prog'),
+    chip:d.querySelector('.cp-chip'),
+    chipT:d.querySelector('.cp-chip b'),
+    bar:d.querySelector('.cp-bar'),
+    barI:d.querySelector('.cp-bar i'),
+    t1:d.querySelector('.cp-t1'),
+    t2:d.querySelector('.cp-t2'),
+    next:d.querySelector('.chi-next')
   };
   return d;
 }
@@ -15179,6 +15255,8 @@ function chFillPoolRow(d,ch,posIdx){
   if(__epgDefer){ d.__chSig=null; clearTimeout(window.__chEpgT); window.__chEpgT=setTimeout(function(){ try{ chVirtRenderNow(); }catch(e){} },220); }
   if(now){els.ep.style.display='';els.ep.textContent=now.title;}
   else{els.ep.style.display='none';els.ep.textContent='';}
+  /* [istek: "kanal listesini daha modern daha detaylı yap" + "EPG'si kesik olanlara bilgi"] ilerleme çubuğu, saat aralığı, kalan süre, sıradaki program ve EPG durum rozeti */
+  try{ chFillEpgRich(d,els,(isDiziCh(ch)||window.__chUltra||__epgDefer)?null:chEpgInfo(ch)); }catch(_e){}
   const isFav=favs.has(getChKey(ch));
   els.fav.classList.toggle('on',isFav);
   els.fav.dataset.favRi=ri;
@@ -15550,7 +15628,7 @@ function chMeasure(wrap){
   return {cols,cardW,gap};
 }
 
-const CH_LIST_ROW_H=72; // liste görünümünde sabit yatay satır yüksekliği (px) — [fix: "kanal isimleri tam gözükmüyor"] CSS'teki .chi.list height (60px->72px) ile senkron tutulmalı
+const CH_LIST_ROW_H=104; // liste görünümünde sabit yatay satır yüksekliği (px) — [fix: "kanal isimleri tam gözükmüyor"] CSS'teki .chi.list height (60px->72px) ile senkron tutulmalı
 // [fix: "Tam ekranda liste görünümde kanal adı ve epg tam gözükmüyor"] Dikey
 // tam ekranda (@media(orientation:portrait) :fullscreen #chpanel.fs-open .chi.list)
 // panel dar olduğundan isim 2 satıra sarıp altına EPG satırı da eklenince toplam
@@ -15564,7 +15642,7 @@ const CH_LIST_ROW_H=72; // liste görünümünde sabit yatay satır yüksekliği
 function chListRowH(){
   const fsPortrait=(!!document.fullscreenElement||document.documentElement.classList.contains('fs-fallback'))
     && window.matchMedia('(orientation:portrait)').matches;
-  return fsPortrait ? 92 : CH_LIST_ROW_H;
+  return fsPortrait ? 124 : CH_LIST_ROW_H;
 }
 const CH_GRID_CARD_MAX=176; // ızgara görünümünde kart genişliği üst sınırı — CSS'teki #chlist grid-template-columns minmax(132px,176px) ile senkron tutulmalı
 // [fix: "ızgara tek sütun gözüküyor"] Sütun sayısı hesabında kullanılan
@@ -15608,7 +15686,7 @@ function chVirtRenderNow(forceMeasure){
     chVirtState.bs=__bs;
     list.classList.toggle('chl-wrap',__fsG&&!__isList&&__cmp&&__brows>1);
     list.style.setProperty('--chi-bs',__bs+'px');
-    chVirtState.rowH=__isList ? (__cmp?100:chListRowH()) : Math.round(chVirtState.cardW)+chTitleH()+(__cmp?(__brows*__bs+(__brows-1)*3+8):0); // grid: logo aspect-ratio 1/1 → h=w
+    chVirtState.rowH=__isList ? (__cmp?132:chListRowH()) : Math.round(chVirtState.cardW)+chTitleH()+(__cmp?(__brows*__bs+(__brows-1)*3+8):0); // grid: logo aspect-ratio 1/1 → h=w
   }
   const cols=Math.max(1,chVirtState.cols);
   const rowH=chVirtState.rowH+CH_ROW_GAP;
@@ -15738,7 +15816,7 @@ function runChiActBtn(actBtn){
   }
   else if(act==='rename') openRenamePrompt(ri);
   else if(act==='catpick') openCatPickModal(ri);
-  else if(act==='epg') openChFlipEpg(channels[ri]);
+  else if(act==='epg'){ try{ chEpgNotify(channels[ri],true); }catch(_e){} openChFlipEpg(channels[ri]); }
   // toggleFav(ev,idx) içeride ev.stopPropagation() çağırıyor — hem gerçek
   // click event'inden hem de keydown'daki sahte {target} objesinden
   // güvenle çağrılabilmesi için stopPropagation'ı olan/olmayan her iki
@@ -15748,6 +15826,8 @@ function runChiActBtn(actBtn){
 document.getElementById('chlist').addEventListener('click',(ev)=>{
   const favBtn=ev.target.closest('[data-fav-ri]');
   if(favBtn){toggleFav(ev,parseInt(favBtn.dataset.favRi,10));return;}
+  const epgChip=ev.target.closest('.cp-chip');
+  if(epgChip){ const rw=epgChip.closest('[data-ri]'); if(rw){ ev.stopPropagation(); try{ chEpgNotify(channels[parseInt(rw.dataset.ri,10)],true); }catch(_e){} return; } }
   const actBtn=ev.target.closest('.chi-act-btn');
   if(actBtn){
     ev.stopPropagation();
@@ -26407,7 +26487,8 @@ function renderChFlipEpgList(ch,focusIdx){
   el.innerHTML='';
   const items=epgUpco(ch.tvg_id,ch.name);
   if(!items.length){
-    el.innerHTML='<div class="fep-empty">Bu kanal için yayın rehberi bilgisi yok</div>';
+    let __em='Bu kanal için yayın rehberi bilgisi yok'; try{ const __fi=chEpgInfo(ch); if(__fi.msg) __em=__fi.msg; }catch(_e){}
+    el.innerHTML='<div class="fep-empty">'+e(__em)+'</div>';
     return;
   }
   const now=epgNowMs();
@@ -26415,6 +26496,7 @@ function renderChFlipEpgList(ch,focusIdx){
   hint.className='fep-hint';
   hint.innerHTML='<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.7 20a2 2 0 0 1-3.4 0"/></svg><span>Program seç (OK) → 10 dk kala bildirim, 2 dk kala kanal açılır</span>';
   el.appendChild(hint);
+  try{ const __fi=chEpgInfo(ch); if(__fi.st!=='ok'&&__fi.st!=='off'){ const w=document.createElement('div'); w.className='fep-warn'; w.textContent='⚠ '+__fi.msg; el.insertBefore(w,hint); } }catch(_e){}
   items.forEach((p,i)=>{
     const isNow=p.start&&p.stop&&+p.start<=now&&+p.stop>now;
     const isFuture=p.start&&+p.start>now;
@@ -28434,6 +28516,7 @@ function showChTransition(ch,preview,pos,total){
   } else {
     epgEl.style.display='none';
   }
+  if(!isPrev){ try{ setTimeout(function(){ if(channels[curIdx]===ch) chEpgNotify(ch); },700); }catch(_e){} }
 
   const upco=epgUpco(ch.tvg_id,ch.name);
   const nextProg=upco.find(p=>!nowProg||(p.start&&+p.start>Date.now()))||null;
@@ -39509,7 +39592,7 @@ function tvKeyName(ev){
 #chlist.chl-cmp .chi .chi-act-btn svg{width:calc(var(--chi-bs,24px)*.5);height:calc(var(--chi-bs,24px)*.5);}
 /* Liste: 2 satır — üstte logo + isim, altta butonlar (sağa yaslı) */
 #chlist.chl-cmp .chi.list{
-  height:100px;display:grid;grid-template-columns:52px minmax(0,1fr);grid-template-rows:52px auto;
+  height:132px;display:grid;grid-template-columns:52px minmax(0,1fr);grid-template-rows:78px auto;
   column-gap:12px;row-gap:6px;align-items:center;align-content:center;padding:8px 10px;
 }
 #chlist.chl-cmp .chi.list .chi-actions{grid-column:1/-1;grid-row:2;justify-self:end;margin:0;gap:4px;position:static;transform:none;}
@@ -41093,12 +41176,14 @@ html.tv-device .chi.grid .chi-act-btn:focus-visible{transform:scale(1.55);z-inde
     if(!tip){tip=document.createElement('div');tip.id='chiActTip';document.body.appendChild(tip);}
     tip.textContent='';tip.appendChild(document.createTextNode(label));
     if(name){var sm=document.createElement('small');sm.textContent=name;tip.appendChild(sm);}
+    try{ var __ri=chi?parseInt(chi.dataset.ri,10):-1, __inf=(window.chEpgInfo&&channels[__ri])?window.chEpgInfo(channels[__ri]):null;
+      if(__inf&&__inf.st!=='off'&&(act==='epg'||__inf.st!=='ok')){ var em=document.createElement('small'); em.className='tip-epg'; em.textContent=(__inf.st==='ok'&&__inf.cur)?('Şu an: '+__inf.cur.title+' · '+__inf.leftTxt):('⚠ '+__inf.msg); tip.appendChild(em); } }catch(_e){}
     tip.style.display='block';
     var r=b.getBoundingClientRect(),tw=tip.offsetWidth,th=tip.offsetHeight;
     var x=Math.max(8,Math.min(window.innerWidth-tw-8,r.left+r.width/2-tw/2));
     var y=r.top-th-18; if(y<8)y=r.bottom+18;
     tip.style.transform='translate('+Math.round(x)+'px,'+Math.round(y)+'px)';
-    clearTimeout(tipT);tipT=setTimeout(hideTip,2600);
+    clearTimeout(tipT);tipT=setTimeout(hideTip,3400);
   },true);
   document.addEventListener('focusout',function(ev){if(ev.target&&ev.target.classList&&ev.target.classList.contains('chi-act-btn'))hideTip();},true);
 })();
@@ -41623,7 +41708,7 @@ html:root:root:root.umit-lite .wtw-seg-btn{transition-property:opacity,transform
     try{
       var t=ev.target; if(!t||!t.closest) return;
       var lg=t.closest('#chlist .chi-logo'); if(!lg) return;
-      if(t.closest('.chi-act-btn')||t.closest('[data-fav-ri]')) return;   // kalp/kalem/klasör/EPG butonları eskisi gibi
+      if(t.closest('.chi-act-btn,.cp-chip')||t.closest('[data-fav-ri]')) return;   // kalp/kalem/klasör/EPG butonları eskisi gibi
       if(ev.detail===0) return;                                             // klavye/kumanda kaynaklı sahte click → oynat
       var row=lg.closest('[data-ri]'); if(!row) return;
       var ri=parseInt(row.dataset.ri,10), ch=channels[ri]; if(!ch) return;
@@ -42706,7 +42791,7 @@ html.tv-device .tb-btns{padding:6px 16px 6px 6px;scroll-padding-inline:18px;box-
     try{
       if(!R.classList.contains('umit-bigfs-hide')) return;
       var t=e.target; if(!t||!t.closest) return;
-      if(t.closest('.chi-act-btn')||!t.closest('#chlist .chi')) return;
+      if(t.closest('.chi-act-btn,.cp-chip')||!t.closest('#chlist .chi')) return;
       if(isFs()) return;
       if(typeof window.umitAnimFullscreen==='function') window.umitAnimFullscreen(); else if(typeof doFullscreen==='function') doFullscreen();
     }catch(x){}
@@ -45091,6 +45176,39 @@ html.tv-device #umitGs .gs-txt b{text-shadow:3px 0 #fdb912,-3px 0 #fdb912,0 3px 
   ['emptied','loadstart'].forEach(function(e){ v.addEventListener(e,function(){ if(el) hide(true); }); });
 })();
 </script>
+
+<style id="umit-chlist-v2-css">
+/* ══ KANAL LİSTESİ v2 — modern + detaylı kart (ilerleme çubuğu, saat aralığı, sıradaki program, EPG durum rozeti) ══ */
+.chi.list{background:linear-gradient(135deg,var(--bg2),var(--bg3));border-radius:16px;box-shadow:0 2px 10px rgba(0,0,0,.18);transition:border-color .15s,box-shadow .15s,transform .15s;}
+.chi.list:hover{box-shadow:0 6px 18px rgba(0,0,0,.28);}
+.chi.list.on{box-shadow:0 0 0 1px var(--acc),0 8px 22px rgba(0,0,0,.35);}
+.chi.list.on::before{content:'';position:absolute;left:0;top:12px;bottom:12px;width:4px;border-radius:0 4px 4px 0;background:var(--acc);}
+.chi.list .chi-logo{width:56px;height:56px;border-radius:14px;background:radial-gradient(circle at 30% 20%,var(--bg3),var(--bg2));}
+.chi.list .chi-nm{font-weight:700;letter-spacing:.1px;}
+.chi.list .chi-ep{font-weight:600;color:var(--text);opacity:.92;margin-top:3px;font-size:.7rem;}
+.chi.grid .chi-logo{background:radial-gradient(circle at 30% 20%,var(--bg3),var(--bg2));border-radius:16px;}
+.chi.grid.on .chi-logo{box-shadow:0 0 0 2px var(--acc),0 8px 20px rgba(0,0,0,.4);}
+.chi-prog{display:flex;align-items:center;gap:6px;margin-top:5px;min-width:0;font-size:.6rem;line-height:1;color:var(--text2);}
+.chi-prog .cp-bar{flex:1 1 auto;min-width:18px;height:4px;border-radius:4px;background:rgba(255,255,255,.16);overflow:hidden;position:relative;}
+.chi-prog .cp-bar i{position:absolute;left:0;top:0;bottom:0;width:0;border-radius:4px;background:linear-gradient(90deg,var(--acc),var(--acc2,var(--acc)));transition:width .4s;}
+.chi-prog .cp-tx{flex-shrink:0;white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:700;}
+.chi-prog .cp-t2{flex-shrink:1;min-width:0;overflow:hidden;text-overflow:ellipsis;}
+.chi.list .cp-t2.lf::after{content:' kaldı';font-weight:600;opacity:.75;}
+.chi-prog .cp-t1{font-weight:600;opacity:.85;}
+.chi.grid .cp-t1{display:none;}
+.chi-next{font-size:.62rem;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px;opacity:.9;}
+.chi.grid .chi-next{display:none!important;}
+#chlist.chl-cmp .chi.list .chi-next,#chlist.chl-cmp .chi.list .cp-t1{display:none!important;}
+.cp-chip{display:inline-flex;align-items:center;gap:3px;flex-shrink:0;padding:2px 5px;border-radius:6px;font-weight:900;letter-spacing:.3px;font-size:.55rem;cursor:pointer;background:rgba(245,158,11,.2);color:#fbbf24;border:1px solid rgba(245,158,11,.55);}
+.cp-chip[data-st="none"],.cp-chip[data-st="expired"]{background:rgba(148,163,184,.2);color:#e2e8f0;border-color:rgba(148,163,184,.55);}
+.cp-chip svg{width:10px;height:10px;flex-shrink:0;}
+.chi.grid .cp-chip b{display:none;}
+.chi.grid .cp-chip{padding:2px 3px;}
+.chi[data-epgst="cut"] .cp-bar i,.chi[data-epgst="gap"] .cp-bar i{background:linear-gradient(90deg,#f59e0b,#fbbf24);}
+#chiActTip small.tip-epg{margin-top:3px;opacity:1;font-weight:700;}
+.fep-warn{margin:0 0 8px;padding:8px 10px;border-radius:10px;font-size:.74rem;font-weight:700;line-height:1.3;background:rgba(245,158,11,.16);color:#fbbf24;border:1px solid rgba(245,158,11,.5);}
+:fullscreen #chpanel.fs-open .chi.list .chi-prog,html.fs-fallback #chpanel.fs-open .chi.list .chi-prog{font-size:.66rem;}
+</style>
 </body>
 </html>
  
