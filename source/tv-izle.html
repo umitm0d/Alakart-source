@@ -1781,10 +1781,11 @@ window.__umitPatchHlsLite=function(){
       if(k==='Back'){ if(typeof closeFsQuickPlMenu==='function') closeFsQuickPlMenu(); return; }
       var its=items(m); if(!its.length) return;
       var ae=document.activeElement, i=its.indexOf(ae);
-      if(i<0){ /* odak menüden düşmüş: bu basış sadece odağı geri verir */
+      if(i<0){ /* odak menüden düşmüş: odağı geri ver; yön tuşuysa aynı basışta bir adım da ilerle */
         var on=m.querySelector('.fs-quickpl-item.on')||its[0];
         try{ on.focus({preventScroll:true}); on.scrollIntoView({block:'nearest'}); }catch(_){}
-        return;
+        if(k!=='ArrowUp'&&k!=='ArrowDown') return;
+        ae=document.activeElement; i=its.indexOf(ae); if(i<0) return;
       }
       if(k==='Enter'){
         var now=Date.now();
@@ -12782,6 +12783,7 @@ function openFsQuickPlMenu(){
     menu.appendChild(item);
   });
   menu.style.display='block';
+  try{ __qplVW=window.innerWidth; __qplVH=window.innerHeight; }catch(_){}
   placeFsQuickPlMenu();
   /* [fix: "Liste hızlı geçiş menüsünde kumandayla liste seçemiyorum"] Açılış anı kaydedilir (menüyü açan OK'nin
      ikinci/tekrar olayı ilk öğeyi seçip menüyü anında kapatmasın) ve odak menüde değilse 60/250 ms'de tekrar verilir. */
@@ -12807,7 +12809,10 @@ function placeFsQuickPlMenu(){
   const host=(fe&&fe!==document.documentElement&&fe.contains(btn)&&fe.tagName!=='VIDEO')?fe:document.body;
   if(menu.parentNode!==host) host.appendChild(menu);
   menu.style.position='fixed'; menu.style.zIndex='2147483000';
-  menu.style.right='auto'; menu.style.bottom='auto'; menu.style.visibility='hidden';
+  menu.style.right='auto'; menu.style.bottom='auto';
+  /* [fix: "hızlı liste geçişinde modalda titreme / kumanda çalışmıyor"] Eskiden ölçüm için visibility:hidden yapılıyordu; bu, menüdeki
+     odaklı öğenin odağını düşürüyor → focusout → (satır 59) 350ms sonra resize → bu fonksiyon yeniden → sonsuz titreme döngüsü.
+     Ölçüm aynı senkron blokta yapıldığından gizlemeye gerek yok (ara kare çizilmez). */
   const vw=window.innerWidth, vh=window.innerHeight, br=btn.getBoundingClientRect();
   menu.style.maxHeight=Math.max(120,Math.min(vh*0.6,vh-24))+'px';
   const mw=menu.offsetWidth||200, mh=menu.offsetHeight||150;
@@ -12816,7 +12821,14 @@ function placeFsQuickPlMenu(){
   if(top+mh>vh-8){ const up=br.top-mh-6; top=(up>=8)?up:Math.max(8,vh-mh-8); }
   menu.style.left=left+'px'; menu.style.top=top+'px'; menu.style.visibility='visible';
 }
-window.addEventListener('resize',()=>{ const m=document.getElementById('fsQuickPlMenu'); if(m&&m.style.display==='block') placeFsQuickPlMenu(); });
+/* [fix] Yalnızca gerçek ekran boyutu değişince yeniden yerleştir (odak çıkışlarının yolladığı sahte resize olayları titretmesin). */
+let __qplVW=window.innerWidth, __qplVH=window.innerHeight;
+window.addEventListener('resize',()=>{
+  const vw=window.innerWidth, vh=window.innerHeight;
+  if(vw===__qplVW&&vh===__qplVH) return;
+  __qplVW=vw; __qplVH=vh;
+  const m=document.getElementById('fsQuickPlMenu'); if(m&&m.style.display==='block') placeFsQuickPlMenu();
+});
 function closeFsQuickPlMenu(){
   const menu=document.getElementById('fsQuickPlMenu');
   if(!menu) return;
@@ -38108,10 +38120,12 @@ function tvKeyName(ev){
     var f=function(){ if(document.getElementById('umit-upd')) return true; try{ return cur?!!cur():false; }catch(e){ return false; } };
     f.__uu=true; window.__umitUiLayerOpen=f;
   }
-  var prevFocus=null, keyFn=null;
+  var prevFocus=null, keyFn=null, focusGuard=null, focusTs=[];
   function close(){
     var m=document.getElementById('umit-upd'); if(m) m.remove();
     if(keyFn){ window.removeEventListener('keydown',keyFn,true); keyFn=null; }
+    if(focusGuard){ document.removeEventListener('focusin',focusGuard,true); focusGuard=null; }
+    focusTs.forEach(clearTimeout); focusTs=[];
     var p=prevFocus; prevFocus=null; if(p&&document.contains(p)){ try{ p.focus({preventScroll:true}); }catch(e){} }
   }
   async function refresh(){
@@ -38148,11 +38162,25 @@ function tvKeyName(ev){
       ev.preventDefault(); ev.stopImmediatePropagation();
       if(ev.repeat) return;
       if(back){ no.click(); return; }
+      var inM=document.activeElement===yes||document.activeElement===no;
+      if(!inM){ yes.focus({preventScroll:true}); return; }   /* odak dışarıdaydı: bu basış yalnız odağı Yenile'ye alır */
       if(ok){ (document.activeElement===no?no:yes).click(); return; }
       (document.activeElement===yes?no:yes).focus({preventScroll:true});
     };
     window.addEventListener('keydown',keyFn,true);
+    /* [fix: "Güncelleme geldiğinde odak kanal listesinde kalıyor, Yenile butonunda olmuyor"] Kanal listesi / kumanda motoru odağı
+       (gecikmeli zamanlayıcılarla) geri alıyordu. Modal açıkken odak dışarı düşerse hemen Yenile'ye döndürülür; ayrıca açılışta
+       birkaç kez tekrar verilir. Tuşlar zaten modal içinde yakalanır (yukarıdaki keyFn). */
+    var pull=function(){
+      var mm=document.getElementById('umit-upd'); if(!mm) return;
+      var a=document.activeElement; if(a&&mm.contains(a)) return;
+      var t=(yes&&!yes.disabled)?yes:no;
+      try{ t.focus({preventScroll:true}); }catch(e){}
+    };
+    focusGuard=function(e){ var mm=document.getElementById('umit-upd'); if(!mm) return; if(e.target&&mm.contains(e.target)) return; pull(); };
+    document.addEventListener('focusin',focusGuard,true);
     yes.focus({preventScroll:true});
+    [60,200,500,1000,2000,3500].forEach(function(ms){ focusTs.push(setTimeout(pull,ms)); });
   }
   /* Tam ekrana girip çıkılırken modal görünür kalsın */
   function rehost(){
