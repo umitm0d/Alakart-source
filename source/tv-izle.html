@@ -92,6 +92,74 @@
   },4000);
 })();
 </script>
+<script id="umit-lowend-cssfs">
+/* [fix: "Düşük cihazlarda kanal listesi aç/kapa, Geri ile tam ekran ↔ normal ekran döngüsünde UI kasıyor"]
+   KÖK NEDEN: Zayıf TV kutusu/WebView'da GERÇEK Fullscreen API her giriş/çıkışta sistem düzeyinde yeniden boyutlandırma + video
+   yüzeyi yeniden kurma yapıyor. Üstüne Geri/liste kapanışında WebView'ın kendi tam ekran çıkışı tespit edilip requestFullscreen
+   YENİDEN isteniyor (umit-fs-sticky, onChange koruması, umit-autofs, __umitBackToFs) → bir Geri basışı = 2 tam geçiş + resize fırtınası.
+   ÇÖZÜM: Düşük cihazda (telefon DEĞİL, Store iframe'i DEĞİL) #app için requestFullscreen çağrısı gerçek API yerine uygulamanın
+   zaten kullandığı CSS tam ekranına (html.fs-fallback) çevrilir. Sistem geçişi, resize fırtınası ve "WebView Geri'yi yuttu →
+   yeniden iste" döngüsü hiç oluşmaz; Geri tuşu her zaman sayfaya ulaşır.
+   Elle: adrese ?cssfs=1 (zorla CSS tam ekran) / ?cssfs=0 ya da ?realfs=1 (gerçek API) ; localStorage.umit_cssfs='1'|'0'.
+   Ayrıca uyarlanabilir hafif mod: cihaz düşük sayılmasa bile kumanda basışlarından hemen sonra art arda uzun görev (>=300 ms)
+   görülürse hafif mod (perf-lite/umit-lite/umit-lowend) açılır ve hatırlanır (sıfırlamak için localStorage.umit_lowend='0'). */
+(function(){
+  if(window.__umitCssFsInit) return; window.__umitCssFsInit=true;
+  var R=document.documentElement, ua=navigator.userAgent||'', qs='';
+  function ls(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+  try{ qs=(location.search||'')+(location.hash||''); }catch(e){}
+  var embedded=false; try{ embedded=!!(window.parent&&window.parent!==window); }catch(e){ embedded=true; }
+  var phone=/Mobile/i.test(ua)&&(navigator.maxTouchPoints||0)>0;
+  var forceOn=/[?&#]cssfs=1/i.test(qs)||ls('umit_cssfs')==='1';
+  var forceOff=/[?&#]cssfs=0/i.test(qs)||/[?&#]realfs=1/i.test(qs)||ls('umit_cssfs')==='0'||ls('umit_realfs')==='1';
+  window.umitCssFs=function(){
+    if(forceOff||embedded) return false;
+    if(forceOn) return true;
+    return true;   /* genel: tüm cihazlarda CSS tam ekran (gerçek API için ?realfs=1) */
+  };
+  /* #app / <html> için requestFullscreen → CSS tam ekran (zaten fs-fallback ise hiçbir şey yapmaz: ask() gibi tekrarlı çağrılar ucuz) */
+  function wrap(name){
+    try{
+      var o=Element.prototype[name]; if(typeof o!=='function'||o.__umitCss) return;
+      var w=function(){
+        try{
+          if((this&&(this.id==='app'||this===R))&&window.umitCssFs()){
+            if(!R.classList.contains('fs-fallback')){
+              if(typeof window.applyFsFallback==='function') window.applyFsFallback(true); else R.classList.add('fs-fallback');
+            }
+            return Promise.resolve();
+          }
+        }catch(e){}
+        return o.apply(this,arguments);
+      };
+      w.__umitCss=true; Element.prototype[name]=w;
+    }catch(e){}
+  }
+  wrap('requestFullscreen'); wrap('webkitRequestFullscreen');
+
+  /* Uyarlanabilir hafif mod */
+  if(!window.__umitLowEnd&&!/[?&#]lowend=0/i.test(qs)&&ls('umit_lowend')!=='0'){
+    var lastKey=0, hits=[], promoted=false, t0=Date.now();
+    window.addEventListener('keydown',function(){ lastKey=Date.now(); },true);
+    function promote(){
+      if(promoted) return; promoted=true;
+      window.__umitLowEnd=true;
+      try{ R.classList.add('perf-lite'); R.classList.add('umit-lite'); R.classList.add('umit-lowend'); }catch(e){}
+      try{ localStorage.setItem('umit_lowend','1'); }catch(e){}
+      try{ if(typeof window.toast==='function') window.toast('Cihaz yavaş algılandı — hafif mod açıldı','ok'); }catch(e){}
+    }
+    try{
+      new PerformanceObserver(function(list){
+        if(promoted||document.hidden||Date.now()-t0<20000) return;     /* açılış yükünü sayma */
+        var now=Date.now();
+        list.getEntries().forEach(function(e){ if(e.duration>=300&&now-lastKey<1500) hits.push(now); });
+        hits=hits.filter(function(t){ return now-t<20000; });
+        if(hits.length>=5) promote();
+      }).observe({entryTypes:['longtask']});
+    }catch(e){}
+  }
+})();
+</script>
 <script id="umit-upd-keyguard">
 /* [fix: "güncelleme modalı açılınca ok tuşları kanal listesine gidiyor, çakışma oluyor"]
    KÖK NEDEN: Modalın tuş dinleyicisi modal açılırken (geç) kaydoluyordu; daha önce kaydolan kanal listesi/kumanda
@@ -7717,6 +7785,28 @@ html.tv-device #sd-eps .sv-plot,html.umit-lite #sd-eps .sv-plot{font-size:.68rem
 html.tv-device #sd-eps .sv-row3,html.umit-lite #sd-eps .sv-row3{margin-top:5px;}
 html.tv-device #sd-eps .sv-ib,html.umit-lite #sd-eps .sv-ib{width:28px;height:28px;}
 html.tv-device #sd-eps .sv-ib:focus,html.tv-device #sd-eps .sv-more:focus{outline:3px solid var(--acc3,#f59e0b);outline-offset:2px;}
+</style>
+<style id="umit-lowend-fs-list-css">
+/* [fix: "Düşük cihazlarda kanal listesi açıp kapatırken / tam ekran ↔ normal döngüsünde UI kasıyor"]
+   (1) Tam ekranda kanal paneli + kategori çubuğu + karartma: 0,2 sn'lik transform kayması video yüzeyinin üstünde her karede
+       yeniden birleştirme (compositing) yaptırıyordu; düşük cihazda açılış/kapanış anlık olur, will-change katmanı tutulmaz.
+   (2) Kapalı panel/çubuk için content-visibility:hidden: tam ekran geçişindeki resize/sınıf değişimlerinde bu alt ağaçların
+       stil+yerleşim hesabı atlanır (panel .fs-open olunca kural kalkar, ilk ölçüm aynı karede yapılır).
+   Yalnızca html.umit-lowend (düşük cihaz); diğer cihazlarda hiçbir şey değişmez. */
+html:not(#u).umit-fs-on:not(.mm-nonlive):not(.vod-skin) body #chpanel:not([style*="display: none"]),
+html:not(#u).umit-fs-on:not(.mm-nonlive):not(.vod-skin) body #chpanel.fs-open:not([style*="display: none"]),
+html:not(#u).umit-fs-on:not(.mm-nonlive):not(.vod-skin) body #sidebar,
+html:not(#u).umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar,
+html:not(#u).umit-fs-on body #fs-chlist-backdrop,
+html:not(#u).umit-fs-on body #fs-chlist-backdrop.show{
+  transition:none!important;will-change:auto!important;
+}
+html:not(#u).umit-fs-on:not(.mm-nonlive):not(.vod-skin) body #chpanel:not(.fs-open):not([style*="display: none"]){
+  content-visibility:hidden;
+}
+html:not(#u).umit-fs-on:not(.umit-fs-list):not(.mm-nonlive):not(.vod-skin) body #sidebar{
+  content-visibility:hidden;
+}
 </style>
 </head>
 <body>
@@ -27405,10 +27495,22 @@ function applyFsFallback(on){
     chVirtState.cols=0;
     if(window.__umitFsAnim) return;
     if(typeof chPanelShown==='function' && !chPanelShown()) return;
-    if(typeof chVirtRenderNow==='function')chVirtRenderNow(true);
+    if(typeof chVirtRenderNow==='function'){ chVirtRenderNow(true); window.__chRmDone1=true; }
   };
-  requestAnimationFrame(remeasure);
-  setTimeout(remeasure,280);
+  requestAnimationFrame(function(){
+    window.__chRmDone1=false;
+    remeasure();
+    try{ const __l1=document.getElementById('chlist'); window.__chRmW1=__l1?__l1.clientWidth:0; }catch(e){}
+  });
+  /* [perf: düşük cihaz] 280 ms'deki ikinci yeniden ölçüm/çizim yalnızca ilk ölçüm liste çizdiyse VE panel genişliği değişmediyse atlanır
+     (eskiden her tam ekran girişi/çıkışında liste iki kez baştan ölçülüp çiziliyordu) */
+  setTimeout(function(){
+    try{
+      const __l2=document.getElementById('chlist');
+      if(window.__chRmDone1 && chVirtState.cols && __l2 && __l2.clientWidth===window.__chRmW1) return;
+    }catch(e){}
+    remeasure();
+  },280);
 }
 function doFullscreen(){
   const el=document.getElementById('app');
@@ -43870,6 +43972,29 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
 }
 </style>
 <!-- TOPBAR-FILL:END -->
+<script id="umit-lowend-fs-direct">
+/* [fix: "Geri ile tam ekran ↔ normal ekran döngüsünde UI kasıyor"] Düşük cihazda #pw animasyonu zaten atlanıyordu ama sarmalayıcılar
+   yine de her geçişte 2 zorunlu yerleşim ölçümü (getBoundingClientRect), 2 rAF beklemesi, placeholder/stil yazımı ve 60 ms'lik
+   yoklama yapıyordu. Düşük cihazda geçiş doğrudan doFullscreen() ile yapılır; diğer cihazlarda eski davranış aynen sürer. */
+(function(){
+  if(window.__umitLowEndFsDirect) return; window.__umitLowEndFsDirect=true;
+  var R=document.documentElement;
+  function inFs(){ return !!(document.fullscreenElement||document.webkitFullscreenElement)||R.classList.contains('fs-fallback'); }
+  var oe=window.umitExpandToFullscreen, ox=window.umitAnimExitFullscreen;
+  window.umitExpandToFullscreen=function(){
+    if(window.__umitExpanding||inFs()) return;
+    try{ var a=document.activeElement; if(a&&a!==document.body&&a.blur) a.blur(); }catch(e){}
+    try{ if(typeof closeMobileMenu==='function') closeMobileMenu(); }catch(e){}
+    try{ doFullscreen(); }catch(e){}
+    try{ if(typeof hideControls==='function') hideControls(); }catch(e){}
+  };
+  window.umitAnimExitFullscreen=function(){
+    if(!inFs()||window.__umitExitBusy||window.__umitExpanding) return;   /* toggle olmasın: tam ekranda değilken çağrı yayını tekrar tam ekrana almaz */
+    try{ doFullscreen(); }catch(e){}
+    try{ if(typeof hideControls==='function') hideControls(); }catch(e){}
+  };
+})();
+</script>
 <script id="umit-back-normal-list">
 /* [istek: "Uygulama açıldığında Geri'ye basınca direkt normal ekran: liste açık, sağda yayın videosu; sonra Geri döngüsü sürsün"]
    Geri ile tam ekrandan çıkışta (umitAnimExitFullscreen / tarayıcının kendi çıkışı) çıkış bitince normal ekran DÜZENİ garanti edilir:
