@@ -1,6 +1,97 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script id="umit-lowend-gov">
+/* [fix: "Hiremco Matrix Pro'da yayın açıkken arayüz donuyor — düşük cihazlar stabil çalışsın"]
+   DÜŞÜK CİHAZ YÖNETİCİSİ (sayfada EN ÖNDE çalışır; normal/güçlü cihazlarda hiçbir şey değiştirmez).
+   1) Cihaz tespiti artık yalnız UA değil: Android'de ≤4 çekirdek / ≤2 GB RAM de "düşük cihaz" sayılır
+      (perf-lite + umit-lite + umit-lowend sınıfları DAHA İLK KAREDEN eklenir).
+      Elle: adrese ?lowend=1 (zorla aç) / ?lowend=0 (kapat) ya da localStorage.umit_lowend='1'|'0'.
+   2) Yük atma (load shedding): ana iş parçacığı yayın sürerken gecikirse (zamanlayıcı kayması >140 ms, 2 ölçüm)
+      ≥400 ms aralıklı ARKA PLAN zamanlayıcılarının her ikinci tiki 6 sn boyunca atlanır. Tuş tekrarı (≤230 ms),
+      kare yakalama gibi hızlı zamanlayıcılara dokunulmaz; hiçbir zamanlayıcı üst üste 2 tik atlanmaz.
+   3) Tam ekran ↔ normal ekran geçişinde #pw'nin ölçekleme animasyonu (en pahalı kare kaybı kaynağı) düşük cihazda
+      atlanır; animasyonu bekleyen kodlar (onfinish) hemen çağrılır, akış aynen sürer.
+   4) Uyarlanabilir kalite: kare düşürme oranı %18'in üstünde 2 ölçüm sürerse hls.js kalite tavanı kademeli iner
+      (720→540→432→360) ve cihazda hatırlanır (localStorage.umit_lowend_maxh; sıfırlamak için bu anahtarı sil). */
+(function(){
+  if(window.__umitLowEndGov) return; window.__umitLowEndGov=true;
+  var de=document.documentElement, ua=navigator.userAgent||'', qs='';
+  function ls(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+  try{ qs=(location.search||'')+(location.hash||''); }catch(e){}
+  var cores=navigator.hardwareConcurrency||0, mem=navigator.deviceMemory||0, android=/Android/i.test(ua);
+  var boxUa=/hiremco|matrix\s*pro|matrix_pro|\bmatrix\b/i.test(ua)||(android&&!/Mobile/i.test(ua));
+  var weak=(android&&((cores&&cores<=4)||(mem&&mem<=2)))||(cores&&cores<=2)||(mem&&mem<=1);
+  var off=/[?&#]lowend=0/i.test(qs)||ls('umit_lowend')==='0';
+  var on=/[?&#]lowend=1/i.test(qs)||ls('umit_lowend')==='1';
+  var low=!off&&(on||boxUa||weak);
+  window.__umitLowEnd=low;
+  window.umitLowEndInfo=function(){ return {lowEnd:low,cores:cores,mem:mem,boxUa:boxUa,weak:!!weak,maxH:window.__umitLiteMaxH||null,shedding:Date.now()<shedUntil,quiet:!!window.__umitQuiet}; };
+  var shedUntil=0;
+  if(!low) return;
+  try{ de.classList.add('perf-lite'); de.classList.add('umit-lite'); de.classList.add('umit-lowend'); }catch(e){}
+  var _si=window.setInterval, _st=window.setTimeout;
+  var saved=parseInt(ls('umit_lowend_maxh'),10);
+  window.__umitLiteMaxH=(saved>=240&&saved<=720)?saved:(window.__umitLiteMaxH||720);
+
+  /* 2) olay döngüsü gecikmesi ölçümü → yük atma */
+  var lastT=performance.now(), strikes=0;
+  _si(function(){
+    var n=performance.now(), lag=n-lastT-500; lastT=n;
+    if(document.hidden){ strikes=0; return; }
+    if(lag>140) strikes++; else if(strikes>0) strikes--;
+    if(strikes>=2&&window.__umitQuiet) shedUntil=Date.now()+6000;
+  },500);
+  window.setInterval=function(fn,ms){
+    if(typeof fn!=='function'||!(ms>=400)||ms>=60000) return _si.apply(window,arguments);
+    var ex=Array.prototype.slice.call(arguments,2), self=this, skipped=false;
+    return _si.call(window,function(){
+      if(!skipped&&Date.now()<shedUntil){ skipped=true; return; }
+      skipped=false;
+      return fn.apply(self,ex);
+    },ms);
+  };
+
+  /* 3) #pw ölçekleme animasyonunu atla (onfinish hemen tetiklenir) */
+  try{
+    var _an=Element.prototype.animate;
+    if(_an) Element.prototype.animate=function(){
+      if(this&&this.id==='pw'){
+        var f=null, s={playState:'finished',finished:Promise.resolve(),cancel:function(){},finish:function(){},play:function(){},pause:function(){},reverse:function(){},
+          addEventListener:function(t,fn){ if(t==='finish'&&typeof fn==='function') _st(function(){ try{ fn.call(s); }catch(e){} },0); },removeEventListener:function(){}};
+        Object.defineProperty(s,'onfinish',{get:function(){ return f; },set:function(fn){ f=fn; if(typeof fn==='function') _st(function(){ try{ fn.call(s); }catch(e){} },0); }});
+        Object.defineProperty(s,'oncancel',{get:function(){ return null; },set:function(){}});
+        return s;
+      }
+      return _an.apply(this,arguments);
+    };
+  }catch(e){}
+
+  /* 4) kare düşürmeye göre kalite tavanını kademeli indir */
+  var q0=null, bad=0;
+  function downshift(){
+    var cur=window.__umitLiteMaxH||720, nxt=cur>720?720:cur>540?540:cur>432?432:cur>360?360:0;
+    if(!nxt) return;
+    window.__umitLiteMaxH=nxt;
+    try{ localStorage.setItem('umit_lowend_maxh',String(nxt)); }catch(e){}
+    try{ (window.__umitLiteInsts||[]).forEach(function(i){ try{ i.__umitLiteCap&&i.__umitLiteCap(); }catch(e){} }); }catch(e){}
+    try{ if(typeof window.toast==='function') window.toast('Cihaz zorlandı — kalite otomatik '+nxt+'p ile sınırlandı','ok'); }catch(e){}
+  }
+  _si(function(){
+    try{
+      if(document.hidden) return;
+      var v=document.getElementById('vid');
+      if(!v||v.paused||v.ended||!v.getVideoPlaybackQuality||document.getElementById('umitGridOverlay')){ q0=null; return; }
+      var q=v.getVideoPlaybackQuality(), t=q.totalVideoFrames, d=q.droppedVideoFrames;
+      if(!q0||t<q0.t){ q0={t:t,d:d}; return; }
+      var dt=t-q0.t, dd=d-q0.d; q0={t:t,d:d};
+      if(dt<60) return;
+      if(dd/dt>0.18) bad++; else bad=0;
+      if(bad>=2){ bad=0; downshift(); }
+    }catch(e){}
+  },4000);
+})();
+</script>
 <script id="umit-upd-keyguard">
 /* [fix: "güncelleme modalı açılınca ok tuşları kanal listesine gidiyor, çakışma oluyor"]
    KÖK NEDEN: Modalın tuş dinleyicisi modal açılırken (geç) kaydoluyordu; daha önce kaydolan kanal listesi/kumanda
@@ -531,7 +622,7 @@ html.umk-watch #ov .ov-top,html.umk-watch #ov .ov-bot{padding-left:clamp(14px,3v
   function refreshMs(){ var h=parseFloat(ls('umitImgRefreshH','12')); if(!(h>0)) h=12; return h*3600*1000; }
   function cellular(){ try{ var c=navigator.connection; return !!(c&&c.type==='cellular'); }catch(e){ return false; } }
   /* arka plan indirme/yenileme: veri tasarrufu açıksa ya da 'yalnız Wi-Fi' seçiliyken mobil veride yapılmaz */
-  function bgAllowed(){ return online()&&!saveData()&&!(ls('umitImgWifiOnly','0')==='1'&&cellular()); }
+  function bgAllowed(){ return online()&&!saveData()&&!(window.__umitLowEnd&&window.__umitQuiet)&&!(ls('umitImgWifiOnly','0')==='1'&&cellular()); } /* [fix: düşük cihazda yayın sürerken arka plan logo indirme/SHA-1/IndexedDB yazımı arayüzü donduruyordu] */
   var dbP=null,known=new Set(),mem=new Map(),memN=new Set(),inflight=new Set(),bad=new Map(),q=[],busy=0,puts=0,keysLoaded=false,gaveUp=false;
   var rq=[],rbusy=0,rqSet=new Set(),changed=new Set(),curOwner=null,lazy=new Set(),lazyT=null;
   function remote(u){ return typeof u==='string'&&/^https?:\/\//i.test(u)&&u.indexOf(location.origin+'/')!==0; }
@@ -646,7 +737,7 @@ html.umk-watch #ov .ov-top,html.umk-watch #ov .ov-bot{padding-left:clamp(14px,3v
     },function(){ bad.set(key(u),Date.now()); failN++; });
   }
   function pump(){
-    while(busy<3&&q.length){
+    while(busy<((window.__umitLowEnd&&window.__umitQuiet)?1:3)&&q.length){
       (function(u){
         busy++;
         grab(u).then(function(){},function(){}).then(function(){ busy--; inflight.delete(key(u)); pump(); });
@@ -35693,7 +35784,7 @@ var wd=0;function arm(c){clearTimeout(wd);if(!S.stall||!c)return;wd=setTimeout(f
 vid.addEventListener('playing',function(){clearTimeout(wd);});
 /* ── MOZAİK ── */
 var pv=null,pvT=0;function pvStop(){clearTimeout(pvT);if(pv){try{pv.h&&pv.h.destroy();pv.v.remove();}catch(e){}pv=null;}}
-function pvStart(card,c){pvStop();pvT=setTimeout(function(){if(!/\.m3u8/i.test(c.url)||typeof Hls==='undefined'||!Hls.isSupported())return;var v=document.createElement('video');v.muted=true;v.autoplay=true;v.playsInline=true;card.insertBefore(v,card.firstChild);
+function pvStart(card,c){pvStop();pvT=setTimeout(function(){if(window.__umitLowEnd&&vid&&!vid.paused&&!vid.ended)return; /* [fix: düşük cihazda ana yayın oynarken ikinci video çözümleme (önizleme) yapma] */ if(!/\.m3u8/i.test(c.url)||typeof Hls==='undefined'||!Hls.isSupported())return;var v=document.createElement('video');v.muted=true;v.autoplay=true;v.playsInline=true;card.insertBefore(v,card.firstChild);
   var h=new Hls({startLevel:0,capLevelToPlayerSize:true,maxBufferLength:4});h.loadSource(c.url);h.attachMedia(v);h.on(Hls.Events.ERROR,function(_,d){if(d.fatal)pvStop();});pv={v:v,h:h};},700);}
 X14.mosaic=function(){var l=(typeof filtered!=='undefined'&&filtered.length?filtered:channels).slice(0,60),g=$('x14Mz');g.innerHTML='';l.forEach(function(c){var n=epgNow(c.tvg_id,c.name),d=document.createElement('div');d.className='x14-c';d.tabIndex=0;
   d.innerHTML='<span><b>'+esc(c.name)+'</b><small>'+(n?esc(n.title):'&nbsp;')+'</small></span>';
