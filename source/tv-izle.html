@@ -32,21 +32,19 @@ html.umk-watch #ov .ov-nm{font-weight:800;letter-spacing:.3px;text-shadow:0 2px 
 html.umk-watch #ov .ov-top,html.umk-watch #ov .ov-bot{padding-left:clamp(14px,3vw,40px)!important;padding-right:clamp(14px,3vw,40px)!important;}
 </style>
 <script id="umk-watch-back">
-/* Yayın izlenirken Geri: tam ekrandan çıkıp kanal listesi + sağda yayın (bölünmüş düzen) görünümüne döner.
-   Açık bir katman (ayar, QR, kayıt, kanal paneli) varsa dokunmaz; uygulamanın kendi Geri mantığı çalışır. */
+/* [fix: "Tam ekrandan normal ekrana geçmek için 2 kere Geri tuşuna basmak gerekiyor"]
+   KÖK NEDEN: Bu dinleyici (sayfadaki en öndeki) yayın izlenirken Geri'yi KENDİ yutup yalnızca fs-fallback sınıfını söküyordu:
+   gerçek Fullscreen API'den çıkmıyor, animasyonlu çıkış yolunu ve __umitFsUserExit işaretini atlıyordu; üstelik asıl Geri
+   yöneticisinin (__umitBackToFs) lastBackAt kaydı hiç tutulmadığından, donanım Geri'nin aynı basıştan gelen popstate kopyası
+   "normal ekrandayız, Geri → tam ekran" sanılıp yayını HEMEN TEKRAR tam ekrana alıyordu. Sonuç: ilk Geri etkisiz görünüyor,
+   ikincisi çıkarıyordu.
+   ÇÖZÜM: Çıkışı artık tek yetkili olan __umitBackToFs yapar (animasyonlu, gerçek API + fallback, katman kontrollü). Bu betik
+   yalnızca her Geri basışının zamanını kaydeder; popstate kopyası bununla tespit edilip yok sayılır. */
 (function(){
   var KC={4:'GoBack',8:'Backspace',27:'Escape',111:'Escape'};
   window.addEventListener('keydown',function(e){
-    var de=document.documentElement;
-    if(!de.classList.contains('umk-watch')) return;
     var k=e.key; if(!k||k==='Unidentified'||k==='Dead') k=KC[e.keyCode]||k;
-    var back=(k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Escape'||e.keyCode===4||e.keyCode===27||e.keyCode===111||k==='Backspace');
-    if(!back) return;
-    var ae=document.activeElement;
-    if(ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable)) return;
-    e.preventDefault(); e.stopImmediatePropagation();
-    try{ if(typeof applyFsFallback==='function') applyFsFallback(false); else de.classList.remove('fs-fallback'); }catch(err){}
-    de.classList.remove('umk-watch');
+    if(k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Escape'||e.keyCode===4||e.keyCode===27||e.keyCode===111) window.__umitBackKeyAt=Date.now();
   },true);
 })();
 </script>
@@ -38221,7 +38219,7 @@ function tvKeyName(ev){
     }
     if(!guardPushed) return;
     guardPushed=false;                                    // bizim guard tüketildi = gerçek Geri
-    if(Date.now()-lastBackAt<600){ try{ ev.stopImmediatePropagation(); }catch(e){} restoreGuard(); return; } // aynı basışın keydown kopyası zaten işlendi
+    if(Date.now()-Math.max(lastBackAt,window.__umitBackKeyAt||0,window.__umitBackAt||0)<600){ try{ ev.stopImmediatePropagation(); }catch(e){} restoreGuard(); return; } // aynı basışın keydown kopyası zaten işlendi (kim işlediyse)
     if(canExit()){ try{ ev.stopImmediatePropagation(); }catch(e){} lastBackAt=Date.now(); window.umitBackExit(); return; }   // keydown gelmeyen WebView: donanım Geri → çıkış
     if(!canGo()){
       /* tam ekrandayken Geri (keydown hiç gelmediyse): normal ekrana dön; başka biri az önce çıkardıysa dokunma */
@@ -43453,12 +43451,32 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   function liveOn(){
     try{ return typeof mediaMode!=='undefined'&&mediaMode==='live'&&typeof curIdx!=='undefined'&&curIdx>=0&&channels&&channels[curIdx]&&channels[curIdx].url&&channels[curIdx].url!=='DEMO_NONE'; }catch(e){ return false; }
   }
+  /* [fix: "Uygulama açıldığında Geri'ye basınca mobildeki görüntü gibi açıyor, kategoriler yatay"]
+     KÖK NEDEN: TV WebView'ı çoğu zaman ≤1024 CSS px genişlik bildirir ve 'tv-device' sınıfı henüz eklenmemişse (açılışta Store'un
+     tvstate mesajı / UA tespiti gelmediyse) CSS mobil düzene düşer: kenar çubuğu gizli, yatay #mob-cats şeridi, listeyi çekmece
+     (.open) olarak açma. Geri çıkışında ensure() de listeyi bu çekmece olarak açıyordu.
+     ÇÖZÜM: Kumandadan (gerçek tuş olayı, dokunma görülmemiş) gelen Geri + dar ekran = TV cihazı → ok tuşlarındaki mantıkla
+     'tv-device' eklenir ve kenar çubuğu/kategoriler/kanal ızgarası bu düzene göre yeniden çizilir. TV düzeninde panel zaten sabit
+     durduğundan çekmece (.open) hiç açılmaz. Dokunmatik telefon davranışı değişmez. */
+  function tvLayout(){
+    try{
+      if(r.classList.contains('tv-device')) return;
+      if(window.__umitTouchSeen) return;
+      if((window.innerWidth||r.clientWidth||0)>1024) return;
+      r.classList.add('tv-device');
+      try{ if(typeof syncMobCatsVisibility==='function') syncMobCatsVisibility(); }catch(e){}
+      try{ if(typeof renderSidebar==='function') renderSidebar(); }catch(e){}
+      try{ if(typeof chVirtState!=='undefined') chVirtState.cols=0; }catch(e){}
+      try{ if(typeof scheduleChVirtRender==='function') scheduleChVirtRender(); else if(typeof chVirtRenderNow==='function') chVirtRenderNow(true); }catch(e){}
+    }catch(e){}
+  }
   function ensure(n){
     if(inFs()||window.__umitExpanding){ if(n<10) tm=setTimeout(function(){ ensure(n+1); },250); return; }   /* çıkış henüz bitmedi / tekrar tam ekrana geçildi */
     if(!liveOn()) return;
+    tvLayout();
     try{
       var cp=document.getElementById('chpanel');
-      if(cp&&typeof chPanelShown==='function'&&!chPanelShown()){
+      if(cp&&!r.classList.contains('tv-device')&&typeof chPanelShown==='function'&&!chPanelShown()){
         cp.classList.add('open');
         try{ chVirtState.cols=0; if(typeof chVirtRenderNow==='function') chVirtRenderNow(true); }catch(e){}
       }
@@ -43468,7 +43486,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     }catch(e){}
   }
   function afterExit(){ clearTimeout(tm); tm=setTimeout(function(){ ensure(0); },120); }
-  window.addEventListener('keydown',function(ev){ if(isBackKey(ev)) lastBack=Date.now(); },true);
+  window.addEventListener('keydown',function(ev){ if(isBackKey(ev)){ lastBack=Date.now(); if(ev.isTrusted) tvLayout(); } },true);
   /* tam ekrandan çıkışı yakala: Geri'ye basıldıktan en geç 2,5 sn içinde tam ekran bittiyse */
   function check(){ var now=inFs(); if(wasFs&&!now&&Date.now()-lastBack<2500) afterExit(); wasFs=now; }
   ['fullscreenchange','webkitfullscreenchange'].forEach(function(n){ document.addEventListener(n,check,true); });
