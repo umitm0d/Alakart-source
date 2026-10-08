@@ -15151,6 +15151,35 @@ function chLogoNetBusy(){
   }catch(e){}
   return false;
 }
+/* [fix: "logolar zaten önbellekte olmalı, niye tekrar indiriyor"] Eskiden yalnız WebView'ın HTTP önbelleğine güveniliyordu (sunucu başlığına/boşalmaya bağlı, uygulama yeniden açılınca __logoDone da sıfırlanıyordu).
+   Artık logolar kalıcı Cache API'ye (umit-logo-v1) yazılır; sonraki açılışlarda/listelerde AĞ HİÇ KULLANILMAZ, blob URL ile anında gösterilir.
+   CORS'a izin vermeyen sunucularda eski yol (Image) aynen çalışır; bu adresler bir daha CORS ile denenmez. */
+const __chLogoMemo=new Map(), __chLogoNoCors=new Set(); let __chLogoCacheP=null;
+function __chLogoCache(){ try{ if(!window.caches) return Promise.resolve(null); return __chLogoCacheP||(__chLogoCacheP=caches.open('umit-logo-v1').catch(function(){ return null; })); }catch(e){ return Promise.resolve(null); } }
+function __chLogoMemoSet(url,b){
+  try{ if(__chLogoMemo.size>=400){ const k=__chLogoMemo.keys().next().value; const o=__chLogoMemo.get(k); __chLogoMemo.delete(k); if(o&&o.indexOf('blob:')===0) setTimeout(function(){ try{ URL.revokeObjectURL(o); }catch(e){} },5000); }
+    const u=URL.createObjectURL(b); __chLogoMemo.set(url,u); return u; }catch(e){ return null; }
+}
+function chLogoResolve(url){
+  if(__chLogoMemo.has(url)) return Promise.resolve(__chLogoMemo.get(url));
+  if(!window.caches||!/^https?:/i.test(url)) return Promise.resolve(null);
+  return __chLogoCache().then(function(c){
+    if(!c) return null;
+    return c.match(url).then(function(r){
+      if(r) return r.blob().then(function(b){ return __chLogoMemoSet(url,b); });
+      if(__chLogoNoCors.has(url)) return null;
+      return fetch(url,{mode:'cors',credentials:'omit',cache:'force-cache'}).then(function(rr){
+        if(!rr.ok) throw 0;
+        const cl=rr.clone();
+        return rr.blob().then(function(b){
+          if(!b.size||b.size>400000) throw 0;
+          try{ c.put(url,cl); }catch(e){}
+          return __chLogoMemoSet(url,b);
+        });
+      }).catch(function(){ __chLogoNoCors.add(url); return null; });
+    });
+  }).catch(function(){ return null; });
+}
 let __chLogoWaitN=0;
 function chLogoPump(lim){
   if(__chLq.length&&chLogoNetBusy()&&__chLogoWaitN<15){ __chLogoWaitN++; clearTimeout(window.__chLogoWaitT); window.__chLogoWaitT=setTimeout(function(){ chLogoPump(lim); },400); return; }
@@ -15229,7 +15258,7 @@ function chApplyLogo(d,ch){
     const __same=function(){ return chLastLogoUrl.get(d)===ch.logo; };
     const __start=function(rel){
       const pre=new Image(); pre.decoding='async';
-      let relDone=false;
+      let useSrc=ch.logo, relDone=false;
       const __rel=function(){ if(relDone) return; relDone=true; if(rel) rel(); };
       pre.onload=function(){
         clearTimeout(img.__fbTmr); try{ if(__logoDone.size>4000) __logoDone.clear(); __logoDone.add(ch.logo); }catch(e){}
@@ -15237,20 +15266,20 @@ function chApplyLogo(d,ch){
         if(!__same()) return;                       /* kart bu arada başka kanala geçti */
         img.__real=true; d.__needLogo=false;
         img.onload=null; img.onerror=null;
-        img.src=ch.logo; img.style.display=''; img.style.visibility='';
+        img.src=useSrc; img.style.display=''; img.style.visibility='';
         if(icoSpan) icoSpan.style.display='none';
       };
       pre.onerror=function(){ __rel(); if(__same()&&!img.__real) useLocal(); };
       try{ pre.fetchPriority='low'; }catch(e){}
-      pre.src=ch.logo;
+      chLogoResolve(ch.logo).then(function(u){ if(u) useSrc=u; pre.src=u||ch.logo; });
       /* yavaş sunucu: sırayı serbest bırak ama geç gelirse yine göster (pre.onload yukarıda aktif kalır) */
       img.__fbTmr=setTimeout(function(){ __rel(); if(__same()&&!img.__real) chLogoPh(d); },4500);
     };
-    if(__logoDone.has(ch.logo)){
-      /* önbellekte: gerçek logo anında */
+    if(__chLogoMemo.has(ch.logo)||__logoDone.has(ch.logo)){
+      /* önbellekte: gerçek logo anında (kalıcı önbellek varsa ağsız) */
       img.style.display=''; img.style.visibility=''; if(icoSpan) icoSpan.style.display='none';
       img.onerror=function(){ useLocal(); };
-      img.src=ch.logo; img.__real=true;
+      img.src=__chLogoMemo.get(ch.logo)||ch.logo; img.__real=true;
     }else{
       chLogoPh(d);                                   /* boş yerine hemen yedek logo */
       if(__lim>=99){ __start(null); }
