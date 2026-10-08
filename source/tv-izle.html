@@ -1378,6 +1378,7 @@ html.umit-quiet .chi:focus,html.umit-quiet .chi:focus-visible,html.umit-quiet .c
   var R=document.documentElement, q=false;
   function calc(){
     var v=document.getElementById('vid'); if(!v) return false;
+    if(document.getElementById('umitGridOverlay')) return true;   /* çoklu ekran açık: ana video duraklasa da arka plan işleri/animasyonlar durur */
     if(!(v.currentSrc||v.src||v.srcObject)) return false;
     if(v.ended||v.error) return false;
     if(v.paused&&v.readyState>=3) return false;      /* kullanıcı duraklattı: arka plan işleri serbest */
@@ -31573,7 +31574,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
   }
 
   function openGrid(count, layout){
-    closeGrid(); // temiz başlangıç
+    closeGrid(true); // temiz başlangıç (ana yayını yeniden açma)
     gridCount=count;
     layout = layout || (count===4 ? 'grid2x2' : 'row');
 
@@ -31595,8 +31596,20 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       window.__umitMainVidWasPaused = vid.paused;
       vid.muted = true;
       if(!vid.paused) vid.pause();
-      /* Tek bağlantılı hesaplarda ana oynatıcının arka planda süren playlist/segment isteği hücreleri reddettiriyordu */
-      try{ if(typeof hls!=='undefined' && hls && typeof hls.stopLoad==='function'){ hls.stopLoad(); window.__umitMainHlsStopped=true; } }catch(e){}
+      /* [fix: "çoklu ekranda yayınlar çok kasıyor, ses kesik kesik"] Duraklatılmış ana video bile donanım video çözücüsünü ve MSE
+         tamponunu tutuyordu: TV kutuları aynı anda sınırlı sayıda çözücü açabildiğinden 4 hücre + ana video sınırı aşıp YAZILIM
+         çözmeye düşüyor, görüntü kasıp ses kesiliyordu. Canlı yayında ana oynatıcı tamamen kapatılır (hls/mpegts yok edilir, src
+         kaldırılır), grid kapanınca aynı adres yeniden açılır. VOD'da konum bozulmasın diye yalnızca yükleme durdurulur. */
+      try{
+        const _liveMain=(typeof mediaMode!=='undefined' && mediaMode==='live') && (vid.currentSrc||vid.getAttribute('src'));
+        if(_liveMain){
+          window.__umitMainReload=window.__umitLastLiveUrl||((typeof channels!=='undefined'&&typeof curIdx==='number'&&channels[curIdx])?channels[curIdx].url:null)||window.__umitMainReload||null;
+          try{ clearTimeout(_liveWd); }catch(e){}
+          if(typeof hls!=='undefined' && hls){ try{ hls.destroy(); }catch(e){} hls=null; }
+          if(window._mts){ try{ window._mts.destroy(); }catch(e){} window._mts=null; }
+          try{ vid.removeAttribute('src'); vid.load(); }catch(e){}
+        }else if(typeof hls!=='undefined' && hls && typeof hls.stopLoad==='function'){ hls.stopLoad(); window.__umitMainHlsStopped=true; }
+      }catch(e){}
     }catch(e){}
 
     // Düzen → CSS grid şablonu eşlemesi. 'row' tüm kutuları yan yana
@@ -31674,6 +31687,28 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     }
     { const gh=gridHost(); gh.appendChild(gridOverlay); gh.appendChild(closeBtn); }
     gridOverlay.__closeBtn=closeBtn;
+    try{ vid.dispatchEvent(new Event('pause')); }catch(e){}   /* sessiz mod durumunu yeniden hesaplat */
+
+    /* Cihaz 3-4 yayını kaldıramıyorsa (kare kaybı sürekli yüksek) bir kez uyar */
+    try{ clearInterval(window.__umitGridPerfT); }catch(e){}
+    let _pq=null, _bad=0, _warned=false;
+    window.__umitGridPerfT=setInterval(function(){
+      try{
+        if(!gridOverlay){ clearInterval(window.__umitGridPerfT); return; }
+        let tot=0, drop=0; const snap=[];
+        gridCells.forEach(function(c,i){
+          const q=c.video.getVideoPlaybackQuality&&c.video.getVideoPlaybackQuality(); if(!q) return;
+          snap[i]=[q.totalVideoFrames,q.droppedVideoFrames];
+          const pv=_pq&&_pq[i]; if(pv){ tot+=q.totalVideoFrames-pv[0]; drop+=q.droppedVideoFrames-pv[1]; }
+        });
+        _pq=snap;
+        if(tot>60 && drop/tot>0.25) _bad++; else _bad=0;
+        if(_bad>=2 && !_warned && gridCells.length>=3){
+          _warned=true;
+          if(typeof toast==='function') toast('Cihaz '+gridCells.length+' yayını zor kaldırıyor — 2 kanal çok daha akıcı olur','err');
+        }
+      }catch(e){}
+    },5000);
 
     // [fix: "aşırı donma kasma yaptı"] İlk hücreye ana oynatıcıdaki
     // içeriği OTOMATİK yükleme kaldırıldı — bu, aynı akış için ana
@@ -32017,9 +32052,12 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       const h=new Hls({
         enableWorker:true,
         lowLatencyMode:false,
-        maxBufferLength:4,
-        maxMaxBufferLength:8,
+        maxBufferLength:12,
+        maxMaxBufferLength:20,
         backBufferLength:0,
+        liveSyncDurationCount:3,
+        liveMaxLatencyDurationCount:10,
+        maxBufferHole:0.5,
         capLevelToPlayerSize:true,
         startLevel:0,
         autoLevelCapping:0,
@@ -32094,7 +32132,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     attempt();
   }
 
-  function closeGrid(){
+  function closeGrid(keepMain){
     gridCells.forEach(function(c){
       if(c.hlsInst){ try{c.hlsInst.destroy();}catch(e){} }
       try{ c.video.pause(); c.video.removeAttribute('src'); c.video.load(); }catch(e){}
@@ -32120,6 +32158,13 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       if(gridOverlay.__closeBtn) gridOverlay.__closeBtn.remove();
       gridOverlay.remove();
       gridOverlay=null;
+    }
+    try{ clearInterval(window.__umitGridPerfT); }catch(e){}
+    try{ vid.dispatchEvent(new Event('emptied')); }catch(e){}   /* sessiz mod (overlay kalktı) */
+    /* Hücre çözücüleri serbest kaldıktan SONRA ana canlı yayın aynı adreste yeniden açılır */
+    if(!keepMain && window.__umitMainReload){
+      const _u=window.__umitMainReload; window.__umitMainReload=null;
+      setTimeout(function(){ try{ if(!document.getElementById('umitGridOverlay') && typeof streamLoad==='function' && (typeof mediaMode==='undefined'||mediaMode==='live')) streamLoad(_u); }catch(e){} },150);
     }
   }
 })();
