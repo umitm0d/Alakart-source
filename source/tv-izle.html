@@ -21387,6 +21387,128 @@ function closeFmtModal(){
   }
   
 
+  /* ───────── [fix: "kanal listesinde ↑/↓ basılı tutup zap yapınca arkadaki yayın donuyor"] ─────────
+     KÖK NEDEN: Basılı tutmada her tekrar adımı gerçek bir focus() yapıyordu. focus() senkron stil+yerleşim hesabı zorlar ve
+     tüm focusin dinleyicilerini (araç ipucu, modal koruması, IME, ...) çalıştırır; zayıf TV kutusunda bir adım 100-300 ms
+     ana iş parçacığını tutuyor, adımlar art arda gelince ana thread hiç boşalmıyordu. Canlı yayını besleyen HLS/MSE
+     (segment indirme + SourceBuffer ekleme) da aynı thread'de çalıştığı için arkadaki yayın tamponu boşalıp DONUYORDU.
+     ÇÖZÜM: Basılı tutma (hızlı art arda ↑/↓) sırasında gerçek odak taşınmaz; yalnızca hafif bir imleç (kbd-hi sınıfı)
+     taşınır ve liste kaydırılır. Gerçek odak, tuş bırakılınca (keyup) ya da ~180 ms tuş gelmeyince TEK SEFER verilir.
+     Adım aralığı ölçülen gerçek adım maliyetine göre otomatik açılır (en az %50 ana thread boş kalır) → yayın nefes alır. */
+  const HOLD={active:false,pos:-1,el:null,tm:0,lastStep:0,lastK:'',lastT:0,cost:0,busy:false,t0:0};
+  window.__chHold=HOLD; window.__chHoldActive=function(){ return HOLD.active; };
+  function holdClearPaint(){
+    try{
+      if(HOLD.el) HOLD.el.classList.remove('kbd-hi'); HOLD.el=null;
+      document.querySelectorAll('#chlist .chi.kbd-hi').forEach(function(n){ n.classList.remove('kbd-hi'); });
+    }catch(_){}
+  }
+  function holdFinish(){
+    if(!HOLD.active) return;
+    clearTimeout(HOLD.tm); HOLD.active=false;
+    const pos=HOLD.pos; holdClearPaint();
+    try{ if(panelVisible()&&mediaMode==='live'&&filtered.length) focusCardAt(Math.max(0,Math.min(filtered.length-1,pos))); }catch(_){}
+  }
+  window.__chHoldFinish=holdFinish;
+  function holdStep(np){
+    const list=$('chlist'); if(!list) return false;
+    np=Math.max(0,Math.min(filtered.length-1,np));
+    const cols=listCols();
+    const rowH=((chVirtState&&chVirtState.rowH)||CH_LIST_ROW_H)+CH_ROW_GAP;
+    const top=Math.floor(np/cols)*rowH, viewH=list.clientHeight||400, before=list.scrollTop;
+    if(top<before) list.scrollTop=top;
+    else if(top+rowH>before+viewH) list.scrollTop=top+rowH-viewH;
+    const ri=filtered[np].__ri;
+    let el=chCardEl(ri);
+    if(list.scrollTop!==before||!el){ if(typeof chVirtRenderNow==='function') chVirtRenderNow(); el=chCardEl(ri); }
+    HOLD.pos=np; try{ chArrowCursor=np; }catch(_){}
+    if(HOLD.el&&HOLD.el!==el) HOLD.el.classList.remove('kbd-hi');
+    if(el){ el.classList.add('kbd-hi'); HOLD.el=el; }
+    clearTimeout(HOLD.tm); HOLD.tm=setTimeout(holdFinish,180);
+    return true;
+  }
+  function holdCanStart(ae){
+    try{
+      if(typeof mediaMode==='undefined'||mediaMode!=='live'||!panelVisible()||!filtered.length) return false;
+      const app=$('app'); if(app&&app.style.display==='none') return false;
+      if(window.__umitVkOpen&&window.__umitVkOpen()) return false;
+      for(const id of BLOCK_IDS){ const el=$(id); if(!el) continue; if(id==='vdl-pw-ov'||el.classList.contains('show')) return false; }
+      if($('dmTrailerFrameWrap')) return false;
+      if(topLayer()) return false;
+      const fw=$('chFlipWrap'); if(fw&&fw.classList.contains('flipped')) return false;
+      return true;
+    }catch(_){ return false; }
+  }
+  window.addEventListener('keydown',function(ev){
+    try{
+      const k=ev.key;
+      const isUD=(k==='ArrowUp'||k==='ArrowDown');
+      if(!isUD){
+        /* başka bir tuş (OK, ←/→, Geri...) → bekleyen imleci önce gerçek odağa çevir, sonra normal akış */
+        if(HOLD.active) holdFinish();
+        return;
+      }
+      if(ev.ctrlKey||ev.altKey||ev.metaKey||ev.shiftKey) return;
+      const now=(window.performance&&performance.now)?performance.now():Date.now();
+      const rapid=HOLD.active||ev.repeat||(HOLD.lastK===k&&now-HOLD.lastT<250);
+      HOLD.lastK=k; HOLD.lastT=now;
+      if(!rapid) return;                                   /* ilk basış: normal yol (gerçek odak) */
+      let pos;
+      if(HOLD.active){ pos=HOLD.pos; }
+      else{
+        const ae=document.activeElement, card=cardOf(ae);
+        if(!card||(ae.classList&&ae.classList.contains('chi-act-btn'))) return;
+        if(!holdCanStart(ae)) return;
+        pos=posOfRi(parseInt(card.dataset.ri,10)); if(pos<0) return;
+      }
+      const cols=listCols(), n=filtered.length;
+      let np=-1;
+      if(k==='ArrowDown'){
+        if(pos+cols<n) np=pos+cols;
+        else if(pos<Math.floor((n-1)/cols)*cols) np=n-1;
+      }else{
+        if(cols<2&&pos>0) np=pos-1;
+        else if(cols>=2&&pos>=cols) np=pos-cols;
+      }
+      if(np<0){
+        /* uçta: imleç yerinde kalır; ↑ en üstteyse normal akış araç/arama satırına geçsin diye önce gerçek odağı ver */
+        if(HOLD.active){ holdFinish(); if(k==='ArrowUp') return; }
+        else return;
+        ev.preventDefault(); ev.stopImmediatePropagation(); return;
+      }
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      /* bayat (kuyrukta bekleyip geç işlenen) tekrarları at */
+      try{
+        const ts=window.__evTs?window.__evTs(ev):((typeof ev.__origTs==='number')?ev.__origTs:ev.timeStamp);
+        if(ev.repeat&&ts&&ts<1e11&&(now-ts)>150) return;
+      }catch(_){}
+      /* uyarlanabilir hız: adımlar arası en az taban süre VE ölçülen adım maliyetinin ~1.5 katı */
+      const base=document.documentElement.classList.contains('tv-device')?60:40;
+      const gap=Math.min(500,Math.max(base,HOLD.cost*2));      /* adım süresinin ≥2 katı aralık → ana thread'in en az yarısı yayına kalır */
+      if(HOLD.busy||now-HOLD.lastStep<gap){ if(HOLD.active){ clearTimeout(HOLD.tm); HOLD.tm=setTimeout(holdFinish,180); } return; }
+      if(!HOLD.active){
+        HOLD.active=true;
+        try{ const ae=document.activeElement; if(ae&&ae!==document.body&&ae.blur) ae.blur(); }catch(_){}   /* eski kartın odak halkası kalmasın */
+      }
+      HOLD.lastStep=now; HOLD.t0=now; HOLD.busy=true;
+      holdStep(np);
+      /* gerçek adım maliyeti: adım başlangıcından, o karenin stil/yerleşim/boyaması bitip sonraki görev (MessageChannel) çalışana dek */
+      requestAnimationFrame(function(){
+        const done=function(){
+          const d=((window.performance&&performance.now)?performance.now():Date.now())-HOLD.t0;
+          HOLD.cost=HOLD.cost*0.5+Math.max(0,d)*0.5; HOLD.busy=false;
+        };
+        try{
+          if(!HOLD.mc){ HOLD.mc=new MessageChannel(); HOLD.mc.port1.onmessage=function(){ (HOLD.mcCb||function(){})(); }; }
+          HOLD.mcCb=done; HOLD.mc.port2.postMessage(0);
+        }catch(_){ done(); }
+      });
+    }catch(e){ try{ holdFinish(); }catch(_){} }
+  },true);
+  window.addEventListener('keyup',function(ev){
+    if(HOLD.active&&(ev.key==='ArrowUp'||ev.key==='ArrowDown'||ev.key==='Unidentified')) holdFinish();
+  },true);
+
   /* ───────── FİLM/DİZİ: poster ızgarası (sanal) ───────── */
   function vCardOf(el){ return el&&el.closest?el.closest('#vodgrid .vcard'):null; }
   function vCols(){
