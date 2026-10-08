@@ -70,6 +70,7 @@
   /* 4) kare düşürmeye göre kalite tavanını kademeli indir */
   var q0=null, bad=0;
   function downshift(){
+    return;   /* [istek: hep yüksek çözünürlük] kare kaybında kalıcı kalite tavanı kapatıldı */
     var cur=window.__umitLiteMaxH||720, nxt=cur>720?720:cur>540?540:cur>432?432:cur>360?360:0;
     if(!nxt) return;
     window.__umitLiteMaxH=nxt;
@@ -1633,13 +1634,27 @@ window.__umitPatchHlsLite=function(){
     function regCap(inst){
       try{
         inst.__umitLiteCap=function(){
+          /* [istek: "tam ekranda hep yüksek, küçük (normal) ekranda en düşük çözünürlük"] Tek politika:
+             - Tam ekran (gerçek ya da fs-fallback) ya da VOD (film/dizi): izin verilen EN YÜKSEK seviye (tavan __umitMaxH, varsayılan 1080).
+             - Normal (küçük) ekranda CANLI yayın: EN DÜŞÜK seviye → kanal listesinde gezinirken UI/yayın takılmaz.
+             Yalnızca autoLevelCapping kullanılır (ABR açık kalır, manuel seviye/buffer flush yok); kullanıcı Kalite menüsünden elle seçtiyse o geçerli.
+             Kapatmak için: window.__umitSmallLow=false (küçük ekranda da yüksek). */
           try{
             var L=inst.levels; if(!L||L.length<2) return;
-            var mx=window.__umitLiteMaxH||720, best=-1,bh=-1,low=0,lowH=1e9,i,h;
-            for(i=0;i<L.length;i++){ h=L[i].height||0; if(h&&h<lowH){lowH=h;low=i;} if(h>mx) continue; if(h>bh){best=i;bh=h;} }
-            if(best<0) best=low;
-            inst.autoLevelCapping=best;
-            try{ if(inst.nextLoadLevel>best) inst.nextLoadLevel=best; }catch(e){}
+            var mxH=window.__umitMaxH||1080, hi=-1,hh=-1,hb=-1, lo=0,lh=1e9,lb=1e12, i,h,b;
+            for(i=0;i<L.length;i++){
+              h=L[i].height||0; b=L[i].bitrate||0;
+              if(h&&(h<lh||(h===lh&&b<lb))){lh=h;lb=b;lo=i;}
+              if(h>mxH) continue;
+              if(h>hh||(h===hh&&b>hb)){hi=i;hh=h;hb=b;}
+            }
+            if(hi<0) hi=lo;
+            var cfg=inst.config||{}, live=!cfg.vodSeekFriendly;
+            var fs=!!(document.fullscreenElement||document.webkitFullscreenElement)||document.documentElement.classList.contains('fs-fallback');
+            var low=live&&!fs&&window.__umitSmallLow!==false;
+            var tgt=low?lo:hi;
+            inst.autoLevelCapping=tgt;
+            try{ if(low&&inst.nextLoadLevel>tgt) inst.nextLoadLevel=tgt; }catch(e){}
           }catch(e){}
         };
         try{ var _lt=0; inst.on(H.Events.FRAG_LOADED,function(){ var n=Date.now(); if(n-_lt<5000) return; var e=inst.bandwidthEstimate; if(e>300000&&isFinite(e)){ _lt=n; try{ localStorage.setItem('umit_bw',String(Math.round(e))); }catch(x){} } }); }catch(e){}
@@ -1690,6 +1705,30 @@ window.__umitPatchHlsLite=function(){
         });
       }catch(e){}
     }
+    function pinPolicy(inst){
+      regCap(inst);
+      try{
+        inst.on(H.Events.MANIFEST_PARSED,function(){
+          try{
+            var L=inst.levels; if(!L||L.length<2) return;
+            inst.__umitLiteCap();
+            var cap=inst.autoLevelCapping;
+            inst.startLevel=window.__umitFastStartLevel!==false?fastLevel(L,cap):cap;
+          }catch(e){}
+        });
+      }catch(e){}
+      if(!window.__umitQualWatch){ window.__umitQualWatch=true;
+        var qt=0, lastFs=null;
+        var chk=function(){
+          var n=!!(document.fullscreenElement||document.webkitFullscreenElement)||document.documentElement.classList.contains('fs-fallback');
+          if(n===lastFs) return; lastFs=n; clearTimeout(qt);
+          qt=setTimeout(function(){ (window.__umitLiteInsts||[]).forEach(function(x){ try{ x.__umitLiteCap&&x.__umitLiteCap(); }catch(e){} }); },300);
+        };
+        try{ new MutationObserver(chk).observe(document.documentElement,{attributes:true,attributeFilter:['class']}); }catch(e){}
+        ['fullscreenchange','webkitfullscreenchange'].forEach(function(n){ document.addEventListener(n,chk,true); });
+        chk();
+      }
+    }
     function LiteHls(cfg){
       var c=cfg, hi=false;
       try{
@@ -1715,8 +1754,14 @@ window.__umitPatchHlsLite=function(){
           if(c.capLevelOnFPSDrop===undefined) c.capLevelOnFPSDrop=true;
         }
       }catch(e){ c=cfg; hi=false; }
+      try{
+        if(wantHigh(cfg)){
+          if(c===cfg){ c={}; for(var k1 in (cfg||{})) c[k1]=cfg[k1]; }
+          c.capLevelToPlayerSize=false; c.capLevelOnFPSDrop=false; c.startLevel=-1;   /* küçük oynatıcı = SD ve kare kaybında kalıcı düşüş artık yok; seviyeyi politika yönetir */
+        }
+      }catch(e){}
       var inst=new H(c);
-      if(hi) pinHighest(inst); else if(lite()&&wantHigh(cfg)) pinLite(inst);
+      if(wantHigh(cfg)) pinPolicy(inst);
       return inst;
     }
     LiteHls.prototype=H.prototype;
