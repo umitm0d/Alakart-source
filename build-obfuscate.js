@@ -95,8 +95,6 @@ function obfuscateCode(code, label) {
     stringArrayRotate: true,
     stringArrayShuffle: true,
     transformObjectKeys: true,
-    domainLock: ['umitm0d.github.io'],
-    domainLockRedirectUrl: 'about:blank',
     numbersToExpressions: true,
     simplify: true,
     splitStrings: true,
@@ -119,7 +117,11 @@ function processHtmlDocument(html, label) {
   });
 
   let scriptIndex = 0;
-  html = html.replace(/(<script(?![^>]*\bsrc=)[^>]*>)([\s\S]*?)(<\/script>)/gi, (match, open, code, close) => {
+  // HTML yorumlarını (<!-- ... -->) önce eşleştirip olduğu gibi bırakıyoruz: yorum içinde
+  // düz yazı olarak geçen "<script>" ifadesi gerçek script bloğuyla karışıp JS olmayan
+  // metni obfuscator'a veriyordu (build hatası / ham kod sızıntısı sebebi).
+  html = html.replace(/<!--[\s\S]*?-->|(<script(?![^>]*\bsrc=)[^>]*>)([\s\S]*?)(<\/script>)/gi, (match, open, code, close) => {
+    if (!open) return match; // HTML yorumu
     scriptIndex++;
     // type="text/plain" (veya application/json vb. JS olmayan) script tag'leri
     // JavaScript değil, veri taşıyıcısıdır (örn. tvSourceB64/studioSourceB64
