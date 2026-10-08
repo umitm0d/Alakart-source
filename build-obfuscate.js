@@ -67,9 +67,9 @@ function obfuscateCode(code, label) {
     // açabilir; %25 oranı okunabilirliği belirgin şekilde bozarken
     // performans etkisini sınırlı tutuyor.
     controlFlowFlattening: true,
-    controlFlowFlatteningThreshold: 0.25,
+    controlFlowFlatteningThreshold: 0.5,
     deadCodeInjection: true,
-    deadCodeInjectionThreshold: 0.1,
+    deadCodeInjectionThreshold: 0.2,
     debugProtection: false,       // bazı ortamlarda sonsuz döngüye/konsol kilidine sebep olabilir, kapalı
     selfDefending: false,         // kodu kırılgan yapabilir (minify sonrası bozulma riski), kapalı
     disableConsoleOutput: false,
@@ -92,6 +92,11 @@ function obfuscateCode(code, label) {
     stringArrayWrappersParametersMaxCount: 4,
     stringArrayWrappersType: 'function',
     stringArrayIndexShift: true,
+    stringArrayRotate: true,
+    stringArrayShuffle: true,
+    transformObjectKeys: true,
+    domainLock: ['umitm0d.github.io'],
+    domainLockRedirectUrl: 'about:blank',
     numbersToExpressions: true,
     simplify: true,
     splitStrings: true,
@@ -135,8 +140,9 @@ function processHtmlDocument(html, label) {
       console.log(`[${label}] Script #${scriptIndex}: ${code.length} -> ${obfuscated.length} byte`);
       return open + obfuscated + close;
     } catch (err) {
-      console.error(`[${label}] Script #${scriptIndex} obfuscate edilemedi, orijinal haliyle bırakılıyor:`, err.message);
-      return match; // hata olursa o bloğu olduğu gibi bırak, build'i çökertme
+      // Artık sessizce ham kod yayınlamıyoruz: obfuscate edilemezse build FAIL olur.
+      console.error(`[${label}] Script #${scriptIndex} obfuscate edilemedi:`, err.message);
+      process.exit(1);
     }
   });
 
@@ -201,6 +207,14 @@ html = processHtmlDocument(html, 'main');
 const outDir = path.dirname(outPath);
 if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 fs.writeFileSync(outPath, html, 'utf8');
+
+// ---- TV İzle bağımsız sayfa (artık obfuscate edilmiş çıktı) ----
+{
+  const tvStandalone = processHtmlDocument(fs.readFileSync(tvSrcPath, 'utf8'), 'tv-izle-standalone');
+  fs.writeFileSync(path.join(outDir, 'Umitm0dTam1Ka.html'), tvStandalone, 'utf8');
+  console.log('✅ Umitm0dTam1Ka.html obfuscate edilerek yazıldı');
+}
+
 
 console.log(`\n✅ Tamamlandı: ${outPath}`);
 console.log(`Orijinal boyut: ${(fs.statSync(srcPath).size / 1024).toFixed(1)} KB`);
