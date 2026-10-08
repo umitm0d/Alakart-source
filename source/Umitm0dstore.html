@@ -22827,8 +22827,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
     
-    const NOTIFICATION_API = '__APPS_JSON_URL__';
-    let notificationData = [];
+        let notificationData = [];
     let readNotifications = [];
     // Kullanıcının "Tümünü Sil" ile panelden kalıcı olarak kaldırdığı bildirim id'leri
     let dismissedNotifications = [];
@@ -24580,8 +24579,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       window.__umitManualNotifIntervalId = setInterval(async () => {
         if (document.hidden) return; // arka plandayken sorgu atma
         try {
-          const response = await fetch(NOTIFICATION_API + '?t=' + Date.now());
-          const data = await response.json();
+          const data = await fetchAppsList();
+          if (!data) return;
           
           if (isFirst) {
             data.forEach(item => {
@@ -24677,8 +24676,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Bildirim Sistemi
     async function fetchNotifications() {
       try {
-        const response = await fetch(NOTIFICATION_API);
-        const data = await response.json();
+        const data = await fetchAppsList();
+        if (!data) return;
         
         // Yeni bildirimleri kontrol et
         const previousData = notificationData;
@@ -28697,6 +28696,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try { localStorage.setItem('umitmodApprovedSeen', '1'); } catch (e) {}
         try { document.cookie = 'umitmodApprovedSeen=1; max-age=31536000; path=/; SameSite=Lax'; } catch (e) {}
         try { umitFlagIdbSetSeen(); } catch (e) {}
+        // [güvenlik] Liste artık sunucudan onay kontrolüyle geliyor: ilk fetchApps() giriş/onay
+        // öncesi boş dönmüş olabilir; onaylanınca (liste boşsa) yeniden çek.
+        try { if (!allApps || !allApps.length) setTimeout(() => { try { fetchApps(); } catch (e) {} }, 0); } catch (e) {}
         if (gateVerifyEmail) gateVerifyEmail.style.display = 'none';
         // "Onaylandın, hoşgeldin ..." ekranı: profil foto/nick DB'den (dbName/dbPhoto) ya da
         // Auth nesnesinden (user.displayName/user.photoURL) — hangisi doluysa ondan kurulur.
@@ -34678,7 +34680,38 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // ==================== /CİHAZ SENKRONİZASYONU ====================
 
     // Ana uygulama kodu
-    const API_URL = '__APPS_JSON_URL__';
+    // [güvenlik] Uygulama listesi ve indirme linkleri artık herkese açık bir JSON'da DEĞİL.
+    // Worker, Firebase ID token'ı + users/{uid}.approved kontrolüyle verir; liste cevabında
+    // gerçek indirme URL'si yoktur (sadece hasUrl), URL tıklama anında ayrıca istenir.
+    let __appsFetchPromise = null;
+    async function umitWorkerAuthed(action, extra) {
+      try { await Promise.race([authReadyPromise, new Promise(r => setTimeout(r, 8000))]); } catch (e) {}
+      if (!currentUser) return { ok: false, error: 'NO_AUTH' };
+      let idToken;
+      try { idToken = await currentUser.getIdToken(); } catch (e) { return { ok: false, error: 'NO_AUTH' }; }
+      try {
+        const res = await fetch(FORUM_PUSH_WORKER_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(Object.assign({ action, idToken }, extra || {}))
+        });
+        const data = await res.json().catch(() => null);
+        if (!data) return { ok: false, error: 'BAD_RESPONSE', status: res.status };
+        return data;
+      } catch (e) {
+        return { ok: false, error: 'NETWORK' };
+      }
+    }
+    // Onaylı üye için uygulama listesi (url alanı yok). Başarısızsa null döner.
+    async function fetchAppsList() {
+      const r = await umitWorkerAuthed('getApps');
+      return (r && r.ok && Array.isArray(r.apps)) ? r.apps : null;
+    }
+    // Tek uygulamanın gerçek indirme linki (onay kontrolü sunucuda). Başarısızsa null.
+    async function resolveAppUrl(appId) {
+      const r = await umitWorkerAuthed('getAppDownload', { appId });
+      return (r && r.ok && r.url) ? r.url : null;
+    }
     let allApps = [];
     let downloadCounts = {}; // {appId: count} - Firebase'den yüklenir
     let ratingSummaries = {}; // {appId: {avg, count}} - Firebase'den yüklenir
@@ -36116,7 +36149,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const statusEl = document.getElementById('qrSendCodeStatus');
       const codeInput = document.getElementById('qrSendCodeInput');
       const code = (codeInput.value || '').trim().toUpperCase();
-      if (!currentDetailApp || !currentDetailApp.url) return;
+      if (!currentDetailApp || !currentDetailApp.hasUrl) return;
       if (!code || code.length < 4) {
         statusEl.innerHTML = '<span style="color:#ff6b6b;">Geçerli bir kod gir</span>';
         return;
@@ -36131,8 +36164,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Gönderiliyor...';
       try {
+        const sendUrl = await resolveAppUrl(currentDetailApp.id);
+        if (!sendUrl) throw new Error('URL_UNAVAILABLE');
         await firebaseDB.ref('remoteDownloads/' + code).push({
-          url: currentDetailApp.url,
+          url: sendUrl,
           name: currentDetailApp.name,
           appId: currentDetailApp.id,
           ts: Date.now()
@@ -36714,17 +36749,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // QR ile hızlı indirme: TV Box'ta açılan mağazadan telefona APK aktarımı
     let qrDownloadInstance = null;
-    document.getElementById('detailQrBtn').addEventListener('click', () => {
-      if (!currentDetailApp || !currentDetailApp.url) {
+    document.getElementById('detailQrBtn').addEventListener('click', async () => {
+      if (!currentDetailApp || !currentDetailApp.hasUrl) {
         showToast('İndirme linki bulunamadı', 'error');
         return;
       }
+      const qrUrl = await resolveAppUrl(currentDetailApp.id);
+      if (!qrUrl) { showToast('İndirme linki alınamadı (giriş/onay gerekli)', 'error'); return; }
       document.getElementById('qrDownloadAppName').textContent = currentDetailApp.name;
       const canvasWrap = document.getElementById('qrDownloadCanvas');
       canvasWrap.innerHTML = '';
       try {
         qrDownloadInstance = new QRCode(canvasWrap, {
-          text: currentDetailApp.url,
+          text: qrUrl,
           width: 172,
           height: 172,
           colorDark: '#0a0a0f',
@@ -37147,7 +37184,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         const cached = await dbGet('cachedApps');
         if (cached && Array.isArray(cached) && cached.length > 0) {
-          allApps = cached;
+          allApps = cached.map(a => { const c = Object.assign({}, a); delete c.url; return c; });
           await fetchAndMergeVtResults(allApps);
           computeCategoryRanks();
           renderCategories();
@@ -37162,8 +37199,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
       // 2) Arkaplanda güncel veriyi çek; başarılıysa ekranı ve önbelleği tazele
       try {
-        const response = await fetch(API_URL + '?t=' + Date.now(), { cache: 'no-store' });
-        const data = await response.json();
+        const data = await fetchAppsList();
+        if (!data) {
+          // Giriş yok / onay yok / ağ hatası: listeyi sunucu vermedi. Önbellek varsa o gösterilir,
+          // onay sonrası renderAuthUI tekrar fetchApps() çağırır.
+          if (usedCache) return;
+          throw new Error('APPS_UNAVAILABLE');
+        }
         allApps = data;
 
         // VT tarama sonuçlarını uygulama listesiyle eşleştir (varsa)
@@ -37561,9 +37603,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 </button>
                 ${vt
                   ? `<button class="vt-check-btn" data-vt-permalink="${vt.permalink}" title="VirusTotal raporunu aç"><i class="fas fa-file-shield"></i></button>`
-                  : `<button class="vt-check-btn" data-vt-url="${app.url}" title="VirusTotal'da kontrol et"><i class="fas fa-shield-halved"></i></button>`
+                  : `<button class="vt-check-btn" data-vt-url="" title="VirusTotal'da kontrol et"><i class="fas fa-shield-halved"></i></button>`
                 }
-                <button class="download-btn" data-download-id="${app.id}" data-download-url="${app.url}" data-download-name="${app.name}">
+                <button class="download-btn" data-download-id="${app.id}" data-download-name="${app.name}">
                   <i class="fas fa-download"></i> ${app.buttonText || 'İndir'}
                 </button>
               </div>
@@ -37659,19 +37701,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             window.showVtReportModal(appRef.vt, appRef.name);
           } else {
             // Taranmamış: elimizde motor verisi yok, en azından VT'de arama linki sun
-            const url = btn.getAttribute('data-vt-url');
-            const vtUrl = 'https://www.virustotal.com/gui/search/' + encodeURIComponent(url);
+            const vtUrl = '';
             window.showVtReportModal(null, appRef ? appRef.name : null);
             const bodyEl = document.getElementById('vtReportModalBody');
             if (bodyEl) {
               bodyEl.innerHTML = `
                 <div class="vt-report-note">
                   <i class="fas fa-circle-info"></i> Bu uygulama için henüz hazır bir tarama sonucu yok.
-                </div>
-                <div class="vt-report-actions">
-                  <a class="vt-report-open-btn" href="${vtUrl}" target="_blank" rel="noopener noreferrer">
-                    <i class="fas fa-arrow-up-right-from-square"></i> VirusTotal'da Ara
-                  </a>
                 </div>
               `;
             }
@@ -37683,12 +37719,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.querySelectorAll('.download-btn[data-download-id]:not([data-bound])').forEach(btn => {
         btn.setAttribute('data-bound', '1');
         const appId = parseInt(btn.getAttribute('data-download-id'));
-        const url = btn.getAttribute('data-download-url');
         const name = btn.getAttribute('data-download-name');
-        btn.addEventListener('click', (e) => {
+        btn.addEventListener('click', async (e) => {
           e.stopPropagation();
           dlog('İndirme butonu tıklandı, ID:', appId);
           const appRef = allApps.find(a => a.id === appId);
+          const url = await resolveAppUrl(appId);
+          if (!url) { showToast('İndirme linki alınamadı (giriş/onay gerekli)', 'error'); return; }
           downloadAndInstallAPK(url, name, appId, appRef && appRef.image);
         });
       });
@@ -38023,9 +38060,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Detay Modal Event Listeners
     document.getElementById('detailClose').addEventListener('click', closeAppDetail);
     
-    document.getElementById('detailDownload').addEventListener('click', () => {
+    document.getElementById('detailDownload').addEventListener('click', async () => {
       if (currentDetailApp) {
-        downloadAndInstallAPK(currentDetailApp.url, currentDetailApp.name, currentDetailApp.id, currentDetailApp.image);
+        const app = currentDetailApp;
+        const url = await resolveAppUrl(app.id);
+        if (!url) { showToast('İndirme linki alınamadı (giriş/onay gerekli)', 'error'); return; }
+        downloadAndInstallAPK(url, app.name, app.id, app.image);
         closeAppDetail();
       }
     });
