@@ -66,6 +66,25 @@ html.umk-watch #ov .ov-top,html.umk-watch #ov .ov-bot{padding-left:clamp(14px,3v
   var KC={13:'Enter',23:'Enter',66:'Enter',96:'Enter',160:'Enter',19:'ArrowUp',20:'ArrowDown',21:'ArrowLeft',22:'ArrowRight',4:'GoBack',27:'Escape'};
   var SEL='button,input,[data-i]';
   function root(){ var r=document.getElementById('umkRoot'); return (r&&r.style.display==='block')?r:null; }
+  /* [fix: "Geri tuşuna basınca kumandada ve telefonda modaldan çıkmıyor"] Telefonun/TV'nin donanım Geri tuşu keydown göndermeden
+     yalnızca popstate üretir → kumanda penceresi açıkken Geri uygulamanın kendi Geri yöneticisine gidiyordu. Pencere açılınca
+     bir geçmiş girdisi (guard) eklenir; Geri gelince (popstate) bu dosyadaki en erken dinleyici olayı sahiplenip pencereyi kapatır.
+     Pencere X / Kes / klavye Geri'siyle kapanırsa guard girdisi geri alınır (o popstate yutulur). */
+  var guard=false, swallow=0, swT=0;
+  function openGuard(){ if(guard||window.__umitKumandaMode) return; try{ history.pushState({umkGuard:1},''); guard=true; }catch(e){} }
+  function releaseGuard(){
+    if(!guard) return; guard=false; swallow=1; clearTimeout(swT);
+    swT=setTimeout(function(){ swallow=0; },1200);
+    try{ history.back(); }catch(e){ swallow=0; }
+  }
+  setInterval(function(){ if(guard&&!root()) releaseGuard(); },250);
+  window.addEventListener('popstate',function(ev){
+    if(swallow){ swallow=0; try{ ev.stopImmediatePropagation(); }catch(e){} return; }
+    var r=root(); if(!r) return;
+    guard=false;
+    try{ ev.stopImmediatePropagation(); }catch(e){}
+    var x=document.getElementById('umk-bX'); if(x&&x.style.display!=='none') x.click(); else r.style.display='none';
+  },true);
   function vis(el,r){
     if(el.disabled||el.type==='hidden') return false;
     var b=el.getBoundingClientRect(); if(b.width<8||b.height<8) return false;
@@ -123,7 +142,7 @@ html.umk-watch #ov .ov-top,html.umk-watch #ov .ov-bot{padding-left:clamp(14px,3v
     var f=window.umitKumandaShow;
     if(typeof f!=='function'){ if(++tries<60) setTimeout(hook,500); return; }
     if(f.__dp) return;
-    var w=function(){ var res=f.apply(this,arguments); setTimeout(function(){ var r=root(); if(r){ var ae=document.activeElement; if(!ae||!r.contains(ae)) move(r,'ArrowDown'); } },120); return res; };
+    var w=function(){ var res=f.apply(this,arguments); if(root()) openGuard(); setTimeout(function(){ var r=root(); if(r){ var ae=document.activeElement; if(!ae||!r.contains(ae)) move(r,'ArrowDown'); } },120); return res; };
     w.__dp=true; window.umitKumandaShow=w;
   }
   hook();
@@ -8519,6 +8538,7 @@ html.tv-device #sd-eps .sv-ib:focus,html.tv-device #sd-eps .sv-more:focus{outlin
     </div>
     <div class="as-body">
       <button class="as-row" id="umit-kumanda-pin-btn" onclick="umitKumandaShow()"><span class="as-row-t">TV kodu ile telefonu kumanda yap</span><span class="as-chev">›</span></button>
+      <button class="as-row" id="umit-upd-check-btn" onclick="if(window.umitCheckUpdate)umitCheckUpdate()"><span class="as-row-t">Güncellemeyi kontrol et</span><span class="as-chev">›</span></button>
       <button class="as-row" id="umit-remote-login-btn" onclick="umitRemoteLogin()"><span class="as-row-t">Telefon kumandası (TV girişi)</span><span class="as-chev">›</span></button>
       <!-- PERFREC:BEGIN (geçici – silinecek) -->
       <button class="as-row" id="perfrec-open-btn" onclick="perfRecOpen()"><span class="as-row-t">Performans Kaydı (geçici test)</span><span class="as-chev">›</span></button>
@@ -37885,6 +37905,7 @@ function tvKeyName(ev){
    - Tam ekran/video oynarken de açılır (tam ekran öğesinin içine konur). "Sonra" aynı oturumda tekrar sormaz. */
 (function(){
   var embedded=false; try{ embedded=window.parent&&window.parent!==window; }catch(e){ embedded=true; }
+  window.umitCheckUpdate=function(){ try{ toast(embedded?'Store içinde güncelleme Store üzerinden yapılır':'Bu sürüm bir sunucudan açılmadığı için güncelleme kontrol edilemiyor','err'); }catch(e){} };
   if(embedded) return;                                   // Store içindeyken hiç çalışmaz
   if(!/^https?:$/.test(location.protocol)) return;       // file:// vb.: sunucu yok
   if(window.__umitUpdInit) return; window.__umitUpdInit=true;
@@ -37911,7 +37932,7 @@ function tvKeyName(ev){
   /* Sunucudaki sayfayı indirir ve DOĞRULAR; geçersizse null */
   async function fetchPage(){
     var ctl=('AbortController' in window)?new AbortController():null, to=0;
-    if(ctl) to=setTimeout(function(){ try{ ctl.abort(); }catch(e){} },25000);
+    if(ctl) to=setTimeout(function(){ try{ ctl.abort(); }catch(e){} },60000);
     try{
       var r=await fetch(PAGE+'?_='+Date.now(),{cache:'no-store',signal:ctl?ctl.signal:undefined});
       if(!r.ok) return null;
@@ -37944,24 +37965,46 @@ function tvKeyName(ev){
         if(n.transferSize===0&&n.decodedBodySize>0) return false;
       }
     }catch(e){}
-    return true;      // bilinmiyor: yanlış alarm vermemek için taze say
+    return null;      // bilinmiyor (eski TV WebView'ı): önbellekteki kopya sunucuyla karşılaştırılır
   }
   function save(sig){ try{ localStorage.setItem(KEY,sig); }catch(e){} }
   function isFs(){ return !!document.fullscreenElement||!!document.webkitFullscreenElement||document.documentElement.classList.contains('fs-fallback'); }
   function other(){ return !!document.getElementById('phonelink-modal'); }
+  /* [fix: "Televizyonda güncelleme modalı gözükmüyor"] Bazı TV WebView'ları document.hidden'ı sürekli true bildirir → kontrol hiç çalışmıyordu. TV'de yok sayılır. */
+  function hid(){ return document.hidden&&!document.documentElement.classList.contains('tv-device'); }
+  var initBusy=false;
+  /* Çalışan sayfanın kendi (HTTP önbellekteki) kopyasının imzası: önbellekten ESKİ sayfa açıldıysa sunucuyla farkı yakalar */
+  async function cachedSig(){
+    try{
+      var r=await fetch(RELOAD_URL,{cache:'force-cache'});
+      if(!r.ok) return null;
+      var buf=await r.arrayBuffer(); if(buf.byteLength<20000) return null;
+      var txt=new TextDecoder('utf-8').decode(buf);
+      if(txt.indexOf('id="umit-update"')<0||txt.lastIndexOf('</html>')<0) return null;
+      return await digest(buf);
+    }catch(e){ return null; }
+  }
 
   async function init(){
-    var pg=await fetchPage();
-    if(!pg){ if(++initTries<6) setTimeout(init,60000); return; }
-    base=pg.sig; baseHdr=await headSig();
-    var stored=null; try{ stored=localStorage.getItem(KEY); }catch(e){}
-    var comparable=stored&&stored.charAt(0)===base.charAt(0);
-    if(loadedFresh()||!comparable||stored===base){ save(base); return; }   // çalışan sürüm güncel
-    if(base===dismissed) return;
-    pendingSig=base; tryShow();       // önbellekten ESKİ sayfa açılmış ve sunucu daha yeni
+    if(initBusy) return; initBusy=true;
+    try{
+      var pg=await fetchPage();
+      if(!pg){ if(++initTries<6) setTimeout(init,60000); return; }
+      base=pg.sig; baseHdr=await headSig();
+      var stored=null; try{ stored=localStorage.getItem(KEY); }catch(e){}
+      var comparable=stored&&stored.charAt(0)===base.charAt(0);
+      var fresh=loadedFresh();                                  // true | false | null
+      if(fresh===true||stored===base){ save(base); return; }    // çalışan sürüm güncel
+      var run=await cachedSig();                                // çalışan sayfanın önbellekteki kopyası
+      if(run===base){ save(base); return; }
+      if(run===null&&!(fresh===false&&comparable)){ save(base); return; }   // karşılaştırılamadı: yanlış alarm verme
+      if(base===dismissed) return;
+      pendingSig=base; tryShow();       // önbellekten ESKİ sayfa açılmış ve sunucu daha yeni
+    } finally { initBusy=false; }
   }
   async function check(force){
-    if(busy||document.hidden||pendingSig||!base) return;
+    if(busy||hid()||pendingSig) return;
+    if(!base){ init(); return; }                         // ilk kontrol başarısız olduysa 5 dk'da bir yeniden dene
     var now=Date.now(); if(!force&&now-lastRun<MIN_GAP) return;
     lastRun=now; busy=true;
     try{
@@ -37975,7 +38018,7 @@ function tvKeyName(ev){
   function tryShow(){
     clearTimeout(retryT);
     if(!pendingSig||document.getElementById('umit-upd')) return;
-    if(document.hidden||other()||!document.body){ retryT=setTimeout(tryShow,15000); return; }   // tam ekran artık engel DEĞİL
+    if(hid()||other()||!document.body){ retryT=setTimeout(tryShow,15000); return; }   // tam ekran artık engel DEĞİL
     show(pendingSig);
   }
   /* Tam ekranda yalnızca tam ekran öğesinin alt ağacı çizilir → modal onun içine konur */
@@ -38070,10 +38113,22 @@ function tvKeyName(ev){
   document.addEventListener('fullscreenchange',function(){ setTimeout(rehost,120); });
   document.addEventListener('webkitfullscreenchange',function(){ setTimeout(rehost,120); });
 
+  /* Ayarlar → "Güncellemeyi kontrol et": sonucu toast ile söyler (TV'de konsol görülemediği için) */
+  window.umitCheckUpdate=async function(){
+    try{ toast('Güncelleme kontrol ediliyor…','ok'); }catch(e){}
+    var pg=await fetchPage();
+    if(!pg){ try{ toast('Kontrol edilemedi, bağlantını kontrol et','err'); }catch(e){} return; }
+    var run=await cachedSig();
+    var stale=(run!==null&&run!==pg.sig)||(!!base&&pg.sig!==base);
+    if(stale){
+      dismissed=null; try{ sessionStorage.removeItem(DKEY); }catch(e){}
+      pendingSig=pg.sig; tryShow();
+    }else{ if(!base) base=pg.sig; save(pg.sig); try{ toast('Uygulama güncel','ok'); }catch(e){} }
+  };
   function start(){ setTimeout(init,4000); }
   if(document.readyState==='complete') start(); else window.addEventListener('load',start);
   setInterval(function(){ check(false); },CHECK_MS);
-  document.addEventListener('visibilitychange',function(){ if(!document.hidden){ setTimeout(function(){ check(false); tryShow(); },1500); } });
+  document.addEventListener('visibilitychange',function(){ if(!hid()){ setTimeout(function(){ check(false); tryShow(); },1500); } });
   window.addEventListener('online',function(){ setTimeout(function(){ if(!base) init(); else check(false); },2000); });
 })();
 </script>
@@ -42902,7 +42957,11 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     if(!b) return;
     var tv=document.documentElement.classList.contains('tv-device');
     var paired=false;
-    try{ var o=JSON.parse(localStorage.getItem('umitmod_pair_v1')||'null'); paired=!!(o&&o.code&&o.secret)&&localStorage.getItem('umitmod_paired_ok_v1')==='1'; }catch(e){}
+    try{
+      /* telefon tarafı: kumanda ekranında TV koduna bağlıyken (Bağlantıyı kes → umk_code silinir) */
+      if(/^[A-Z0-9]{6}$/.test(localStorage.getItem('umk_code')||'')) paired=true;
+      else{ var o=JSON.parse(localStorage.getItem('umitmod_pair_v1')||'null'); paired=!!(o&&o.code&&o.secret)&&localStorage.getItem('umitmod_paired_ok_v1')==='1'; }   /* TV tarafı: telefon eşleşti */
+    }catch(e){}
     var hide=!paired||tv||rootOpen()||(typeof window.umitRemoteLoginVisible==='function'&&window.umitRemoteLoginVisible());
     var was=b.style.display;
     b.style.display=hide?'none':'grid';
