@@ -1840,7 +1840,7 @@ window.__umitPatchHlsLite=function(){
       'outline:3px solid #fde68a!important;outline-offset:2px;box-shadow:0 0 0 5px rgba(253,230,138,.25)!important;position:relative;z-index:3}'+
       '#umitGridSizeMenu button:focus{background:#444!important;transform:scale(1.05)}'+
       '#umitGridChPicker [data-rc]:focus{background:rgba(255,255,255,.18)!important;outline-offset:-3px}'+
-      '#umitGridOverlay button:focus,.umit-grid-close:focus{opacity:1!important;pointer-events:auto!important}'+
+      '#umitGridOverlay.ug-on button:focus,.umit-grid-close:focus{opacity:1!important;pointer-events:auto!important}'+
       '#sideMultiBtn:focus,#sideMultiBtn:focus-visible{outline:3px solid var(--acc3,#fde68a)!important;outline-offset:-2px}';
     (document.head||document.documentElement).appendChild(st);
   })();
@@ -1925,8 +1925,8 @@ window.__umitPatchHlsLite=function(){
       if(ok&&ins&&ae.tagName==='INPUT') return;                 /* arama kutusu: OK'yi sanal klavye açıcıya bırak */
       ev.preventDefault(); ev.stopImmediatePropagation();
       var now=Date.now();
-      if(back){ window.__umitBackAt=now; if(ev.repeat) return; doBack(t); return; }
-      if(t.t==='o'){ try{ if(t.el.__showControls) t.el.__showControls(); }catch(e){} }
+      if(back){ window.__umitBackAt=now; if(ev.repeat) return; if(t.t==='o'&&t.el.__controlsVisible&&!t.el.__controlsVisible()){ try{ t.el.__showControls(); }catch(e){} return; } doBack(t); return; }
+      if(t.t==='o'){ var __vis=t.el.__controlsVisible?t.el.__controlsVisible():true; try{ if(t.el.__showControls) t.el.__showControls(); }catch(e){} if(!__vis){ if(!ins) fc(initTarget(t)); return; } }  /* butonlar gizliydi: bu basış yalnız onları açar */
       if(!ins){ if(!ev.repeat) fc(initTarget(t)); return; }      /* odak dışarı düşmüştü: bu basış yalnız odağı geri verir */
       if(ok){
         if(ev.repeat||now-openAt<450||now-lastOk<300) return; lastOk=now;
@@ -31579,6 +31579,8 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       window.__umitMainVidWasPaused = vid.paused;
       vid.muted = true;
       if(!vid.paused) vid.pause();
+      /* Tek bağlantılı hesaplarda ana oynatıcının arka planda süren playlist/segment isteği hücreleri reddettiriyordu */
+      try{ if(typeof hls!=='undefined' && hls && typeof hls.stopLoad==='function'){ hls.stopLoad(); window.__umitMainHlsStopped=true; } }catch(e){}
     }catch(e){}
 
     // Düzen → CSS grid şablonu eşlemesi. 'row' tüm kutuları yan yana
@@ -31608,7 +31610,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     // dokununca/tıklayınca hepsi birden görünür olup birkaç saniye sonra
     // (yeni bir dokunuş gelmezse) otomatik tekrar gizlenir — TV/VOD
     // oynatıcısındaki show/hideControls ile aynı mantık.
-    let gridControlsTmr=null;
+    let gridControlsTmr=null, gridCtlVisible=false;
     function showGridControls(){
       try{
         closeBtn.style.opacity='1'; closeBtn.style.pointerEvents='auto';
@@ -31617,10 +31619,17 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
           if(c.pickBtn){ c.pickBtn.style.opacity='1'; c.pickBtn.style.pointerEvents='auto'; }
         });
       }catch(e){}
+      gridCtlVisible=true; try{ if(gridOverlay) gridOverlay.classList.add('ug-on'); }catch(e){}
       clearTimeout(gridControlsTmr);
-      gridControlsTmr=setTimeout(hideGridControls,7000);
+      gridControlsTmr=setTimeout(hideGridControls,5000);
     }
     function hideGridControls(){
+      if(!gridOverlay) return;
+      gridCtlVisible=false;
+      try{
+        gridOverlay.classList.remove('ug-on');
+        const ae=document.activeElement; if(ae && ae!==document.body && (gridOverlay.contains(ae)||ae===closeBtn)) ae.blur();
+      }catch(e){}
       try{
         closeBtn.style.opacity='0'; closeBtn.style.pointerEvents='none';
         gridCells.forEach(function(c){
@@ -31637,6 +31646,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       showGridControls();
     });
     gridOverlay.__showControls=showGridControls;
+    gridOverlay.__controlsVisible=function(){ return gridCtlVisible; };
     gridOverlay.__hideControls=hideGridControls;
     gridOverlay.__controlsTmrRef=function(){return gridControlsTmr;};
 
@@ -31674,18 +31684,33 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
 
     const video=document.createElement('video');
     video.autoplay=true; video.playsInline=true; video.muted=true; // varsayılan sessiz — sesler karışmasın
-    video.style.cssText='width:100%;height:100%;object-fit:contain;background:#000;';
+    video.style.cssText='position:relative;z-index:0;width:100%;height:100%;object-fit:contain;background:#000;';
     wrap.appendChild(video);
 
+    /* [istek: "arkaplan bizim logomuz olsun canlı yayınlardaki gibi"] Yayın açılana / kanal seçilene kadar hücrenin arkasında
+       ana oynatıcıdaki yükleme ekranı gibi Ümit logosu (yerel blob, ağ yok) görünür; görüntü başlayınca gizlenir. */
+    const ld=document.createElement('div');
+    ld.className='umit-grid-logo';
+    ld.style.cssText='position:absolute;inset:0;z-index:1;background:radial-gradient(circle at 50% 45%,#2a1606 0%,#000 72%);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5%;pointer-events:none;overflow:hidden;';
+    const ldImg=document.createElement('img');
+    ldImg.alt=''; ldImg.draggable=false;
+    ldImg.style.cssText='max-width:58%;max-height:50%;object-fit:contain;filter:drop-shadow(0 0 10px rgba(249,115,22,.7)) drop-shadow(0 0 22px rgba(251,191,36,.45));';
+    const ldMsg=document.createElement('div');
+    ldMsg.style.cssText='color:var(--acc2,#fb923c);font-weight:800;font-size:clamp(10px,2.4vmin,18px);line-height:1.25;text-align:center;max-width:90%;';
+    ldMsg.textContent='Kanal seçmek için OK / dokun';
+    ld.appendChild(ldImg); ld.appendChild(ldMsg);
+    wrap.appendChild(ld);
+    try{ if(typeof umitLogoReady==='function') umitLogoReady(function(u){ ldImg.src=u; }); }catch(e){}
+
     const label=document.createElement('div');
-    label.style.cssText='position:absolute;top:6px;left:8px;color:#fff;font-size:12px;font-weight:600;text-shadow:0 1px 3px rgba(0,0,0,.9);pointer-events:none;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    label.style.cssText='position:absolute;z-index:2;top:6px;left:8px;color:#fff;font-size:12px;font-weight:600;text-shadow:0 1px 3px rgba(0,0,0,.9);pointer-events:none;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
     label.textContent='Kanal seç';
     wrap.appendChild(label);
 
     const muteBtn=document.createElement('button');
     muteBtn.type='button'; muteBtn.className='umit-grid-mute';
     muteBtn.title='Sesi aç/kapat';
-    muteBtn.style.cssText='position:absolute;bottom:6px;right:6px;width:30px;height:30px;border-radius:50%;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.5);color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;'+
+    muteBtn.style.cssText='position:absolute;z-index:2;bottom:6px;right:6px;width:30px;height:30px;border-radius:50%;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.5);color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;'+
       'transition:opacity .25s;opacity:0;pointer-events:none;';
     muteBtn.innerHTML=ICO_MUTE;
     muteBtn.onclick=function(e){
@@ -31707,7 +31732,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     const pickBtn=document.createElement('button');
     pickBtn.type='button'; pickBtn.className='umit-grid-pick';
     pickBtn.innerHTML=ICO_TV+'<span>Kanal Değiştir</span>';
-    pickBtn.style.cssText='position:absolute;bottom:6px;left:6px;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.5);color:#fff;border-radius:8px;padding:5px 10px;font-size:11px;cursor:pointer;display:flex;align-items:center;gap:5px;'+
+    pickBtn.style.cssText='position:absolute;z-index:2;bottom:6px;left:6px;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.5);color:#fff;border-radius:8px;padding:5px 10px;font-size:11px;cursor:pointer;display:flex;align-items:center;gap:5px;'+
       'transition:opacity .25s;opacity:0;pointer-events:none;';
     pickBtn.onclick=function(e){ e.stopPropagation(); openCellChannelPicker(index); };
     wrap.appendChild(pickBtn);
@@ -31720,7 +31745,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       gridCells.forEach(function(c){ if(c.video!==video){ c.video.muted=true; c.muteBtn.innerHTML=ICO_MUTE; } });
     });
 
-    return {wrap:wrap,video:video,label:label,muteBtn:muteBtn,pickBtn:pickBtn,hlsInst:null,chIdx:-1};
+    return {wrap:wrap,video:video,label:label,muteBtn:muteBtn,pickBtn:pickBtn,logo:ld,logoMsg:ldMsg,hlsInst:null,chIdx:-1};
   }
 
   // [fix: "vodlarda çoklu kanal açılmıyor"] Eskiden seçici sadece
@@ -31867,6 +31892,10 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
   //    bağlantı sınırlamasını aşıyor. Ayrıca native <video> yolunda da
   //    artık gerçek hata (onerror) yakalanıp etikete yansıtılıyor —
   //    eskiden sessizce başarısız oluyordu.
+  function cellLogo(cell,show,msg){
+    try{ if(!cell||!cell.logo) return; cell.logo.style.visibility=show?'visible':'hidden'; if(msg!=null&&cell.logoMsg) cell.logoMsg.textContent=msg; }catch(e){}
+  }
+
   function cellKillEngine(cell){
     if(cell.__wd){ clearTimeout(cell.__wd); cell.__wd=null; }
     if(cell.__hls){ try{cell.__hls.destroy();}catch(e){} cell.__hls=null; }
@@ -31890,22 +31919,36 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     const hiRes=!needsDirect && typeof HIGH_RES_DIRECT_DOMAINS!=='undefined' && has(HIGH_RES_DIRECT_DOMAINS,url);
     const needsXt=!needsDirect && typeof isXtreamRedirectUrl==='function' && isXtreamRedirectUrl(url);
     const isHttp=/^http:/i.test(url);
+    /* [fix: "çoklu kanallarda yayınlar açılmıyor, tekli izlemede açılıyor"] Ana oynatıcı (streamLoadImmediate) ile AYNI karar:
+       WebView/localhost'ta http linkler doğrudan açılır (vodDirectFirstOk). Eskiden hücre http linkleri SADECE proxy'ye veriyor,
+       doğrudan bağlantıyı hiç denemiyordu; proxy'ler çoğu panelden 401/403 aldığından yayın açılmıyordu. */
+    const directOk=(typeof vodDirectFirstOk==='function')?!!vodDirectFirstOk(url):!isHttp;
+    const xtHttps=(typeof xtHttpsUpgradeUrl==='function')?xtHttpsUpgradeUrl(url):null;
     const list=[];
     const add=function(u){ if(u && list.indexOf(u)<0) list.push(u); };
     // Aynı URL başka hücrede de açıksa benzersiz parametre ekle (tekil bağlantı çakışması)
     const directUrl=unique ? url+(url.indexOf('?')>=0?'&':'?')+'_g='+Date.now()+Math.floor(Math.random()*1000) : url;
     const px=function(base){ return buildStreamProxyUrl(url,ch,base); };
     // 1) Ana oynatıcıyla aynı öncelik sırası
-    if(needsXt) add(enc && XTREAM_RESOLVE_PROXY+enc(url));
-    if(needsProxy) add(px());
-    if(needsDirect||hiRes) add(directUrl);
-    else if(isHttp) add(px());
-    else if(!needsXt&&!needsProxy) add(directUrl);
-    // 2) Yedek zincir
+    if(xtHttps && !vlcRef) add(xtHttps);
+    if(needsXt){
+      if(directOk && !vlcRef) add(directUrl);
+      add(XTREAM_RESOLVE_PROXY+enc(url));
+    }else if(needsProxy){
+      add(px());
+    }else if(needsDirect||hiRes){
+      add(directUrl);
+    }else if(isHttp && !directOk){
+      add(px());
+    }else{
+      add(directUrl);
+    }
+    // 2) Yedek zincir (ana oynatıcıdaki gibi: xr → p1 → p2 → p3 → son çare doğrudan)
+    if(needsXt) add(XTREAM_RESOLVE_PROXY+enc(url));
     add(px());
     add(STREAM_PROXY2+enc(url));
     add(px(STREAM_PROXY3));
-    if(!isHttp) add(directUrl);
+    add(directUrl);
     return list;
   }
 
@@ -31913,6 +31956,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     if(!url) return;
     const name=label||'İçerik';
     cell.label.textContent=name;
+    cellLogo(cell,true,'Açmaya çalışıyorum..');
 
     if(cell.hlsInst){ try{cell.hlsInst.destroy();}catch(e){} }
     const tok=(cell.__tok=(cell.__tok||0)+1);
@@ -31929,11 +31973,12 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     let step=0, mtsTried=false;
 
     const alive=function(){ return cell.__tok===tok; };
-    const fail=function(){ if(alive()) cell.label.textContent=name+' (açılamadı)'; };
+    const fail=function(){ if(alive()){ cell.label.textContent=name+' (açılamadı)'; cellLogo(cell,true,'Açılamadı — başka kanal seç'); } };
     const okState=function(){
       if(!alive()) return;
       if(cell.__wd){ clearTimeout(cell.__wd); cell.__wd=null; }
       cell.label.textContent=name;
+      cellLogo(cell,false);
     };
     const armWd=function(ms){
       if(cell.__wd) clearTimeout(cell.__wd);
@@ -31966,14 +32011,14 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
         nudgeOffset:0.1,
         abrBandWidthFactor:0.80,
         abrBandWidthUpFactor:0.70,
-        manifestLoadingMaxRetry:1,
-        manifestLoadingTimeOut:8000,
+        manifestLoadingMaxRetry:2,
+        manifestLoadingTimeOut:10000,
         levelLoadingMaxRetry:2,
         levelLoadingTimeOut:8000,
         xhrSetup:function(xhr){ xhr.withCredentials=false; }
       });
       cell.__hls=h;
-      let recovered=false;
+      let recovered=false, netTry=0;
       h.on(Hls.Events.MANIFEST_PARSED,function(){
         if(!alive()||cell.__hls!==h) return;
         try{ h.currentLevel=0; }catch(e){}
@@ -31985,6 +32030,10 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
         if(d.details===Hls.ErrorDetails.MANIFEST_PARSING_ERROR && !mtsTried){
           mtsTried=true; useMpegts(u); return;
         }
+        // Geçici segment/playlist zaman aşımında hemen sonraki adaya geçme: aynı adreste 2 kez yeniden dene
+        if(d.type===Hls.ErrorTypes.NETWORK_ERROR && netTry<2 && d.details!==Hls.ErrorDetails.MANIFEST_LOAD_ERROR && d.details!==Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT){
+          netTry++; try{ h.startLoad(-1); }catch(e){} return;
+        }
         if(d.type===Hls.ErrorTypes.MEDIA_ERROR && !recovered){
           recovered=true; try{ h.recoverMediaError(); return; }catch(e){}
         }
@@ -31992,12 +32041,12 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       });
       h.attachMedia(cell.video);
       h.loadSource(u);
-      armWd(14000);
+      armWd(20000);
     }
 
     function useNative(u){
       cell.video.onerror=function(){ if(alive()) next(); };
-      armWd(14000);
+      armWd(20000);
       cell.video.src=u;
       cell.video.play().catch(function(){});
     }
@@ -32013,7 +32062,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
         p.on(mpegts.Events.ERROR,function(){ if(alive()&&cell.__mts===p) next(); });
         p.load();
         const pr=p.play(); if(pr&&pr.catch) pr.catch(function(){});
-        armWd(14000);
+        armWd(20000);
       }catch(e){ next(); }
     }
 
@@ -32038,6 +32087,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     const picker=document.getElementById('umitGridChPicker'); if(picker) picker.remove();
     // Ana oynatıcının ses/oynatma durumunu grid açılmadan önceki haline geri al
     try{
+      if(window.__umitMainHlsStopped){ window.__umitMainHlsStopped=false; try{ if(typeof hls!=='undefined' && hls && typeof hls.startLoad==='function') hls.startLoad(-1); }catch(e){} }
       if(typeof window.__umitMainVidWasMuted!=='undefined'){
         vid.muted=window.__umitMainVidWasMuted;
         delete window.__umitMainVidWasMuted;
