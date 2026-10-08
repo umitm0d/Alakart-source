@@ -21,6 +21,20 @@
   ['keydown','keyup','keypress'].forEach(function(t){ window.addEventListener(t,g,true); });
 })();
 </script>
+<script id="umit-fs-busy-gate">
+/* [v8: "Geri döngüsü kusursuz olsun, geçişte takılma/titreme olmasın"] Tam ekran <-> normal ekran geçişi sürerken
+   (window.__umitFsBusyUntil dolana dek, ~0,5 sn) gelen ikinci Geri/Esc basışı yutulur: yarım kalmış geçişin üstüne
+   ters yönde ikinci geçiş binip yayını titretiyordu. Yalnızca zaman tabanlı (takılı kalıp Geri'yi sonsuza dek kilitleyemez). */
+(function(){
+  if(window.__umitFsGate) return; window.__umitFsGate=true;
+  window.__umitFsBusyUntil=0;
+  function isBack(ev){ var k=ev.key,c=ev.keyCode; return k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Escape'||c===4||c===27||c===111; }
+  window.addEventListener('keydown',function(ev){
+    if(Date.now()>=window.__umitFsBusyUntil||!isBack(ev)) return;
+    ev.preventDefault(); ev.stopImmediatePropagation();
+  },true);
+})();
+</script>
 <!-- WATCH-BACK:BEGIN -->
 <style id="umk-watch-css">
 /* Yayın izlenirken (tam ekran + canlı + oynuyor): üst menü gizli, kontroller modern cam görünümde */
@@ -1489,7 +1503,7 @@ window.__umitPatchHlsLite=function(){
         h=L[i].height||0; b=L[i].bitrate||0;
         if(h&&h<lowH){lowH=h;low=i;}
         if(i>top) continue;
-        if(bw){ if(b&&b<=bw*0.8&&b>pb){pick=i;pb=b;} }
+        if(bw){ if(b&&b<=bw*0.35&&b>pb){pick=i;pb=b;} }   /* [perf v8] ilk parça bant genişliğinin %35'i: ilk kare ~2-3x hızlı gelir, ABR ilk ölçümden sonra tavana çıkar */
         else if(h&&h<=540&&h>ph){pick=i;ph=h;}
       }
       if(pick<0) pick=Math.min(low,top);
@@ -43901,6 +43915,76 @@ html.tv-device #vodSettingsPanel .vs-chev{width:34px;height:34px;font-size:1.5re
     }catch(e){}
   };
   setInterval(function(){ window.__umitStallGuardStep(Date.now()); },2000);
+})();
+</script>
+<script id="umit-tvbox-polish-v8">
+/* [v8] TV kutuları için tam ekran geçişi + kalite yaması.
+   (a) Hafif mod (umit-lite / perf-lite / tv-device) cihazlarda yayın kutusunun (#pw) ölçekleme animasyonu atlanır:
+       zayıf SoC'lerde video katmanını transform ile ölçeklemek titreme/siyah kare yapıyordu; geçiş ANINDA olur.
+       Animasyonu geri açmak için: window.__umitFsNoAnim=false
+   (b) Aynı cihazlarda html.umit-fs-anim sınıfı hiç eklenmez: bu sınıfın `*:not(video)` kuralı her geçişte TÜM DOM'u
+       yeniden stillendiriyordu (hafif modda blur/animasyon zaten kapalı, kaybı yok).
+   (c) Geçiş başlayınca __umitFsBusyUntil işaretlenir → başlıktaki kapı ikinci Geri'yi yutar.
+   (d) Hafif modda otomatik kalite tavanı: kayıtlı bant genişliği >= 6 Mbps ise 1080p, değilse 720p
+       (elle: window.__umitLiteMaxH=720/1080/2160). */
+(function(){
+  if(window.__umitTvPolish) return; window.__umitTvPolish=true;
+  var R=document.documentElement;
+  function lite(){ var c=R.classList; return c.contains('umit-lite')||c.contains('perf-lite')||c.contains('tv-device'); }
+  function busy(ms){ var t=Date.now()+(ms||500); if(t>(window.__umitFsBusyUntil||0)) window.__umitFsBusyUntil=t; }
+
+  /* (c) geçiş işaretleri */
+  ['fullscreenchange','webkitfullscreenchange'].forEach(function(e){ document.addEventListener(e,function(){ busy(500); },true); });
+  try{
+    var wf=R.classList.contains('fs-fallback');
+    new MutationObserver(function(){ var n=R.classList.contains('fs-fallback'); if(n!==wf){ wf=n; busy(500); } })
+      .observe(R,{attributes:true,attributeFilter:['class']});
+  }catch(e){}
+
+  /* (a) #pw animasyonu: hafif modda anında bitmiş sahte animasyon döndür */
+  try{
+    var oa=Element.prototype.animate;
+    if(oa&&!oa.__umitTv){
+      var na=function(kf,opt){
+        try{
+          if(this&&this.id==='pw'){
+            if(lite()&&window.__umitFsNoAnim!==false){
+              busy(400);
+              var stub={cancel:function(){},finish:function(){},play:function(){},pause:function(){},playState:'finished',finished:Promise.resolve()};
+              Object.defineProperty(stub,'onfinish',{get:function(){return null;},set:function(f){ if(typeof f==='function') setTimeout(function(){ try{ f.call(stub,{}); }catch(e){} },0); }});
+              Object.defineProperty(stub,'oncancel',{get:function(){return null;},set:function(){}});
+              return stub;
+            }
+            busy(((opt&&opt.duration)||300)+250);
+          }
+        }catch(e){}
+        return oa.apply(this,arguments);
+      };
+      na.__umitTv=true; Element.prototype.animate=na;
+    }
+  }catch(e){}
+
+  /* (b) ağır umit-fs-anim sınıfını hafif modda ekleme */
+  try{
+    var P=DOMTokenList.prototype, A=P.add;
+    P.add=function(){
+      if(arguments.length===1&&arguments[0]==='umit-fs-anim'&&this===R.classList&&lite()) return;
+      return A.apply(this,arguments);
+    };
+  }catch(e){}
+
+  /* (d) hafif mod kalite tavanı */
+  try{
+    var userMax=window.__umitLiteMaxH;
+    Object.defineProperty(window,'__umitLiteMaxH',{configurable:true,
+      get:function(){
+        if(userMax) return userMax;
+        var bw=0; try{ bw=parseFloat(localStorage.getItem('umit_bw'))||0; }catch(e){}
+        return bw>=6000000?1080:720;
+      },
+      set:function(v){ userMax=v; }
+    });
+  }catch(e){}
 })();
 </script>
 </body>
