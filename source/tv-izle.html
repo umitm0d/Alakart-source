@@ -23804,6 +23804,7 @@ function streamLoadImmediate(rawUrl){
     ]).then(()=>{ window.__hlsWaitDone=true; streamLoadImmediate(rawUrl); });
     return;
   }
+  window.__umitLastLiveUrl=rawUrl;   /* canlı yayın donma nöbetçisi (umit-live-stall-guard) yeniden bağlanırken kullanır */
   armLiveWatchdog(rawUrl);
   closeEmbedPlayer();
   if(isEmbedUrl(rawUrl)){
@@ -24022,6 +24023,7 @@ function streamLoadImmediate(rawUrl){
      tutan kalıcı bir küme (_liveTried); her adım en fazla BİR KEZ denenir,
      tükenince TS-wrap → Shaka zincirine geçilir. */
   const _liveTried=new Set();
+  let _liveRestartTries=0;   /* startHls çağrıları arasında kalıcı: aynı adreste yerinde yeniden başlatma hakkı */
   // [fix: Xtream canlı yayın Store (https) içine gömülüyken açılmıyor] http:// yayın https
   // sayfada mixed-content ile engellenir, proxy'ler de çoğu panelden 401/403 alır. Panel
   // https_port bildiriyorsa (xtServerInfo) ilk deneme tarayıcının KENDİ IP'sinden https://.
@@ -24175,6 +24177,7 @@ function streamLoadImmediate(rawUrl){
       /* 8 sn kesintisiz oynadıysa yerinde-kurtarma hakkı yenilenir */
       clearTimeout(liveInPlaceTmr);
       liveInPlaceTmr=setTimeout(()=>{ liveInPlaceTries=0; },8000);
+      clearTimeout(vid.__liveRsT); vid.__liveRsT=setTimeout(()=>{ _liveRestartTries=0; },15000);
     };
     vid.__liveHealthyFn=_onLivePlaying;
     vid.addEventListener('playing',_onLivePlaying);
@@ -24310,6 +24313,19 @@ function streamLoadImmediate(rawUrl){
         }
       }
 
+      /* [fix: "yayın izlerken aniden kesiliyor, yayın akmıyor"] Yayın zaten oynuyorken (livePlayedOk) gelen kalıcı medya/ağ hatasında
+         eskiden doğrudan yedek zincire (proxy → TS-wrap/mpegts → Shaka) düşülüyordu; çalışan kaynağın kendisi geçici takılsa bile
+         m3u8'i TS sanan yedek motorlara geçip yayın tamamen kopuyordu. Artık önce AYNI adres en çok 3 kez (artan beklemeyle)
+         baştan başlatılır; yayın 15 sn kesintisiz oynarsa hak yenilenir. Hiç oynamamış yayında davranış aynen eskisi gibi. */
+      if(livePlayedOk && !isFormatMismatch && _liveRestartTries<3){
+        _liveRestartTries++;
+        const _rs=_liveRestartTries;
+        setStatus('Yayın yeniden başlatılıyor...','buf');
+        try{ showSpin(true); }catch(e){}
+        try{ hls.destroy(); }catch(e){} hls=null;
+        setTimeout(()=>{ try{ if(mediaMode==='live' && window.__umitLastLiveUrl===rawUrl && !hls) startHls(streamUrl); }catch(e){} },250*_rs);
+        return;
+      }
       if(fallbackDone)return;
       fallbackDone=true;
       {
@@ -43719,6 +43735,57 @@ html.tv-device #vodSettingsPanel .vs-opt{padding:18px 20px;font-size:1.1rem;}
 html.tv-device #vodSettingsPanel .vs-chev{width:34px;height:34px;font-size:1.5rem;}
 </style>
 <style id="umit-vk-mobile">/* birleştirildi: umit-vk-css */</style>
+<script id="umit-live-stall-guard">
+/* [fix: "yayın izlerken aniden kesiliyor, yayın akmıyor"] Hata olayı HİÇ gelmeden donan canlı yayını (kare ilerlemiyor, hls.js
+   sessizce bekliyor; kumandada liste gezerken ana iş parçacığı tıkanınca segmentler geciktiğinde olur) kendiliğinden toparlar.
+   Yayın bir kez oynadıktan sonra currentTime 7 sn ilerlemezse yükü yeniden başlatıp canlı uca atlar, 14 sn'de medya kurtarma,
+   22 sn'de aynı adresi baştan açar (en çok 3 kez; 60 sn sağlıklı oynarsa hak yenilenir). Duraklatılmış / sekme gizli / çoklu ekran
+   açık / VOD iken hiçbir şey yapmaz. */
+(function(){
+  var v=document.getElementById('vid'); if(!v) return;
+  var played=false, lastT=-1, lastAt=Date.now(), stage=0, reloads=0, okSince=0;
+  function reset(){ played=false; lastT=-1; lastAt=Date.now(); stage=0; }
+  v.addEventListener('emptied',reset); v.addEventListener('loadstart',reset);
+  v.addEventListener('playing',function(){ played=true; lastAt=Date.now(); });
+  function isLive(){ try{ return mediaMode==='live'; }catch(e){ return false; } }
+  function jumpEdge(){
+    try{
+      var tgt=NaN;
+      if(hls && isFinite(hls.liveSyncPosition) && hls.liveSyncPosition>0) tgt=hls.liveSyncPosition;
+      else if(v.buffered && v.buffered.length) tgt=v.buffered.end(v.buffered.length-1)-0.5;
+      if(isFinite(tgt) && tgt>0 && Math.abs(tgt-v.currentTime)>0.3) v.currentTime=tgt;
+    }catch(e){}
+  }
+  window.__umitStallGuardStep=function(now){
+    try{
+      if(document.hidden||!isLive()||v.paused||v.ended||v.seeking||!played||document.getElementById('umitGridOverlay')){ lastAt=now; stage=0; lastT=v.currentTime; return; }
+      var t=v.currentTime;
+      if(Math.abs(t-lastT)>0.01){ lastT=t; lastAt=now; stage=0; if(!okSince) okSince=now; if(now-okSince>60000) reloads=0; return; }
+      okSince=0;
+      var fr=now-lastAt;
+      if(fr>=22000 && stage<3){
+        stage=3;
+        if(reloads<3 && window.__umitLastLiveUrl){
+          reloads++;
+          try{ setStatus('Yayın yeniden bağlanıyor...','buf'); }catch(e){}
+          try{ showSpin(true); }catch(e){}
+          played=false; lastAt=now;
+          streamLoad(window.__umitLastLiveUrl);
+        }
+      }else if(fr>=14000 && stage<2){
+        stage=2;
+        if(hls){ try{ hls.recoverMediaError(); }catch(e){} try{ hls.startLoad(-1); }catch(e){} }
+        jumpEdge(); lastT=v.currentTime; v.play().catch(function(){});   /* kendi atlamamız 'ilerleme' sayılmasın */
+      }else if(fr>=7000 && stage<1){
+        stage=1;
+        if(hls){ try{ hls.startLoad(-1); }catch(e){} }
+        jumpEdge(); lastT=v.currentTime; v.play().catch(function(){});   /* kendi atlamamız 'ilerleme' sayılmasın */
+      }
+    }catch(e){}
+  };
+  setInterval(function(){ window.__umitStallGuardStep(Date.now()); },2000);
+})();
+</script>
 </body>
 </html>
  
