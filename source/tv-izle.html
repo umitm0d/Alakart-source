@@ -106,7 +106,7 @@
 (function(){
   try{ if(window.__umitFocusInstalled) return; window.__umitFocusInstalled=true; }catch(e){}
   var FOCUS_IDLE_MS=3000;
-  var ESS=/history|[Gg]uard|popstate|\bensure\(|__umitStallGuardStep|\/api\/tv\/poll|sendState|umitTvSyncStorageToStore|updRecStatus|\balive\b|vodDirectAttemptToken|nextLeft|__dvrHooked|regPipHandler|__umitQuiet|dpSend|[Rr]emote|kumanda|__umk|umk_|\/api\/phone|\/api\/tv|__tvSynth|__umitKumandaMode/;
+  var ESS=/history|[Gg]uard|popstate|\bensure\(|__umitStallGuardStep|\/api\/tv\/poll|sendState|umitTvSyncStorageToStore|updRecStatus|\balive\b|vodDirectAttemptToken|nextLeft|__dvrHooked|regPipHandler|__umitQuiet|dpSend|[Rr]emote|kumanda|__umk|umk_|\/api\/phone|\/api\/tv|__tvSynth|__umitKumandaMode|__umitUpdCheck/;
   var ESSN=/^(updRecStatus|regPipHandler)$/;
   var _si=window.setInterval, lastIn=Date.now(), skipped=0, reg=0, kept=0, skipList=[];
   var on=true; try{ on=(localStorage.getItem('umit_focus')!=='0'); }catch(e){}
@@ -127,6 +127,7 @@
   window.__umitRemoteActivity=function(){ lastRemote=Date.now(); mark(); };
   function idleFocus(){
     if(window.__umitKumandaMode||(Date.now()-lastRemote<REMOTE_GRACE_MS)) return false;
+    if(document.getElementById('umit-upd')) return false;   /* güncelleme modalı açıkken hiçbir şey atlanmaz */
     return on&&window.__umitFocus!==false&&window.__umitQuiet===true&&playSince>0&&(Date.now()-playSince>PLAY_STABLE_MS)&&!document.hidden&&(Date.now()-Math.max(lastIn,window.__umitLastInput||0)>FOCUS_IDLE_MS);
   }
   window.setInterval=function(fn,ms){
@@ -39463,6 +39464,7 @@ function tvKeyName(ev){
   var prevFocus=null, keyFn=null, focusGuard=null, focusTs=[];
   function close(){
     var m=document.getElementById('umit-upd'); if(m) m.remove();
+    clearTimeout(chimeT); chimePending=false;
     if(keyFn){ window.removeEventListener('keydown',keyFn,true); keyFn=null; }
     window.__umitUpdKeyFn=null;
     if(focusGuard){ document.removeEventListener('focusin',focusGuard,true); focusGuard=null; }
@@ -39482,8 +39484,40 @@ function tvKeyName(ev){
     try{ await fetch(RELOAD_URL,{cache:'reload'}); }catch(e){}   // HTTP önbelleğindeki asıl girdiyi yenile
     location.reload();
   }
+  /* [istek: "güncelleme modalı sesli uyarı versin"] Modal açılınca 3 notalık kısa zil çalar, modal açık kaldıkça 20 sn'de bir tekrarlanır
+     (en çok 6 kez). Web Audio kullanılır (yayının sesinden bağımsız); tarayıcı otomatik sesi engellerse ilk tuş/dokunuşta açılır. */
+  var actx=null, chimeT=0, chimeN=0, chimePending=false;
+  function audioCtx(){
+    try{ if(!actx){ var AC=window.AudioContext||window.webkitAudioContext; if(AC) actx=new AC(); } }catch(e){}
+    return actx;
+  }
+  function unlockAudio(){ var c=audioCtx(); try{ if(c&&c.state==='suspended') c.resume(); }catch(e){} if(chimePending&&document.getElementById('umit-upd')) chime(); }
+  ['pointerdown','keydown','touchstart','click'].forEach(function(t){ window.addEventListener(t,unlockAudio,{capture:true,passive:true}); });
+  function chime(){
+    var c=audioCtx(); if(!c) return;
+    try{ if(c.state==='suspended') c.resume(); }catch(e){}
+    if(c.state!=='running'){ chimePending=true; return; }
+    chimePending=false;
+    try{
+      var t0=c.currentTime+0.02, notes=[784,988,1319];
+      notes.forEach(function(f,i){
+        var o=c.createOscillator(), g=c.createGain(), t=t0+i*0.18;
+        o.type='sine'; o.frequency.value=f;
+        g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(0.5,t+0.02); g.gain.exponentialRampToValueAtTime(0.0001,t+0.32);
+        o.connect(g); g.connect(c.destination); o.start(t); o.stop(t+0.34);
+      });
+    }catch(e){}
+    try{ if(navigator.vibrate) navigator.vibrate([120,80,120]); }catch(e){}
+  }
+  function chimeLoop(){
+    clearTimeout(chimeT);
+    if(!document.getElementById('umit-upd')||++chimeN>6) return;
+    chime(); chimeT=setTimeout(chimeLoop,20000);
+  }
   function show(sig){
     css(); hook();
+    try{ if(window.__umitMarkInput) window.__umitMarkInput(); }catch(e){}
+    chimeN=0; chimePending=false; chimeLoop();
     prevFocus=document.activeElement;
     var m=document.createElement('div'); m.id='umit-upd';
     m.innerHTML='<div class="uu-card" role="alertdialog" aria-modal="true" aria-label="Güncelleme">'+
@@ -39546,7 +39580,7 @@ function tvKeyName(ev){
   };
   function start(){ setTimeout(init,4000); }
   if(document.readyState==='complete') start(); else window.addEventListener('load',start);
-  setInterval(function(){ check(false); },CHECK_MS);
+  setInterval(function(){ /*__umitUpdCheck*/ check(false); },CHECK_MS);
   document.addEventListener('visibilitychange',function(){ if(!hid()){ setTimeout(function(){ check(false); tryShow(); },1500); } });
   window.addEventListener('online',function(){ setTimeout(function(){ if(!base) init(); else check(false); },2000); });
 })();
@@ -44919,23 +44953,36 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
       b.style.cssText='padding:8px 12px;border-radius:12px;border:1px solid var(--bd);background:var(--s);color:var(--t);font-size:13px;font-weight:600';
       b.onclick=function(){ inp.value=t; inp.focus(); }; q.appendChild(b);
     });
+    /* [fix: "Göndere basıyorum ama mesaj gitmiyor"] Samsung/Gboard ekran klavyesinin "Gönder" tuşu keydown'da Enter yerine 229/Unidentified,
+       bazen yalnızca keyup/keypress ya da composition ile satır sonu bildiriyor; eskiden yalnız keydown+beforeinput dinleniyordu.
+       Ayrıca sonuç toast'ı klavyenin ARKASINDA kalıp görünmüyordu → durum artık kartın başlığında (klavyenin üstünde) gösterilir.
+       Tüm yollar tek go()'ya gider; aynı basışın birden fazla olayı 700 ms içinde tek gönderim sayılır. */
+    var hd=null; try{ hd=inp.parentNode.querySelector('h3'); }catch(e){}
+    var hdOld=hd?hd.textContent:'', hdT=0, lastGo=0;
+    function stat(t,col){ if(!hd) return; hd.textContent=t; hd.style.color=col||''; clearTimeout(hdT); hdT=setTimeout(function(){ hd.textContent=hdOld; hd.style.color=''; },3500); }
     function go(){
-      var m=inp.value.replace(/\s+/g,' ').trim().slice(0,160); if(!m){ toast('Önce bir mesaj yaz',1800); return; }
+      var now=Date.now(); if(now-lastGo<700) return; lastGo=now;
+      var m=inp.value.replace(/\s+/g,' ').trim().slice(0,160); if(!m){ stat('Önce bir mesaj yaz','#ffb020'); toast('Önce bir mesaj yaz',1800); return; }
       /* worker bilinmeyen komutu reddediyor: kanıtlanmış 'pl-add' taşıyıcısı (ch-rename / pl-del ile aynı yol) */
-      snd.disabled=true;
+      snd.disabled=true; stat('Gönderiliyor…');
+      var done=false, safety=setTimeout(function(){ if(!done){ done=true; snd.disabled=false; stat('Gönderilemedi (zaman aşımı)','#ff6b6b'); } },12000);
       api('/api/phone/cmd',{code:code,cmd:{a:'pl-add',url:'https://tv-msg.invalid/'+encodeURIComponent(m),n:'msg'}}).then(function(r){
+        if(done) return; done=true; clearTimeout(safety);
         snd.disabled=false;
-        if(!r.ok){ toast(errText(r.error,'tv-msg'),4200,'err'); return; }
-        inp.value=''; toast('Mesaj TV\'ye gönderildi',2000);
+        if(!r.ok){ stat(errText(r.error,'tv-msg'),'#ff6b6b'); toast(errText(r.error,'tv-msg'),4200,'err'); return; }
+        inp.value=''; stat('✓ Mesaj TV\'ye gönderildi','#3ddc84'); toast('Mesaj TV\'ye gönderildi',2000);
+        try{ inp.blur(); }catch(e){}   /* klavye kapanır: sonuç ve Gönder düğmesi görünür */
       });
     }
     snd.onclick=go;
-    /* [istek: "klavyedeki Enter tuşuna basınca mesaj gönderilsin"] Android ekran klavyeleri keydown'da çoğu zaman 'Enter' bildirmez
-       (keyCode 229/'Unidentified'); bu yüzden satır sonu girişi beforeinput/input ile de yakalanır. Shift+Enter yine yeni satır açmaz (mesaj tek satır). */
     try{ inp.setAttribute('enterkeyhint','send'); }catch(e){}
-    inp.addEventListener('keydown',function(e){ if((e.key==='Enter'||e.keyCode===13)&&!e.shiftKey){ e.preventDefault(); go(); } });
-    inp.addEventListener('beforeinput',function(e){ if(e.inputType==='insertLineBreak'||e.inputType==='insertParagraph'){ e.preventDefault(); go(); } });
+    function isEnter(e){ return e.key==='Enter'||e.code==='Enter'||e.code==='NumpadEnter'||e.keyCode===13||e.which===13||e.key==='\n'||e.charCode===13; }
+    inp.addEventListener('keydown',function(e){ if(isEnter(e)&&!e.shiftKey){ e.preventDefault(); go(); } });
+    inp.addEventListener('keypress',function(e){ if(isEnter(e)&&!e.shiftKey){ e.preventDefault(); go(); } });
+    inp.addEventListener('keyup',function(e){ if(isEnter(e)&&!e.shiftKey){ e.preventDefault(); go(); } });
+    inp.addEventListener('beforeinput',function(e){ if(e.inputType==='insertLineBreak'||e.inputType==='insertParagraph'||e.data==='\n'){ e.preventDefault(); go(); } });
     inp.addEventListener('input',function(){ if(/[\r\n]/.test(inp.value)){ inp.value=inp.value.replace(/[\r\n]+/g,' '); go(); } });
+    inp.addEventListener('compositionend',function(){ if(/[\r\n]/.test(inp.value)){ inp.value=inp.value.replace(/[\r\n]+/g,' '); go(); } });
   })();
   function rnClose(){ if(rnBox) rnBox.style.display='none'; rnI=-1; }
   function rnOpen(i){
