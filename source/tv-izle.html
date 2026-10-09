@@ -13005,6 +13005,18 @@ async function launch(_triedPlIdxs){
   updSrcConnBadge(pl);
   setMediaMode('live');
   setLd(86);setLdMsg('Kategoriler oluşturuluyor...');await umitLdYield();
+  /* [istek: "Hızlı listede m3u liste değişince kanal listesi gelmiyor, hemen TÜMÜ işaretlenip kanallar gözüksün"]
+     Liste değişince önceki listenin kategorisi (curCat) yeni listede yoktu → "Kanal bulunamadı". Liste değiştiyse ya da seçili kategori
+     yeni listede yoksa TÜMÜ'ne dönülür; eski aramanın metni de temizlenir (aynı listeyi yenilemede kategori korunur). */
+  try{
+    const __chg=(window.__umitLastLaunchPl!==pl); window.__umitLastLaunchPl=pl;
+    const __sp=(curCat==='__ALL__'||curCat==='__FAV__'||curCat==='__REC__');
+    const __valid=__sp||(typeof curCat==='string'&&curCat.indexOf('__U_')===0&&!__chg)||pl.channels.some(c=>c.group===curCat);
+    if(__chg||!__valid){
+      curCat='__ALL__';
+      const __si=document.getElementById('srch'); if(__si&&__si.value) __si.value='';
+    }
+  }catch(_){}
   buildCats(); renderSidebar(); setFiltered(); updChViewBtn();
   setLd(93);setLdMsg('Kanal listesi çiziliyor...');await umitLdYield();
   renderCh();
@@ -45317,6 +45329,89 @@ html.tv-device #umitGs .gs-txt b{text-shadow:3px 0 #fdb912,-3px 0 #fdb912,0 3px 
   setTimeout(tick,400);
 })();
 </script>
+
+<style id="umit-ch-epg-tip-css">
+#umitChEpgTip{position:fixed;left:0;top:0;z-index:2147483000;display:none;pointer-events:none;box-sizing:border-box;
+  max-width:min(92vw,calc(560px*var(--umit-fs,1)));padding:9px 14px;border-radius:12px;
+  background:linear-gradient(135deg,var(--acc,#f97316),var(--acc2,#fb923c));color:var(--on-acc,#fff);
+  border:2px solid var(--acc3,var(--acc2,#fbbf24));box-shadow:0 8px 24px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.22);
+  font:800 calc(.98rem*var(--umit-fs,1))/1.28 'Outfit','Nunito',system-ui,sans-serif;white-space:normal;overflow-wrap:anywhere;}
+#umitChEpgTip small{display:block;margin-top:3px;font-weight:700;font-size:.82em;opacity:.95;}
+#umitChEpgTip small.w{font-weight:800;}
+</style>
+<script id="umit-ch-epg-tip">
+/* [istek: "EPG kesikten kastım buydu: kanalın üzerine kumanda ile gelince, kategorideki gibi EPG bilgisi tam gözüksün"]
+   Kanal kartına kumanda odağı gelince (ya da hızlı gezinme imleci .kbd-hi), program adı kartta "..." ile kısalmışsa ya da EPG'de sorun varsa
+   (yok/kesik/boşluk/eski) tam bilgi kartın altında etiket olarak görünür. Kategori etiketiyle aynı kural: en fazla 4 sn, odak ayrılınca hemen kapanır. */
+(function(){
+  if(window.__umitChEpgTip) return; window.__umitChEpgTip=true;
+  var MAX_MS=4000, tip=null, curRi=-1, shownAt=0, visible=false, expired=false, poll=0, lastSig='';
+  function host(){ var f=document.fullscreenElement||document.webkitFullscreenElement; return (f&&f.id==='app')?f:document.body; }
+  function ensure(){
+    if(!tip){ tip=document.createElement('div'); tip.id='umitChEpgTip'; tip.setAttribute('aria-hidden','true'); }
+    var h=host(); if(tip.parentNode!==h) h.appendChild(tip);
+    return tip;
+  }
+  function hide(){ visible=false; if(tip) tip.style.display='none'; }
+  function cardNow(){
+    try{
+      var ae=document.activeElement;
+      if(ae&&ae.classList&&ae.classList.contains('chi-act-btn')) return null;   /* buton etiketi (#chiActTip) zaten EPG satırını gösteriyor */
+      var c=ae&&ae.closest?ae.closest('#chlist .chi'):null;
+      if(!c) c=document.querySelector('#chlist .chi.kbd-hi');
+      return c;
+    }catch(e){ return null; }
+  }
+  function truncated(c){ var ep=c.querySelector('.chi-ep'); return !!ep&&ep.style.display!=='none'&&(ep.scrollWidth>ep.clientWidth+0.5||/…|\.\.\.$/.test(ep.textContent||'')); }
+  function fill(t,ch,inf){
+    t.textContent='';
+    var b=document.createElement('div');
+    b.textContent=(inf.cur&&inf.cur.title)?inf.cur.title:(ch.name||''); t.appendChild(b);
+    if(inf.cur){
+      var s1=document.createElement('small'); s1.textContent=fmt(inf.cur.start)+' – '+fmt(inf.cur.stop)+' · '+inf.leftTxt; t.appendChild(s1);
+      if(inf.cur.desc){ var d=document.createElement('small'); d.textContent=String(inf.cur.desc).slice(0,160); t.appendChild(d); }
+    }
+    if(inf.next){ var s2=document.createElement('small'); s2.textContent='Sonra '+fmt(inf.next.start)+' · '+(inf.next.title||''); t.appendChild(s2); }
+    if(inf.st!=='ok'&&inf.st!=='off'){ var w=document.createElement('small'); w.className='w'; w.textContent='⚠ '+inf.msg; t.appendChild(w); }
+  }
+  function place(c){
+    var t=ensure(), r=c.getBoundingClientRect(), vw=window.innerWidth, vh=window.innerHeight;
+    t.style.display='block'; t.style.left='0px'; t.style.top='0px'; t.style.maxWidth=Math.max(160,Math.min(vw-12,r.width-8))+'px';
+    var w=t.offsetWidth, h=t.offsetHeight, x=r.left+4, y=r.bottom+4;
+    if(y+h>vh-6) y=r.top-h-4;
+    x=Math.max(6,Math.min(vw-w-6,x)); y=Math.max(6,Math.min(vh-h-6,y));
+    t.style.left=Math.round(x)+'px'; t.style.top=Math.round(y)+'px';
+  }
+  function on(c){
+    var ri=parseInt(c.dataset.ri,10), ch=(typeof channels!=='undefined')?channels[ri]:null;
+    if(!ch||!window.chEpgInfo){ hide(); curRi=-1; return; }
+    var inf=window.chEpgInfo(ch), sig=ri+'|'+(inf.cur?inf.cur.title:'')+'|'+inf.st;
+    if(ri===curRi&&sig===lastSig){ if(visible) place(c); return; }
+    curRi=ri; lastSig=sig; expired=false; shownAt=Date.now();
+    if(inf.st==='off'||!(truncated(c)||(inf.st!=='ok'))){ hide(); return; }
+    fill(ensure(),ch,inf); visible=true; place(c);
+  }
+  function tick(){
+    var c=cardNow();
+    if(!c||c.getBoundingClientRect().width<8){ if(curRi!==-1||visible){ hide(); curRi=-1; lastSig=''; } return; }
+    on(c);
+    if(visible&&Date.now()-shownAt>=MAX_MS){ hide(); expired=true; }
+  }
+  poll=setInterval(tick,150);
+  document.addEventListener('focusin',function(){ tick(); },true);
+  document.addEventListener('fullscreenchange',function(){ var c=cardNow(); if(visible&&c) place(c); });
+})();
+</script>
+
+<style id="umit-srch-theme-css">
+/* [istek: "kanal adı yazısı inputta gözükmüyor, seçilen tema renginde ayarla"] Kanal arama kutusu: yazı ve ipucu metni tema renginde, net okunur */
+#srch{color:var(--text)!important;font-weight:700;caret-color:var(--acc2,var(--acc));}
+#srch::placeholder{color:var(--acc2,var(--acc))!important;opacity:.95!important;font-weight:700;}
+#srch::-webkit-input-placeholder{color:var(--acc2,var(--acc))!important;opacity:.95!important;font-weight:700;}
+#srch:-ms-input-placeholder{color:var(--acc2,var(--acc))!important;}
+#chpanel-search .sw svg,#chpanel-search .sw .ico{color:var(--acc2,var(--acc));}
+#srch:focus{border-color:var(--acc);box-shadow:0 0 0 2px color-mix(in srgb,var(--acc) 35%,transparent);}
+</style>
 </body>
 </html>
  
