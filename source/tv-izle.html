@@ -39464,7 +39464,7 @@ function tvKeyName(ev){
   var prevFocus=null, keyFn=null, focusGuard=null, focusTs=[];
   function close(){
     var m=document.getElementById('umit-upd'); if(m) m.remove();
-    clearTimeout(chimeT); chimePending=false;
+    clearTimeout(chimeT); chimePending=false; stopSpeech();
     if(keyFn){ window.removeEventListener('keydown',keyFn,true); keyFn=null; }
     window.__umitUpdKeyFn=null;
     if(focusGuard){ document.removeEventListener('focusin',focusGuard,true); focusGuard=null; }
@@ -39486,18 +39486,119 @@ function tvKeyName(ev){
   }
   /* [istek: "güncelleme modalı sesli uyarı versin"] Modal açılınca 3 notalık kısa zil çalar, modal açık kaldıkça 20 sn'de bir tekrarlanır
      (en çok 6 kez). Web Audio kullanılır (yayının sesinden bağımsız); tarayıcı otomatik sesi engellerse ilk tuş/dokunuşta açılır. */
+  /* Ses sistemi Galatasaray sürprizindekiyle aynı mantık (engellenmesin diye): 1) tarayıcının konuşma motoru (speechSynthesis, tr-TR)
+     2) yedek: Google TTS, no-referrer'lı gizli iframe içindeki <audio> ile  3) Web Audio zili.  İlk dokunuş/tuşta ses motoru sessiz
+     bir dosyayla "ısıtılır" (autoplay izni); hepsi engellenirse ilk dokunuşta bir kez daha çalınır. Konuşurken yayın sesi kısılır. */
   var actx=null, chimeT=0, chimeN=0, chimePending=false;
+  var SIL='data:audio/wav;base64,UklGRnQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YVAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==';
+  var SAYTXT='Güncelleme var. Yenilemek için Yenile\'ye bas.';
+  var sFrm=null, sFrameReady=false, sAud=null, sUtt=null, sPrimed=false, sVoices=[], sDuck=null, sSpoke=false, sGen=0;
+  function mkFrame(){
+    try{
+      if(sFrm) return;
+      sFrm=document.createElement('iframe'); sFrm.setAttribute('aria-hidden','true'); sFrm.setAttribute('allow','autoplay'); sFrm.tabIndex=-1;
+      sFrm.style.cssText='position:fixed;left:-10px;top:-10px;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+      sFrm.onload=function(){ sFrameReady=true; };
+      sFrm.srcdoc='<!doctype html><meta name="referrer" content="no-referrer"><title>.</title>';
+      (document.body||document.documentElement).appendChild(sFrm);
+    }catch(e){}
+  }
+  setTimeout(mkFrame,1500);
+  function getAud(){
+    if(!sAud){
+      try{ if(sFrameReady&&sFrm&&sFrm.contentWindow&&sFrm.contentWindow.Audio){ sAud=new sFrm.contentWindow.Audio(); } }catch(e){ sAud=null; }
+      if(!sAud) sAud=new Audio();
+      sAud.preload='auto'; try{ sAud.setAttribute('playsinline',''); }catch(e){}
+    }
+    return sAud;
+  }
+  function primeVoices(){ try{ if(window.speechSynthesis) sVoices=speechSynthesis.getVoices()||[]; }catch(e){} }
+  try{ if(window.speechSynthesis){ primeVoices(); speechSynthesis.onvoiceschanged=primeVoices; } }catch(e){}
+  function trVoice(){
+    if(!sVoices.length) primeVoices();
+    var best=null, bs=-99;
+    for(var i=0;i<sVoices.length;i++){
+      var vv=sVoices[i]; if(!/^tr(-|_|$)/i.test(vv.lang||'')) continue;
+      var n=vv.name||'', sc=0;
+      if(/google/i.test(n)) sc+=3; if(/natural|online|neural/i.test(n)) sc+=2; if(vv.localService===false) sc+=1;
+      if(sc>bs){ bs=sc; best=vv; }
+    }
+    return best;
+  }
+  function primeAudio(){
+    if(sPrimed) return; sPrimed=true;
+    try{ var a=getAud(); a.src=SIL; var pr=a.play(); if(pr&&pr.then) pr.then(function(){ try{ if(!sSpoke) a.pause(); }catch(e){} }).catch(function(){ sPrimed=false; }); }catch(e){ sPrimed=false; }
+    try{ var c=audioCtx(); if(c&&c.state==='suspended') c.resume(); }catch(e){}
+    try{ primeVoices(); }catch(e){}
+  }
   function audioCtx(){
     try{ if(!actx){ var AC=window.AudioContext||window.webkitAudioContext; if(AC) actx=new AC(); } }catch(e){}
     return actx;
   }
-  function unlockAudio(){ var c=audioCtx(); try{ if(c&&c.state==='suspended') c.resume(); }catch(e){} if(chimePending&&document.getElementById('umit-upd')) chime(); }
+  function unlockAudio(){
+    primeAudio();
+    var c=audioCtx(); try{ if(c&&c.state==='suspended') c.resume(); }catch(e){}
+    if(chimePending&&document.getElementById('umit-upd')){ chimePending=false; chime(); }
+  }
   ['pointerdown','keydown','touchstart','click'].forEach(function(t){ window.addEventListener(t,unlockAudio,{capture:true,passive:true}); });
-  function chime(){
+  function duck(on){
+    try{
+      var v=document.getElementById('vid'); if(!v) return;
+      if(on){ if(!sDuck&&v.volume>0.05){ sDuck={from:v.volume,to:v.volume*0.2}; v.volume=sDuck.to; } }
+      else if(sDuck){ if(Math.abs(v.volume-sDuck.to)<0.001) v.volume=sDuck.from; sDuck=null; }
+    }catch(e){}
+  }
+  function stopSpeech(){
+    sGen++; duck(false);
+    try{ if(sUtt){ sUtt.onend=sUtt.onerror=sUtt.onstart=null; } sUtt=null; if(window.speechSynthesis) speechSynthesis.cancel(); }catch(e){}
+    try{ if(sAud){ sAud.onended=sAud.onerror=sAud.onplaying=null; sAud.pause(); } }catch(e){}
+  }
+  function speakAlert(){
+    stopSpeech(); var gen=sGen; sSpoke=false; var done=false, audioTried=false;
+    function end(){ if(done) return; done=true; duck(false); }
+    function blocked(){ if(!sSpoke&&gen===sGen) chimePending=true; end(); }
+    function tryAudio(n,alt){
+      if(gen!==sGen||done) return; audioTried=true;
+      var q=encodeURIComponent(SAYTXT);
+      var URLS=['https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=tr&q='+q,
+                'https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=tr&q='+q,
+                'https://translate.google.com/translate_tts?ie=UTF-8&client=gtx&tl=tr-TR&q='+q];
+      if(n>=URLS.length){ if(!alt){ tryAudio(0,true); return; } end(); return; }
+      var a=alt?new Audio():getAud(), started=false, gaveUp=false;
+      function next(){ if(gaveUp||started) return; gaveUp=true; a.onended=a.onerror=a.onplaying=null; try{ a.pause(); }catch(e){} tryAudio(n+1,alt); }
+      a.onplaying=function(){ if(gaveUp) return; started=true; sSpoke=true; try{ if(sUtt){ speechSynthesis.cancel(); } }catch(e){} };
+      a.onended=function(){ if(!gaveUp) end(); };
+      a.onerror=function(){ if(gaveUp) return; if(started) end(); else next(); };
+      try{
+        a.muted=false; a.volume=1; a.src=URLS[n]; a.load();
+        var pr=a.play();
+        if(pr&&pr.catch) pr.catch(function(err){ if(gaveUp||gen!==sGen) return; if(err&&err.name==='NotAllowedError'){ gaveUp=true; blocked(); } else next(); });
+      }catch(e){ next(); }
+      setTimeout(function(){ if(!started) next(); },4000);
+    }
+    function speak(attempt){
+      if(gen!==sGen||done) return;
+      try{
+        if(!window.speechSynthesis||!window.SpeechSynthesisUtterance){ tryAudio(0); return; }
+        if(!sVoices.length&&attempt<8){ primeVoices(); if(!sVoices.length){ setTimeout(function(){ speak(attempt+1); },150); return; } }
+        speechSynthesis.cancel();
+        var u=new SpeechSynthesisUtterance(SAYTXT); sUtt=u; u.lang='tr-TR';
+        var bv=trVoice(); if(bv) u.voice=bv; u.rate=0.96; u.volume=1;
+        u.onstart=function(){ sSpoke=true; try{ if(sAud){ sAud.onended=sAud.onerror=sAud.onplaying=null; sAud.pause(); } }catch(e){} };
+        u.onend=function(){ if(sUtt===u) end(); };
+        u.onerror=function(ev){ if(sUtt!==u) return; var er=ev&&ev.error; if(er==='not-allowed') tryAudio(0); else if(!sSpoke&&!audioTried) tryAudio(0); else end(); };
+        speechSynthesis.speak(u);
+        setTimeout(function(){ if(!sSpoke&&!audioTried&&!(window.speechSynthesis&&speechSynthesis.speaking)) tryAudio(0); },1800);   /* motor yuttu → ses dosyası */
+        setTimeout(function(){ try{ if(!sSpoke&&!speechSynthesis.speaking&&!speechSynthesis.pending&&sUtt===u) speechSynthesis.speak(u); }catch(e){} },250);   /* Samsung Internet */
+      }catch(e){ if(!audioTried) tryAudio(0); else end(); }
+    }
+    duck(true); speak(0);
+    setTimeout(function(){ if(gen===sGen) end(); },15000);   /* güvenlik: yayın sesi hep geri gelir */
+  }
+  function beep(){
     var c=audioCtx(); if(!c) return;
     try{ if(c.state==='suspended') c.resume(); }catch(e){}
-    if(c.state!=='running'){ chimePending=true; return; }
-    chimePending=false;
+    if(c.state!=='running') return;
     try{
       var t0=c.currentTime+0.02, notes=[784,988,1319];
       notes.forEach(function(f,i){
@@ -39507,8 +39608,13 @@ function tvKeyName(ev){
         o.connect(g); g.connect(c.destination); o.start(t); o.stop(t+0.34);
       });
     }catch(e){}
+  }
+  function chime(){
+    chimePending=false;
+    beep(); speakAlert();
     try{ if(navigator.vibrate) navigator.vibrate([120,80,120]); }catch(e){}
   }
+  window.__umitUpdChime=chime;
   function chimeLoop(){
     clearTimeout(chimeT);
     if(!document.getElementById('umit-upd')||++chimeN>6) return;
@@ -39529,6 +39635,7 @@ function tvKeyName(ev){
     yes.onclick=function(){ refresh(); };
     no.onclick=function(){ dismissed=sig; pendingSig=null; try{ sessionStorage.setItem(DKEY,sig); }catch(e){} close(); };
     keyFn=function(ev){
+      try{ unlockAudio(); }catch(e){}   /* modal tuşları başka dinleyicilere ulaşmaz: ses ısıtma/yeniden çalma burada tetiklenir */
       var k=ev.key,c=ev.keyCode;
       var back=k==='Escape'||k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Backspace'||c===4||c===27||c===8;
       var ok=k==='Enter'||k==='Select'||k==='OK'||k==='DPadCenter'||c===13||c===23||c===66;
