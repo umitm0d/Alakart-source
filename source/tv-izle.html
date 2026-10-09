@@ -20587,7 +20587,30 @@ async function vodProbeSource(rawUrl){
   };
   return Promise.all(targets.map(one));
 }
+/* [fix: "Xtream linkleri (mkv/mp4 film) açılmıyor" — log: resolver 1 tane 600sn'lik "segment"li sahte HLS playlist döndürüyor,
+   segment aslında düz MKV/MP4 baytları; hls.js bunu TS/fMP4 sanıp "fragParsingError" ile SONSUZ döngüde (her ~2.6 sn
+   recoverMediaError) takılıyordu.] Orijinal uzantı native konteyner (mkv/mp4/avi/mov/m4v/webm) ve playlist TEK segmentse,
+   segment URL'si hls.js'e değil doğrudan <video>'ya verilir (Chrome/WebView H.264+AAC MKV/MP4'ü kendisi oynatır, Range ile sarma çalışır).
+   Native de başarısız olursa mevcut zincir (vodFinalFallback → ... → harici oynatıcı önerisi) devreye girer. */
 function vodPlayHlsFromProbe(hlsUrl,originalUrl,vodOpts){
+  const nativeExt=/\.(mkv|mp4|avi|mov|m4v|webm)(\?|$)/i.test(String(originalUrl||''));
+  if(!nativeExt){ vodPlayHlsViaHlsJs(hlsUrl,originalUrl,vodOpts); return; }
+  const tok=vodDirectAttemptToken;
+  fetch(hlsUrl,{cache:'no-store'}).then(r=>r.text()).then(t=>{
+    if(tok!==vodDirectAttemptToken) return;   // kullanıcı başka içeriğe geçti
+    vodDebugLog('PLAYLIST içeriği (ilk 700 karakter): '+String(t).slice(0,700).replace(/\s+/g,' | '),'info');
+    const segs=String(t).split(/\r?\n/).map(x=>x.trim()).filter(x=>x&&x.charAt(0)!=='#');
+    const isHlsInHls=segs.length===1&&/\.m3u8(\?|$)/i.test(segs[0]);
+    if(segs.length===1&&!isHlsInHls){
+      let segUrl=segs[0]; try{ segUrl=new URL(segs[0],hlsUrl).href; }catch(e){}
+      vodDebugLog('tek segmentli sahte HLS + native konteyner ('+originalUrl.split('.').pop().split('?')[0]+') → segment <video> ile doğrudan deneniyor: '+segUrl,'info');
+      vodPlayDirectWithFallback(originalUrl,segUrl,3,false,vodOpts);
+    } else {
+      vodPlayHlsViaHlsJs(hlsUrl,originalUrl,vodOpts);
+    }
+  }).catch(()=>{ if(tok===vodDirectAttemptToken) vodPlayHlsViaHlsJs(hlsUrl,originalUrl,vodOpts); });
+}
+function vodPlayHlsViaHlsJs(hlsUrl,originalUrl,vodOpts){
   // Tanı: resolver'ın döndürdüğü playlist'in ilk satırlarını loga yaz (segment türü/uzantısı görünsün).
   try{
     fetch(hlsUrl,{cache:'no-store'}).then(r=>r.text()).then(t=>{
@@ -20612,7 +20635,8 @@ function vodPlayHlsFromProbe(hlsUrl,originalUrl,vodOpts){
     if(!d.fatal)return;
     vodDebugLog('probe-HLS FATAL: type='+d.type+' details='+d.details,'error');
     if(settled && d.type===Hls.ErrorTypes.NETWORK_ERROR){ try{h.startLoad();}catch(e){} return; }
-    if(settled && d.type===Hls.ErrorTypes.MEDIA_ERROR){ try{h.recoverMediaError();}catch(e){} return; }
+    /* [fix: fragParsingError ile her ~2.6 sn sonsuz recoverMediaError döngüsü] en fazla 2 kez toparla, sonra zincire devam */
+    if(settled && d.type===Hls.ErrorTypes.MEDIA_ERROR && (h.__umitRec=(h.__umitRec||0)+1)<=2){ try{h.recoverMediaError();}catch(e){} return; }
     try{h.destroy();}catch(e){} if(hls===h)hls=null;
     vodFinalFallback(originalUrl,vodOpts);
   });
