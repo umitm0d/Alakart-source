@@ -44097,7 +44097,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     codeEl.textContent='······';
     code=null; secret=null; save(); pending={};
     try{ localStorage.removeItem('umitmod_paired_ok_v1'); }catch(e){}
-    newPairing().then(showPairing).catch(showErr);
+    newPairing().then(function(){ showPairing(); poll(); }).catch(showErr);   /* [fix] yeni kodla yoklama yeniden başlar (eskiden durmuş kalıyordu → telefon bağlanamıyordu) */
   }
 
   function poll(){
@@ -44106,7 +44106,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
       if(busy||!code||!secret||document.hidden) return; busy=true;
       post('/api/tv/poll',{code:code,secret:secret}).then(function(d){
         busy=false;
-        if(!d||!d.ok){ if(d&&(d.error==='BAD_SECRET'||d.error==='NOT_FOUND')){ code=null; secret=null; save(); try{ localStorage.removeItem('umitmod_paired_ok_v1'); }catch(e){} clearInterval(pollT); } return; }
+        if(!d||!d.ok){ if(d&&(d.error==='BAD_SECRET'||d.error==='NOT_FOUND')){ code=null; secret=null; save(); try{ localStorage.removeItem('umitmod_paired_ok_v1'); }catch(e){} clearInterval(pollT); if(overlay&&overlay.style.display==='flex') refreshCode(); } return; }   /* eşleşme penceresi açıksa kod otomatik yenilenir */
         /* [istek: "Giriş yaptıktan sonra modal ve ayarlar kapansın, telefondan seçilen kanal açılsın"] Telefon bağlanıp ilk komutu
            (liste isteği / kanal seçimi) yollayınca eşleşme penceresi ve Ayarlar kapanır; komutlar bundan sonra çalışır → seçilen kanal oynar. */
         if(d.cmds&&d.cmds.length){ try{ localStorage.setItem('umitmod_paired_ok_v1','1'); }catch(e){} }   /* telefon eşleşti → kumanda balonu görünür */
@@ -44306,30 +44306,82 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   }
 
   /* ───────── Durum / bağlantı ───────── */
+  /* [fix: "kod giriyorum bağlanmıyor, balon eski bağlı halinde kaldı, oturum ölmedi"]
+     KÖK NEDEN: connect() kodu doğrulamadan "bağlandı" sayıp umk_code'u kalıcı kaydediyordu; TV'deki kod/oturum ölünce (NOT_FOUND)
+     refresh() hatayı yalnızca yazıp sonsuza dek yoklamaya devam ediyordu → umk_code silinmiyor, balon hep "bağlı" görünüyor,
+     yeni kod da girilemiyordu. Artık: ölü oturum (NOT_FOUND vb.) algılanınca oturum tamamen kapatılır, kod doğrulanmadan kaydedilmez. */
+  var failSince=0, connTok=0;
+  function isDead(e){ return e==='NOT_FOUND'||e==='BAD_CODE'||e==='EXPIRED'||e==='BAD_SECRET'||e==='GONE'; }
+  function applyState(r){
+    failSince=0; lastState=r.data||{}; setDot(true); renderNow(); renderPls(); markPlaying();
+    var pa=(typeof lastState.pa==='number')?lastState.pa:null;
+    if(lastPa!=null&&pa!=null&&pa!==lastPa&&!listBusy) requestList(true);
+    if(pa!=null) lastPa=pa;
+  }
   function refresh(){
     if(!code) return Promise.resolve();
-    return api('/api/phone/get',{code:code,what:'state'}).then(function(r){
-      if(!r.ok){ lastState=null; setDot(false); $('sub').textContent=errText(r.error); renderNow(); return; }
-      lastState=r.data||{}; setDot(true); renderNow(); renderPls(); markPlaying();
-      var pa=(typeof lastState.pa==='number')?lastState.pa:null;
-      if(lastPa!=null&&pa!=null&&pa!==lastPa&&!listBusy) requestList(true);
-      if(pa!=null) lastPa=pa;
+    var c=code;
+    return api('/api/phone/get',{code:c,what:'state'}).then(function(r){
+      if(c!==code) return;   /* bu arada bağlantı kesildi / başka koda geçildi */
+      if(!r.ok){
+        if(isDead(r.error)){ disconnect('Oturum sona erdi. TV\'de yeni kodu alıp tekrar bağlan.'); return; }
+        if(!failSince) failSince=Date.now();
+        lastState=null; setDot(false); $('sub').textContent=errText(r.error); renderNow();
+        if(Date.now()-failSince>180000){ disconnect('TV yanıt vermiyor, bağlantı sonlandırıldı.'); try{ $('code').value=c; }catch(e){} }
+        return;
+      }
+      applyState(r);
     });
   }
   function connect(c){
-    code=(c||$('code').value||code||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,6);
-    if(code.length!==6){ toast('Kod 6 haneli olmalı.',3000,'err'); return; }
-    localStorage.setItem('umk_code',code); $('code').value=code;
-    showConnected(true); renderNow(); setTab('live'); refresh();
-    if(!timer) timer=setInterval(refresh,1500);
-    if(!listNames.length) requestList(false);
+    var nc=(typeof c==='string'?c:($('code').value||code||'')).toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,6);
+    if(nc.length!==6){ toast('Kod 6 haneli olmalı.',3000,'err'); return; }
+    var stored=''; try{ stored=localStorage.getItem('umk_code')||''; }catch(e){}
+    $('code').value=nc;
+    var tok=++connTok;
+    function start(){
+      clearInterval(timer); timer=0; failSince=0;
+      code=nc; try{ localStorage.setItem('umk_code',code); }catch(e){}
+      showConnected(true); renderNow(); setTab('live');
+      timer=setInterval(refresh,1500);
+      if(!listNames.length) requestList(false);
+    }
+    if(nc===stored&&nc===code&&timer){ showConnected(true); return; }   /* zaten bağlı: yeniden doğrulama gerekmez */
+    if(nc===stored){ start(); refresh(); return; }                      /* kayıtlı kod: hemen aç, ölüyse refresh() oturumu kapatır */
+    /* yeni girilen/okutulan kod: önce TV doğrulansın */
+    var b=$('bConn'), o=b.innerHTML; b.disabled=true; b.innerHTML=IC.refresh+'Bağlanıyor…'; $('sub').textContent='Bağlanıyor…';
+    api('/api/phone/get',{code:nc,what:'state'}).then(function(r){
+      b.disabled=false; b.innerHTML=o;
+      if(tok!==connTok) return;
+      if(!r.ok&&isDead(r.error)){
+        $('sub').textContent='Bağlı değil';
+        toast('Bu kod geçersiz ya da süresi dolmuş. TV\'de Ayarlar → Telefon kumandası\'ndan yeni kodu al.',5000,'err');
+        return;
+      }
+      start();
+      if(r.ok) applyState(r); else { $('sub').textContent=errText(r.error); }
+    });
   }
-  function disconnect(){
-    clearInterval(timer); timer=0; code=''; lastState=null; lastPa=null; stopVoice(); stopScan();
+  function disconnect(msg){
+    connTok++; clearInterval(timer); timer=0; failSince=0; code=''; lastState=null; lastPa=null; stopVoice(); stopScan();
     listNames=[]; lNos=[]; lCg=[]; lCats=[]; lCs=[]; lSet={}; catSel=null; listSig=''; plNames=[]; plSig=''; firstScroll=true;
-    localStorage.removeItem('umk_code'); $('code').value=''; showConnected(false);
+    try{ localStorage.removeItem('umk_code'); }catch(e){}
+    $('code').value=''; showConnected(false);
     try{ localStorage.removeItem('umitmod_paired_ok_v1'); }catch(e){}   /* Bağlantıyı kes → kumanda balonu kaybolur */
+    var bc=$('bConn'); if(bc) bc.disabled=false;
+    if(typeof msg==='string'&&msg) toast(msg,5000,'err');
   }
+  /* Panel kapalıyken bile eski/ölü kod kalmasın: balon yalnız canlı oturumda görünür */
+  function staleCheck(){
+    if(KMODE||!code||timer) return;
+    var c=code;
+    api('/api/phone/get',{code:c,what:'state'}).then(function(r){
+      if(code!==c||timer) return;
+      if(!r.ok&&isDead(r.error)){ code=''; try{ localStorage.removeItem('umk_code'); localStorage.removeItem('umitmod_paired_ok_v1'); }catch(e){} try{ $('code').value=''; }catch(e){} }
+    });
+  }
+  staleCheck(); setInterval(staleCheck,60000);
+  document.addEventListener('visibilitychange',function(){ if(!document.hidden) staleCheck(); });
 
   /* ───────── Kanal listesi · kategoriler · kayıtlı listeler ───────── */
   function requestList(expectChange){
@@ -44671,7 +44723,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   $('bConn').onclick=function(){ connect(); };
   $('code').addEventListener('keydown',function(e){ if(e.key==='Enter') connect(); });
   $('bScan').onclick=scan;
-  $('bDisc').onclick=disconnect;
+  $('bDisc').onclick=function(){ disconnect(); };
   $('mic').onclick=toggleVoice;
   $('pad').onclick=function(e){ var b=e.target.closest('button[data-a]'); if(!b) return; send(b.dataset.a,b.dataset.v?{v:+b.dataset.v}:null); };
   $('tabs').onclick=function(e){ var b=e.target.closest('button[data-t]'); if(b&&b.dataset.t!==tab) setTab(b.dataset.t); };
