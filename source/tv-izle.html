@@ -38039,7 +38039,8 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     if(!ch||(c.n&&norm(ch.name)!==c.n)){
       i=-1; for(var j=0;j<n;j++){ if(norm(channels[j].name)===c.n){ i=j; break; } }
     }
-    if(i>=0){ try{ try{ if(typeof mediaMode!=='undefined'&&mediaMode!=='live') setMediaMode('live'); }catch(_){} playIdx(i); A(c.k,1); }catch(e){ A(c.k,0,'hata'); P('remote-err','play-idx: '+(e&&e.message||e)); } }
+    if(i>=0){ try{ try{ if(typeof mediaMode!=='undefined'&&mediaMode!=='live') setMediaMode('live'); }catch(_){} playIdx(i); A(c.k,1); }catch(e){ var __ok=false; try{ __ok=(curIdx===i); }catch(_){}   /* [fix: "TV hatası: ... is not a function" kumandada takılı kalıyor] kanal zaten açıldıysa (curIdx==i) sonradan gelen yan hata kumandaya bildirilmez */
+      if(__ok){ A(c.k,1); try{ console.warn('play-idx yan hata:',e); }catch(_){} } else { A(c.k,0,'hata'); P('remote-err','play-idx: '+(e&&e.message||e)); } } }
     else{ A(c.k,0,'kanal-yok'); P('remote-err','play-idx: kanal bulunamadı · '+String(c.n||'').slice(0,60)); }
     sendState();
   }
@@ -38211,8 +38212,33 @@ setTimeout(inject,1500);setTimeout(inject,5000);
     return '';
   }
   /* Telefondan M3U liste ekleme (aynı alanlar addPl() ile eklenen listeyle aynı) */
+  /* [istek: "kumanda panelinde kanal adını yazıp değiştirebileyim"] Telefon 'ch-rename' ister; worker bilinmeyen komutu reddettiği için
+     'pl-add' taşıyıcısıyla (url=https://ch-rename.invalid/<yeni ad>, i=kanal sırası, n=eski ad) gelir. Boş ad = orijinale döndür.
+     TV İzle'deki "Kanal Adını Değiştir" ile aynı kayıt (chNames) kullanılır → kalıcıdır. */
+  function chRenameByCmd(c){
+    var nn=''; try{ nn=decodeURIComponent(String(c.url||'').replace(/^https:\/\/ch-rename\.invalid\//i,'')); }catch(e){}
+    nn=nn.replace(/\s+/g,' ').trim().slice(0,70);
+    var n=0; try{ n=channels.length; }catch(e){}
+    if(!n){ A(c.k,0,'liste-yok'); return; }
+    var want=norm(c.n||'');
+    function same(x){ var a=norm(x.name), L=Math.min(a.length,want.length,50); return a.slice(0,L)===want.slice(0,L); }
+    var i=+c.i, ch=channels[i];
+    if(!ch||(want&&!same(ch))){ i=-1; for(var j=0;j<n;j++){ if(same(channels[j])){ i=j; break; } } }
+    if(i<0){ A(c.k,0,'kanal-yok'); P('remote-err','ch-rename: kanal bulunamadı · '+want.slice(0,60)); return; }
+    ch=channels[i];
+    try{
+      var k=chKeyBase(ch), k2=chKeyNum(ch);
+      if(nn){ chNames[k]=nn; chNames[k2]=nn; ch.name=nn; }
+      else{ delete chNames[k]; delete chNames[k2]; ch.name=ch.__origName||ch.name; }
+      saveChNames(); try{ refreshChVirtVisible(); }catch(_){}
+      A(c.k,1);
+      try{ toast('📱 Kanal adı: '+ch.name,'ok'); }catch(_){}
+      sendList(); sendState();
+    }catch(e){ A(c.k,0,'hata'); P('remote-err','ch-rename: '+(e&&e.message||e)); }
+  }
   function plAddByCmd(c){
     var url=String(c.url||'').trim(), nm=String(c.n||'').trim().slice(0,60);
+    if(/^https:\/\/ch-rename\.invalid\//i.test(url)){ chRenameByCmd(c); return; }
     if(/^https:\/\/pl-del\.invalid\//i.test(url)){ plDelByCmd(c); return; }   /* eski worker'da pl-del yok: silme isteği pl-add ile taşınır */
     if(!/^https?:\/\//i.test(url)){ A(c.k,0,'url-gecersiz'); return; }
     try{
@@ -38274,7 +38300,14 @@ setTimeout(inject,1500);setTimeout(inject,5000);
       if(seenK[c.k]){ A(c.k,1,'dup'); return; }
       seenK[c.k]=1; if(++seenN>200){ seenK={}; seenN=0; seenK[c.k]=1; }
     }
-    if(c.a!=='list'&&c.a!=='vq'&&c.a!=='sinfo'&&c.a!=='key'){ try{ toast('📱 '+c.a+(c.n?' · '+c.n:''),'ch'); }catch(e){} }
+    /* [istek: "kanal değişince 'play-idx' toast'ı yerine kanalın (kullanıcının verdiği) adı yazsın"] */
+    if(c.a!=='list'&&c.a!=='vq'&&c.a!=='sinfo'&&c.a!=='key'&&!(c.a==='pl-add'&&/^https:\/\/(ch-rename|pl-del)\.invalid\//i.test(String(c.url||'')))){
+      try{
+        var __L={'ch+':'Sonraki kanal','ch-':'Önceki kanal','play':'Oynat / Duraklat','mute':'Sessiz','vol+':'Ses +','vol-':'Ses −','seek':'Sar','play-no':'Kanal '+(c.v!=null?c.v:'')};
+        var __t=(c.a==='play-idx'&&c.n)?String(c.n):(__L[c.a]||(c.a+(c.n?' · '+c.n:'')));
+        toast('📱 '+__t,'ch');
+      }catch(e){}
+    }
     if(c.a==='play-idx'){ playByCmd(c,0); return; }
     if(c.a==='pl-idx'){ plByCmd(c); return; }
     if(c.a==='cat-idx'||c.a==='cat+'||c.a==='cat-'){ catByCmd(c); return; }
@@ -44204,6 +44237,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     qr:'<svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5M8 12h8"/></svg>',
     plus:'<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
     paste:'<svg viewBox="0 0 24 24"><rect x="6" y="5" width="12" height="16" rx="2"/><path d="M9 5V4h6v1M9.5 11h5M9.5 15h5"/></svg>',
+    pencil:'<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/></svg>',
     kbd:'<svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M7 14h10"/></svg>'
   };
   var EQ='<div class="eq"><i></i><i></i><i></i><i></i></div>';
@@ -44285,7 +44319,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
       if(!r.ok && r.error==='BAD_ACTION' && a==='pl-del'){
         return api('/api/phone/cmd',{code:code,cmd:{a:'pl-add',url:'https://pl-del.invalid/x',i:cmd.i,n:cmd.n}}).then(function(r2){ if(!r2.ok) toast(errText(r2.error,a),4200,'err'); return r2; });
       }
-      if(!r.ok) toast(errText(r.error,a),4200,'err'); return r;
+      if(!r.ok) toast(errText(r.error,a),4200,'err'); else if(a!=='key'&&a!=='list'){ errAt=-1e9; try{ var __ex=root.querySelector('[data-errx]'); if(__ex) __ex.style.display='none'; }catch(_){} } return r;
     });
   }
   function setDot(on){ $('dot').className='dot'+(on?' live':''); }
@@ -44302,6 +44336,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   function nowBox(nm,sb,ex){
     return '<div class="row">'+EQ+'<div style="min-width:0;flex:1"><div class="nm">'+nm+'</div>'+(sb?'<div class="sb">'+sb+'</div>':'')+'</div></div>'+(ex||'');
   }
+  var errTxt='', errAt=0;
   function renderNow(){
     var n=$('now'), s=lastState; if(!n) return;
     if(!s){ root.classList.remove('pl'); n.innerHTML=nowBox('Bağlandı','Durum bekleniyor…'); return; }
@@ -44311,7 +44346,10 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     if(s.vod&&s.d) ex+='<div class="pg"><i style="width:'+Math.min(100,Math.round((s.t||0)/s.d*100))+'%"></i></div>';
     else ex+='<div class="vb"><i style="width:'+(s.m?0:Math.min(100,v))+'%"></i></div>';
     if(s.rx) ex+='<div class="ex '+(s.rx.st==='ok'?'ok':'warn')+'">'+(s.rx.st==='ok'?IC.check:IC.warn)+'<span>Son komut: '+esc(s.rx.a)+' — '+esc(RXT[s.rx.st]||s.rx.st)+'</span></div>';
-    if(s.err) ex+='<div class="ex err">'+IC.warn+'<span>TV hatası: '+esc(s.err)+'</span></div>';
+    /* [fix: "TV hatası kumandada takılı kalıyor, gitmiyor"] Hata yalnız ilk görüldüğü andan 8 sn sonuna kadar gösterilir; başarılı komutla ya da dokununca kapanır */
+    if(s.err){ if(s.err!==errTxt){ errTxt=s.err; errAt=Date.now(); } }
+    else{ errTxt=''; }
+    if(s.err&&Date.now()-errAt<8000) ex+='<div class="ex err" data-errx="1">'+IC.warn+'<span>TV hatası: '+esc(s.err)+'</span></div>';
     n.innerHTML=nowBox(esc(s.n||'—'),sb,ex);
     var bm=$('bMute'); if(bm) bm.classList.toggle('on',!!s.m);
     var pd=$('pad'); if(pd){ Array.prototype.forEach.call(pd.querySelectorAll('[data-a="seek"]'),function(b){ b.style.opacity=s.vod?'':'.4'; }); }
@@ -44491,7 +44529,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     var l=$('list'); if(!l) return; var q=($('q').value||'').trim().toLocaleLowerCase('tr'), out=[], i;
     if(!listNames.length){ l.innerHTML='<div class="emp">'+(listBusy?'Liste yükleniyor…':'Liste boş. Sağ üstteki yenile düğmesine bas.')+'</div>'; return; }
     for(i=0;i<listNames.length&&out.length<800;i++){
-      if(lShow(i,q)) out.push('<div data-i="'+i+'"><span class="no">'+lNo(i)+'</span><span class="nm2">'+esc(listNames[i])+'</span><span class="eq"><i></i><i></i><i></i></span></div>');
+      if(lShow(i,q)) out.push('<div data-i="'+i+'"><span class="no">'+lNo(i)+'</span><span class="nm2">'+esc(listNames[i])+'</span><span class="eq"><i></i><i></i><i></i></span><button class="ed" data-ed="'+i+'" aria-label="Adı değiştir">'+IC.pencil+'</button></div>');
     }
     l.innerHTML=out.join('')||'<div class="emp">Sonuç yok</div>';
     markPlaying();
@@ -44753,7 +44791,54 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   };
   $('pls').onclick=function(e){ var b=e.target.closest('button[data-p]'); if(b) changePl(+b.dataset.p); };
   $('lcats').onclick=function(e){ var b=e.target.closest('button[data-c]'); if(b) lSetCat(+b.dataset.c,true); };
-  $('list').onclick=function(e){ var r=e.target.closest('div[data-i]'); if(!r) return; var i=+r.dataset.i; send('play-idx',{i:i,n:listNames[i]}); };
+  $('list').onclick=function(e){ var ed=e.target.closest('button[data-ed]'); if(ed){ e.stopPropagation(); rnOpen(+ed.dataset.ed); return; } var r=e.target.closest('div[data-i]'); if(!r) return; var i=+r.dataset.i; send('play-idx',{i:i,n:listNames[i]}); };
+  /* ───────── Kanal adı değiştirme (kalem düğmesi) ───────── */
+  var rnI=-1, rnBox=null;
+  (function(){
+    var ks=document.createElement('style');
+    ks.textContent='#umkRoot #umk-list .ed{flex:0 0 auto;width:36px;height:36px;border-radius:12px;border:1px solid var(--bd);background:var(--s);display:grid;place-items:center;color:var(--t2);padding:0;margin-right:-4px}'+
+      '#umkRoot #umk-list .ed svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}'+
+      '#umkRoot #umk-list .ed:active{background:rgba(var(--ar),.26);color:var(--a)}'+
+      '#umk-rn{position:absolute;inset:0;z-index:50;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.66);padding:20px}'+
+      '#umk-rn .bx{width:min(100%,420px);background:#17110d;border:1px solid var(--bd);border-radius:22px;padding:18px;display:flex;flex-direction:column;gap:12px}'+
+      '#umk-rn h3{margin:0;font-size:17px;color:var(--t)}#umk-rn small{color:var(--t2);font-size:12px}'+
+      '#umk-rn input{height:48px;border-radius:14px;border:1px solid var(--bd);background:var(--s);color:var(--t);font-size:16px;padding:0 14px;outline:none}'+
+      '#umk-rn .rw{display:flex;gap:8px}#umk-rn .rw button{flex:1;height:46px;border-radius:14px;border:1px solid var(--bd);background:var(--s);color:var(--t);font-weight:700;font-size:14px}'+
+      '#umk-rn .rw button.pri{border:0;background:linear-gradient(135deg,var(--a),var(--b));color:#1a1200}';
+    document.head.appendChild(ks);
+  })();
+  function rnClose(){ if(rnBox) rnBox.style.display='none'; rnI=-1; }
+  function rnOpen(i){
+    if(!listNames[i]) return;
+    rnI=i;
+    if(!rnBox){
+      rnBox=document.createElement('div'); rnBox.id='umk-rn';
+      rnBox.innerHTML='<div class="bx"><h3>Kanal adını değiştir</h3><small id="umk-rnOld"></small><input id="umk-rnIn" maxlength="70" placeholder="Yeni kanal adı" autocomplete="off">'+
+        '<div class="rw"><button id="umk-rnX">İptal</button><button id="umk-rnR">Orijinal</button><button class="pri" id="umk-rnS">Kaydet</button></div></div>';
+      root.appendChild(rnBox);
+      rnBox.addEventListener('click',function(e){ if(e.target===rnBox) rnClose(); });
+      $('rnX').onclick=rnClose;
+      $('rnS').onclick=function(){ rnSend($('rnIn').value); };
+      $('rnR').onclick=function(){ rnSend(''); };
+      $('rnIn').addEventListener('keydown',function(e){ if(e.key==='Enter') rnSend($('rnIn').value); });
+    }
+    $('rnOld').textContent='Şu an: '+listNames[i]; $('rnIn').value=listNames[i];
+    rnBox.style.display='flex';
+    setTimeout(function(){ try{ $('rnIn').focus(); $('rnIn').select(); }catch(e){} },60);
+  }
+  function rnSend(v){
+    var i=rnI, old=listNames[i], nn=String(v||'').replace(/\s+/g,' ').trim().slice(0,70);
+    if(i<0||old==null) return;
+    if(nn&&nn===old){ rnClose(); return; }
+    rnClose();
+    /* worker bilinmeyen komutu reddediyor: kanıtlanmış 'pl-add' taşıyıcısı (bkz. pl-del) */
+    api('/api/phone/cmd',{code:code,cmd:{a:'pl-add',url:'https://ch-rename.invalid/'+encodeURIComponent(nn),i:i,n:String(old).slice(0,70)}}).then(function(r){
+      if(!r.ok){ toast(errText(r.error,'ch-rename'),4200,'err'); return; }
+      if(nn){ listNames[i]=nn; renderList(); }
+      toast(nn?'Kanal adı TV\'ye gönderildi':'Orijinal ad geri yükleniyor',2400);
+      setTimeout(function(){ requestList(false); },1200);
+    });
+  }
   $('q').oninput=renderList;
   $('bRef').onclick=function(){ requestList(false); toast('Liste isteniyor…',1800); };
   /* [istek: "Sanal klavye kullanmak istemediğimde telefonun kendi klavyesi çıkmıyor"] Arama kutusunun yanındaki düğme:
