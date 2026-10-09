@@ -12041,23 +12041,6 @@ window.xtPrefetchSeries=function(item){
   }catch(e){}
 };
 
-/* [istek: "Active yazısı Türkçe olsun, başlangıç ve bitiş tarihi de yazsın, detaylandır"] Xtream user_info → Türkçe, okunur alanlar. */
-function xtAcctFmt(ui,si){
-  ui=ui||{}; si=si||{};
-  const stMap={active:'Aktif',expired:'Süresi doldu',disabled:'Devre dışı',banned:'Yasaklı'};
-  const raw=String(ui.status||'');
-  const st=stMap[raw.toLowerCase()]||raw||'—';
-  const cls=/^active$/i.test(raw)?'ok':(/^expired$/i.test(raw)?'err':'warn');
-  const toD=ts=>{ const n=parseInt(ts,10); if(!n) return null; const d=new Date(n*1000); return isNaN(d.getTime())?null:d; };
-  const D=d=>d.toLocaleDateString('tr-TR',{day:'2-digit',month:'2-digit',year:'numeric'});
-  const start=toD(ui.created_at), end=toD(ui.exp_date);
-  let left='';
-  if(end){ const days=Math.ceil((end.getTime()-Date.now())/86400000); left=days>=0?(days+' gün kaldı'):(Math.abs(days)+' gün önce doldu'); }
-  const maxConn=parseInt(ui.max_connections,10)||0, active=parseInt(ui.active_cons,10)||0;
-  const fm=Array.isArray(ui.allowed_output_formats)?ui.allowed_output_formats.map(x=>String(x).toUpperCase()).join(', '):'';
-  return {st,cls,start:start?D(start):'—',end:end?D(end):'Süresiz',left,maxConn,active,
-    trial:String(ui.is_trial)==='1',fm,hostTxt:si.url?(si.url+(si.port?':'+si.port:'')):''};
-}
 /* "Hesabı Kontrol Et" — kullanıcı bilgisini çekip aktif/maksimum eşzamanlı
    bağlantı sayısını (kaç kişi ile sınırlı) ve hesap durumunu gösterir. */
 async function checkXtream(){
@@ -12079,21 +12062,24 @@ async function checkXtream(){
       throw new Error('Giriş başarısız: '+(ui.status||'yetkisiz'));
     }
 
-    const A=xtAcctFmt(ui,data.server_info);
-    const maxConn=A.maxConn, active=A.active;
+    const maxConn=parseInt(ui.max_connections,10)||0;
+    const active=parseInt(ui.active_cons,10)||0;
+    const status=ui.status||'—';
+    const statusCls=status==='Active'?'ok':(status==='Expired'?'err':'warn');
     const pct=maxConn>0?Math.min(100,Math.round(active/maxConn*100)):0;
-    const row=(l,v,c)=>`<div class="xt-info-row"><span class="xt-info-lbl">${l}</span><span class="xt-info-val ${c||''}">${e(v)}</span></div>`;
+
+    let expTxt='Süresiz';
+    if(ui.exp_date&&ui.exp_date!=='0'&&ui.exp_date!==0){
+      const d=new Date(parseInt(ui.exp_date,10)*1000);
+      if(!isNaN(d)) expTxt=d.toLocaleDateString('tr-TR');
+    }
+
     info.innerHTML=`
       <div class="xt-info-card">
-        ${row('Durum',A.st,A.cls)}
-        ${row('Hesap Türü',A.trial?'Deneme':'Tam hesap',A.trial?'warn':'')}
+        <div class="xt-info-row"><span class="xt-info-lbl">Durum</span><span class="xt-info-val ${statusCls}">${e(status)}</span></div>
         <div class="xt-info-row"><span class="xt-info-lbl">Eşzamanlı Bağlantı</span><span class="xt-info-val ${active>=maxConn&&maxConn>0?'warn':'ok'}">${active} / ${maxConn||'∞'} kişi</span></div>
         <div class="xt-conn-bar"><div class="xt-conn-fill" style="width:${pct}%"></div></div>
-        ${row('Başlangıç Tarihi',A.start)}
-        ${row('Bitiş Tarihi',A.end)}
-        ${A.left?row('Kalan Süre',A.left,/önce/.test(A.left)?'err':'')+'':''}
-        ${A.fm?row('Formatlar',A.fm):''}
-        ${A.hostTxt?row('Sunucu',A.hostTxt):''}
+        <div class="xt-info-row"><span class="xt-info-lbl">Bitiş Tarihi</span><span class="xt-info-val">${e(expTxt)}</span></div>
       </div>`;
     info.style.display='flex';
     info.style.flexDirection='column';
@@ -13403,7 +13389,7 @@ async function refreshActivePl(){
    şeklinde eşzamanlı bağlantı rozeti ekler; M3U listelerde gizli kalır. */
 async function updSrcConnBadge(pl){
   const badge=document.getElementById('srcconn');
-  if(!pl.xtream){badge.style.display='none';window.__xtAcct=null;return;}
+  if(!pl.xtream){badge.style.display='none';return;}
   badge.style.display='inline-block';
   badge.textContent='…';
   try{
@@ -13413,7 +13399,6 @@ async function updSrcConnBadge(pl){
     xtRememberServerInfo(pl.xtream.host,data.server_info,ui);
     const maxConn=parseInt(ui.max_connections,10)||0;
     const active=parseInt(ui.active_cons,10)||0;
-    window.__xtAcct={ui:ui,si:data.server_info,name:pl.name||pl.xtream.user,user:pl.xtream.user,host:pl.xtream.host};
     badge.textContent=active+'/'+(maxConn||'∞')+' kişi';
     badge.style.color=(maxConn>0&&active>=maxConn)?'#ef4444':'';
   }catch(x){ badge.style.display='none'; }
@@ -41300,7 +41285,9 @@ html.tv-device .chi.grid .chi-act-btn:focus-visible{transform:scale(1.55);z-inde
   /* ---- Kanal kartı buton bilgi toast'ı: tek öğe, yalnız odak değişince 1 kez konumlanır ---- */
   var tip=null,tipT=0,LBL={drag:'Sırala',recdel:'Son izlenenlerden sil',rename:'Yeniden adlandır',catpick:'Kategoriye ekle',epg:'Yayın rehberi (EPG)',fav:'Favori'};
   function hideTip(){if(tip)tip.style.display='none';clearTimeout(tipT);}
-  function chiActShow(b,ms){
+  document.addEventListener('focusin',function(ev){
+    var b=ev.target;
+    if(!b||!b.classList||!b.classList.contains('chi-act-btn')||!document.documentElement.classList.contains('tv-device'))return;
     var act=b.getAttribute('data-act'),label=LBL[act]||b.getAttribute('title')||'';
     if(act==='fav')label=b.classList.contains('on')?'Favoriden çıkar':'Favoriye ekle';
     var chi=b.closest('.chi'),nm=chi&&chi.querySelector('.chi-nm'),name=nm?nm.textContent.trim():'';
@@ -41314,18 +41301,7 @@ html.tv-device .chi.grid .chi-act-btn:focus-visible{transform:scale(1.55);z-inde
     var x=Math.max(8,Math.min(window.innerWidth-tw-8,r.left+r.width/2-tw/2));
     var y=r.top-th-18; if(y<8)y=r.bottom+18;
     tip.style.transform='translate('+Math.round(x)+'px,'+Math.round(y)+'px)';
-    clearTimeout(tipT);tipT=setTimeout(hideTip,ms||3400);
-  }
-  document.addEventListener('focusin',function(ev){
-    var b=ev.target;
-    if(!b||!b.classList||!b.classList.contains('chi-act-btn')||!document.documentElement.classList.contains('tv-device'))return;
-    chiActShow(b);
-  },true);
-  /* [istek: "Alt Butonlar tikliyken dokunmatikte de bilgi toast'ı açılsın (şimdilik sadece kumanda için var)"] */
-  document.addEventListener('click',function(ev){
-    var b=ev.target&&ev.target.closest&&ev.target.closest('.chi-act-btn');
-    if(!b||!b.closest('#chlist')||window.__chActNavOff||document.documentElement.classList.contains('tv-device'))return;
-    setTimeout(function(){ chiActShow(b,2400); },30);   /* uygulamanın kendi tık işlemi (fav durumu vb.) bittikten sonra etiketi oku */
+    clearTimeout(tipT);tipT=setTimeout(hideTip,3400);
   },true);
   document.addEventListener('focusout',function(ev){if(ev.target&&ev.target.classList&&ev.target.classList.contains('chi-act-btn'))hideTip();},true);
 })();
@@ -45751,56 +45727,6 @@ html.tv-device:not(.fs-fallback):not(.vod-skin) #app:not(:-webkit-full-screen) #
   };
   document.addEventListener('fullscreenchange',ui); document.addEventListener('webkitfullscreenchange',ui);
   ui();
-})();
-</script>
-<style id="umitXtPopCss">
-#xtAcctPop{position:fixed;z-index:2147483000;left:8px;top:60px;max-width:min(92vw,340px);min-width:240px;display:none;
-  background:var(--bg2,#1a1a1a);color:var(--text,#fff);border:1px solid var(--bord2,rgba(255,255,255,.25));border-radius:14px;
-  padding:12px 14px;box-shadow:0 14px 40px rgba(0,0,0,.6);font-size:.82rem;pointer-events:none;}
-#xtAcctPop.show{display:block;}
-#xtAcctPop .xp-h{font-weight:800;margin-bottom:8px;display:flex;justify-content:space-between;gap:10px;align-items:center;}
-#xtAcctPop .xp-r{display:flex;justify-content:space-between;gap:12px;padding:3px 0;}
-#xtAcctPop .xp-l{color:var(--text2,#9ca3af);}
-#xtAcctPop .xp-v{font-weight:700;font-family:'JetBrains Mono',monospace;text-align:right;}
-#xtAcctPop .ok{color:var(--green,#22c55e);} #xtAcctPop .warn{color:#f59e0b;} #xtAcctPop .err{color:#ef4444;}
-</style>
-<script id="umitXtPop">
-/* [istek: "Üstte (kaynak adı/kişi rozeti) kumanda ve dokunmatik ile üzerine gelince Xtream hesap detaylarını göstersin"]
-   Fare: üzerine gelince · Kumanda: odak gelince · Dokunmatik: "0/1 kişi" rozetine dokununca (kaynak adına dokunmak eskisi gibi kurulum ekranını açar). */
-(function(){
-  var pop=null,hideT=0;
-  function esc(x){ return String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
-  function row(l,v,c){ return '<div class="xp-r"><span class="xp-l">'+esc(l)+'</span><span class="xp-v '+(c||'')+'">'+esc(v)+'</span></div>'; }
-  function hide(){ clearTimeout(hideT); if(pop) pop.classList.remove('show'); }
-  function show(auto){
-    var d=window.__xtAcct; if(!d||typeof xtAcctFmt!=='function') return;
-    var A=xtAcctFmt(d.ui,d.si);
-    if(!pop){ pop=document.createElement('div'); pop.id='xtAcctPop'; document.body.appendChild(pop); }
-    pop.innerHTML='<div class="xp-h"><span>Xtream hesabı</span><span class="'+A.cls+'">'+esc(A.st)+'</span></div>'+
-      row('Kullanıcı',d.user||'')+
-      row('Hesap türü',A.trial?'Deneme':'Tam hesap',A.trial?'warn':'')+
-      row('Bağlantı',A.active+' / '+(A.maxConn||'∞')+' kişi',(A.maxConn>0&&A.active>=A.maxConn)?'warn':'ok')+
-      row('Başlangıç',A.start)+row('Bitiş',A.end)+(A.left?row('Kalan süre',A.left,/önce/.test(A.left)?'err':''):'')+
-      (A.fm?row('Formatlar',A.fm):'')+(A.hostTxt?row('Sunucu',A.hostTxt):'');
-    var src=document.querySelector('#topbar .tb-src'); var r=src?src.getBoundingClientRect():{left:8,bottom:50};
-    pop.classList.add('show');
-    var w=pop.offsetWidth; pop.style.left=Math.max(8,Math.min(window.innerWidth-w-8,r.left))+'px'; pop.style.top=Math.round(r.bottom+8)+'px';
-    clearTimeout(hideT); if(auto) hideT=setTimeout(hide,auto);
-  }
-  function init(){
-    var src=document.querySelector('#topbar .tb-src'), badge=document.getElementById('srcconn');
-    if(!src) return;
-    src.addEventListener('mouseenter',function(){ if(window.matchMedia&&matchMedia('(hover:hover)').matches) show(0); });
-    src.addEventListener('mouseleave',hide);
-    src.addEventListener('focus',function(){ show(7000); });      /* kumanda (D-pad) odağı */
-    src.addEventListener('blur',hide);
-    if(badge) badge.addEventListener('click',function(ev){        /* dokunmatik */
-      if(!window.__xtAcct) return; ev.stopPropagation();
-      if(pop&&pop.classList.contains('show')) hide(); else show(6000);
-    });
-    document.addEventListener('click',function(ev){ if(!(ev.target.closest&&ev.target.closest('#srcconn'))) hide(); },true);
-  }
-  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init); else init();
 })();
 </script>
 </body>
