@@ -1707,7 +1707,7 @@ window.__umitPatchHlsLite=function(){
             if(hi<0) hi=lo;
             var cfg=inst.config||{}, live=!cfg.vodSeekFriendly;
             var fs=!!(document.fullscreenElement||document.webkitFullscreenElement)||document.documentElement.classList.contains('fs-fallback');
-            var low=live&&!fs&&window.__umitSmallLow!==false;
+            var low=live&&!fs&&window.__umitSmallLow===true;   /* [istek: "internet izin veriyorsa çözünürlükten taviz verme"] küçük ekranda da en yüksek seviye; eski 'küçükte en düşük' davranışı için: window.__umitSmallLow=true */
             var tgt=low?lo:hi;
             inst.autoLevelCapping=tgt;
             try{ if(low&&inst.nextLoadLevel>tgt) inst.nextLoadLevel=tgt; }catch(e){}
@@ -1830,6 +1830,8 @@ window.__umitPatchHlsLite=function(){
         if(wantHigh(cfg)){
           if(c===cfg){ c={}; for(var k1 in (cfg||{})) c[k1]=cfg[k1]; }
           c.capLevelToPlayerSize=false; c.capLevelOnFPSDrop=false; c.startLevel=-1;   /* küçük oynatıcı = SD ve kare kaybında kalıcı düşüş artık yok; seviyeyi politika yönetir */
+          /* hız yettiği anda hızlı yüksel: tahmin başlangıcı kayıtlı hızdan, yukarı geçiş çarpanı yüksek (hafif modda da) */
+          try{ if(window.__umitFastUp!==false){ if(!(c.abrEwmaDefaultEstimate>0)) c.abrEwmaDefaultEstimate=savedBw()||3000000; c.abrBandWidthFactor=Math.max(c.abrBandWidthFactor||0,0.9); c.abrBandWidthUpFactor=Math.max(c.abrBandWidthUpFactor||0,0.85); } }catch(e){}
         }
       }catch(e){}
       var inst=new H(c);
@@ -45466,17 +45468,41 @@ html.tv-device #sidebar .catbtn,html.umit-fs-on #sidebar .catbtn{min-width:0!imp
 /* Kategori adı sığmıyorsa yazı, kutuya oranlanarak küçülür (alt sınır 6px); ad hiçbir zaman ikinci satıra düşmez.
    A+/A− (resize), tam ekran/liste açılışı (html sınıfı) ve kategori değişimlerinde yeniden hesaplanır. */
 (function(){
-  var tm=0;
+  var tm=0, lastSig='';
+  /* [fix: "Hiremco'da arayüz aşırı donuyor"] Eski fit() her kategori için yaz→oku→yaz döngüsüyle (her öğede en çok 12 kez) ZORUNLU layout
+     tetikliyordu ve <html> sınıf/stil değişiminde (tam ekran, izleme modu, sessiz mod… çok sık) her seferinde baştan çalışıyordu:
+     150 kategoride tek değişim = 50-120 ms uzun görev. Şimdi: (1) ölçüler (kategori sayısı, adlar, kapsayıcı genişlikleri, yazı ölçeği)
+     değişmediyse hiç çalışmaz, (2) okuma ve yazma aşamaları ayrılır (tek layout), (3) doğrulama turları toplu yapılır. */
+  function sig(els){
+    var tl=0, i, sb=document.getElementById('sidebar'), mc=document.getElementById('mob-cats'), cl=document.getElementById('sidebar-catlist'), fsv='';
+    try{ fsv=getComputedStyle(document.documentElement).getPropertyValue('--umit-fs'); }catch(e){}
+    for(i=0;i<els.length;i++) tl+=(els[i].textContent||'').length;
+    var w0=0; for(i=0;i<els.length&&i<3;i++) w0+=els[i].clientWidth;
+    return els.length+'|'+tl+'|'+w0+'|'+(sb?sb.clientWidth:0)+'|'+(mc?mc.clientWidth:0)+'|'+(cl?cl.clientWidth:0)+'|'+fsv+'|'+window.innerWidth;
+  }
   function fit(){
-    var els=document.querySelectorAll('.catbtn .cl');
-    for(var i=0;i<els.length;i++) els[i].style.fontSize='';
-    for(var j=0;j<els.length;j++){
-      var el=els[j]; if(!el.clientWidth) continue;
-      if(el.scrollWidth<=el.clientWidth+0.5) continue;
-      var fs=parseFloat(getComputedStyle(el).fontSize)||12;
-      var nf=Math.max(6,Math.floor(fs*el.clientWidth/el.scrollWidth*2)/2);
-      el.style.fontSize=nf+'px';
-      var n=0; while(el.scrollWidth>el.clientWidth+0.5&&nf>6&&n++<12){ nf-=0.5; el.style.fontSize=nf+'px'; }
+    var els=document.querySelectorAll('.catbtn .cl'), i, j, el;
+    if(!els.length){ lastSig=''; return; }
+    var sg=sig(els); if(sg===lastSig) return; lastSig=sg;
+    /* 1) yaz: eski küçültmeleri temizle (yalnız ayarlı olanlar) */
+    for(i=0;i<els.length;i++) if(els[i].style.fontSize) els[i].style.fontSize='';
+    /* 2) oku: hiç yazı yapmadan tüm ölçüler tek layout ile */
+    var work=[];
+    for(j=0;j<els.length;j++){
+      el=els[j]; var cw=el.clientWidth; if(!cw) continue;
+      var sw=el.scrollWidth; if(sw<=cw+0.5) continue;
+      work.push({el:el,cw:cw,sw:sw,fs:0});
+    }
+    if(!work.length) return;
+    for(j=0;j<work.length;j++) work[j].fs=parseFloat(getComputedStyle(work[j].el).fontSize)||12;
+    /* 3) yaz: oranla hesaplanan boyutu hepsine uygula */
+    for(j=0;j<work.length;j++){ var w=work[j]; w.nf=Math.max(6,Math.floor(w.fs*w.cw/w.sw*2)/2); w.el.style.fontSize=w.nf+'px'; }
+    /* 4) doğrula: her tur tek layout; hâlâ taşanlar 0,5 px küçülür (en çok 12 tur, eski davranışla aynı sınır) */
+    for(var round=0; round<12 && work.length; round++){
+      var still=[];
+      for(j=0;j<work.length;j++){ var x=work[j]; if(x.nf>6 && x.el.scrollWidth>x.el.clientWidth+0.5) still.push(x); }
+      for(j=0;j<still.length;j++){ still[j].nf-=0.5; still[j].el.style.fontSize=still[j].nf+'px'; }
+      work=still;
     }
   }
   function soon(){ clearTimeout(tm); tm=setTimeout(function(){ requestAnimationFrame(fit); },120); }
