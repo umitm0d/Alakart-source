@@ -25,7 +25,7 @@
   var off=/[?&#]lowend=0/i.test(qs)||ls('umit_lowend')==='0';
   var on=/[?&#]lowend=1/i.test(qs)||ls('umit_lowend')==='1';
   var low=!off&&(on||boxUa||weak);
-  window.__umitLowEnd=low;
+  window.__umitLowEnd=low; window.__umitBoxUa=!!(boxUa&&!off);
   window.umitLowEndInfo=function(){ return {lowEnd:low,cores:cores,mem:mem,boxUa:boxUa,weak:!!weak,maxH:window.__umitLiteMaxH||null,shedding:Date.now()<shedUntil,quiet:!!window.__umitQuiet}; };
   var shedUntil=0;
   if(!low) return;
@@ -38471,7 +38471,7 @@ setTimeout(inject,1500);setTimeout(inject,5000);
   }
   try{
     var hc=navigator.hardwareConcurrency, dm=navigator.deviceMemory;
-    if(forced===true||(hc&&hc<=2)||(dm&&dm<=1)){ go(); return; }
+    if(forced===true||window.__umitBoxUa||(hc&&hc<=2)||(dm&&dm<=1)){ go(); return; }
   }catch(e){}
   function panelVisible(){
     try{
@@ -44173,6 +44173,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   }
   function start(){
     if(S.on) return;
+    collectDev(true);   /* tek seferlik anlık okuma (kayıt süresine dahil değil) */
     reset(); S.on=true; S.t0=now(); S.lastStop=0;
     log('kayıt başladı');
     rafId=requestAnimationFrame(tick);
@@ -44182,9 +44183,63 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     S.on=false; S.lastStop=now(); cancelAnimationFrame(rafId);
     log('kayıt durduruldu');
   }
+
+  /* [istek: "cihaz bilgisi Performans Kaydı bölümünde gözüksün, otomatik alsın, kendini durdursun, kasmasın"]
+     TEK SEFERLİK anlık okuma: zamanlayıcı/gözlemci/olay dinleyicisi YOK. Sayfa açıldıktan ~5 sn sonra boşta bir kez toplanır
+     (yayın oynuyorsa GPU adı için WebGL açılmaz), kayıt başlatılırken/pencere açılırken/kaydedilirken bir kez tazelenir.
+     Metin DEV.text içinde önbellekte durur; ekran yenilemeleri sadece bu hazır metni basar. */
+  var DEV={text:'',gpu:'',st:null};
+  function cdc(t){ try{ return (window.MediaSource&&MediaSource.isTypeSupported(t))?'✓':'✗'; }catch(e){ return '?'; } }
+  function collectDev(allowGpu){
+    try{
+      var n=navigator, c=n.connection||{}, d=document.documentElement, ua=n.userAgent||'';
+      if(!DEV.st){
+        var a=/Android\s([\d.]+)/i.exec(ua), ch=/Chrome\/([\d.]+)/i.exec(ua), md=/;\s*([^;)]+?)\s+Build\//i.exec(ua);
+        DEV.st=[
+          'CİHAZ: '+(md?md[1]:'?')+'   Android '+(a?a[1]:'?')+'   WebView/Chrome '+(ch?ch[1]:'?'),
+          'CPU çekirdek: '+(n.hardwareConcurrency||'?')+'   RAM(deviceMemory): '+(n.deviceMemory||'?')+' GB   dokunmatik: '+(n.maxTouchPoints||0),
+          'Ekran: '+screen.width+'x'+screen.height+'   pencere: '+innerWidth+'x'+innerHeight+'   DPR: '+(window.devicePixelRatio||1),
+          'Codec (MSE): H264 '+cdc('video/mp4; codecs="avc1.640028"')+'  H264@5.1 '+cdc('video/mp4; codecs="avc1.640033"')+'  HEVC '+cdc('video/mp4; codecs="hvc1.1.6.L120.90"')+'  VP9 '+cdc('video/webm; codecs="vp9"')+'  AV1 '+cdc('video/mp4; codecs="av01.0.05M.08"')+'  AAC '+cdc('audio/mp4; codecs="mp4a.40.2"')+'  AC3 '+cdc('audio/mp4; codecs="ac-3"')+'  EAC3 '+cdc('audio/mp4; codecs="ec-3"'),
+          'hls.js: '+((window.Hls&&Hls.version)||'?')+'   mpegts.js: '+(window.mpegts?'var':'yok')+'   UA: '+ua
+        ];
+      }
+      if(allowGpu&&!DEV.gpu){
+        try{
+          var cv=document.createElement('canvas'), gl=cv.getContext('webgl')||cv.getContext('experimental-webgl');
+          if(gl){ var e=gl.getExtension('WEBGL_debug_renderer_info'); DEV.gpu=e?gl.getParameter(e.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER); var lc=gl.getExtension('WEBGL_lose_context'); if(lc) lc.loseContext(); }
+        }catch(x){}
+        if(!DEV.gpu) DEV.gpu='okunamadı';
+      }
+      var v=document.getElementById('vid'), q=null, L=[];
+      try{ q=v&&v.getVideoPlaybackQuality&&v.getVideoPlaybackQuality(); }catch(x){}
+      var cls=[]; ['perf-lite','umit-lite','umit-lowend','umit-calm','ch-ultra','tv-device','umit-quiet','fs-fallback'].forEach(function(k){ if(d.classList.contains(k)) cls.push(k); });
+      var lo=null; try{ lo=window.umitLowEndInfo&&window.umitLowEndInfo(); }catch(x){}
+      var heap=''; try{ if(performance.memory) heap='   JS heap: '+Math.round(performance.memory.usedJSHeapSize/1048576)+'/'+Math.round(performance.memory.jsHeapSizeLimit/1048576)+' MB'; }catch(x){}
+      var dom=0; try{ dom=d.getElementsByTagName('*').length; }catch(x){}
+      var bw=''; try{ var b=parseFloat(localStorage.getItem('umit_bw')); if(b>0) bw='   kayıtlı hız: '+(b/1e6).toFixed(1)+' Mbps'; }catch(x){}
+      L.push('GPU: '+(DEV.gpu||'(kayıt başlayınca/pencere açılınca okunur)'));
+      L.push('Ağ: '+(c.effectiveType||'?')+'   downlink: '+(c.downlink||'?')+' Mbps   rtt: '+(c.rtt||'?')+' ms'+bw);
+      L.push('Mod sınıfları: '+(cls.join(' ')||'(yok)')+(lo?('   düşük-cihaz: '+(lo.lowEnd?'EVET':'hayır')+(lo.boxUa?' (kutu UA)':'')):''));
+      L.push('DOM: '+dom+' düğüm'+heap);
+      L.push('Video: '+(v&&v.videoWidth?(v.videoWidth+'x'+v.videoHeight):'—')+(q?('   kare: '+q.totalVideoFrames+'   düşen: '+q.droppedVideoFrames):''));
+      DEV.text='── CİHAZ BİLGİSİ ('+new Date().toLocaleTimeString()+') ──\n'+DEV.st.join('\n')+'\n'+L.join('\n');
+      try{ localStorage.setItem('umit_devinfo',DEV.text.slice(0,3000)); }catch(x){}
+      window.__umitDevInfo=DEV.text;
+    }catch(e){ if(!DEV.text) DEV.text='Cihaz bilgisi okunamadı'; }
+  }
+  /* otomatik: sayfa açıldıktan sonra boşta bir kez; sonra kendini bırakır */
+  (function(){
+    function auto(){
+      var v=document.getElementById('vid'); collectDev(!(v&&!v.paused));
+      /* TV telefon kumandasına bağlıysa bilgi bir kez otomatik "Kayıtlar" bölümüne gider; bağlı değilse sessizce geçer (tekrar deneme/zamanlayıcı yok) */
+      try{ if(typeof window.umitPerfUpload==='function') Promise.resolve(window.umitPerfUpload('',DEV.text,'cihaz-bilgisi')).catch(function(){}); }catch(e){}
+    }
+    function plan(){ setTimeout(function(){ if(window.requestIdleCallback) requestIdleCallback(auto,{timeout:8000}); else auto(); },5000); }
+    if(document.readyState==='complete') plan(); else window.addEventListener('load',plan,{once:true});
+  })();
   function summaryText(){
     var dur=S.on?(now()-S.t0):(S.lastStop?S.lastStop-S.t0:0);
-    return 'Durum: '+(S.on?'KAYIT':'DURDU')+'   süre: '+f(dur/1000)+' sn\n\n'+
+    return (DEV.text||'── CİHAZ BİLGİSİ: toplanıyor… ──')+'\n\n'+'Durum: '+(S.on?'KAYIT':'DURDU')+'   süre: '+f(dur/1000)+' sn\n\n'+
       'Kare sayısı: '+S.frames+'   ort. kare aralığı: '+f(avg(S.sumGap,S.frames))+' ms (ideal ~16.7)\n'+
       'Takılan kare (>50 ms): '+S.jank+'   en uzun kare: '+f(S.maxGap)+' ms\n'+
       'Uzun görev (longtask): '+S.ltN+'   en uzun: '+f(S.ltMax)+' ms   toplam: '+f(S.ltSum)+' ms\n'+
@@ -44221,6 +44276,7 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
     var m=$('perfrec-modal'); if(!m) return;
     prevFocus=document.activeElement;
     m.classList.remove('mini'); m.classList.add('show');
+    collectDev(true);
     setBtn(); render(false);
     var b=$('perfrec-toggle'); if(b) requestAnimationFrame(function(){ b.focus(); });
     clearInterval(uiT); uiT=setInterval(function(){ render(false); },1000);
@@ -44233,9 +44289,10 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   window.perfRecClear=function(){ stop(); reset(); setBtn(); render(false); };
   window.perfRecSave=function(){
     var o=$('perfrec-out'); if(!o) return;
+    collectDev(false);
     var text=summaryText()+'\n\nTÜM OLAYLAR:\n'+(S.all.length?S.all.join('\n'):'(yok)');
     var json='';
-    try{ json=JSON.stringify({app:'ÜmitTV perfrec',saved:new Date().toISOString(),summary:summaryText(),events:S.all,ua:navigator.userAgent,screen:[screen.width,screen.height],url:location.href}); }catch(e){}
+    try{ json=JSON.stringify({app:'ÜmitTV perfrec',saved:new Date().toISOString(),summary:summaryText(),events:S.all,device:DEV.text,ua:navigator.userAgent,screen:[screen.width,screen.height],url:location.href}); }catch(e){}
     if(typeof window.umitPerfUpload!=='function'){
       o.textContent='Kayıt için TV girişi gerekli (Ayarlar → Telefon kumandası).\n\n'+text;
     } else {
@@ -44434,9 +44491,9 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   };
 
   /* Performans kaydını (perfRecSave) telefondaki "Kayıtlar" bölümüne yollar */
-  window.umitPerfUpload=function(json,text){
+  window.umitPerfUpload=function(json,text,name){
     if(!code||!secret) return Promise.resolve(false);
-    return post('/api/tv/event',{code:code,secret:secret,type:'file',data:{name:'perfrec-'+new Date().toISOString(),text:String(text||'').slice(0,100000)}})
+    return post('/api/tv/event',{code:code,secret:secret,type:'file',data:{name:(name||'perfrec')+'-'+new Date().toISOString(),text:String(text||'').slice(0,100000)}})
       .then(function(d){ return !!(d&&d.ok); }).catch(function(){ return false; });
   };
 
@@ -46780,6 +46837,41 @@ html.tv-device:not(.fs-fallback):not(.vod-skin) #app:not(:-webkit-full-screen) #
     return true;
   }
   if(!install()){ var n=0, iv=setInterval(function(){ if(install()||++n>40) clearInterval(iv); },250); }
+})();
+</script>
+<script id="umit-vs-focus-keep">
+/* [fix: "Kumandayla ayarlara dokunulmuyor, işlevsiz oluyor"] Oynatıcı Ayarlar panelinde (#vodSettingsPanel) bir satıra OK ile
+   alt sayfaya girince ya da alt sayfada seçim yapınca liste yeniden çiziliyor / ana sayfa gizleniyor; odaklı öğe DOM'dan
+   kalktığı için odak BODY'ye düşüyor ve kumanda panelde işlevsiz kalıyordu (ilk ↓ yine en üste atlıyordu).
+   ÇÖZÜM: panel açıkken odak panelin dışına/BODY'ye düşerse otomatik geri verilir: alt sayfada seçili (.on) öğeye,
+   ana sayfada en son odaklanan satıra. Başka bir katman (modal) odağı tutuyorsa dokunulmaz. */
+(function(){
+  var P=document.getElementById('vodSettingsPanel'); if(!P||P.__vsFocusKeep) return; P.__vsFocusKeep=true;
+  var tm=0, lastMain=null, de=document.documentElement;
+  function vis(e){ if(!e||!e.isConnected) return false; var r=e.getBoundingClientRect(); return r.width>0&&r.height>0; }
+  function remote(){ return !!window.__umitRemoteSeen||de.classList.contains('tv-device'); }
+  P.addEventListener('focusin',function(e){
+    var m=document.getElementById('vs-main'), t=e.target;
+    if(m&&m.contains(t)&&t.classList&&t.classList.contains('vs-row')) lastMain=t;
+  },true);
+  function fix(){
+    tm=0;
+    try{
+      if(!P.classList.contains('open')||!remote()) return;
+      var a=document.activeElement, none=!a||a===document.body||a===document.documentElement;
+      if(!none&&vis(a)) return;                       /* odak görünür bir öğede (panelde ya da üstteki katmanda) */
+      var sub=document.getElementById('vs-sub'), inSub=!!sub&&sub.style.display!=='none';
+      var root=inSub?sub:document.getElementById('vs-main'); if(!root) return;
+      var c=null, q=function(sel){ return [].filter.call(root.querySelectorAll(sel),vis)[0]||null; };
+      if(inSub) c=q('.vs-opt.on,.vs-lang-row.on');
+      else if(vis(lastMain)) c=lastMain;
+      if(!c) c=q('.vs-opt,.vs-lang-row,.vs-sub-file-row,.vs-row,button:not(.vs-back)')||q('.vs-back');
+      if(c) c.focus();
+    }catch(_){}
+  }
+  function sched(){ if(!tm) tm=setTimeout(fix,70); }
+  try{ new MutationObserver(sched).observe(P,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class']}); }catch(_){}
+  document.addEventListener('keydown',function(){ if(P.classList.contains('open')) sched(); },true);
 })();
 </script>
 </body>
