@@ -21186,6 +21186,11 @@ function copyVodDebugLog(){
 
 let fmtModalUrl='';
 function showExternalPlayerHint(url,reason){
+  /* [fix: "Çoklu kanal butonuna basınca UI donuyor, yayın kesiliyor, harici player modalı açılıyor, kumanda çalışmıyor"]
+     Çoklu ekran ana yayını bilerek kapatır (hls/mpegts destroy + src kaldır). Bu sırada ana videodan/yedek zincirinden gelen
+     hata → burada "Harici Oynatıcı" modalı açılıp odağı ve tüm tuşları ele geçiriyordu. Çoklu ekran aktifken (ve kapanış
+     sonrası kısa süre) bu modal asla açılmaz; açıksa kapatılır. */
+  try{ if(window.__umitGridQuiet&&window.__umitGridQuiet()){ try{ closeFmtModal(); }catch(_){} try{ showSpin(false); }catch(_){} return; } }catch(_){}
   /* [fix: "mini player açıkken film/dizi listesinde kumanda çalışmıyor"] Mini oynatıcıdaki (arka plan) yayın
      hata verince bu tam ekran uyarı açılıp odağı ve TÜM tuşları ele geçiriyordu (BLOCK_IDS + fmt-modal
      yakalayıcısı) → kullanıcı Filmler/Diziler/Kaldığın Yerde'de gezinemiyordu. Mini modda sadece kısa bildirim. */
@@ -24398,6 +24403,9 @@ function streamLoad(rawUrl){
   _streamLoadDebounceTmr=setTimeout(()=>streamLoadImmediate(rawUrl),window.__umitFastStart?0:(document.documentElement.classList.contains('tv-device')?70:140));
 }
 function streamLoadImmediate(rawUrl){
+  /* [fix: çoklu ekran] Ekran açıkken bekleyen/debounce'lu/yedek zincirden gelen yükleme ana oynatıcıyı 5. çözücü olarak
+     geri açıp hücre yayınlarını kesiyordu → donma. Ekran kapanınca closeGrid zaten playIdx/streamLoad ile geri açar. */
+  try{ if(document.getElementById('umitGridOverlay')) return; }catch(_){}
   // [fix: "TVBox'ta yayın 'Bağlantı yeniden deneniyor'da takılı kaldı"]
   // Hls global objesi window._hlsReady promise'i resolve olana kadar
   // tanımsız olabilir (bkz. dosya başındaki dinamik yükleme notu) — bu,
@@ -28362,6 +28370,7 @@ function armLiveWatchdog(rawUrl){
   _liveWd=setTimeout(function(){
     try{
       if(mediaMode!=='live')return;
+      if(window.__umitGridQuiet&&window.__umitGridQuiet())return;   /* çoklu ekran: ana yayın bilerek kapalı */
       if(vid.readyState>=2&&vid.videoWidth>0)return;
       var e=window.__lastHlsErr,info='';
       if(e){
@@ -31799,6 +31808,7 @@ let chAltTrying=false;
   if(!vid) return;
   vid.addEventListener('error',function(){
     if(chAltTrying) return;
+    if(window.__umitGridQuiet&&window.__umitGridQuiet()) return;   /* [fix: çoklu ekran] ana video bilerek boşaltıldı: yedek link deneme */
     const ch=(typeof channels!=='undefined'&&typeof curIdx==='number')?channels[curIdx]:null;
     if(!ch||!Array.isArray(ch.altUrls)||!ch.altUrls.length) return;
     tryNextAltUrl(ch);
@@ -32180,6 +32190,11 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
   })();
   window.umitCloseGrid=function(){ closeGrid(); rc(); };
 
+  /* [fix: çoklu ekran] Çoklu ekran aktif mi? (katman açık ya da az önce açılıp/kapandı). Ana videonun hata/yedek/harici-oynatıcı
+     mekanizmaları bu sırada susturulur. Kalıcı bayrak yok: katman kalkıp süre dolunca kendiliğinden normale döner. */
+  window.__umitGridQuietUntil=0;
+  window.__umitGridQuiet=function(){ return !!document.getElementById('umitGridOverlay') || Date.now()<(window.__umitGridQuietUntil||0); };
+
   window.openGridPicker=function(){
     /* kumanda OK'si hem tuş hem tıklama olarak gelebilir: çift tetiklenip menüyü kapatmasın */
     const now=Date.now(); if(now-lastOpenT<700) return; lastOpenT=now;
@@ -32268,6 +32283,11 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
     // duraklatılıyor (pause — sadece mute değil), kapanışta eski haline
     // (oynatma durumu dahil) geri döndürülüyor.
     try{
+      window.__umitGridQuietUntil = Date.now()+6000;   /* ana yayın kapatılırken doğacak hatalar modal/yedek açmasın */
+      try{ clearTimeout(_streamLoadDebounceTmr); }catch(e){}   /* bekleyen debounce'lu kanal yüklemesi ana oynatıcıyı geri açmasın */
+      try{ if(typeof closeFmtModal==='function') closeFmtModal(); }catch(e){}
+      try{ if(typeof closeExtplayOverlay==='function') closeExtplayOverlay(); }catch(e){}
+      try{ vid.onerror=null; vid.onstalled=null; vid.onabort=null; vid.onwaiting=null; }catch(e){}   /* canlı yükleyicinin son-çare hata kancaları */
       window.__umitMainVidWasMuted = vid.muted;
       window.__umitMainVidWasPaused = vid.paused;
       vid.muted = true;
@@ -32876,6 +32896,7 @@ window.addEventListener('load',function(){ setTimeout(injectMediaButtons,1500); 
       }
     }
     window.__umitGridLastIdx=-1;
+    if(!keepMain) window.__umitGridQuietUntil=Date.now()+3000;   /* [fix] kapanış/ana yayın geri açılışı sırasında harici oynatıcı modalı çıkmasın */
     gridCells.forEach(function(c){
       if(c.hlsInst){ try{c.hlsInst.destroy();}catch(e){} }
       try{ c.video.pause(); c.video.removeAttribute('src'); c.video.load(); }catch(e){}
