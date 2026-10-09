@@ -1672,12 +1672,28 @@ window.__umitPatchHlsLite=function(){
        indirilir (ilk kare çok daha çabuk gelir); ABR ilk ölçümden sonra tavana (en çok 1080p) kendiliğinden yükseltir. */
     function savedBw(){ try{ var v=parseFloat(localStorage.getItem('umit_bw')); return (v>300000&&isFinite(v))?v:0; }catch(e){ return 0; } }
     function fastLevel(L,cap){
-      var top=(cap>=0&&cap<L.length)?cap:L.length-1, bw=savedBw(), pick=-1, pb=-1, ph=-1, low=0, lowH=1e9, i, h, b;
+      /* [fix: "kanallar 540p ile açılıyor, normal açılsın"] Eskiden ilk parça hep ≤540p'den (ya da kayıtlı hızın %35'inden) indiriliyordu.
+         Şimdi izin verilen EN YÜKSEK seviyeden (tavan, varsayılan 1080p) başlar. Yalnızca cihazda kayıtlı bant genişliği
+         o seviyeyi açıkça taşımıyorsa (bitrate > hızın %90'ı) taşıyan en yüksek seviye seçilir. ABR açık kalır.
+         Eski hızlı-başlangıç davranışı için: window.__umitFastStartLevel=true yerine window.__umitSlowStart=true */
+      var top=(cap>=0&&cap<L.length)?cap:L.length-1;
+      if(window.__umitSlowStart!==true) {
+        var bw0=savedBw(), i0, b0, any=false, pk=-1, pbr=-1, lw=top, lwb=1e12;
+        if(!bw0) return top;
+        for(i0=0;i0<=top;i0++){
+          b0=L[i0].bitrate||0; if(!b0) continue; any=true;
+          if(b0<lwb){lwb=b0;lw=i0;}
+          if(b0<=bw0*0.9&&b0>pbr){pbr=b0;pk=i0;}
+        }
+        if(!any) return top;
+        return pk>=0?pk:lw;
+      }
+      var bw=savedBw(), pick=-1, pb=-1, ph=-1, low=0, lowH=1e9, i, h, b;
       for(i=0;i<L.length;i++){
         h=L[i].height||0; b=L[i].bitrate||0;
         if(h&&h<lowH){lowH=h;low=i;}
         if(i>top) continue;
-        if(bw){ if(b&&b<=bw*0.35&&b>pb){pick=i;pb=b;} }   /* [perf v8] ilk parça bant genişliğinin %35'i: ilk kare ~2-3x hızlı gelir, ABR ilk ölçümden sonra tavana çıkar */
+        if(bw){ if(b&&b<=bw*0.35&&b>pb){pick=i;pb=b;} }
         else if(h&&h<=540&&h>ph){pick=i;ph=h;}
       }
       if(pick<0) pick=Math.min(low,top);
@@ -37057,7 +37073,7 @@ html.tv-device #ch-transition .ct-ch-time{grid-column:2;grid-row:2;flex:none!imp
 #umitCfm .cf-b{flex:1;padding:12px 10px;border-radius:13px;font-family:'Outfit',sans-serif;font-weight:700;font-size:.9rem;cursor:pointer;
   border:1px solid var(--bord,rgba(255,255,255,.14));background:var(--bg3,#241010);color:var(--text,#fff);transition:transform .12s,filter .12s;}
 #umitCfm .cf-b:active{transform:scale(.96);}
-#umitCfm .cf-b:focus-visible{outline:2px solid #fff;outline-offset:2px;}
+#umitCfm .cf-b:focus-visible,#umitCfm .cf-b:focus,#umitCfm .cf-b.nv-hi{outline:3px solid #fff;outline-offset:2px;transform:scale(1.04);}
 #umitCfm .cf-ok{border:none;color:var(--on-acc,#fff);background:linear-gradient(135deg,var(--acc,#ef4444),var(--acc2,#f97316));}
 #umitCfm .cf-ok.danger{background:linear-gradient(135deg,#ef4444,#b91c1c);}
 </style>
@@ -37085,7 +37101,18 @@ window.chConfirm=function(o,onOk){
     m.classList.remove('in'); setTimeout(function(){m.remove();},200);
   }
   function onKey(e){
-    if(e.key==='Escape'||e.key==='Backspace'){ e.preventDefault(); e.stopPropagation(); close(); }
+    if(e.key==='Escape'||e.key==='Backspace'||e.key==='GoBack'){ e.preventDefault(); e.stopPropagation(); close(); return; }
+    /* [fix: kumanda] yedek gezinti: ←/→/↑/↓ iki düğme arasında geçer, OK basılı düğmeyi çalıştırır */
+    var k=e.key, no=m.querySelector('.cf-no'), ok=m.querySelector('.cf-ok'), a=document.activeElement;
+    if(k==='ArrowLeft'||k==='ArrowRight'||k==='ArrowUp'||k==='ArrowDown'||k==='Tab'){
+      e.preventDefault(); e.stopPropagation();
+      var t=(a===ok)?no:ok; try{ t.focus(); }catch(_){}
+      [no,ok].forEach(function(x){ x.classList.toggle('nv-hi',x===t); });
+    }else if(k==='Enter'){
+      e.preventDefault(); e.stopPropagation();
+      if(e.repeat) return;
+      var tgt=(a===ok)?ok:no; tgt.click();
+    }
   }
   document.addEventListener('keydown',onKey,true);
   m.addEventListener('click',function(e){ if(e.target===m) close(); });
@@ -40174,7 +40201,7 @@ html.umit-rem .nv-hi,html.tv-device .nv-hi,html.perf-lite .nv-hi,html.umit-lite 
   function topOverlay(){ for(var i=0;i<OVS.length;i++){ var e=document.getElementById(OVS[i]); if(ovShown(e)) return e; } return null; }
   function isOv(m){ return !!m&&OVS.indexOf(m.id)>=0; }
   function isX(m){ return !!m&&/\bx1[23]-modal\b/.test(String(m.className||'')); }
-  function topModal(){ var b=topModalBase(); if(!b){ var pn=document.getElementById('pinSetModal'); return (pn&&pn.isConnected)?pn:null; } return topOverlay()||b; }
+  function topModal(){ var b=topModalBase(); if(!b){ var ov=topOverlay(); if(ov) return ov; var pn=document.getElementById('pinSetModal'); return (pn&&pn.isConnected)?pn:null; } return topOverlay()||b; }   /* [fix: "Sıralama modalında kumanda uyumlu değil"] kanal listesinden açılan onay (Sıralamayı sıfırla/Geçmişi sil/Klasörü sil) altta ayarlar penceresi olmadığı için kumandaya hiç bağlanmıyordu */
   function isBackK(k,a){ return k==='GoBack'||k==='Escape'||(k==='Backspace'&&!(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'))); }
   function closeOv(o){
     if(!o) return;
