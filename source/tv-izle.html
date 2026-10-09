@@ -7612,6 +7612,9 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
   function restoreAll(){
     moved.forEach(function(mk,el){
       try{
+        /* [fix: "kumanda ile çoklu ekran menüsü kullanılamıyor"] Sahibi tarafından SİLİNMİŞ (parentNode yok) katmanı geri koyma:
+           eskiden menü.remove() sonrası hayalet olarak body'ye diriltiliyordu. */
+        if(!el.parentNode){ if(mk.parentNode) mk.parentNode.removeChild(mk); return; }
         if(mk.parentNode){ mk.parentNode.insertBefore(el,mk); mk.parentNode.removeChild(mk); }
         else document.body.appendChild(el);
       }catch(e){}
@@ -7624,7 +7627,13 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
       var h=host();
       if(!h || !h.isConnected){ restoreAll(); return; }
       /* başka bir öğe tam ekran olduysa önce eskileri geri koy */
-      moved.forEach(function(mk,el){ if(el.parentNode!==h){ try{ if(mk.parentNode){ mk.parentNode.insertBefore(el,mk); mk.parentNode.removeChild(mk);} }catch(e){} moved.delete(el); } });
+      moved.forEach(function(mk,el){
+        /* [fix: hayalet menü] Katman kendi sahibi tarafından kaldırıldıysa (ör. çoklu ekran 'Kaç kanal' menüsü seçimden sonra remove()
+           edilir) onu yeniden ekleme: eskiden burada "başka öğe tam ekran oldu" sanılıp geri diriltiliyor, #umitGridSizeMenu çifte
+           kalıyor ve kumanda alttaki hayalet menüyü yönetiyordu (üstteki görünen menüde odak yoktu). */
+        if(!el.parentNode){ try{ if(mk.parentNode) mk.parentNode.removeChild(mk); }catch(_){} moved.delete(el); return; }
+        if(el.parentNode!==h){ try{ if(mk.parentNode){ mk.parentNode.insertBefore(el,mk); mk.parentNode.removeChild(mk);} }catch(e){} moved.delete(el); }
+      });
       Array.prototype.slice.call(document.body.children).forEach(function(el){
         if(moved.has(el)||!isOverlay(el)||el.contains(h)) return;
         var mk=document.createComment('umit-fs-host:'+(el.id||el.className||el.tagName));
@@ -44765,14 +44774,18 @@ html.tv-device #vodSettingsPanel .vs-chev{width:34px;height:34px;font-size:1.5re
 /* [fix: "yayın izlerken aniden kesiliyor, yayın akmıyor"] Hata olayı HİÇ gelmeden donan canlı yayını (kare ilerlemiyor, hls.js
    sessizce bekliyor; kumandada liste gezerken ana iş parçacığı tıkanınca segmentler geciktiğinde olur) kendiliğinden toparlar.
    Yayın bir kez oynadıktan sonra currentTime 7 sn ilerlemezse yükü yeniden başlatıp canlı uca atlar, 14 sn'de medya kurtarma,
-   22 sn'de aynı adresi baştan açar (en çok 3 kez; 60 sn sağlıklı oynarsa hak yenilenir). Duraklatılmış / sekme gizli / çoklu ekran
-   açık / VOD iken hiçbir şey yapmaz. */
+   22 sn'de aynı adresi baştan açar. Duraklatılmış / sekme gizli / çoklu ekran açık / VOD iken hiçbir şey yapmaz.
+   [fix: "yayın açıkken 2 dk sonra yükleniyorda kalıyor, yayını durduruyor"] Eski sürümde (1) baştan açma en çok 3 kez denenip
+   sonra nöbetçi sonsuza dek susuyordu, (2) baştan açma 'playing' hiç getirmezse (played=false) hiçbir şey izlenmiyordu →
+   sonsuz yükleniyor. Artık baştan açma SINIRSIZ (20→60 sn artan bekleme) ve açılış sonrası 'playing' gelmezse tekrar denenir;
+   ayrıca ana iş parçacığı tıkanıp canlı uçtan 30 sn+ geride kalınırsa segmentler sunucu penceresinden düşmeden uca atlanır. */
 (function(){
   var v=document.getElementById('vid'); if(!v) return;
   var played=false, lastT=-1, lastAt=Date.now(), stage=0, reloads=0, okSince=0;
+  var reloadAt=0, reloadWait=0, lastCatch=0;
   function reset(){ played=false; lastT=-1; lastAt=Date.now(); stage=0; }
   v.addEventListener('emptied',reset); v.addEventListener('loadstart',reset);
-  v.addEventListener('playing',function(){ played=true; lastAt=Date.now(); });
+  v.addEventListener('playing',function(){ played=true; lastAt=Date.now(); reloadAt=0; });
   function isLive(){ try{ return mediaMode==='live'; }catch(e){ return false; } }
   function jumpEdge(){
     try{
@@ -44782,22 +44795,33 @@ html.tv-device #vodSettingsPanel .vs-chev{width:34px;height:34px;font-size:1.5re
       if(isFinite(tgt) && tgt>0 && Math.abs(tgt-v.currentTime)>0.3) v.currentTime=tgt;
     }catch(e){}
   }
+  function reopen(now){
+    reloads++; reloadWait=Math.min(20000+reloads*8000,60000); reloadAt=now;
+    try{ setStatus('Yayın yeniden bağlanıyor...','buf'); }catch(e){}
+    try{ showSpin(true); }catch(e){}
+    played=false; lastAt=now; stage=3;
+    streamLoad(window.__umitLastLiveUrl);
+  }
   window.__umitStallGuardStep=function(now){
     try{
-      if(document.hidden||!isLive()||v.paused||v.ended||v.seeking||!played||document.getElementById('umitGridOverlay')){ lastAt=now; stage=0; lastT=v.currentTime; return; }
+      if(document.hidden||!isLive()||document.getElementById('umitGridOverlay')){ lastAt=now; stage=0; if(reloadAt) reloadAt=now; lastT=v.currentTime; return; }
+      /* baştan açıldı ama 'playing' gelmedi (sonsuz yükleniyor) → aralıklı tekrar dene */
+      if(reloadAt && !played){
+        if(now-reloadAt>=reloadWait && window.__umitLastLiveUrl) reopen(now);
+        return;
+      }
+      if(v.paused||v.ended||v.seeking||!played){ lastAt=now; stage=0; lastT=v.currentTime; return; }
       var t=v.currentTime;
-      if(Math.abs(t-lastT)>0.01){ lastT=t; lastAt=now; stage=0; if(!okSince) okSince=now; if(now-okSince>60000) reloads=0; return; }
+      if(Math.abs(t-lastT)>0.01){
+        lastT=t; lastAt=now; stage=0; if(!okSince) okSince=now; if(now-okSince>60000){ reloads=0; reloadWait=0; }
+        /* canlı uçtan çok geride (UI tıkanması): sunucu penceresinden düşmeden uca atla */
+        try{ if(hls && isFinite(hls.liveSyncPosition) && hls.liveSyncPosition-t>30 && now-lastCatch>20000){ lastCatch=now; jumpEdge(); lastT=v.currentTime; } }catch(e){}
+        return;
+      }
       okSince=0;
       var fr=now-lastAt;
       if(fr>=22000 && stage<3){
-        stage=3;
-        if(reloads<3 && window.__umitLastLiveUrl){
-          reloads++;
-          try{ setStatus('Yayın yeniden bağlanıyor...','buf'); }catch(e){}
-          try{ showSpin(true); }catch(e){}
-          played=false; lastAt=now;
-          streamLoad(window.__umitLastLiveUrl);
-        }
+        if(window.__umitLastLiveUrl) reopen(now); else stage=3;
       }else if(fr>=14000 && stage<2){
         stage=2;
         if(hls){ try{ hls.recoverMediaError(); }catch(e){} try{ hls.startLoad(-1); }catch(e){} }
