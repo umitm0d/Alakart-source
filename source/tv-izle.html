@@ -39068,6 +39068,14 @@ function tvKeyName(ev){
   if(window.__umitUpdInit) return; window.__umitUpdInit=true;
 
   var KEY='umit_page_sig2', DKEY='umit_upd_dismissed';
+  /* [fix: "tek başına kullanırken güncelleme bazen gelmiyor"] KÖK NEDEN: Güncelleme, bu SAYFANIN 2.7MB+ (obfuscate sonrası daha büyük) kopyasını
+     her kontrolde indirip özetleyerek anlaşılıyordu; zayıf bağlantıda 60 sn zaman aşımı/yarım iniş → kontrol sessizce başarısız,
+     ayrıca önbellekteki kopya silinmişse "çalışan sürüm" yanlış tespit ediliyordu. Obfuscate çıktısı her build'de farklı olduğu için de içerik özeti güvenilmezdi.
+     ÇÖZÜM: Deploy sırasında sayfaya commit SHA'sı yazılır (deploy-pages.yml → TV_BUILD yer tutucusu); kontrol yalnızca küçük version.json'u
+     (yaklaşık 100 bayt) okur ve kendi sürümüyle karşılaştırır. Yer tutucu doldurulmamışsa (elle yüklenen dosya) eski içerik-özeti yöntemi aynen çalışır. */
+  var TV_BUILD='__TV_BUILD_VERSION__';
+  var hasBuild=TV_BUILD.indexOf('__')!==0&&TV_BUILD.length>6;
+  var VER_URL=location.origin+location.pathname.replace(/[^\/]*$/,'')+'version.json';
   try{ localStorage.removeItem('umit_page_sig'); }catch(e){}   // eski (başlık tabanlı) imza atılır
   var PAGE=location.origin+location.pathname;                   // imza için sorgusuz adres
   var RELOAD_URL=location.href.split('#')[0];                   // HTTP önbelleğindeki gerçek girdi
@@ -39142,6 +39150,28 @@ function tvKeyName(ev){
     }catch(e){ return null; }
   }
 
+  /* Çok küçük sürüm dosyası: {"version":"<commit sha>"} */
+  async function verCheck(){
+    var ctl=('AbortController' in window)?new AbortController():null, to=0;
+    if(ctl) to=setTimeout(function(){ try{ ctl.abort(); }catch(e){} },15000);
+    try{
+      var r=await fetch(VER_URL+'?t='+Date.now(),{cache:'no-store',signal:ctl?ctl.signal:undefined});
+      if(!r.ok) return null;
+      var d=await r.json(); var v=String((d&&d.version)||'').trim();
+      return v||null;
+    }catch(e){ return null; }
+    finally{ if(to) clearTimeout(to); }
+  }
+  async function checkVer(){
+    if(busy||hid()||pendingSig) return;
+    busy=true;
+    try{
+      var v=await verCheck();
+      if(!v||v===TV_BUILD||v===dismissed) return;
+      pendingSig=v; tryShow();
+    } finally { busy=false; }
+  }
+  function runCheck(){ if(hasBuild) checkVer(); else check(false); }
   async function init(){
     if(initBusy) return; initBusy=true;
     try{
@@ -39176,7 +39206,7 @@ function tvKeyName(ev){
     clearTimeout(retryT);
     if(!pendingSig||document.getElementById('umit-upd')) return;
     if(hid()||other()||!document.body){ retryT=setTimeout(tryShow,15000); return; }   // tam ekran artık engel DEĞİL
-    show(pendingSig);
+    try{ show(pendingSig); }catch(e){ pendingSig=null; }   /* modal kurulamazsa bekleyen kilit kalmasın: sonraki kontrol yeniden dener */
   }
   /* Tam ekranda yalnızca tam ekran öğesinin alt ağacı çizilir → modal onun içine konur */
   function modalHost(){
@@ -39226,6 +39256,11 @@ function tvKeyName(ev){
   }
   async function refresh(){
     var b=document.getElementById('uu-yes'); if(b){ b.disabled=true; b.textContent='Yenileniyor…'; }
+    if(hasBuild){
+      /* sürüm modunda 3MB+ sayfayı önceden doğrulamak için indirmeye gerek yok: yalnızca bağlantı var mı bak */
+      var vv=await verCheck();
+      if(!vv){ if(b){ b.disabled=false; b.textContent='Yenile'; } try{ toast('Güncelleme indirilemedi, bağlantını kontrol et','err'); }catch(e){} return; }
+    }else{
     var pg=await fetchPage();
     if(!pg){                                              // çevrimdışı / geçersiz cevap: sayfayı bozma
       if(b){ b.disabled=false; b.textContent='Yenile'; }
@@ -39233,6 +39268,7 @@ function tvKeyName(ev){
       return;
     }
     save(pg.sig);
+    }
     try{ if(window.caches){ var ks=await caches.keys(); await Promise.all(ks.map(function(k){ return caches.delete(k); })); } }catch(e){}
     try{ await fetch(RELOAD_URL,{cache:'reload'}); }catch(e){}   // HTTP önbelleğindeki asıl girdiyi yenile
     location.reload();
@@ -39290,6 +39326,13 @@ function tvKeyName(ev){
   /* Ayarlar → "Güncellemeyi kontrol et": sonucu toast ile söyler (TV'de konsol görülemediği için) */
   window.umitCheckUpdate=async function(){
     try{ toast('Güncelleme kontrol ediliyor…','ok'); }catch(e){}
+    if(hasBuild){
+      var v0=await verCheck();
+      if(!v0){ try{ toast('Kontrol edilemedi, bağlantını kontrol et','err'); }catch(e){} return; }
+      if(v0!==TV_BUILD){ dismissed=null; try{ sessionStorage.removeItem(DKEY); }catch(e){} pendingSig=v0; tryShow(); }
+      else{ try{ toast('Uygulama güncel','ok'); }catch(e){} }
+      return;
+    }
     var pg=await fetchPage();
     if(!pg){ try{ toast('Kontrol edilemedi, bağlantını kontrol et','err'); }catch(e){} return; }
     var run=await cachedSig();
@@ -39299,11 +39342,12 @@ function tvKeyName(ev){
       pendingSig=pg.sig; tryShow();
     }else{ if(!base) base=pg.sig; save(pg.sig); try{ toast('Uygulama güncel','ok'); }catch(e){} }
   };
-  function start(){ setTimeout(init,4000); }
-  if(document.readyState==='complete') start(); else window.addEventListener('load',start);
-  setInterval(function(){ check(false); },CHECK_MS);
-  document.addEventListener('visibilitychange',function(){ if(!hid()){ setTimeout(function(){ check(false); tryShow(); },1500); } });
-  window.addEventListener('online',function(){ setTimeout(function(){ if(!base) init(); else check(false); },2000); });
+  function start(){ if(hasBuild) setTimeout(checkVer,4000); else setTimeout(init,4000); }
+  /* 'load' hiç gelmeyebilir (takılı kaynak): sürüm modunda 'load'u beklemeden de başlat */
+  if(document.readyState==='complete') start(); else { window.addEventListener('load',start); if(hasBuild) setTimeout(checkVer,8000); }
+  setInterval(runCheck,hasBuild?3*60*1000:CHECK_MS);
+  document.addEventListener('visibilitychange',function(){ if(!hid()){ setTimeout(function(){ runCheck(); tryShow(); },1500); } });
+  window.addEventListener('online',function(){ setTimeout(function(){ if(hasBuild) checkVer(); else if(!base) init(); else check(false); },2000); });
 })();
 </script>
 <style id="umit-exit-css">
