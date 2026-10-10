@@ -24607,7 +24607,7 @@ function streamLoad(rawUrl){
 const _UMIT_RESOLVE_CACHE=new Map();
 const _UMIT_PASS=new Set();
 /* Worker adresin: deploy sonrası buraya yaz (örn. https://resolve.KULLANICI.workers.dev/resolve). Boşsa doğrudan kool.to/vavoo.to denenir. */
-const UMIT_RESOLVE_WORKER='';
+const UMIT_RESOLVE_WORKER='https://renk.goldtowerumit1.workers.dev/';
 function umitResolveEndpoint(u){
   u=String(u||'').toLowerCase();
   if(UMIT_RESOLVE_WORKER && (u.indexOf('kool.to/')>-1 || u.indexOf('vavoo.to/')>-1)) return UMIT_RESOLVE_WORKER;
@@ -24631,17 +24631,32 @@ function umitResolveUrl(raw){
   if(!ep) return Promise.resolve(raw);
   const hit=_UMIT_RESOLVE_CACHE.get(raw);
   if(hit && Date.now()-hit.t<120000) return Promise.resolve(hit.u);
-  const ctl=(typeof AbortController!=='undefined')?new AbortController():null;
-  const tmr=setTimeout(()=>{ try{ctl&&ctl.abort();}catch(_){} },15000);
-  return fetch(ep,{
-    method:'POST',
-    headers:{'Content-Type':'application/json; charset=utf-8','Accept':'application/json'},
-    body:JSON.stringify({language:'tr',region:'TR',url:raw,clientVersion:'3.0.3'}),
-    signal:ctl?ctl.signal:undefined
-  }).then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
-    .then(j=>{ const u=umitPickResolvedUrl(j); if(!u) throw new Error('bos yanit'); _UMIT_RESOLVE_CACHE.set(raw,{u:u,t:Date.now()}); return u; })
-    .catch(e=>{ console.warn('KoolResolver hatasi:',e&&e.message); return raw; })
-    .then(u=>{ clearTimeout(tmr); return u; });
+  /* Android uygulaması (KoolResolver/smali) isteği OkHttp ile, "User-Agent: MediaHubMX/2" başlığıyla doğrudan atıyor.
+     Tarayıcı/WebView'de User-Agent değiştirilemez ve vavoo.to/kool.to CORS izni vermediği için doğrudan istek ya
+     "Failed to fetch" olur ya da 15 sn asılıp "signal is aborted" verir. Çözüm: UMIT_RESOLVE_WORKER (resolve-worker.js)
+     isteği sunucu tarafında aynı başlıklarla atar. Worker yoksa/çökerse doğrudan kısa süreli (6 sn) denenir. */
+  const direct=/kool\.to\//i.test(raw)?'https://kool.to/mediahubmx-resolve.json':'https://vavoo.to/mediahubmx-resolve.json';
+  const body=JSON.stringify({language:'tr',region:'TR',url:raw,clientVersion:'3.0.3'});
+  function once(endpoint,ms){
+    const ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+    const tmr=setTimeout(()=>{ try{ctl&&ctl.abort();}catch(_){} },ms);
+    return fetch(endpoint,{
+      method:'POST',
+      headers:{'Content-Type':'application/json; charset=utf-8','Accept':'application/json'},
+      body:body,
+      signal:ctl?ctl.signal:undefined
+    }).then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
+      .then(j=>{ const u=umitPickResolvedUrl(j); if(!u) throw new Error('bos yanit'); return u; })
+      .finally(()=>clearTimeout(tmr));
+  }
+  const tries=[];
+  if(UMIT_RESOLVE_WORKER) tries.push([UMIT_RESOLVE_WORKER,10000]);
+  tries.push([direct,6000]);
+  let chain=Promise.reject(new Error('baslangic'));
+  tries.forEach(function(t){ chain=chain.catch(function(prev){ if(prev&&prev.message!=='baslangic') console.warn('KoolResolver adimi basarisiz:',prev.message); return once(t[0],t[1]); }); });
+  return chain
+    .then(u=>{ _UMIT_RESOLVE_CACHE.set(raw,{u:u,t:Date.now()}); return u; })
+    .catch(e=>{ console.warn('KoolResolver hatasi:',e&&e.message,'| UMIT_RESOLVE_WORKER tanimli mi:',!!UMIT_RESOLVE_WORKER); return raw; });
 }
 function streamLoadImmediate(rawUrl){
   if(umitNeedsResolve(rawUrl) && !_UMIT_PASS.has(rawUrl)){
