@@ -20225,6 +20225,11 @@ function vodDiagStart(url){
   window.vodDiagnoseNow=function(){ try{ vodDiagnose(url,vodPlaySessionId); }catch(e){} };
 }
 function loadVodStream(url){
+  if(umitNeedsResolve(url) && !_UMIT_PASS.has(url)){
+    const _orig=url;
+    umitResolveUrl(_orig).then(u=>{ if(u===_orig) _UMIT_PASS.add(_orig); loadVodStream(u); });
+    return;
+  }
   // [fix: aynı Hls-hazır-değil yarış durumu — bkz. streamLoad'daki not]
   if(typeof Hls==='undefined' && !window.__hlsWaitDone && window._hlsReady && typeof window._hlsReady.then==='function'){
     Promise.race([
@@ -24571,7 +24576,55 @@ function streamLoad(rawUrl){
   clearTimeout(_streamLoadDebounceTmr);
   _streamLoadDebounceTmr=setTimeout(()=>streamLoadImmediate(rawUrl),window.__umitFastStart?0:(document.documentElement.classList.contains('tv-device')?70:140));
 }
+/* [istek: "Oynatıcımız resolve yapsın"] Android uygulamasındaki KoolResolver mantığının web karşılığı.
+   kool.to/ ve vavoo.to/ linkleri mediahubmx-resolve.json'a POST edilir, dönen gerçek yayın adresi oynatılır.
+   Not: tarayıcıda hedef sunucu CORS izni vermezse istek düşer; bu durumda orijinal link eskisi gibi denenir. */
+const _UMIT_RESOLVE_CACHE=new Map();
+const _UMIT_PASS=new Set();
+/* Worker adresin: deploy sonrası buraya yaz (örn. https://resolve.KULLANICI.workers.dev/resolve). Boşsa doğrudan kool.to/vavoo.to denenir. */
+const UMIT_RESOLVE_WORKER='';
+function umitResolveEndpoint(u){
+  u=String(u||'').toLowerCase();
+  if(UMIT_RESOLVE_WORKER && (u.indexOf('kool.to/')>-1 || u.indexOf('vavoo.to/')>-1)) return UMIT_RESOLVE_WORKER;
+  if(u.indexOf('kool.to/')>-1) return 'https://kool.to/mediahubmx-resolve.json';
+  if(u.indexOf('vavoo.to/')>-1) return 'https://vavoo.to/mediahubmx-resolve.json';
+  return null;
+}
+function umitNeedsResolve(u){ return !!umitResolveEndpoint(u); }
+function umitPickResolvedUrl(j){
+  if(!j) return null;
+  if(typeof j==='string') return /^https?:\/\//i.test(j)?j:null;
+  if(Array.isArray(j)){ for(const x of j){ const r=umitPickResolvedUrl(x); if(r) return r; } return null; }
+  if(typeof j==='object'){
+    if(typeof j.url==='string' && /^https?:\/\//i.test(j.url)) return j.url;
+    for(const k in j){ const r=umitPickResolvedUrl(j[k]); if(r) return r; }
+  }
+  return null;
+}
+function umitResolveUrl(raw){
+  const ep=umitResolveEndpoint(raw);
+  if(!ep) return Promise.resolve(raw);
+  const hit=_UMIT_RESOLVE_CACHE.get(raw);
+  if(hit && Date.now()-hit.t<120000) return Promise.resolve(hit.u);
+  const ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+  const tmr=setTimeout(()=>{ try{ctl&&ctl.abort();}catch(_){} },15000);
+  return fetch(ep,{
+    method:'POST',
+    headers:{'Content-Type':'application/json; charset=utf-8','Accept':'application/json'},
+    body:JSON.stringify({language:'tr',region:'TR',url:raw,clientVersion:'3.0.3'}),
+    signal:ctl?ctl.signal:undefined
+  }).then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
+    .then(j=>{ const u=umitPickResolvedUrl(j); if(!u) throw new Error('bos yanit'); _UMIT_RESOLVE_CACHE.set(raw,{u:u,t:Date.now()}); return u; })
+    .catch(e=>{ console.warn('KoolResolver hatasi:',e&&e.message); return raw; })
+    .then(u=>{ clearTimeout(tmr); return u; });
+}
 function streamLoadImmediate(rawUrl){
+  if(umitNeedsResolve(rawUrl) && !_UMIT_PASS.has(rawUrl)){
+    try{ setStatus('Bağlantı çözülüyor...','buf'); }catch(_){}
+    const _orig=rawUrl;
+    umitResolveUrl(_orig).then(u=>{ if(u===_orig) _UMIT_PASS.add(_orig); streamLoadImmediate(u); });
+    return;
+  }
   /* [fix: çoklu ekran] Ekran açıkken bekleyen/debounce'lu/yedek zincirden gelen yükleme ana oynatıcıyı 5. çözücü olarak
      geri açıp hücre yayınlarını kesiyordu → donma. Ekran kapanınca closeGrid zaten playIdx/streamLoad ile geri açar. */
   try{ if(document.getElementById('umitGridOverlay')) return; }catch(_){}
