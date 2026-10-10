@@ -24599,6 +24599,9 @@ function wrapRawTsAsHlsPlaylist(tsUrl){
 let _streamLoadDebounceTmr=null;
 function streamLoad(rawUrl){
   clearTimeout(_streamLoadDebounceTmr);
+  /* [fix: \"yayın değişince eski kanalın görüntüsü kalıyor, üstte yeni kanal adı yazıyor\"] Her yeni kanal isteği bir sıra numarası
+     alır; çözümleme (kool/vavoo) veya Hls bekleme zinciri geç dönerse artık eski kanalın yayını yenisini EZMEZ. */
+  window.__umitSlSeq=(window.__umitSlSeq||0)+1;
   _streamLoadDebounceTmr=setTimeout(()=>streamLoadImmediate(rawUrl),window.__umitFastStart?0:(document.documentElement.classList.contains('tv-device')?70:140));
 }
 /* [istek: "Oynatıcımız resolve yapsın"] Android uygulamasındaki KoolResolver mantığının web karşılığı.
@@ -24662,7 +24665,14 @@ function streamLoadImmediate(rawUrl){
   if(umitNeedsResolve(rawUrl) && !_UMIT_PASS.has(rawUrl)){
     try{ setStatus('Bağlantı çözülüyor...','buf'); }catch(_){}
     const _orig=rawUrl;
-    umitResolveUrl(_orig).then(u=>{ if(u===_orig) _UMIT_PASS.add(_orig); streamLoadImmediate(u); });
+    const _mySeq=window.__umitSlSeq;
+    /* Çözümleme sürerken (en fazla ~16 sn) eski kanal arkada oynamaya devam edip yeni kanal adının altında görünüyordu → hemen durdur. */
+    try{ if(hls){hls.destroy();hls=null;} if(window._mts){try{window._mts.destroy();}catch(e){}window._mts=null;} vid.pause(); vid.removeAttribute('src'); vid.load(); showSpin(true); }catch(_){}
+    umitResolveUrl(_orig).then(u=>{
+      if(_mySeq!==window.__umitSlSeq) return; // kullanıcı bu arada başka kanala geçti → bu sonucu at
+      if(u===_orig) _UMIT_PASS.add(_orig);
+      streamLoadImmediate(u);
+    });
     return;
   }
   /* [fix: çoklu ekran] Ekran açıkken bekleyen/debounce'lu/yedek zincirden gelen yükleme ana oynatıcıyı 5. çözücü olarak
@@ -24683,10 +24693,11 @@ function streamLoadImmediate(rawUrl){
      SONSUZ mikro-görev döngüsüne giriyordu (Promise hemen çözülüyor → aynı fonksiyon → tekrar) ve arayüz tamamen
      donuyordu. Artık bekleme yalnızca BİR kez yapılır; sonrasında native video yoluna devam edilir. */
   if(typeof Hls==='undefined' && !window.__hlsWaitDone && window._hlsReady && typeof window._hlsReady.then==='function'){
+    const _hwSeq=window.__umitSlSeq;
     Promise.race([
       window._hlsReady,
       new Promise(resolve=>setTimeout(resolve,6000))
-    ]).then(()=>{ window.__hlsWaitDone=true; streamLoadImmediate(rawUrl); });
+    ]).then(()=>{ window.__hlsWaitDone=true; if(_hwSeq!==window.__umitSlSeq) return; streamLoadImmediate(rawUrl); });
     return;
   }
   window.__umitLastLiveUrl=rawUrl;   /* canlı yayın donma nöbetçisi (umit-live-stall-guard) yeniden bağlanırken kullanır */
@@ -47075,6 +47086,18 @@ html.tv-device:not(.fs-fallback):not(.vod-skin) #app:not(:-webkit-full-screen) #
       try{ var a=document.getElementById('app'); if(a) a.scrollTop=0; }catch(e){}
       try{ if(typeof chVirtState!=='undefined') chVirtState.cols=0; }catch(e){}
       var shown=true; try{ if(typeof chPanelShown==='function') shown=chPanelShown(); }catch(e){}
+      /* [fix: telefonda videodaki "tam ekrandan çık" düğmesiyle çıkınca kanal listesi dönmüyordu] Geri yolu (umit-back-normal-list)
+         kapalı kalan kanal panelini .open ile geri açıyordu, bu yol açmıyordu → yayın küçülüyor ama liste görünmüyordu. */
+      if(!shown){
+        try{
+          var cp=document.getElementById('chpanel');
+          if(cp){ cp.classList.remove('fs-open'); cp.classList.add('open'); }
+          var bd=document.getElementById('fs-chlist-backdrop'); if(bd) bd.classList.remove('show');
+          try{ if(typeof syncMobCatsVisibility==='function') syncMobCatsVisibility(); }catch(e){}
+          shown=true;
+        }catch(e){}
+      }
+      try{ var v=document.getElementById('vid'); if(v&&v.paused&&!v.ended&&(v.currentTime||0)<2){ var pp=v.play(); if(pp&&pp.catch) pp.catch(function(){}); } }catch(e){}
       if(shown){
         try{ if(typeof chVirtRenderNow==='function') chVirtRenderNow(true); }catch(e){}
         setTimeout(function(){
