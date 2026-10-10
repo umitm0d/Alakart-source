@@ -1,6 +1,104 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script id="umit-we-nav">
+/* [istek: "Haftalık rehberde EPG kumanda ile seçilmiyor"] Program/kanal hücreleri tabindex'siz <div>'di, kumandayla hiç odaklanamıyordu.
+   Binlerce hücreyi genel d-pad katmanına (her tuşta tüm odaklanabilirleri tarar) vermek donma yapar; bu yüzden hücreler "roving"
+   (tabindex=-1, odak koddan verilir) ve gezinme burada, hafif, DOM kardeşleri üzerinden yapılır:
+     Arama kutusu/zil ▼ → rehberin ilk satırı · ◀▶ satırdaki hücreler (kanal, programlar) · ▲▼ önceki/sonraki kanal satırı
+     (aynı sütun) · en üst satırda ▲ → arama kutusu · OK = hücreyi açar (program detayı / kanalı oynat) · Geri = Ayarlar'ın kendi Geri'si.
+   Program detay penceresi (Kapat / Hatırlat) açıkken ▲▼◀▶ iki düğme arasında gezer, OK basar, Geri kapatır ve odak hücreye döner.
+   Ayrıca: Ayarlar'dan açılan pencerelerden "Geri/Çıkış" ile Ayarlar'a dönebilmek için Geri niyeti (zaman damgası) burada kaydedilir. */
+(function(){
+  if(window.__umitWeNav) return; window.__umitWeNav=true;
+  function $(i){ return document.getElementById(i); }
+  function kn(ev){
+    var k=ev.key, c=ev.keyCode;
+    if(k==='ArrowUp'||k==='Up'||(!k||k==='Unidentified')&&(c===38||c===19)) return 'U';
+    if(k==='ArrowDown'||k==='Down'||(!k||k==='Unidentified')&&(c===40||c===20)) return 'D';
+    if(k==='ArrowLeft'||k==='Left'||(!k||k==='Unidentified')&&(c===37||c===21)) return 'L';
+    if(k==='ArrowRight'||k==='Right'||(!k||k==='Unidentified')&&(c===39||c===22)) return 'R';
+    if(k==='Enter'||k==='Select'||k==='OK'||k==='DPadCenter'||c===13||c===23||c===66) return 'OK';
+    if(k==='Escape'||k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||c===27||c===4) return 'BK';
+    if(k==='Backspace'||c===8){ var a=document.activeElement; if(!(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'))) return 'BK'; }
+    return '';
+  }
+  function shown(id){ var e=$(id); return !!e&&e.classList.contains('show'); }
+  function childOpen(){
+    if(document.querySelector('.v6-modal.show,.x12-modal.show,.x13-modal.show')) return true;
+    var pr=$('perfrec-modal'); if(pr&&pr.classList.contains('show')&&!pr.classList.contains('mini')) return true;
+    var ur=$('umkRoot'); if(ur&&ur.style.display==='block'&&!window.__umitKumandaMode) return true;
+    var rl=$('umitRmtLogin'); if(rl&&rl.style.display==='flex') return true;
+    return false;
+  }
+  window.__umitChildOpen=childOpen;
+  /* Geri niyeti: Geri tuşu / Geri-Çıkış düğmesi / popstate (pencere hâlâ açıkken) */
+  function intent(){ window.__umitRetAt=Date.now(); }
+  window.addEventListener('keydown',function(ev){ if(kn(ev)==='BK') intent(); },true);
+  window.addEventListener('popstate',function(){ if(childOpen()) intent(); },true);
+  window.addEventListener('click',function(ev){
+    var t=ev.target; if(!t||!t.closest) return;
+    if(t.closest('.x12-back,.x13-back,.v6-back,#umk-bX,#perfrec-modal .perfrec-hdr .perfrec-btn')) intent();
+  },true);
+
+  var lastT=0, lastCell=null;
+  function inWe(e){ return !!e&&!!e.closest&&!!e.closest('#we-grid'); }
+  function cellsOf(row){ return row?row.querySelectorAll('.we-chcell,.we-prog'):[]; }
+  function put(el){ if(!el) return; try{ el.focus({preventScroll:true}); }catch(e){ try{el.focus();}catch(_){} } try{ el.scrollIntoView({block:'nearest',inline:'nearest'}); }catch(_){} }
+  function rowOf(el){ return el.closest('.we-row'); }
+  function sib(row,dir){ var r=row; do{ r=dir>0?r.nextElementSibling:r.previousElementSibling; }while(r&&!r.classList.contains('we-row')); return r; }
+  function firstCell(){
+    var g=$('we-grid'); if(!g) return null; var r=g.querySelector('.we-row'); if(!r) return null;
+    return r.querySelector('.we-prog')||r.querySelector('.we-chcell');
+  }
+  window.addEventListener('keydown',function(ev){
+    try{
+      if(ev.ctrlKey||ev.altKey||ev.metaKey||ev.shiftKey) return;
+      var k=kn(ev); if(!k) return;
+      /* --- program detay penceresi --- */
+      var sc=$('we-modal-scrim');
+      if(sc&&sc.classList.contains('open')){
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        if(ev.repeat) return;
+        var bs=[].slice.call(sc.querySelectorAll('button')).filter(function(b){ return b.offsetWidth>0&&!b.disabled; });
+        var ae0=document.activeElement, i0=bs.indexOf(ae0);
+        if(k==='BK'){ if(typeof window.weCloseModal==='function') window.weCloseModal(); return; }
+        if(k==='OK'){ if(i0>=0) ae0.click(); else if(bs[0]) put(bs[0]); return; }
+        if(!bs.length) return;
+        var ni=(i0<0)?0:(k==='R'||k==='D')?Math.min(bs.length-1,i0+1):Math.max(0,i0-1);
+        put(bs[ni]); return;
+      }
+      if(!shown('appSettingsModal')) return;
+      var ae=document.activeElement;
+      if(!ae) return;
+      var now=Date.now();
+      /* --- arama kutusu / zil → rehber ızgarası --- */
+      if(k==='D'&&(ae.id==='we-search'||ae.id==='we-remind-count')){
+        var fc=firstCell(); if(!fc) return;
+        ev.preventDefault(); ev.stopImmediatePropagation(); lastT=now; put(fc); return;
+      }
+      if(!inWe(ae)||!(ae.classList.contains('we-prog')||ae.classList.contains('we-chcell'))) return;
+      if(k==='BK') return;                                 /* Geri: Ayarlar'ın kendi işleyicisi */
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      if(k==='OK'){ if(ev.repeat||now-lastT<250) return; lastT=now; try{ ae.click(); }catch(_){} return; }
+      if(ev.repeat?now-lastT<80:now-lastT<50) return; lastT=now;
+      var row=rowOf(ae); if(!row) return;
+      var items=cellsOf(row), idx=[].indexOf.call(items,ae);
+      if(k==='L'||k==='R'){
+        var n=idx+(k==='R'?1:-1); if(n>=0&&n<items.length) put(items[n]); return;
+      }
+      var tr=sib(row,k==='D'?1:-1);
+      if(!tr){ if(k==='U'){ var s=$('we-search'); if(s) put(s); } return; }
+      var ti=cellsOf(tr); if(!ti.length) return;
+      put(ti[Math.min(Math.max(idx,0),ti.length-1)]);
+    }catch(e){}
+  },true);
+  var st=document.createElement('style');
+  st.textContent='#we-grid .we-prog:focus,#we-grid .we-chcell:focus{outline:3px solid var(--acc3,#fde68a)!important;outline-offset:-3px;background:rgba(255,255,255,.10)}'+
+    '#we-modal-scrim .we-modal-close:focus,#we-modal-scrim .we-modal-remind:focus,#we-remind-count:focus{outline:3px solid var(--acc3,#fde68a)!important;outline-offset:2px;border-radius:8px}';
+  (document.head||document.documentElement).appendChild(st);
+})();
+</script>
 <script id="umk-settings-dpad">
 /* [istek: "Ayarları analiz et, kumanda ile kullanılmayan yerleri tespit edip kumanda D-pad özelliği ekle"]
    AYARLAR PANELİ D-PAD KATMANI. Analiz: Ayarlar'da ok tuşlarıyla HİÇ ulaşılamayan kontroller vardı —
@@ -25,6 +123,10 @@
      en üsttekine (v6 > x13 > x12 > Ayarlar) bakılır; odak altta kalan pencerede ya da kayıpsa ilk basış odağı en üstteki pencereye verir. */
   var TOPS='.v6-modal.show,.x13-modal.show,.x12-modal.show,#appSettingsModal.show';
   function modal(){
+    /* Performans Kaydı / telefon kumandası (QR) pencereleri açıkken Ayarlar arkada kalsa bile tuşları o pencereye bırak (odak arkaya kayıyordu) */
+    var pr0=document.getElementById('perfrec-modal'); if(pr0&&pr0.classList.contains('show')&&!pr0.classList.contains('mini')) return null;
+    var ur0=document.getElementById('umkRoot'); if(ur0&&ur0.style.display==='block'&&!window.__umitKumandaMode) return null;
+    var rl0=document.getElementById('umitRmtLogin'); if(rl0&&rl0.style.display==='flex') return null;
     var l=document.querySelectorAll(TOPS); if(!l.length) return null;
     var pri=function(e){ return e.classList.contains('v6-modal')?4:e.classList.contains('x13-modal')?3:e.classList.contains('x12-modal')?2:1; };
     var best=l[0]; for(var i=1;i<l.length;i++){ if(pri(l[i])>pri(best)) best=l[i]; }
@@ -9595,7 +9697,7 @@ html:not(#u).tv-device.umit-fs-on.umit-lowend body #sidebar .catbtn{transition:n
               <div class="we-days" id="we-days"></div>
               <div class="we-searchwrap">
                 <input type="text" class="we-search" id="we-search" placeholder="Kanal veya program ara...">
-                <span class="we-remind-count" id="we-remind-count" onclick="weShowReminderList()" title="Kurulu hatırlatıcılar">
+                <span class="we-remind-count" id="we-remind-count" onclick="weShowReminderList()" title="Kurulu hatırlatıcılar" tabindex="0" role="button" onkeydown="if(event.key==='Enter'||event.key==='Select'){event.preventDefault();this.click();}">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M12 22c1.1 0 2-.9 2-2h-4a2 2 0 002 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4a1.5 1.5 0 00-3 0v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
                   <span id="we-remind-count-n">0</span>
                 </span>
@@ -14738,6 +14840,7 @@ function weRenderGrid(){
         const chcell=document.createElement('div'); chcell.className='we-chcell';
         chcell.innerHTML=`<img class="we-chlogo" src="${e(ch.logo||'')}" onerror="this.style.visibility='hidden'" loading="lazy"><div class="we-chname">${e(ch.name||'')}</div>`;
         chcell.onclick=(function(idx){ return ()=>{ playIdx(idx); closeAppSettings(); }; })(chIdx);
+        chcell.tabIndex=-1; chcell.setAttribute('role','button');
         row.appendChild(chcell);
 
         const progsWrap=document.createElement('div'); progsWrap.className='we-progs';
@@ -14757,6 +14860,7 @@ function weRenderGrid(){
             cell.className='we-prog'+(isNow?' now':'')+(hasRem?' reminded':'');
             cell.innerHTML=`<div class="we-ptime">${isNow?'<span class="we-pnow-bdg">CANLI</span> ':''}${fmt(p.start)}-${fmt(p.stop)}</div><div class="we-ptitle">${e(p.title||'İsimsiz Program')}</div>`;
             cell.onclick=(function(ch,rid,p,isNow){ return ()=>weOpenModal(ch,rid,p,isNow); })(ch,rid,p,isNow);
+            cell.tabIndex=-1; cell.setAttribute('role','button');
             weCellsByKey.set(rk,cell);
             progsWrap.appendChild(cell);
           }
@@ -14792,11 +14896,14 @@ function weOpenModal(ch, rid, prog, isNow){
     `<span class="we-modal-ch">${e(ch.name||'')}</span> · ${fmt(prog.start)} - ${fmt(prog.stop)}`;
   document.getElementById('we-modal-desc').textContent=(prog.desc && prog.desc.trim())?prog.desc:'Bu program için detaylı açıklama bulunmuyor.';
   weRefreshModalRemindBtn();
+  window.__weRet=document.activeElement;
   document.getElementById('we-modal-scrim').classList.add('open');
+  try{ const fb=document.getElementById('we-modal-remind-btn')||document.querySelector('#we-modal-scrim .we-modal-close'); if(fb) setTimeout(()=>{ try{ fb.focus({preventScroll:true}); }catch(e){} },30); }catch(e){}
 }
 function weCloseModal(){
   document.getElementById('we-modal-scrim').classList.remove('open');
   weModalCtx=null;
+  try{ const r=window.__weRet; window.__weRet=null; if(r&&r.isConnected) setTimeout(()=>{ try{ r.focus({preventScroll:true}); }catch(e){} },30); }catch(e){}
 }
 function weRefreshModalRemindBtn(){
   if(!weModalCtx) return;
@@ -47800,6 +47907,50 @@ html:root:root #pw.umit-preroll #spin{display:none!important;}
   };
   v.addEventListener('loadstart',arm);
   v.addEventListener('error',function(){ if(gate) finish(false); });
+})();
+</script>
+<script id="umit-settings-return">
+/* [istek: "Ayarların içinde açılan modalların çıkış butonuna ya da geri basınca Ayarlara geri dönsün, Ayarlardan çıkmasın; modal arkada açık kalmasın"]
+   Ayarlar'dan açılan pencereler (Yeni Araçlar, Yedekle/Profiller/İstatistik/QR/Ölü Kanal/Global Arama/Yer İmleri/Yeni Özellikler,
+   Performans Kaydı, "TV kodu ile telefonu kumanda yap", telefon kumandası girişi) Geri/Çıkış ile (düğme, Geri tuşu, donanım Geri'si)
+   kapanınca Ayarlar yeniden açılır ve odak o satıra döner. Pencere bir işlem sonucu kapanırsa (ör. aramadan kanal seçildi) Ayarlar açılmaz.
+   Performans Kaydı ve telefon-kumanda pencereleri Ayarlar'ı kapatmadan üstüne açılıp tuşları Ayarlar'a kaptırıyordu: şimdi Ayarlar o sırada kapatılır. */
+(function(){
+  if(window.__umitSetRet) return; window.__umitSetRet=true;
+  function $(i){ return document.getElementById(i); }
+  var from=false, lastSetAt=0, lastF=null, T=0;
+  function setShown(){ var s=$('appSettingsModal'); return !!s&&s.classList.contains('show'); }
+  function child(){ return typeof window.__umitChildOpen==='function'?window.__umitChildOpen():false; }
+  function overUnder(){   /* Ayarlar'ın üstüne (kapatmadan) açılan, tuşları kaptıran pencereler */
+    var pr=$('perfrec-modal'); if(pr&&pr.classList.contains('show')&&!pr.classList.contains('mini')) return true;
+    var ur=$('umkRoot'); if(ur&&ur.style.display==='block'&&!window.__umitKumandaMode) return true;
+    var rl=$('umitRmtLogin'); if(rl&&rl.style.display==='flex') return true;
+    return false;
+  }
+  function tick(){
+    try{
+      var set=setShown(), ch=child(), now=Date.now();
+      if(set){
+        lastSetAt=now;
+        var m=$('appSettingsModal'), a=document.activeElement;
+        if(a&&a!==document.body&&m.contains(a)&&!(a.classList&&a.classList.contains('as-back'))) lastF=a;
+      }
+      if(ch){
+        if(set||now-lastSetAt<700) from=true;
+        if(set&&overUnder()){ try{ if(typeof closeAppSettings==='function') closeAppSettings(); }catch(e){} }
+      } else if(from){
+        from=false;
+        if(!setShown()&&now-(window.__umitRetAt||0)<1500){
+          if(typeof openAppSettings==='function'){
+            openAppSettings();
+            var f=lastF; lastF=null;
+            if(f) setTimeout(function(){ try{ if(f.isConnected&&setShown()){ f.focus({preventScroll:true}); f.scrollIntoView({block:'nearest'}); } }catch(e){} },90);
+          }
+        }
+      }
+    }catch(e){}
+  }
+  T=setInterval(tick,120);
 })();
 </script>
 </body>
