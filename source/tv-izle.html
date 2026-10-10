@@ -10065,7 +10065,7 @@ function asStepEpgOffset(delta){
 async function asRefreshEpgNow(){
   asPersistEpgUrlFromInput();
   toast('Yayın akışı yenileniyor...','info');
-  _epgMultiCache=null; _epgMultiFetchingPromise=null;
+  _epgMultiCache=null; _epgMultiFetchingPromise=null; window.__umitEpgForce=true;
   try{
     epgData=await fetchEPGMultiSource();
     if(actPl!==null && pls[actPl]) pls[actPl].epgData=epgData;
@@ -10904,6 +10904,7 @@ function asClearWatchHistory(){
 function asClearCache(){
   if(!window.__umitCf('EPG önbelleğini temizlemek istiyor musun? Yayın akışı bir sonraki açılışta yeniden indirilecek.',function(){asClearCache();},{ok:'Temizle'}))return;
   _epgMultiCache=null; _epgMultiFetchingPromise=null;
+  try{ window.umitEpgCacheClear(); }catch(e){}
   try{
     if('caches' in window) caches.keys().then(keys=>keys.forEach(k=>caches.delete(k)));
   }catch(e){}
@@ -12899,6 +12900,32 @@ async function fetchEPGSingleSource(src){
    (tvg-id -> program dizisi) birleşiyor, names ise epgNames'e (tvg-id ->
    XMLTV display-name listesi) birleşiyor. epgNames değiştiği için
    resolveEpgId'nin önbelleklediği isim indeksi (epgNameIndex) sıfırlanır. */
+/* [istek: "EPG'leri önbellekten alsın, her seferinde çekmesin"] Birleştirilmiş EPG (programlar + kanal adları) IndexedDB'ye yazılır.
+   Uygulama açılışında 8 saatten tazeyse (ve programlar hâlâ "şimdi"yi kapsıyorsa) ağa HİÇ gidilmez, kopya anında okunur.
+   8 saat – 3 gün arası kopya yalnızca ağ tamamen başarısız olursa yedek olarak kullanılır. Özel XMLTV adresi değişirse kopya geçersiz.
+   "Şimdi Yenile" ve "Önbelleği temizle" kopyayı atlar/siler. Yazma, yayını bölmemek için açılıştan ~20 sn sonra, boşta yapılır. */
+const UMIT_EPG_KEY='epg:multi:v1', UMIT_EPG_FRESH=8*3600*1000, UMIT_EPG_STALE=3*24*3600*1000;
+async function umitEpgCacheRead(custom){
+  try{
+    const db=await xtcDb(); if(!db) return null;
+    const rec=await new Promise(res1=>{ let dn=false; const res=v=>{ if(dn)return; dn=true; res1(v); }; setTimeout(()=>res(null),8000);
+      try{ const r=db.transaction('c').objectStore('c').get(UMIT_EPG_KEY); r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null); }catch(e){ res(null); } });
+    const v=rec&&rec.v; if(!v||!v.merged||v.custom!==custom) return null;
+    const age=Date.now()-(rec.at||0); if(age>UMIT_EPG_STALE) return null;
+    let covers=true;
+    try{ const ks=Object.keys(v.merged).slice(0,40); let ok=0; for(const k of ks){ const a=v.merged[k]; if(a&&a.length&&+a[a.length-1].stop>Date.now()) ok++; } covers=ks.length===0||ok>=ks.length/2; }catch(e){}
+    if(!Object.keys(v.merged).length) return null;
+    return {merged:v.merged,names:v.names||{},fresh:age<UMIT_EPG_FRESH&&covers};
+  }catch(e){ return null; }
+}
+function umitEpgCacheWrite(custom,merged,names){
+  setTimeout(function(){
+    (window.requestIdleCallback||function(f){ return setTimeout(f,0); })(async function(){
+      try{ const db=await xtcDb(); if(!db) return; db.transaction('c','readwrite').objectStore('c').put({at:Date.now(),v:{custom:custom,merged:merged,names:names}},UMIT_EPG_KEY); }catch(e){}
+    });
+  },20000);
+}
+window.umitEpgCacheClear=function(){ try{ xtcDb().then(function(db){ if(db) db.transaction('c','readwrite').objectStore('c').delete(UMIT_EPG_KEY); }); }catch(e){} };
 async function fetchEPGMultiSource(){
   if(_epgMultiCache) return _epgMultiCache;
   if(_epgMultiFetchingPromise) return _epgMultiFetchingPromise;
@@ -12912,6 +12939,19 @@ async function fetchEPGMultiSource(){
     const sources=customUrl
       ? EPG_MULTI_SOURCES.concat([{urls:[customUrl],label:'Özel-XMLTV'}])
       : EPG_MULTI_SOURCES;
+    const _ck=customUrl||'';
+    let _stale=null;
+    if(!window.__umitEpgForce){
+      const hit=await umitEpgCacheRead(_ck);
+      if(hit&&hit.fresh){
+        console.log('[EPG] önbellekten alındı (ağa gidilmedi)');
+        epgNames=hit.names; epgNameIndex=null;
+        _epgMultiCache=hit.merged; _epgMultiFetchingPromise=null;
+        return hit.merged;
+      }
+      _stale=hit;
+    }
+    window.__umitEpgForce=false;
     const results=await Promise.all(sources.map(fetchEPGSingleSource));
     const merged={}, mergedNames={};
     // [fix: "Kablo TV EPG bilgisi gelmiyor" — teşhis] Hangi kaynağın
@@ -12946,11 +12986,14 @@ async function fetchEPGMultiSource(){
     for(const ch in merged){
       merged[ch].sort((a,b)=>(a.start?+a.start:0)-(b.start?+b.start:0));
     }
-    epgNames=mergedNames;
+    let _fm=merged, _fn=mergedNames;
+    if(!Object.keys(merged).length && _stale && _stale.merged){ _fm=_stale.merged; _fn=_stale.names; console.warn('[EPG] ağ başarısız → eski önbellek kullanıldı'); }
+    else if(Object.keys(merged).length){ umitEpgCacheWrite(_ck,merged,mergedNames); }
+    epgNames=_fn;
     epgNameIndex=null; // yeni EPG verisiyle bir sonraki resolveEpgId çağrısında hem sıkı hem gevşek indeks (epgNameIndexLoose) buildEpgNameIndex() ile yeniden kurulacak
-    _epgMultiCache=merged;
+    _epgMultiCache=_fm;
     _epgMultiFetchingPromise=null;
-    return merged;
+    return _fm;
   })();
   return _epgMultiFetchingPromise;
 }
