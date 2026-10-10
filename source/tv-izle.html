@@ -2347,6 +2347,36 @@ window.__umitPatchHlsLite=function(){
 #chActNavBtn.on .chan-tick{background:var(--acc,#f97316);border-color:var(--acc,#f97316);}
 #chActNavBtn.on .chan-tick::after{content:"";position:absolute;left:3px;top:0;width:4px;height:8px;border:solid var(--on-acc,#fff);border-width:0 2px 2px 0;transform:rotate(45deg);}
 </style>
+<style id="umit-epgbtn-css">
+#chEpgToastBtn{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex-shrink:0;}
+#chEpgToastBtn .chan-tick{width:15px;height:15px;border-radius:4px;border:2px solid currentColor;display:inline-block;position:relative;flex-shrink:0;box-sizing:border-box;}
+#chEpgToastBtn.on .chan-tick{background:var(--acc,#f97316);border-color:var(--acc,#f97316);}
+#chEpgToastBtn.on .chan-tick::after{content:"";position:absolute;left:3px;top:0;width:4px;height:8px;border:solid var(--on-acc,#fff);border-width:0 2px 2px 0;transform:rotate(45deg);}
+#chEpgRefreshBtn{white-space:nowrap;}
+#chEpgRefreshBtn.busy{opacity:.55;pointer-events:none;}
+#chEpgRefreshBtn.busy svg{opacity:.5;}
+</style>
+<script id="umit-epgtoast">
+/* EPG bilgi toast'ı anahtarı (tikli = göster, varsayılan). Kalıcı: localStorage 'umittv_epg_toast' ('0' = kapalı). */
+(function(){
+  var KEY='umittv_epg_toast';
+  function read(){ try{ return localStorage.getItem(KEY)!=='0'; }catch(e){ return true; } }
+  window.__epgToastOff=!read();
+  function paint(){
+    var on=!window.__epgToastOff, b=document.getElementById('chEpgToastBtn');
+    if(b){ b.classList.toggle('on',on); b.setAttribute('aria-checked',on?'true':'false');
+      b.title=on?'Açık: EPG eksik/eski/kesik olunca bilgi gösterilir (kapatmak için tıkla)':'Kapalı: EPG uyarıları gösterilmez (açmak için tıkla)'; }
+  }
+  window.umitToggleEpgToast=function(){
+    window.__epgToastOff=!window.__epgToastOff;
+    try{ localStorage.setItem(KEY,window.__epgToastOff?'0':'1'); }catch(e){}
+    paint();
+    try{ if(window.__epgToastOff){ var t=document.getElementById('toast'); if(t) t.style.display='none'; } }catch(e){}
+    try{ if(typeof toast==='function') toast(window.__epgToastOff?'EPG bilgi bildirimleri kapalı':'EPG bilgi bildirimleri açık','ok'); }catch(e){}
+  };
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',paint); else paint();
+})();
+</script>
 <script id="umit-actnav">
 /* [istek: "Kumanda ile kanal değiştirirken alt butonlara gitmesin; kanal listesinin üzerine 'alt butonları kullan' özelliği (tikli = şimdiki gibi, tiksiz = kumanda sadece kanalları gezsin)"]
    Tikli (varsayılan): kumandada → / OK ile kartın alt butonlarına (bilgi/düzenle/kategori/EPG/favori) girilir.
@@ -8402,6 +8432,8 @@ html:not(#u).tv-device.umit-fs-on.umit-lowend body #sidebar .catbtn{transition:n
           <span>Çıkış</span>
         </button>
         <button id="chViewToggle" class="chvt-btn" onclick="toggleChView()" title="Görünümü Değiştir"></button>
+        <button id="chEpgRefreshBtn" class="chvt-btn" type="button" onclick="umitEpgRefresh()" title="EPG (yayın akışı) verisini yeniden indir" aria-label="EPG Yenile"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg><span>EPG Yenile</span></button>
+        <button id="chEpgToastBtn" class="chvt-btn on" type="button" role="checkbox" aria-checked="true" onclick="umitToggleEpgToast()" title="EPG bilgi bildirimleri"><span class="chan-tick"></span><span>EPG Bilgisi</span></button>
         <button id="chActNavBtn" class="chvt-btn on" type="button" role="checkbox" aria-checked="true" onclick="toggleChActNav()" title="Alt butonları kumandada kullan"><span class="chan-tick"></span><span>Alt Butonlar</span></button>
         <button id="fsQuickPlBtn" class="chvt-btn" onclick="toggleFsQuickPlMenu()" title="Hızlı Liste Değiştir" style="display:none;">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v2H4V6zm0 5h16v2H4v-2zm0 5h10v2H4v-2z"/></svg>
@@ -10163,6 +10195,33 @@ async function asRefreshEpgNow(){
     toast('Yayın akışı yenilenemedi','err');
   }
 }
+/* [istek: "EPGler gözükmüyor, EPG'yi yenile butonu (Izgara/Liste'nin yanında), kumanda ile kullanılsın"] Ayarlardaki URL kutusuna bağlı değil;
+   önbelleği atlayıp EPG'yi yeniden indirir, aktif listeye uygular ve görünür kartları tazeler. */
+let __epgRefBusy=false;
+async function umitEpgRefresh(){
+  if(__epgRefBusy) return;
+  __epgRefBusy=true;
+  const b=document.getElementById('chEpgRefreshBtn');
+  if(b){ b.classList.add('busy'); b.setAttribute('aria-busy','true'); }
+  toast('EPG yenileniyor...','info');
+  _epgMultiCache=null; _epgMultiFetchingPromise=null; window.__umitEpgForce=true;
+  try{
+    const d=await fetchEPGMultiSource();
+    epgData=d||{};
+    if(actPl!==null && pls[actPl]) pls[actPl].epgData=epgData;
+    try{ if(epgOpen) renderEPG(); }catch(_){}
+    try{ refreshChVirtVisible(); }catch(_){}
+    try{ if(typeof updProg==='function') updProg(); }catch(_){}
+    const n=Object.keys(epgData).length;
+    if(n>0) toast('EPG yenilendi · '+n+' kanal','ok'); else toast('EPG alınamadı (kaynaklar boş döndü)','err');
+  }catch(e){
+    toast('EPG yenilenemedi','err');
+  }finally{
+    __epgRefBusy=false;
+    if(b){ b.classList.remove('busy'); b.removeAttribute('aria-busy'); }
+  }
+}
+window.umitEpgRefresh=umitEpgRefresh;
 function asSetSwipe(on){
   appSettings.swipeChangeCh=!!on;
   saveAppSettings();
@@ -14240,6 +14299,7 @@ function chEpgNotify(ch,force){
   if(!ch) return null;
   const inf=chEpgInfo(ch);
   if(inf.st==='ok'||inf.st==='off') return inf;
+  if(window.__epgToastOff&&!force) return inf;   /* "EPG Bilgisi" tiksizken otomatik uyarı gösterilmez (kullanıcı bilerek EPG'ye basarsa gösterilir) */
   const k=(ch.tvg_id||ch.name)+'|'+inf.st, t=Date.now();
   if(!force&&__epgNotifyAt.has(k)&&t-__epgNotifyAt.get(k)<20*60000) return inf;
   __epgNotifyAt.set(k,t);
