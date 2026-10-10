@@ -1,6 +1,139 @@
   <!DOCTYPE html>
 <html lang="tr">
 <head>
+<script id="umk-settings-dpad">
+/* [istek: "Ayarları analiz et, kumanda ile kullanılmayan yerleri tespit edip kumanda D-pad özelliği ekle"]
+   AYARLAR PANELİ D-PAD KATMANI. Analiz: Ayarlar'da ok tuşlarıyla HİÇ ulaşılamayan kontroller vardı —
+   Profil'de Kullanıcı Aracısı kutusu + hazır UA düğmeleri + görsel önbellek satırları, Temalar'daki 18 tema kutusu (aynı satırdaki
+   komşuya geçilemiyordu), Gelişmiş/Player/TV Kumanda Araçları'ndaki tüm anahtarlar (checkbox) ve "Kaydet", Haftalık Rehber sayacı.
+   Genel uzamsal gezinme gizli checkbox'ları ve yan yana duran düğmeleri atlıyordu.
+   Çözüm: panel açıkken ve odak panelin içindeyken ok tuşları BURADA, DOM sırasına göre satır/sütun mantığıyla işlenir
+   (dosyadaki İLK window-capture dinleyicisi; başka işleyiciye yayılmaz):
+     ▲▼  önceki/sonraki SATIRA geçer (sütun konumu hatırlanır; açılır liste/giriş kutusundan da çıkılır),
+     ◀▶  aynı satırdaki komşuya geçer (hazır UA düğmeleri, tema kutuları, −/+ , Seg düğmeleri); satırda tek öğe varsa
+         dokunulmaz → açılır listede değer değiştirme eski gibi çalışır, 
+     ◀ ▶ bölüm başlığında: ▶ bölümü açar, ◀ kapatır.
+   OK / Geri / sanal klavye mevcut işleyicilerde kalır. Odaktaki anahtar satırına belirgin halka çizilir. Kapalı bölümlerin
+   içindeki öğeler atlanır; kaydırma anlıktır (smooth yok → düşük cihazda takılma olmaz). */
+(function(){
+  if(window.__umkSetDpad) return; window.__umkSetDpad=true;
+  var SEL='button,input,select,textarea,a[href],[tabindex]';
+  var lastT={}, lastRep=0, wantX=null, lastAxis='';
+  function modal(){ var m=document.getElementById('appSettingsModal'); return (m&&m.classList.contains('show'))?m:null; }
+  function kname(ev){
+    var k=ev.key, c=ev.keyCode;
+    if(k==='ArrowUp'||k==='Up') return 'U'; if(k==='ArrowDown'||k==='Down') return 'D';
+    if(k==='ArrowLeft'||k==='Left') return 'L'; if(k==='ArrowRight'||k==='Right') return 'R';
+    if(!k||k==='Unidentified'){ if(c===38||c===19) return 'U'; if(c===40||c===20) return 'D'; if(c===37||c===21) return 'L'; if(c===39||c===22) return 'R'; }
+    return '';
+  }
+  function vEl(e){ return ((e.type==='checkbox'||e.type==='radio')&&e.closest('label'))||e; }
+  function usable(e,m){
+    if(e.disabled||e.tabIndex<0||e.type==='hidden') return false;
+    if(e.closest('[hidden],[inert]')) return false;
+    var tag=e.tagName;
+    if(tag!=='BUTTON'&&tag!=='INPUT'&&tag!=='SELECT'&&tag!=='TEXTAREA'&&tag!=='A'){
+      var p=e.parentElement; if(p&&p.closest&&p.closest('button,a[href],[role="button"]')&&m.contains(p.closest('button,a[href],[role="button"]'))) return false;
+    }
+    var body=e.closest('.as-collapse-body');
+    if(body){ var c=body.closest('.as-collapse'); if(c&&!c.classList.contains('open')) return false; }
+    var v=vEl(e); if(!v.getClientRects().length) return false;
+    var r=v.getBoundingClientRect(); if(r.width<=0||r.height<=0) return false;
+    try{ if(getComputedStyle(v).visibility==='hidden') return false; }catch(_){}
+    return true;
+  }
+  function stops(m){
+    var out=[], all=m.querySelectorAll(SEL);
+    for(var i=0;i<all.length;i++){ var e=all[i]; if(usable(e,m)){ var r=vEl(e).getBoundingClientRect(); out.push({e:e,cx:r.left+r.width/2,cy:r.top+r.height/2,h:r.height}); } }
+    return out;
+  }
+  function rowsOf(list){
+    var rows=[], cur=null;
+    for(var i=0;i<list.length;i++){
+      var s=list[i];
+      if(cur&&Math.abs(s.cy-cur.cy)<Math.min(s.h,cur.h)*0.6) cur.items.push(s);
+      else { cur={cy:s.cy,h:s.h,items:[s]}; rows.push(cur); }
+    }
+    return rows;
+  }
+  function go(s){
+    var e=s.e, v=vEl(e);
+    try{ e.focus({preventScroll:true}); }catch(_){ try{e.focus();}catch(__){} }
+    try{ v.scrollIntoView({block:'nearest',inline:'nearest'}); }catch(_){}
+  }
+  window.addEventListener('keydown',function(ev){
+    try{
+      var m=modal(); if(!m) return;
+      if(ev.ctrlKey||ev.altKey||ev.metaKey||ev.shiftKey) return;
+      var k=kname(ev); if(!k) return;
+      if(window.__umitVkOpen&&window.__umitVkOpen()) return;
+      var ae=document.activeElement;
+      var inside=!!ae&&ae!==document.body&&m.contains(ae);
+      if(!inside){
+        /* odak kaybolmuşsa (body) ve panel ekranın en üstündeyse: ilk basış odağı panele geri verir */
+        if(ae&&ae!==document.body&&ae!==document.documentElement) return;
+        var top=document.elementFromPoint(window.innerWidth/2,window.innerHeight/2);
+        if(!top||!m.contains(top)) return;
+        var st0=stops(m); if(!st0.length) return;
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        go(st0[0]); return;
+      }
+      /* çift keydown (bazı kumandalar tek basışa iki olay üretir) + basılı tutmada yumuşak hız sınırı */
+      var now=(typeof ev.timeStamp==='number'&&ev.timeStamp>0)?ev.timeStamp:Date.now();
+      if(!ev.repeat&&lastT[k]&&now-lastT[k]<70){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+      if(ev.repeat&&now-lastRep<90){ ev.preventDefault(); ev.stopImmediatePropagation(); return; }
+      var list=stops(m), idx=-1;
+      for(var i=0;i<list.length;i++){ if(list[i].e===ae){ idx=i; break; } }
+      if(idx<0) return;                                  /* bilinmeyen öğe: eski davranış */
+      var rows=rowsOf(list), ri=0, ci=0;
+      for(var a=0;a<rows.length;a++){ var j=rows[a].items.indexOf(list[idx]); if(j>=0){ ri=a; ci=j; break; } }
+      var row=rows[ri];
+      if(k==='L'||k==='R'){
+        var hd=ae.classList&&ae.classList.contains('as-collapse-hd');
+        if(hd){
+          var sec=ae.closest('.as-collapse'), open=!!(sec&&sec.classList.contains('open'));
+          if((k==='R'&&!open)||(k==='L'&&open)){ ev.preventDefault(); ev.stopImmediatePropagation(); lastT[k]=now; if(ev.repeat) lastRep=now; ae.click(); return; }
+        }
+        if(row.items.length<2){
+          /* tek öğe: açılır liste (değer değiştirir) ve yazı kutusu (imleç) kendi davranışında kalır; düğme/anahtarda ◀▶ yutulur
+             (eski genel işleyiciler odağı panelin dışına fırlatabiliyordu) */
+          var tg=ae.tagName; if(tg==='SELECT'||tg==='INPUT'&&ae.type!=='checkbox'&&ae.type!=='radio'||tg==='TEXTAREA') return;
+          ev.preventDefault(); ev.stopImmediatePropagation(); lastT[k]=now; if(ev.repeat) lastRep=now; return;
+        }
+        ev.preventDefault(); ev.stopImmediatePropagation(); lastT[k]=now; if(ev.repeat) lastRep=now;
+        var nc=ci+(k==='R'?1:-1);
+        if(nc>=0&&nc<row.items.length){ go(row.items[nc]); wantX=null; }
+        lastAxis='h'; return;
+      }
+      /* ▲ ▼ */
+      ev.preventDefault(); ev.stopImmediatePropagation(); lastT[k]=now; if(ev.repeat) lastRep=now;
+      var nr=ri+(k==='D'?1:-1);
+      if(nr<0||nr>=rows.length) return;
+      if(wantX===null||lastAxis!=='v') wantX=list[idx].cx;
+      var best=null, bd=1e9, items=rows[nr].items;
+      for(var q=0;q<items.length;q++){ var d=Math.abs(items[q].cx-wantX); if(d<bd){ bd=d; best=items[q]; } }
+      lastAxis='v';
+      if(best) go(best);
+    }catch(e){}
+  },true);
+  /* odaktaki anahtar (checkbox) satırına belirgin halka */
+  var marked=null;
+  function unmark(){ if(marked){ try{ marked.removeAttribute('data-umk-f'); }catch(_){} marked=null; } }
+  document.addEventListener('focusin',function(ev){
+    var t=ev.target, m=document.getElementById('appSettingsModal');
+    unmark();
+    if(!m||!t||!m.contains(t)) return;
+    if(t.type==='checkbox'||t.type==='radio'){ var v=t.closest('label')||t.parentElement; if(v){ v.setAttribute('data-umk-f','1'); marked=v; } }
+  },true);
+  document.addEventListener('focusout',function(ev){ if(!ev.relatedTarget) unmark(); },true);
+  var st=document.createElement('style');
+  st.textContent='[data-umk-f]{outline:3px solid var(--acc3,#fde68a)!important;outline-offset:-3px;border-radius:12px;background:rgba(255,255,255,.07)}'+
+    '#appSettingsModal .as-theme-swatch:focus,#appSettingsModal .as-theme-swatch:focus-visible{outline:3px solid var(--acc3,#fde68a)!important;outline-offset:2px}'+
+    '#appSettingsModal select:focus,#appSettingsModal input.as-input:focus,#appSettingsModal .x12-in:focus,#appSettingsModal .x12-btn:focus,#appSettingsModal .spd-btn:focus,#appSettingsModal .as-seg button:focus{outline:3px solid var(--acc3,#fde68a)!important;outline-offset:2px}';
+  (document.head||document.documentElement).appendChild(st);
+})();
+</script>
+
 <script id="umit-lowend-gov">
 /* [fix: "Hiremco Matrix Pro'da yayın açıkken arayüz donuyor — düşük cihazlar stabil çalışsın"]
    DÜŞÜK CİHAZ YÖNETİCİSİ (sayfada EN ÖNDE çalışır; normal/güçlü cihazlarda hiçbir şey değiştirmez).
