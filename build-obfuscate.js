@@ -80,7 +80,7 @@ function obfuscateCode(code, label) {
     debugProtection: false,
     selfDefending: false,
     disableConsoleOutput: false,
-    identifierNamesGenerator: 'mangled-shuffled', // kısa adlar: küçük + hızlı
+    identifierNamesGenerator: 'hexadecimal', // _0x adlar: workflow'daki "obfuscate doğrula" (grep _0x) adımı bunu arıyor; çalışma hızına etkisi yok
     renameGlobals: false, // onclick="..." ile çağrılan global fonksiyonlar kırılmasın
     renameProperties: false,
     stringArray: false,   // en büyük çalışma-zamanı maliyeti buydu
