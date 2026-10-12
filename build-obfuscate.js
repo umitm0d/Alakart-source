@@ -59,30 +59,51 @@ if (!fs.existsSync(srcPath)) {
 // ---- Ortak obfuscation ayarları ----
 // Hem ana dosyanın hem M3U Studio'nun <script> bloklarına AYNI ayarlarla
 // uygulanır, tek yerden yönetilsin diye fonksiyona çıkarıldı.
+// [PERF: "TV box / Mi Box'ta uygulama çok geç açılıyor, UI kasıyor"]
+// KÖK NEDEN: controlFlowFlattening + deadCodeInjection + rc4 stringArray +
+// splitStrings + stringArrayCallsTransform + transformObjectKeys kombinasyonu
+// kodu 2-4x büyütüp çalışma anında da %30-200 yavaşlatır. Mi Box gibi zayıf
+// işlemcilerde Store (65k satır) + TV İzle (48k satır, iframe'de İKİNCİ kez
+// parse edilir) için bu, açılışta saniyelerce donma + sonrasında her
+// tıklamada/kaydırmada kasma demek.
+// ÇÖZÜM: varsayılan profil "lite" = sadece değişken/fonksiyon adı karartma +
+// minify. Eski sert profili geri istersen: OBF_PROFILE=strong npm run build
+const OBF_PROFILE = (process.env.OBF_PROFILE || 'lite').toLowerCase();
+
 function obfuscateCode(code, label) {
+  if (OBF_PROFILE === 'strong') return obfuscateCodeStrong(code, label);
   return JavaScriptObfuscator.obfuscate(code, {
     compact: true,
-    // controlFlowFlattening: DÜŞÜK oranla açık. %100 açmak büyük dosyalarda
-    // (özellikle 31k satırlık ana dosyada) ciddi performans kaybına yol
-    // açabilir; %25 oranı okunabilirliği belirgin şekilde bozarken
-    // performans etkisini sınırlı tutuyor.
+    simplify: true,
+    controlFlowFlattening: false,
+    deadCodeInjection: false,
+    debugProtection: false,
+    selfDefending: false,
+    disableConsoleOutput: false,
+    identifierNamesGenerator: 'mangled-shuffled', // kısa adlar: küçük + hızlı
+    renameGlobals: false, // onclick="..." ile çağrılan global fonksiyonlar kırılmasın
+    renameProperties: false,
+    stringArray: false,   // en büyük çalışma-zamanı maliyeti buydu
+    splitStrings: false,
+    transformObjectKeys: false,
+    numbersToExpressions: false,
+    unicodeEscapeSequence: false
+  }).getObfuscatedCode();
+}
+
+function obfuscateCodeStrong(code, label) {
+  return JavaScriptObfuscator.obfuscate(code, {
+    compact: true,
     controlFlowFlattening: true,
     controlFlowFlatteningThreshold: 0.5,
     deadCodeInjection: true,
     deadCodeInjectionThreshold: 0.2,
-    debugProtection: false,       // bazı ortamlarda sonsuz döngüye/konsol kilidine sebep olabilir, kapalı
-    selfDefending: false,         // kodu kırılgan yapabilir (minify sonrası bozulma riski), kapalı
+    debugProtection: false,
+    selfDefending: false,
     disableConsoleOutput: false,
     identifierNamesGenerator: 'hexadecimal',
-    // renameGlobals: false — HEM ana dosyada (onclick="showDescription(...)")
-    // HEM M3U Studio'da (onclick="switchTab(...)", onclick="addEntry()" vb.)
-    // HTML'den çağrılan global fonksiyonlar var. true yaparsan bu çağrılar
-    // kırılır, site/araç bozulur. DOKUNMA.
     renameGlobals: false,
     stringArray: true,
-    // stringArrayEncoding: rc4, base64'e göre kırılması çok daha zahmetli
-    // (basit decode script'iyle otomatik çözülemiyor, anahtar obfuscator
-    // tarafından koda gömülüyor).
     stringArrayEncoding: ['rc4'],
     stringArrayThreshold: 1,
     stringArrayCallsTransform: true,
