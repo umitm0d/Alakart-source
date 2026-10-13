@@ -10578,7 +10578,7 @@ async function umitEpgRefresh(){
     try{ refreshChVirtVisible(); }catch(_){}
     try{ if(typeof updProg==='function') updProg(); }catch(_){}
     const n=Object.keys(epgData).length;
-    if(n>0) toast('EPG yenilendi · '+n+' kanal','ok'); else toast('EPG alınamadı (kaynaklar boş döndü)','err');
+    if(n>0){ let mx=0; try{ for(const k in epgData){ const a=epgData[k]; for(let i=0;i<a.length;i++){ const e=a[i]&&a[i].stop?+a[i].stop:0; if(e>mx) mx=e; } } }catch(_){} const d=mx?new Date(mx):null; toast('EPG yenilendi · '+n+' kanal'+(d?' · en yeni program: '+String(d.getDate()).padStart(2,'0')+'.'+String(d.getMonth()+1).padStart(2,'0')+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0'):''),(mx&&mx<Date.now())?'warn':'ok'); } else toast('EPG alınamadı (kaynaklar boş döndü)','err');
   }catch(e){
     toast('EPG yenilenemedi','err');
   }finally{
@@ -14594,7 +14594,7 @@ function buildEpgNameIndex(){
    "TRT1" ⊂ "TRT1HABER" değil ama "TRT1" ⊂ "TRT1B" gibi kaynak ekleri)
    en uzun ortak adaylardan birini dener. Sonuç (id,name) bazında
    önbelleklenir. */
-function resolveEpgId(id,name){
+function __resolveEpgIdBase(id,name){
   if(id && epgData[id]) return id;
   if(!name) return null;
   if(!epgNameIndex) buildEpgNameIndex();
@@ -14628,6 +14628,36 @@ function resolveEpgId(id,name){
   }
   if(_resolveEpgIdCache) _resolveEpgIdCache[cacheKey]=result;
   return result;
+}
+
+/* [fix: "EPG yenilendi 728 kanal ama hâlâ ESKİ"] Eşleşme "ilk bulunan id kazanır" mantığındaydı: tvg-id ya da ilk eşleşen display-name
+   kaynaklardan birindeki ESKİ/boş kayda denk gelirse, aynı kanalın başka kaynaktaki GÜNCEL kaydı hiç kullanılmıyordu.
+   Artık seçilen kaydın verisi "şu an"ı kapsamıyorsa, aynı kanalın (aynı ad / gevşek ad) diğer id'leri taranıp şu an programı
+   olan (yoksa en geç biten) kayıt seçiliyor. */
+function __epgCover(a,now){ if(!a||!a.length) return 0; let last=0; for(let i=0;i<a.length;i++){ const p=a[i]; if(!p||!p.start||!p.stop) continue; const sx=+p.start,ex=+p.stop; if(sx<=now&&ex>now) return 2e15+ex; if(ex>last) last=ex; } return last>now?1e15+last:last; }
+let __rsvC2=null, __rsvC2At=0;
+function resolveEpgId(id,name){
+  const base=__resolveEpgIdBase(id,name);
+  try{
+    const now=Date.now()-getEpgHourOffset()*3600000;
+    if(base && epgData[base] && __epgCover(epgData[base],now)>=2e15) return base;
+    if(!name) return base;
+    const t=Date.now();
+    if(!__rsvC2||t-__rsvC2At>60000||__rsvC2.src!==epgData){ __rsvC2={src:epgData,m:{}}; __rsvC2At=t; }
+    const ck=id+'|'+name; if(ck in __rsvC2.m) return __rsvC2.m[ck];
+    const key=normEpgName(name), lkey=normEpgNameLoose(name);
+    const cands=new Set(); if(base) cands.add(base); if(id&&epgData[id]) cands.add(id);
+    for(const eid in epgData){
+      if(cands.has(eid)) continue;
+      let hit=false;
+      const k0=normEpgName(eid); if(k0&&(k0===key||normEpgNameLoose(eid)===lkey)) hit=true;
+      if(!hit){ const dns=epgNames[eid]; if(dns) for(let i=0;i<dns.length;i++){ const k=normEpgName(dns[i]); if(k&&(k===key||normEpgNameLoose(dns[i])===lkey)){ hit=true; break; } } }
+      if(hit) cands.add(eid);
+    }
+    let best=base, bs=base&&epgData[base]?__epgCover(epgData[base],now):-1;
+    cands.forEach(function(c){ const sc=__epgCover(epgData[c],now); if(sc>bs){ bs=sc; best=c; } });
+    __rsvC2.m[ck]=best; return best;
+  }catch(e){ return base; }
 }
 const __epgNowC=new WeakMap();
 function epgNow(id,name){
