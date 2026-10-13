@@ -34988,6 +34988,22 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!r.ok) {
         window.__umitLastWorkerError = { action, error: String(r.error || 'UNKNOWN'), status: r.status || 0, detail: r._detail || r.message || '', t: Date.now() };
         try { console.warn('[worker] ' + action + ' başarısız:', window.__umitLastWorkerError); } catch (e) {}
+        // [istek: "admin Debug'da gözüksün"] Uygulama listesi / indirme linki hataları admin Debug sekmesine düşer.
+        // 429 / ağ hatası geçici sayılıp 'Uyarı', diğerleri 'Hata' olarak yazılır. Yüksek öncelikli: genel spam limitine takılmaz.
+        try {
+          if ((action === 'getApps' || action === 'getAppDownload') && typeof pushDebugLog === 'function') {
+            const le = window.__umitLastWorkerError || {};
+            const soft = le.status === 429 || le.error === 'NETWORK' || le.error === 'RATE_LIMITED';
+            pushDebugLog(soft ? 'warn' : 'error',
+              '[uygulama-' + (action === 'getApps' ? 'listesi' : 'indirme') + '] ' + action
+                + (action === 'getAppDownload' && extra && extra.appId != null ? ' appId=' + extra.appId : '')
+                + ' · hata=' + (le.error || 'UNKNOWN') + ' · HTTP ' + (le.status || 0)
+                + (le.detail ? ' · ' + le.detail : '')
+                + ' · liste=' + (Array.isArray(allApps) ? allApps.length : '?') + ' kayıt'
+                + ' · sunucudan-taze=' + (typeof appsFresh !== 'undefined' ? appsFresh : '?'),
+              '', true);
+          }
+        } catch (e) {}
       }
       return r;
     }
@@ -34998,6 +35014,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (c === 'NO_AUTH') return 'oturum doğrulanamadı, çıkış yapıp tekrar giriş yap';
       if (c === 'NETWORK') return 'sunucuya ulaşılamadı';
       if (c === 'BAD_RESPONSE') return 'sunucu hatalı yanıt verdi, HTTP ' + (le.status || '?');
+      if (c === 'RATE_LIMITED' || le.status === 429) return 'çok sık denendi, birkaç saniye bekleyip tekrar dene';
       return 'sunucu: ' + c + (le.status ? ' / HTTP ' + le.status : '');
     }
     function umitDlFailMsg() {
@@ -35007,7 +35024,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Onaylı üye için uygulama listesi (url alanı yok). Başarısızsa null döner.
     async function fetchAppsList() {
       const r = await umitWorkerAuthed('getApps');
-      return (r && r.ok && Array.isArray(r.apps)) ? r.apps : null;
+      const list = (r && r.ok && Array.isArray(r.apps)) ? r.apps : null;
+      // [istek] Admin: sunucudan gelen liste özeti Debug sekmesinde görünsün (yeni APK geldi mi?). Oturumda bir kez + sayı değişince.
+      try {
+        if (list && currentUser && currentUser.email === ADMIN_EMAIL && typeof pushDebugLog === 'function') {
+          let top = null;
+          list.forEach(a => { if (a && (top === null || Number(a.id) > Number(top.id))) top = a; });
+          const sig = list.length + '|' + (top ? top.id : '');
+          if (window.__umitAdminAppsSig !== sig) {
+            window.__umitAdminAppsSig = sig;
+            pushDebugLog('device', '[uygulama-listesi] sunucudan geldi: ' + list.length + ' kayıt · en yüksek id=' + (top ? top.id + ' (' + top.name + ')' : '?'), '', true);
+          }
+        }
+      } catch (e) {}
+      return list;
     }
     // Tek uygulamanın gerçek indirme linki (onay kontrolü sunucuda). Başarısızsa null.
     async function resolveAppUrl(appId) {
