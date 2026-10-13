@@ -12746,26 +12746,12 @@ function addXtreamPl(){
   toast('Xtream listesi eklendi!','ok');
 }
 
-function umitXtFromGetPhp(raw){
-  try{
-    const u=new URL(String(raw||'').trim());
-    if(!/\/get\.php$/i.test(u.pathname)) return null;
-    const user=u.searchParams.get('username')||'', pass=u.searchParams.get('password')||'';
-    if(!user||!pass) return null;
-    return {host:xtNormHost(u.protocol+'//'+u.host),user:user,pass:pass};
-  }catch(e){ return null; }
-}
 function addPl(){
   if(addTab==='xt'){addXtreamPl();return;}
   const nm=document.getElementById('pl-nm').value.trim();
   const ur=document.getElementById('pl-ur').value.trim();
   const ep=document.getElementById('pl-ep').value.trim();
   if(!ur){toast('M3U URL giriniz!','warn');return;}
-  /* [fix: donma] get.php?username=..&password=.. linki Xtream hesabıdır: dev M3U'yu indirip ayrıştırmak yerine Xtream API (küçük JSON'lar) kullanılır */
-  const __xt=umitXtFromGetPhp(ur);
-  if(__xt){
-    pls.push({name:nm||'Xtream — '+__xt.user,url:ur,epg:ep||xtEpgUrl(__xt.host,__xt.user,__xt.pass),xtream:__xt,channels:[],epgData:{},loaded:false});
-  }else
   pls.push({name:nm||'Liste '+(pls.length+1),url:ur,epg:ep,channels:[],epgData:{},loaded:false});
   actPl=pls.length-1; savePls(); renderSaved(); updLaunch();
   document.getElementById('pl-nm').value='';
@@ -12776,12 +12762,6 @@ function addPl(){
 /* [özellik: liste ↔ görsel önbelleği] Liste kimliği, listeye ait logo/afiş adresleri ve silinince temizlik */
 function umitPlOwner(pl){ try{ return pl?(pl.isLocal&&pl.localId?'local:'+pl.localId:(pl.url||pl.name||'')):''; }catch(e){ return ''; } }
 function umitTagPl(pl){
-  /* [fix: donma] Tüm logo/afiş adreslerini toplayıp etiketleme, liste açılırken arayüzü kilitliyordu: açılış bittikten sonra yapılır */
-  if(!pl) return;
-  if(pl.__tagT) clearTimeout(pl.__tagT);
-  pl.__tagT=setTimeout(function(){ pl.__tagT=0; try{ umitTagPlNow(pl); }catch(e){} },7000);
-}
-function umitTagPlNow(pl){
   const ic=window.umitImgCache; if(!ic||!pl) return;
   const id=umitPlOwner(pl); if(!id) return;
   ic.owner(id);
@@ -13256,100 +13236,6 @@ function splitEmbedVodFromChannels(chs){
   return {live,vod,series};
 }
 
-/* [fix: donma] splitEmbedVodFromChannels'in arayüzü kilitlemeyen sürümü (launch buradan kullanır) */
-async function splitEmbedVodFromChannelsAsync(chs){
-  const live=[], vod=[];
-  const seriesMap=new Map(); // seriesName -> {name,poster,group,rating,seasons:Map<season,episodes[]>}
-  const __each=(c,i)=>{
-    const se=matchSeasonEpisode(c.name,c.group);
-    const isSeriesLike = se && (isDiziGroup(c.group)||isEmbedUrl(c.url)||isFilmGroup(c.group)===false);
-    if(se && (isDiziGroup(c.group) || !isFilmGroup(c.group))){
-      // dizi bölümü: "NCIS: Los Angeles - S1 B01 ⭐ 7.5" -> seri adı + rating ayrıştır
-      // "Altı Üstü İstanbul – 1. Bölüm" gibi BOLUM_ONLY_RE eşleşmelerinde de
-      // aynı şekilde "– N. Bölüm" kısmı isimden çıkarılır.
-      const stripped=(se.auto||se.explicit)?se.seriesName:c.name
-        .replace(/⭐\s*[\d.]+\s*$/,'')
-        .replace(SXE_RE,'')
-        .replace(BOLUM_ONLY_RE,'')
-        .replace(/[-–—:]\s*$/,'')
-        .trim();
-      const ratingM=c.name.match(/⭐\s*([\d.]+)\s*$/);
-      const seriesName=stripped||c.name;
-      const key=(c.group||'')+'|'+seriesName.toLowerCase();
-      if(!seriesMap.has(key)){
-        seriesMap.set(key,{
-          id:'m3u_series_'+key,
-          name:seriesName,
-          poster:c.logo||'',
-          rating:ratingM?ratingM[1]:'',
-          group:c.group||'DİĞER',
-          seasons:new Map()
-        });
-      }
-      const s=seriesMap.get(key);
-      if(!s.poster && c.logo) s.poster=c.logo;
-      if(se.kind==='ilk'){ (s.firsts||(s.firsts=[])).push({season:se.season,id:'m3u_ep_'+i,url:c.url}); return; }
-      if(se.kind==='son'){ (s.finals||(s.finals=[])).push({season:se.season,id:'m3u_ep_'+i,url:c.url}); return; }
-      if(!s.seasons.has(se.season)) s.seasons.set(se.season,[]);
-      if(se.kind==='ozel') s.ozel=true;
-      if(se.auto) se.episode=s.seasons.get(se.season).length+1;
-      s.seasons.get(se.season).push({
-        id:'m3u_ep_'+i,
-        title:se.kind==='ozel'?('Özel Bölüm '+se.episode):(se.auto&&se.title?se.title:'Bölüm '+se.episode),
-        episode_num:se.episode,
-        season:se.season,
-        url:c.url
-      });
-    }else if(isEmbedUrl(c.url)||isFilmGroup(c.group)){
-      const m=c.name.match(/^(.*?)\s*⭐\s*([\d.]+)\s*$/);
-      vod.push({
-        id:'m3u_embed_'+i,
-        name:(m?m[1]:c.name).trim(),
-        rating:m?m[2]:'',
-        poster:c.logo||'',
-        group:c.group||'DİĞER',
-        url:c.url
-      });
-    }else{
-      live.push(c);
-    }
-  };
-  /* [fix: büyük (m3u_plus) listede arayüz donuyordu] 100 binlerce kaydı tek seferde işlemek ana iş parçacığını kilitliyordu; ~10 ms'de bir arayüze nefes aldırılır */
-  { let __t=Date.now(); for(let i=0;i<chs.length;i++){ __each(chs[i],i); if((i&255)===255 && Date.now()-__t>10){ await umitLdYield(); __t=Date.now(); } } }
-  /* Son/Final bölümleri: sezonun (belirtilmediyse en son sezonun) en sonuna, bir sonraki bölüm numarasıyla ekle */
-  seriesMap.forEach(s=>{
-    if(s.firsts) s.firsts.forEach(f=>{
-      if(!s.seasons.has(f.season)) s.seasons.set(f.season,[]);
-      const l=s.seasons.get(f.season);
-      if(!l.some(x=>x.episode_num===1)) l.push({id:f.id,title:'Bölüm 1',episode_num:1,season:f.season,url:f.url});
-    });
-  });
-  seriesMap.forEach(s=>{
-    if(!s.finals) return;
-    s.finals.forEach(f=>{
-      let sn=f.season; if(!sn){ const ks=Array.from(s.seasons.keys()); sn=ks.length?Math.max.apply(null,ks):1; }
-      if(!s.seasons.has(sn)) s.seasons.set(sn,[]);
-      const l=s.seasons.get(sn); const n=l.reduce((m,x)=>Math.max(m,x.episode_num||0),0)+1;
-      l.push({id:f.id,title:'Bölüm '+n+' (Final)',episode_num:n,season:sn,url:f.url});
-    });
-  });
-  /* Özel kartlar listenin en başında */
-  const _all=Array.from(seriesMap.values());
-  const _ordered=_all.filter(x=>x.ozel).concat(_all.filter(x=>!x.ozel));
-  const series=_ordered.map(s=>({
-    id:s.id,
-    name:s.name,
-    poster:s.poster,
-    rating:s.rating,
-    group:s.group,
-    m3uSeasons:Array.from(s.seasons.keys()).sort((a,b)=>a-b).map(seasonNum=>({
-      season:seasonNum,
-      episodes:s.seasons.get(seasonNum).sort((a,b)=>a.episode_num-b.episode_num)
-    }))
-  }));
-  return {live,vod,series};
-}
-
 
 
 /* ══ LAUNCH ══
@@ -13690,12 +13576,10 @@ function epgLater(pl){
     fetchEPGMultiSource().then(function(d){
       pl.epgData=d||{};
       if(pls[actPl]===pl){
-        epgData=pl.epgData; try{ epgNameIndex=null; }catch(_){}
+        epgData=pl.epgData;
         try{updContentTypeUI();}catch(e){}
         try{ var ae=document.activeElement; if(!(ae&&ae.closest&&ae.closest('#chlist'))) renderCh(); }catch(e){}
         try{ if(typeof updProg==='function') updProg(); }catch(e){}
-        /* [fix: EPG sonradan gelince banner/alt bilgi eski kalıyordu] */
-        try{ const __c=channels[curIdx]; if(__c&&mediaMode==='live'){ const __n=epgNow(__c.tvg_id,__c.name); const a=document.getElementById('ovpr'); if(a) a.textContent=__n?(fmt(__n.start)+'  '+__n.title):''; const b=document.getElementById('progs'); if(b) b.textContent=__n?fmt(__n.start):''; const c2=document.getElementById('proge'); if(c2) c2.textContent=__n?fmt(__n.stop):''; } }catch(e){}
       }
     }).catch(function(){});
   }catch(e){}
@@ -13740,11 +13624,6 @@ async function plSnapGet(key){
   return null;
 }
 function plSnapSet(key,sp){
-  /* [fix: donma] Büyük listede structured-clone yazımı ana iş parçacığını kilitliyordu: liste açıldıktan sonra boşta yazılır */
-  try{
-    const __big=((sp&&sp.live&&sp.live.length)||0)+((sp&&sp.vod&&sp.vod.length)||0)+((sp&&sp.series&&sp.series.length)||0)>15000;
-    if(__big&&!sp.__defer){ sp.__defer=1; setTimeout(function(){ try{ delete sp.__defer; plSnapSet(key,sp); }catch(_){} },6000); return; }
-  }catch(e){}
   try{
     const db=plSnapDb; if(!db||!sp) return;
     if(!(sp.live&&sp.live.length)&&!(sp.vod&&sp.vod.length)&&!(sp.series&&sp.series.length)) return;
@@ -13756,7 +13635,7 @@ function plSnapSet(key,sp){
 function plSnapRefresh(key,url,delay){
   setTimeout(()=>{
     try{
-      fetchM3UNet(url).then(chs=>splitEmbedVodFromChannelsAsync(chs)).then(sp=>{ try{ plSnapSet(key,sp); }catch(_){} }).catch(()=>{});
+      fetchM3UNet(url).then(chs=>{ try{ plSnapSet(key,splitEmbedVodFromChannels(chs)); }catch(_){} }).catch(()=>{});
     }catch(_){}
   },delay);
 }
@@ -13765,7 +13644,6 @@ async function launch(_triedPlIdxs){
   const tried = _triedPlIdxs || new Set();
   tried.add(actPl);
   const pl=pls[actPl];
-  if(!pl.xtream&&!pl.isLocal&&!pl.demo){ const __x=umitXtFromGetPhp(pl.url); if(__x){ pl.xtream=__x; try{savePls();}catch(e){} } }
   // [istek: "hızlı kayıtlı liste geçişlerde geçiş yapılan listenin adı
   // yazsın"] Yükleme ekranı artık liste adını baştan gösteriyor (sadece
   // "Kanallar yükleniyor..." değil), böylece switchPl/refreshActivePl gibi
@@ -13806,7 +13684,7 @@ async function launch(_triedPlIdxs){
         if(!pl.channels.length)throw new Error('Kanal bulunamadı (boş/geçersiz M3U dosyası)');
         setLd(72);setLdMsg('Kanallar hazırlanıyor...');epgLater(pl);await umitLdYield();
         pl.loaded=true;
-        const split=await splitEmbedVodFromChannelsAsync(pl.channels);
+        const split=splitEmbedVodFromChannels(pl.channels);
         pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
         plSnapSet(lKey,split);
       }
@@ -13827,14 +13705,14 @@ async function launch(_triedPlIdxs){
         if(!pl.channels.length)throw new Error('Kanal bulunamadı');
         setLd(72);setLdMsg('Kanallar hazırlanıyor...');epgLater(pl);await umitLdYield();
         pl.loaded=true;
-        const split=await splitEmbedVodFromChannelsAsync(pl.channels);
+        const split=splitEmbedVodFromChannels(pl.channels);
         pl.channels=split.live; pl.vod=split.vod; pl.series=split.series;
         plSnapSet(snapKey,split);
       }
     }catch(x){ return launchFallbackOrFail(pl,x,tried); }
   }
   setLd(80);setLdMsg('Liste hazırlanıyor...');await umitLdYield();
-  channels=pl.channels; epgData=pl.epgData||{}; try{ epgNameIndex=null; }catch(_){} /* [fix: eski listenin EPG indeksi kalıyordu] */
+  channels=pl.channels; epgData=pl.epgData||{};
   vodList=pl.vod||[]; seriesList=pl.series||[];
   try{ umitTagPl(pl); }catch(_){}
   curXtream=pl.xtream||null;
@@ -14642,10 +14520,7 @@ function normEpgName(s){
    birleştirmeyi önlemek için önce daha sıkı kurallar deneniyor). */
 function normEpgNameLoose(s){
   let n=normEpgName(s);
-  /* [fix: yanlış kanalın EPG'si] HABER/NEWS/SPOR atılınca "TRT SPOR" ile "TRT HABER" aynı anahtara (TRT) düşüp birbirinin EPG'sini gösteriyordu.
-     Artık yalnız BEIN SPORTS→BEIN birleştirilir; ayırt edici sözcükler korunur. */
-  n=n.replace(/^BEIN(SPORTS?|SPOR)/,'BEIN');
-  n=n.replace(/(SPORTS|CHANNEL|KANAL)/g,'');
+  n=n.replace(/(SPORTS?|SPOR|TV|CHANNEL|KANAL|HABER|NEWS)/g,'');
   return n;
 }
 // [performans] resolveEpgId'nin kısmi (prefix) eşleşme taraması O(indeks
@@ -14700,17 +14575,10 @@ function resolveEpgId(id,name){
       // Kısmi eşleşme: indeksteki anahtarlardan biri aranan adı (ya da
       // tersi) baştan itibaren içeriyorsa (ör. "TRT1" ile "TRT1HD" ya da
       // "TRT1B").
-      /* [fix: yanlış kanalın EPG'si] Önek eşleşmesi: rakamlar aynı olmalı (SPOR 1 ≠ SPOR 2, TRT1 ≠ TRT12) ve fazlalık en çok 3 harf olmalı (HD/TV gibi ekler). */
-      const dg=function(x){ return (x.match(/\d+/g)||[]).join('|'); };
-      const kd=dg(key);
       let best=null,bestLen=0;
       for(const k in epgNameIndex){
-        if(k.length<4) continue;
-        const pre=key.startsWith(k), rev=k.startsWith(key);
-        if(!pre&&!rev) continue;
-        if(Math.abs(k.length-key.length)>3) continue;
-        if(dg(k)!==kd) continue;
-        if(k.length>bestLen){ best=epgNameIndex[k]; bestLen=k.length; }
+        if(k.length<3) continue;
+        if((key.startsWith(k)||k.startsWith(key)) && k.length>bestLen){ best=epgNameIndex[k]; bestLen=k.length; }
       }
       result=best;
     }
@@ -14723,7 +14591,7 @@ function resolveEpgId(id,name){
   // varyasyonlar burada birleşir.
   if(!result){
     const lkey=normEpgNameLoose(name);
-    if(lkey && lkey.length>=3 && epgNameIndexLoose && epgNameIndexLoose[lkey]) result=epgNameIndexLoose[lkey];
+    if(lkey && epgNameIndexLoose && epgNameIndexLoose[lkey]) result=epgNameIndexLoose[lkey];
   }
   if(_resolveEpgIdCache) _resolveEpgIdCache[cacheKey]=result;
   return result;
