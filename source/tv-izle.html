@@ -13331,6 +13331,25 @@ async function fetchWithTimeout(url,opts,timeoutMs){
    XTREAM_RESOLVE_PROXY'nin sunucu-taraflı redirect çözümü) kullanılıyor;
    XTREAM_RESOLVE_PROXY adımı da timeout korumalı hale getirildi (önceden
    sadece bu fonksiyondaki diğer denemeler fetchWithTimeout kullanıyordu). */
+/* [fix: "EPG bilgisi gelmiyor / Rehber verisi eski"] Kök sebep: bir kaynağın İLK URL'si 200 OK ile ESKİ (bitmiş) bir XMLTV döndürünce
+   (GitHub raw/jsDelivr CDN önbelleği, proxy önbelleği, güncellenmemiş dosya) fonksiyon bunu "başarılı" sayıp yedek aynaları hiç
+   denemiyordu; sonuçta tüm kanallar "ESKİ" çıkıyordu. Artık: (1) veri "taze" mi (kanalların çoğunda hâlâ gelecekte program var) kontrol
+   edilir, eskiyse sıradaki aynaya geçilir, hiçbiri taze değilse en iyi eski veri yedek olarak kullanılır; (2) isteklere 10 dk'lık
+   cache-buster eklenir ki ara katman önbellekleri eski dosyayı sunmasın. */
+function umitEpgFreshRatio(programmes){
+  try{
+    const ks=Object.keys(programmes||{}); if(!ks.length) return 0;
+    const now=Date.now(); let ok=0;
+    for(const k of ks){ const a=programmes[k]; let last=0; for(let i=0;i<a.length;i++){ const e=a[i]&&a[i].stop?+a[i].stop:0; if(e>last) last=e; } if(last>now+30*60000) ok++; }
+    return ok/ks.length;
+  }catch(e){ return 1; }
+}
+function umitEpgBust(u){
+  try{
+    if(isShortLink(u)) return u;
+    return u+(u.indexOf('?')>=0?'&':'?')+'_epgt='+Math.floor(Date.now()/600000);
+  }catch(e){ return u; }
+}
 async function fetchEPGSingleSource(src){
   // [fix: "Kablo TV EPG bilgisi gelmiyor"] Bu fonksiyon eskiden HER hatayı
   // (network hatası, HTTP 4xx/5xx, boş/çok kısa gövde, XML parse hatası)
@@ -13354,8 +13373,9 @@ async function fetchEPGSingleSource(src){
   // sabit bir üst süre sınırı (EPG_FETCH_TIMEOUT_MS) veriyoruz — süre
   // dolunca istek iptal edilip normal bir hata olarak ele alınıyor, bu
   // kaynağın diğer URL/proxy denemelerine veya bir sonraki kaynağa geçiliyor.
-  const failLog=[];
-  for(const url of src.urls){
+  const failLog=[]; let _bestStale=null, _bestStaleRatio=-1;
+  for(const url0 of src.urls){
+    const url=umitEpgBust(url0);
     try{
       const isDirect = DIRECT_DOMAINS.some(d=>url.includes(d));
       // [istek: "burda çalışıyor, bunun gibi yap"] Kısa linkler için önce
@@ -13393,12 +13413,19 @@ async function fetchEPGSingleSource(src){
             failLog.push(url+' -> XML parse edildi ama 0 kanal/programme içeriyor');
             continue;
           }
+          const _fr=umitEpgFreshRatio(parsed.programmes);
+          if(_fr<0.5){
+            failLog.push(url+' -> veri ESKİ (taze kanal oranı %'+Math.round(_fr*100)+'), sıradaki ayna deneniyor');
+            if(_fr>_bestStaleRatio){ _bestStaleRatio=_fr; _bestStale=parsed; }
+            break; // aynı URL'nin başka proxy'si aynı eski dosyayı getirir → sıradaki URL'ye geç
+          }
           if(failLog.length) console.warn('[EPG-'+(src.label||'?')+'] '+failLog.length+' önceki denemede sorun oldu, şu kaynaktan başarıyla alındı:',url,failLog);
           return parsed;
         }catch(e){ failLog.push(url+' -> '+(e&&e.message?e.message:e)); }
       }
     }catch(e){ failLog.push(url+' -> '+(e&&e.message?e.message:e)); }
   }
+  if(_bestStale){ console.warn('[EPG-'+(src.label||'?')+'] hiçbir ayna taze değil, en iyi (eski) veri kullanılıyor:',failLog); return _bestStale; }
   console.warn('[EPG-'+(src.label||'?')+'] TÜM kaynaklar/proxy denemeleri başarısız oldu, bu kaynak atlanıyor:',failLog);
   return null; // bu kaynağın tüm URL'leri (ve tüm proxy denemeleri) başarısız
 }
@@ -13415,7 +13442,7 @@ async function fetchEPGSingleSource(src){
    Uygulama açılışında 8 saatten tazeyse (ve programlar hâlâ "şimdi"yi kapsıyorsa) ağa HİÇ gidilmez, kopya anında okunur.
    8 saat – 3 gün arası kopya yalnızca ağ tamamen başarısız olursa yedek olarak kullanılır. Özel XMLTV adresi değişirse kopya geçersiz.
    "Şimdi Yenile" ve "Önbelleği temizle" kopyayı atlar/siler. Yazma, yayını bölmemek için açılıştan ~20 sn sonra, boşta yapılır. */
-const UMIT_EPG_KEY='epg:multi:v1', UMIT_EPG_FRESH=8*3600*1000, UMIT_EPG_STALE=3*24*3600*1000;
+const UMIT_EPG_KEY='epg:multi:v2', UMIT_EPG_FRESH=8*3600*1000, UMIT_EPG_STALE=3*24*3600*1000;
 async function umitEpgCacheRead(custom){
   try{
     const db=await xtcDb(); if(!db) return null;
@@ -13500,6 +13527,12 @@ async function fetchEPGMultiSource(){
     let _fm=merged, _fn=mergedNames;
     if(!Object.keys(merged).length && _stale && _stale.merged){ _fm=_stale.merged; _fn=_stale.names; console.warn('[EPG] ağ başarısız → eski önbellek kullanıldı'); }
     else if(Object.keys(merged).length){ umitEpgCacheWrite(_ck,merged,mergedNames); }
+    // [fix: eski EPG] Birleşik veri hâlâ eskiyse 10 dk sonra önbelleği atlayıp bir kez daha dene (sunucu dosyayı güncellemiş olabilir)
+    try{
+      if(Object.keys(_fm).length && umitEpgFreshRatio(_fm)<0.5 && !window.__umitEpgRetryT){
+        window.__umitEpgRetryT=setTimeout(function(){ window.__umitEpgRetryT=null; try{ if(typeof umitEpgRefresh==='function') umitEpgRefresh(); }catch(e){} },10*60000);
+      }
+    }catch(e){}
     epgNames=_fn;
     epgNameIndex=null; // yeni EPG verisiyle bir sonraki resolveEpgId çağrısında hem sıkı hem gevşek indeks (epgNameIndexLoose) buildEpgNameIndex() ile yeniden kurulacak
     _epgMultiCache=_fm;
