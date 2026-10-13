@@ -159,7 +159,12 @@ function processHtmlDocument(html, label) {
     if (!trimmed) return match; // boş script tag'ine dokunma
 
     try {
-      const obfuscated = obfuscateCode(code, label);
+      // [fix: kod ekranda düz yazı olarak görünüyor] Obfuscator '\x3c/script>' gibi kaçışlı
+      // dizeleri çıplak '</script>'e çevirir; HTML parser <script> bloğunu erken kapatır ve
+      // kalan JS sayfada metin olarak görünür. JS içinde '<\/' ve '<\!--' eşdeğerdir, güvenli.
+      const obfuscated = obfuscateCode(code, label)
+        .replace(/<\/(script)/gi, '<\\/$1')
+        .replace(/<!--/g, '<\\!--');
       console.log(`[${label}] Script #${scriptIndex}: ${code.length} -> ${obfuscated.length} byte`);
       return open + obfuscated + close;
     } catch (err) {
