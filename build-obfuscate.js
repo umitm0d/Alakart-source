@@ -72,6 +72,9 @@ const OBF_PROFILE = (process.env.OBF_PROFILE || 'lite').toLowerCase();
 
 function obfuscateCode(code, label) {
   if (OBF_PROFILE === 'strong') return obfuscateCodeStrong(code, label);
+  // 'medium': lite + string dizisi (URL/endpoint metinleri düz görünmesin). Kontrol akışı
+  // düzleştirme/ölü kod YOK, yani 'strong'a göre çok daha hafif. Kullanım: OBF_PROFILE=medium
+  const medium = OBF_PROFILE === 'medium';
   return JavaScriptObfuscator.obfuscate(code, {
     compact: true,
     simplify: true,
@@ -83,7 +86,12 @@ function obfuscateCode(code, label) {
     identifierNamesGenerator: 'hexadecimal', // _0x adlar: workflow'daki "obfuscate doğrula" (grep _0x) adımı bunu arıyor; çalışma hızına etkisi yok
     renameGlobals: false, // onclick="..." ile çağrılan global fonksiyonlar kırılmasın
     renameProperties: false,
-    stringArray: false,   // en büyük çalışma-zamanı maliyeti buydu
+    stringArray: medium,  // en büyük çalışma-zamanı maliyeti buydu (lite'ta kapalı)
+    stringArrayEncoding: medium ? ['base64'] : [],
+    stringArrayThreshold: medium ? 0.6 : 0,
+    stringArrayRotate: medium,
+    stringArrayShuffle: medium,
+    stringArrayWrappersCount: medium ? 1 : 0,
     splitStrings: false,
     transformObjectKeys: false,
     numbersToExpressions: false,
@@ -123,6 +131,44 @@ function obfuscateCodeStrong(code, label) {
     unicodeEscapeSequence: false
   }).getObfuscatedCode();
 }
+
+
+// ---- GÖMME / ÇALMA KORUMASI (guard) ----
+// Sayfa başka bir sitenin iframe'ine gömülürse (cross-origin) ya da izin verilen alan adı
+// dışında bir yerde çalıştırılırsa (kodu kopyalayıp başka siteye koymak) belge boşaltılır.
+// Store içindeki srcdoc iframe'ler (TV İzle/Radyo/M3U Studio) için üst sayfanın alan adı
+// kontrol edilir. file:, WebView özel şemaları vb. (http/https/about dışı) karışılmaz.
+// ALLOWED_HOSTS="a.github.io,b.com"  → alan adı kilidi; boş → sadece cross-origin gömme engeli;
+// ALLOWED_HOSTS=off → koruma tamamen kapalı.
+const ALLOWED_RAW = (process.env.ALLOWED_HOSTS || '').trim();
+const GUARD_OFF = ALLOWED_RAW.toLowerCase() === 'off';
+const ALLOWED_HOSTS = GUARD_OFF ? [] : ALLOWED_RAW.split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+
+function guardScriptTag() {
+  return '<script>(function(){var bad=false;try{' +
+    'var A=' + JSON.stringify(ALLOWED_HOSTS) + ';' +
+    'var P=location.protocol;' +
+    'if(P!=="http:"&&P!=="https:"&&P!=="about:")return;' +
+    'var T=window.top,H=location.hostname;' +
+    'if(window!==T){' +
+      'try{var TP=T.location.protocol;' +
+        'if(P==="about:"){if(TP!=="http:"&&TP!=="https:")return;H=T.location.hostname;}' +
+      '}catch(e){bad=true;}' +
+    '}else if(P==="about:"){return;}' +
+    'if(!bad&&A.length&&H&&A.indexOf(H.toLowerCase())<0&&H!=="localhost"&&H!=="127.0.0.1")bad=true;' +
+  '}catch(e){}' +
+  'if(bad){try{window.stop();}catch(e){}document.documentElement.innerHTML="";throw new Error("blocked");}' +
+  '})();</script>';
+}
+
+function withGuard(html) {
+  if (GUARD_OFF) return html;
+  const tag = guardScriptTag();
+  if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, m => m + tag);
+  return tag + html;
+}
+if (GUARD_OFF) console.warn('UYARI: ALLOWED_HOSTS=off, gömme/çalma koruması KAPALI.');
+else console.log('Guard aktif. İzinli alan adları: ' + (ALLOWED_HOSTS.join(', ') || '(kilit yok, sadece cross-origin gömme engeli)'));
 
 // ---- Bir HTML dokümanının <style> ve inline <script> bloklarını işler ----
 // src="..." ile dışarıdan yüklenen scriptlere (CDN'ler) dokunmuyoruz,
@@ -187,7 +233,7 @@ if (html.includes('__M3U_STUDIO_B64__')) {
   }
   let studioHtml = fs.readFileSync(studioSrcPath, 'utf8');
   console.log(`\n--- M3U Studio (${studioSrcPath}) işleniyor ---`);
-  studioHtml = processHtmlDocument(studioHtml, 'm3u-studio');
+  studioHtml = processHtmlDocument(withGuard(studioHtml), 'm3u-studio');
   const studioB64 = Buffer.from(studioHtml, 'utf8').toString('base64');
   html = html.replace('__M3U_STUDIO_B64__', studioB64);
   console.log(`--- M3U Studio tamamlandı: ${(studioB64.length / 1024).toFixed(1)} KB (base64) ---\n`);
@@ -203,7 +249,7 @@ if (html.includes('__TV_IZLE_B64__')) {
   }
   let tvHtml = fs.readFileSync(tvSrcPath, 'utf8');
   console.log(`\n--- TV İzle (${tvSrcPath}) işleniyor ---`);
-  tvHtml = processHtmlDocument(tvHtml, 'tv-izle');
+  tvHtml = processHtmlDocument(withGuard(tvHtml), 'tv-izle');
   const tvB64 = Buffer.from(tvHtml, 'utf8').toString('base64');
   html = html.replace('__TV_IZLE_B64__', tvB64);
   console.log(`--- TV İzle tamamlandı: ${(tvB64.length / 1024).toFixed(1)} KB (base64) ---\n`);
@@ -219,7 +265,7 @@ if (html.includes('__RADIO_B64__')) {
   }
   let radioHtml = fs.readFileSync(radioSrcPath, 'utf8');
   console.log(`\n--- Radyo (${radioSrcPath}) işleniyor ---`);
-  radioHtml = processHtmlDocument(radioHtml, 'radyo');
+  radioHtml = processHtmlDocument(withGuard(radioHtml), 'radyo');
   const radioB64 = Buffer.from(radioHtml, 'utf8').toString('base64');
   html = html.replace('__RADIO_B64__', radioB64);
   console.log(`--- Radyo tamamlandı: ${(radioB64.length / 1024).toFixed(1)} KB (base64) ---\n`);
@@ -229,7 +275,7 @@ if (html.includes('__RADIO_B64__')) {
 
 // ---- Ana dosyayı işle ----
 console.log(`--- Ana dosya (${srcPath}) işleniyor ---`);
-html = processHtmlDocument(html, 'main');
+html = processHtmlDocument(withGuard(html), 'main');
 
 // ---- Çıktıyı yaz ----
 const outDir = path.dirname(outPath);
@@ -238,7 +284,7 @@ fs.writeFileSync(outPath, html, 'utf8');
 
 // ---- TV İzle bağımsız sayfa (artık obfuscate edilmiş çıktı) ----
 {
-  const tvStandalone = processHtmlDocument(fs.readFileSync(tvSrcPath, 'utf8'), 'tv-izle-standalone');
+  const tvStandalone = processHtmlDocument(withGuard(fs.readFileSync(tvSrcPath, 'utf8')), 'tv-izle-standalone');
   fs.writeFileSync(path.join(outDir, 'Umitm0dTam1Ka.html'), tvStandalone, 'utf8');
   console.log('✅ Umitm0dTam1Ka.html obfuscate edilerek yazıldı');
 }
