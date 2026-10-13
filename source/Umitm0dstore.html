@@ -34953,23 +34953,56 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Worker, Firebase ID token'ı + users/{uid}.approved kontrolüyle verir; liste cevabında
     // gerçek indirme URL'si yoktur (sadece hasUrl), URL tıklama anında ayrıca istenir.
     let __appsFetchPromise = null;
+    // [fix: "yeni APK listede yok + admin/onaylı üyede 'İndirme linki alınamadı'"] Worker çağrısı artık: (1) süresi dolmuş/
+    // reddedilmiş token'da token'ı zorla yenileyip BİR KEZ tekrar dener, (2) ağ/5xx hatasında bir kez tekrar dener,
+    // (3) gerçek hata kodunu window.__umitLastWorkerError'a yazar (toast/konsolda görünsün diye).
+    window.__umitLastWorkerError = null;
     async function umitWorkerAuthed(action, extra) {
       try { await Promise.race([authReadyPromise, new Promise(r => setTimeout(r, 8000))]); } catch (e) {}
-      if (!currentUser) return { ok: false, error: 'NO_AUTH' };
-      let idToken;
-      try { idToken = await currentUser.getIdToken(); } catch (e) { return { ok: false, error: 'NO_AUTH' }; }
-      try {
-        const res = await fetch(FORUM_PUSH_WORKER_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(Object.assign({ action, idToken }, extra || {}))
-        });
-        const data = await res.json().catch(() => null);
-        if (!data) return { ok: false, error: 'BAD_RESPONSE', status: res.status };
-        return data;
-      } catch (e) {
-        return { ok: false, error: 'NETWORK' };
+      if (!currentUser) { window.__umitLastWorkerError = { action, error: 'NO_AUTH', t: Date.now() }; return { ok: false, error: 'NO_AUTH' }; }
+      async function callOnce(forceRefresh) {
+        let idToken;
+        try { idToken = await currentUser.getIdToken(!!forceRefresh); } catch (e) { return { ok: false, error: 'NO_AUTH', _detail: e && e.code }; }
+        try {
+          const res = await fetch(FORUM_PUSH_WORKER_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.assign({ action, idToken }, extra || {}))
+          });
+          const data = await res.json().catch(() => null);
+          if (!data) return { ok: false, error: 'BAD_RESPONSE', status: res.status };
+          if (data.ok === false && data.status == null) data.status = res.status;
+          return data;
+        } catch (e) {
+          return { ok: false, error: 'NETWORK' };
+        }
       }
+      let r = await callOnce(false);
+      if (!r.ok) {
+        const code = String(r.error || '');
+        const tokenProblem = r.status === 401 || /TOKEN|EXPIRED|UNAUTH|INVALID_ID|AUTH_FAILED/i.test(code);
+        const transient = code === 'NETWORK' || code === 'BAD_RESPONSE' || (r.status >= 500 && r.status < 600);
+        if (tokenProblem && code !== 'NO_AUTH') r = await callOnce(true);
+        else if (transient) { await new Promise(res => setTimeout(res, 1200)); r = await callOnce(false); }
+      }
+      if (!r.ok) {
+        window.__umitLastWorkerError = { action, error: String(r.error || 'UNKNOWN'), status: r.status || 0, detail: r._detail || r.message || '', t: Date.now() };
+        try { console.warn('[worker] ' + action + ' başarısız:', window.__umitLastWorkerError); } catch (e) {}
+      }
+      return r;
+    }
+    // Hata kodunu kullanıcıya anlaşılır göster (ekran görüntüsünde nedeni görebilmek için).
+    function umitWorkerErrText(le) {
+      if (!le) return 'giriş/onay gerekli';
+      const c = le.error;
+      if (c === 'NO_AUTH') return 'oturum doğrulanamadı, çıkış yapıp tekrar giriş yap';
+      if (c === 'NETWORK') return 'sunucuya ulaşılamadı';
+      if (c === 'BAD_RESPONSE') return 'sunucu hatalı yanıt verdi, HTTP ' + (le.status || '?');
+      return 'sunucu: ' + c + (le.status ? ' / HTTP ' + le.status : '');
+    }
+    function umitDlFailMsg() {
+      const le = window.__umitLastWorkerError;
+      return 'İndirme linki alınamadı (' + umitWorkerErrText(le && le.action === 'getAppDownload' ? le : null) + ')';
     }
     // Onaylı üye için uygulama listesi (url alanı yok). Başarısızsa null döner.
     async function fetchAppsList() {
@@ -37033,7 +37066,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return;
       }
       const qrUrl = await resolveAppUrl(currentDetailApp.id);
-      if (!qrUrl) { showToast('İndirme linki alınamadı (giriş/onay gerekli)', 'error'); return; }
+      if (!qrUrl) { showToast(umitDlFailMsg(), 'error'); return; }
       document.getElementById('qrDownloadAppName').textContent = currentDetailApp.name;
       const canvasWrap = document.getElementById('qrDownloadCanvas');
       canvasWrap.innerHTML = '';
@@ -37554,7 +37587,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (!data) {
           // Giriş yok / onay yok / ağ hatası: listeyi sunucu vermedi. Önbellek varsa o gösterilir,
           // onay sonrası renderAuthUI tekrar fetchApps() çağırır.
-          if (usedCache) { scheduleAppsRetry(); return; }
+          if (usedCache) {
+            scheduleAppsRetry();
+            try {
+              if (currentUser && !window.__umitStaleAppsToastShown) {
+                window.__umitStaleAppsToastShown = true;
+                const le = window.__umitLastWorkerError;
+                showToast('Uygulama listesi sunucudan güncellenemedi (' + umitWorkerErrText(le && le.action === 'getApps' ? le : null) + ')', 'error');
+              }
+            } catch (e) {}
+            return;
+          }
           throw new Error('APPS_UNAVAILABLE');
         }
         allApps = data;
@@ -38079,7 +38122,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           dlog('İndirme butonu tıklandı, ID:', appId);
           const appRef = allApps.find(a => a.id === appId);
           const url = await resolveAppUrl(appId);
-          if (!url) { showToast('İndirme linki alınamadı (giriş/onay gerekli)', 'error'); return; }
+          if (!url) { showToast(umitDlFailMsg(), 'error'); return; }
           downloadAndInstallAPK(url, name, appId, appRef && appRef.image);
         });
       });
@@ -38418,7 +38461,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (currentDetailApp) {
         const app = currentDetailApp;
         const url = await resolveAppUrl(app.id);
-        if (!url) { showToast('İndirme linki alınamadı (giriş/onay gerekli)', 'error'); return; }
+        if (!url) { showToast(umitDlFailMsg(), 'error'); return; }
         downloadAndInstallAPK(url, app.name, app.id, app.image);
         closeAppDetail();
       }
