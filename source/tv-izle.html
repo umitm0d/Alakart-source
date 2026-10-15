@@ -12350,6 +12350,12 @@ async function xtFetchJSONNet(apiUrl,reader,tmoMs,stagOverride,trace){
 /* Büyük Xtream yanıtları için önbellek (IndexedDB + bellek): 15 dk içinde aynı liste anında açılır,
    ağ hata verirse eski kopya kullanılır. Yenile / otomatik güncelleme window.__xtNoCache ile atlar. */
 const XTC_TTL=15*60*1000, xtcMem=new Map();
+/* [istek: "Xtream linklerde 10 binlerce içerik UI'yı donduruyor, önbelleğe almasın"] Xtream (player_api / get.php?username=) verisi
+   ARTIK ÖNBELLEĞE ALINMAZ: ne IndexedDB'ye yazılır ne bellekte tutulur ne de buradan okunur. Her açılışta/yenilemede ağdan taze iner.
+   Kapı: yalnızca sezon/bölüm bilgisi ('serinfo|') gibi küçük kayıtlar önbellekte kalır. Geri açmak için localStorage.umitXtCache='1'. */
+const XT_NOCACHE_ALL=(function(){ try{ return localStorage.getItem('umitXtCache')!=='1'; }catch(e){ return true; } })();
+function xtcBlocked(k){ return XT_NOCACHE_ALL && typeof k==='string' && (k.indexOf('serinfo|')!==0) && /(player_api\.php|get\.php|^xtm:|^m3u:.*username=)/i.test(k); }
+function xtUrlIsXtream(u){ return XT_NOCACHE_ALL && /(player_api\.php|get\.php|[?&]username=)/i.test(String(u||'')); }
 /* [perf: "TV izle otomatik açılış çok geç"] Uygulama açılışında (window.__umitFastStart) önbellekteki liste YAŞI NE OLURSA OLSUN (30 gün) anında kullanılır, güncellemesi arka planda yapılır; böylece ilk kanal ağ beklemeden açılır. */
 const XTC_STALE_MAX=30*24*3600*1000;
 function xtcDb(){
@@ -12366,6 +12372,7 @@ function xtcDb(){
   return xtcDb.p;
 }
 async function xtcGet(k){
+  if(xtcBlocked(k)) return null;
   const m=xtcMem.get(k); if(m) return m;
   try{
     const db=await xtcDb(); if(!db) return null;
@@ -12373,12 +12380,13 @@ async function xtcGet(k){
   }catch(e){ return null; }
 }
 function xtcSet(k,v){
+  if(xtcBlocked(k)) return;
   const rec={at:Date.now(),v:v}; xtcMem.set(k,rec);
   setTimeout(async()=>{ try{ const db=await xtcDb(); if(!db) return; db.transaction('c','readwrite').objectStore('c').put(rec,k); }catch(e){} },2500);
 }
 async function xtFetchJSON(apiUrl,tmoMs){
   const cacheable=/[?&]action=get_(live_streams|vod_streams|series|live_categories|vod_categories|series_categories)(&|$)/.test(apiUrl);
-  if(!cacheable) return xtFetchJSONNet(apiUrl,undefined,tmoMs);
+  if(!cacheable||XT_NOCACHE_ALL) return xtFetchJSONNet(apiUrl,undefined,tmoMs);
   if(!window.__xtNoCache){
     const c=await xtcGet(apiUrl);
     if(c&&Date.now()-c.at<XTC_TTL){ vodDebugLog('xtFetchJSON[önbellek]: '+apiUrl,'info'); return c.v; }
@@ -12476,14 +12484,14 @@ function xtMapOffThread(kind,buf,ctx,cats,ck){
 async function xtNetKind(kind,url,ctx,catsP,store){
   const buf=await xtFetchJSONNet(url,function(r){ return r.arrayBuffer(); });
   let cats=[]; try{ cats=await catsP; }catch(e){}
-  const ck='xtm:'+url;
+  const ck='xtm:'+url; if(XT_NOCACHE_ALL) store=false;
   const out=await xtMapOffThread(kind,buf,ctx,cats,store?ck:null);
   if(!out) throw new Error('Liste ayrıştırılamadı');
   if(store) xtcMem.set(ck,{at:Date.now(),v:out});
   return out;
 }
 async function xtLoadKind(kind,url,ctx,catsP,noCache){
-  const ck='xtm:'+url;
+  const ck='xtm:'+url; if(XT_NOCACHE_ALL) noCache=true;
   if(!noCache){
     const c=await xtcGet(ck);
     if(c&&Array.isArray(c.v)){
@@ -13607,6 +13615,7 @@ function plSnapReadRest(key){
 }
 async function plSnapGet(key){
   if(window.__xtNoCache) return null;
+  if(xtUrlIsXtream(key)) return null;   /* Xtream tarzı link: anlık görüntü önbelleği kullanma */
   try{
     const db=await xtcDb(); if(!db) return null; plSnapDb=db;
     const rec=await new Promise(res1=>{ let dn=false; const res=v=>{ if(dn)return; dn=true; res1(v); }; setTimeout(()=>res(null),2500);
@@ -13625,6 +13634,7 @@ async function plSnapGet(key){
   return null;
 }
 function plSnapSet(key,sp){
+  if(xtUrlIsXtream(key)) return;   /* Xtream tarzı link: 10binlerce kaydı IndexedDB'ye klonlayıp UI'yı dondurma */
   try{
     const db=plSnapDb; if(!db||!sp) return;
     if(!(sp.live&&sp.live.length)&&!(sp.vod&&sp.vod.length)&&!(sp.series&&sp.series.length)) return;
