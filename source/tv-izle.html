@@ -8152,10 +8152,18 @@ setInterval(function(){ try{ var h=document.documentElement, nl=typeof mediaMode
   }
   /* [perf: TVBox donma] sync() her eleman için getComputedStyle okuyor; DOM değişiminden hemen sonra (setTimeout 0) çalışınca
      stil kirli olduğundan ZORUNLU tam stil hesabı yaptırıyordu. Önce bir kare çizilsin (rAF), sonra çalışsın → stil temiz, okuma ucuz. */
-  function soon(){ clearTimeout(t); t=setTimeout(function(){ requestAnimationFrame(function(){ setTimeout(sync,0); }); },60); }
+  /* [fix: "İlk Geri tuşunda tam ekrandan normal ekrana geçişte takılma"] Çıkışta bu senkronizasyon (tüm body çocukları için
+     getComputedStyle + katmanları #app'ten body'ye geri taşıma = stil/yerleşim yeniden hesabı) küçülme animasyonunun tam ortasına
+     (~60-100 ms) düşüyordu. Geçiş animasyonu (__umitFsAnim) sürerken ertelenir, bitince çalışır (en fazla ~2,4 sn). */
+  var waitN=0;
+  function syncSafe(){
+    if(window.__umitFsAnim&&waitN<30){ waitN++; clearTimeout(t); t=setTimeout(syncSafe,80); return; }
+    waitN=0; sync();
+  }
+  function soon(){ clearTimeout(t); t=setTimeout(function(){ requestAnimationFrame(function(){ setTimeout(syncSafe,0); }); },60); }
   window.__umitFsModalHost=sync;
-  document.addEventListener('fullscreenchange',sync,true);
-  document.addEventListener('webkitfullscreenchange',sync,true);
+  document.addEventListener('fullscreenchange',function(){ syncSafe(); },true);
+  document.addEventListener('webkitfullscreenchange',function(){ syncSafe(); },true);
   function arm(){
     sync();
     try{
@@ -16586,7 +16594,28 @@ function renderCh(){
 
 function scheduleChVirtRender(){
   if(chVirtState.raf) return;
-  chVirtState.raf=requestAnimationFrame(()=>{chVirtState.raf=null;chVirtRenderNow();});
+  chVirtState.raf=requestAnimationFrame(()=>{
+    chVirtState.raf=null;
+    /* [fix: "İlk Geri tuşunda tam ekrandan normal ekrana geçişte takılma"]
+       KÖK NEDEN: Tam ekrandan çıkışta syncSidebarFsVisibility() ve #chlist ResizeObserver'ı bu fonksiyonu animasyonun İLK karesinde
+       çağırıyordu; __umitFsAnim (geçiş animasyonu sürüyor) bayrağı burada hiç denetlenmediği için liste havuzu (ilk seferde onlarca
+       satır × ~30 düğüm + SVG) kurulup zorunlu yerleşimle ölçülüyordu → küçülme animasyonu tam başladığı anda ana iş parçacığı
+       kilitleniyordu. Sonraki çıkışlarda havuz hazır olduğundan takılma yoktu ("yalnızca ilk Geri").
+       ÇÖZÜM: animasyon sürerken çizim ertelenir, bittikten sonra tek seferde yapılır. */
+    if(window.__umitFsAnim){ chRenderAfterFsAnim(); return; }
+    chVirtRenderNow();
+  });
+}
+let chAfterAnimT=0;
+function chRenderAfterFsAnim(){
+  if(chAfterAnimT) return;
+  const t0=Date.now();
+  const tick=function(){
+    if(window.__umitFsAnim&&Date.now()-t0<2000){ chAfterAnimT=setTimeout(tick,50); return; }   /* en fazla 2 sn bekle (bayrak takılı kalırsa yine de çiz) */
+    chAfterAnimT=0;
+    requestAnimationFrame(function(){ try{ chVirtRenderNow(); }catch(e){} });
+  };
+  chAfterAnimT=setTimeout(tick,50);
 }
 
 /* Konteyner genişliği ve CSS'teki minmax() değerinden gerçek sütun
