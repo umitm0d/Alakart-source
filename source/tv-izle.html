@@ -10173,24 +10173,53 @@ function getDnsProvider(){ return appSettings.dnsProvider||'cloudflare'; }
    küçük harf duyarsız.
 ══════════════════════════════════════════════════════════════ */
 const ADULT_KEYWORDS=['adult','+18','18+','xxx','erotik','erotic','yetişkin','yetiskin','sex','porn','playboy','hot tv','for adults'];
+/* [perf: "Xtream'de 10 binlerce içerikte UI donuyor"] Eskiden her çizimde HER kayıt için toLowerCase + 5 replace + 12 anahtar kelime
+   (her biri yine replace'li) çalışıyordu → 100 bin kayıtta saniyeler süren ana iş parçacığı kilidi. Artık: anahtar kelimeler bir kez
+   normalize edilir, metin sonucu Map'te tutulur (grup adları az), kayıt sonucu kaydın üstünde (__ad) saklanır, süzülmüş liste de
+   (aynı dizi + uzunluk) bellekte tutulur. */
+const ADULT_KW_NORM=ADULT_KEYWORDS.map(k=>k.replace(/ı/g,'i').replace(/ş/g,'s'));
+const __adTxt=new Map();
 function isAdultText(s){
   if(!s)return false;
-  const t=String(s).toLowerCase().replace(/ı/g,'i').replace(/ş/g,'s').replace(/ğ/g,'g').replace(/ü/g,'u').replace(/ö/g,'o').replace(/ç/g,'c');
-  return ADULT_KEYWORDS.some(k=>t.includes(k.replace(/ı/g,'i').replace(/ş/g,'s')));
+  const key=String(s);
+  let r=__adTxt.get(key);
+  if(r!==undefined) return r;
+  const t=key.toLowerCase().replace(/ı/g,'i').replace(/ş/g,'s').replace(/ğ/g,'g').replace(/ü/g,'u').replace(/ö/g,'o').replace(/ç/g,'c');
+  r=false; for(let i=0;i<ADULT_KW_NORM.length;i++){ if(t.indexOf(ADULT_KW_NORM[i])!==-1){ r=true; break; } }
+  if(__adTxt.size>20000) __adTxt.clear();
+  __adTxt.set(key,r);
+  return r;
 }
 function isAdultChannel(c){
-  return isAdultText(c.group)||isAdultText(c.name);
+  if(c.__adN===c.name && c.__adG===c.group) return c.__ad;
+  const r=isAdultText(c.group)||isAdultText(c.name);
+  c.__adN=c.name; c.__adG=c.group; c.__ad=r;
+  return r;
 }
 function isAdultGroup(g){ return isAdultText(g); }
 function getHideAdult(){ return appSettings.hideAdult!==false; }
 /* [fix: "Yetişkinleri gizle dedim film/dizide hâlâ gözüküyor"] Film/dizi öğeleri için de aynı filtre (grup adı + belirgin ad kalıpları). */
 function umitIsAdultVod(it){
   if(!it) return false;
-  if(isAdultText(it.group)) return true;
-  const n=String(it.name||'').toLowerCase();
-  return /(^|[^a-z])(xxx|porn|erotik|erotic)([^a-z]|$)|\+18|18\+/.test(n);
+  if(it.__adN===it.name && it.__adG===it.group) return it.__ad;
+  let r=false;
+  if(isAdultText(it.group)) r=true;
+  else{
+    const n=String(it.name||'').toLowerCase();
+    r=/(^|[^a-z])(xxx|porn|erotik|erotic)([^a-z]|$)|\+18|18\+/.test(n);
+  }
+  it.__adN=it.name; it.__adG=it.group; it.__ad=r;
+  return r;
 }
-function umitHideAdultVod(list){ return (getHideAdult()&&Array.isArray(list))?list.filter(it=>!umitIsAdultVod(it)):list; }
+const __hideAdMemo=new WeakMap();
+function umitHideAdultVod(list){
+  if(!(getHideAdult()&&Array.isArray(list))) return list;
+  const m=__hideAdMemo.get(list);
+  if(m&&m.len===list.length) return m.out;
+  const out=list.filter(it=>!umitIsAdultVod(it));
+  __hideAdMemo.set(list,{len:list.length,out:out});
+  return out;
+}
 
 /* ══════════════════════════════════════════════════════════════
    KATEGORİ YÖNETİMİ — Gizle/Kilitle/Sırala
@@ -12771,6 +12800,8 @@ function addPl(){
 function umitPlOwner(pl){ try{ return pl?(pl.isLocal&&pl.localId?'local:'+pl.localId:(pl.url||pl.name||'')):''; }catch(e){ return ''; } }
 function umitTagPl(pl){
   const ic=window.umitImgCache; if(!ic||!pl) return;
+  /* [istek: Xtream önbelleğe alınmasın, UI donmasın] Xtream listesinde 10binlerce logo/afiş adresini toplayıp IndexedDB'ye etiketleme ve arka planda toplu indirme YAPILMAZ. */
+  if(pl.xtream && XT_NOCACHE_ALL) return;
   const id=umitPlOwner(pl); if(!id) return;
   ic.owner(id);
   const urls=[]; const add=function(u){ if(u&&typeof u==='string'){ urls.push(u); try{ if(typeof vcPosterUrl==='function'){ const p=vcPosterUrl(u); if(p&&p!==u) urls.push(p); } }catch(e){} } };
