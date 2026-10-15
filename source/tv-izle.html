@@ -25925,9 +25925,11 @@ function streamLoadImmediate(rawUrl){
       fragLoadingMaxRetry:5,
       fragLoadingRetryDelay:300,
       fragLoadingMaxRetryTimeout:4000,
-      manifestLoadingMaxRetry:1,
-      manifestLoadingRetryDelay:100,
-      manifestLoadingTimeOut:2200,
+      manifestLoadingMaxRetry:2,
+      manifestLoadingRetryDelay:150,
+      /* [fix: "Yayınların bazıları açılmıyor, tamponlanıyor diyor"] 2.2 sn yavaş yanıtlayan/yönlendirmeli IPTV sunucusunda (özellikle proxy zincirinin
+         2. 3. halkalarında) açılışı daha başlamadan fatal sayıp zinciri boşuna tüketiyordu. İlk (doğrudan) deneme 4.5 sn, yedeğe düşülmüşse 8 sn bekler. */
+      manifestLoadingTimeOut:(_liveTried.size>=1?8000:4500),
       /* [fix: "yayın izlerken sürekli yükleniyora düşüyor"] Canlı yayında playlist HER birkaç saniyede yeniden istenir.
          2.2 sn / 1 deneme, yavaş IPTV sunucusunda tek gecikmede FATAL hata → yayın yok edilip proxy zinciriyle baştan
          başlıyordu. Playlist yenilemesi artık sabırlı (6 sn, 4 deneme); ilk açılış hızlı fallback'i (manifest) aynı kaldı. */
@@ -26677,9 +26679,9 @@ function voiceApplySeek(seconds,forward){
 // (sarma — sayı+birim gerektirir) komutlardan en genele doğru kontrol
 // ediliyor ki "3 dakika ileri sar" gibi bir cümle yanlışlıkla "ileri"
 // kelimesi geçtiği için kanal değiştirme komutuyla karışmasın.
-function voiceHandleCommand(rawText){
+function voiceHandleCommand(rawText,opts){
   const text=voiceNormalize(rawText);
-  if(!text)return;
+  if(!text)return false;
 
   // "aç" ile biten ve kanal adı içeren komutlar: "atv aç", "trt 1 aç",
   // "show tv'yi aç" gibi. Kanal değiştirme/duraklatma/sarma komutlarıyla
@@ -26783,7 +26785,9 @@ function voiceHandleCommand(rawText){
     return;
   }
 
+  if(opts&&opts.silent) return false;   /* [sesli komut++] alternatif yorumlar denenirken uyarı gösterme */
   toast('Komut anlaşılamadı: "'+rawText+'"','warn');
+  return false;
 }
 
 let voiceMutedByListen=false;
@@ -26920,43 +26924,85 @@ function toggleVoiceCommand(){
   // duraklamaması için elle devam ettirmeyi deniyoruz; bazı cihazlarda
   // getUserMedia isteği anlık olarak video decode'unu askıya alabiliyor.
   voiceResumePlaybackIfNeeded();
-  if(!voiceRecognition){
-    voiceRecognition=new VoiceSR();
-    voiceRecognition.lang='tr-TR';
-    voiceRecognition.continuous=false;
-    voiceRecognition.interimResults=false;
-    voiceRecognition.maxAlternatives=1;
-    voiceRecognition.onresult=(ev)=>{
-      const said=ev.results && ev.results[0] && ev.results[0][0] ? ev.results[0][0].transcript : '';
-      if(said) voiceHandleCommand(said);
-      voiceResumePlaybackIfNeeded();
-    };
-    voiceRecognition.onerror=(ev)=>{
-      // 'no-speech' (hiç konuşulmadı) ve 'aborted' (kullanıcı kendi durdurdu)
-      // sık karşılaşılan/zararsız durumlar — bunlar için hata toast'ı
-      // göstermek gürültü olur, sessizce geçilir.
-      if(ev.error!=='no-speech' && ev.error!=='aborted'){
-        toast('Sesli komut hatası: '+ev.error,'err');
-      }
-      voiceResumePlaybackIfNeeded();
-    };
-    voiceRecognition.onend=()=>{ voiceSetListeningUI(false); voiceResumePlaybackIfNeeded(); };
-  }
-  try{
-    voiceRecognition.start();
-    voiceSetListeningUI(true);
-    toast('Dinliyorum...','info');
-    // Dinleme başladıktan hemen sonra da bir kez daha kontrol ediyoruz —
-    // start() çağrısı senkron döner ama mikrofon izni istemi asenkron
-    // açılabiliyor; bu ikinci kontrol o kısa aralıkta oluşan bir
-    // duraklamayı da yakalar.
-    setTimeout(voiceResumePlaybackIfNeeded,150);
-  }catch(e){
-    // Bazı tarayıcılarda art arda hızlı start() çağrıları InvalidStateError
-    // fırlatır (önceki oturum tam kapanmadan yenisi başlatılmaya
-    // çalışılırsa) — kullanıcıya kısa bir "tekrar dene" mesajı yeterli.
+  /* [istek: "Sesli komutta bazen sesi algılamıyor, daha da geliştir"]
+     Önceki hâl: tek seferlik oturum, tek yorum, "no-speech"te sessizce kapanıyordu; aynı nesne hata sonrası tekrar kullanılıyor, mikrofon
+     açılmadan konuşulan söz kayboluyor, yayın sesi start()'tan SONRA kısılıyordu. Şimdi:
+     (1) her dinleme taze SpeechRecognition ile (takılı kalan nesne sorunu yok), (2) mikrofon hazır olunca "Şimdi konuşabilirsiniz",
+     (3) canlı (interim) yazı gösterilir, (4) 5 alternatif yorum sırayla denenir (ilk eşleşen çalışır),
+     (5) ses algılanmazsa/ağ hatasında kendiliğinden 2 kez yeniden dinler, (6) hata nedenleri Türkçe ve açıklayıcı,
+     (7) yayın sesi mikrofon açılmadan ÖNCE kısılır, (8) toplam 20 sn güvenlik zaman aşımı. */
+  voiceSessRetry=0;
+  clearTimeout(window.__voiceTotalT);
+  voiceSetListeningUI(true);
+  voiceSetLbl('Sizi dinliyorum...'); voiceSetSub('Mikrofon açılıyor…');
+  toast('Dinliyorum...','info');
+  window.__voiceTotalT=setTimeout(function(){ if(voiceListening){ try{ voiceCloseListenModal(); }catch(e){} toast('Ses algılanmadı. Mikrofona yaklaşıp tekrar dene','warn'); } },20000);
+  if(!voiceStartRec()){
+    clearTimeout(window.__voiceTotalT); voiceSetListeningUI(false);
     toast('Sesli komut başlatılamadı, tekrar dener misin?','err');
   }
+}
+let voiceSessRetry=0, voiceLang='tr-TR';
+function voiceSetLbl(t){ try{ const e=document.querySelector('#voice-listen-modal .vlm-lbl'); if(e) e.textContent=t; }catch(_){} }
+function voiceSetSub(t){ try{ const e=document.querySelector('#voice-listen-modal .vlm-sub'); if(e) e.textContent=t; }catch(_){} }
+function voiceRunAlts(alts){
+  for(let i=0;i<alts.length;i++){ if(voiceHandleCommand(alts[i],{silent:true})!==false) return true; }
+  toast('Komut anlaşılamadı: "'+(alts[0]||'')+'"','warn');
+  return false;
+}
+function voiceStartRec(){
+  let rec;
+  try{ rec=new VoiceSR(); }catch(e){ return false; }
+  const st={got:false,stop:false,err:'',interim:''};
+  rec.lang=voiceLang; rec.continuous=false; rec.interimResults=true;
+  try{ rec.maxAlternatives=5; }catch(e){}
+  const oStop=rec.stop.bind(rec), oAbort=rec.abort?rec.abort.bind(rec):null;
+  rec.stop=function(){ st.stop=true; try{ oStop(); }catch(e){} };
+  if(oAbort) rec.abort=function(){ st.stop=true; try{ oAbort(); }catch(e){} };
+  rec.onaudiostart=function(){ voiceSetSub('Şimdi konuşabilirsiniz'); };
+  rec.onspeechstart=function(){ voiceSetSub('Dinliyorum…'); };
+  rec.onresult=function(ev){
+    let interim='', fin=null;
+    for(let i=ev.resultIndex;i<ev.results.length;i++){ const r=ev.results[i]; if(r.isFinal) fin=r; else if(r[0]) interim+=r[0].transcript; }
+    if(!fin){ if(interim){ st.interim=interim.trim(); voiceSetSub('“'+st.interim+'”'); } return; }
+    st.got=true;
+    const alts=[]; for(let k=0;k<fin.length;k++){ const t=(fin[k]&&fin[k].transcript||'').trim(); if(t&&alts.indexOf(t)<0) alts.push(t); }
+    if(alts.length){ voiceSetSub('“'+alts[0]+'”'); voiceRunAlts(alts); }
+    voiceResumePlaybackIfNeeded();
+  };
+  rec.onerror=function(ev){
+    const e=(ev&&ev.error)||''; st.err=e;
+    if(e==='aborted'||e==='no-speech') return;           /* sessiz: onend'de yeniden denenir */
+    if(e==='language-not-supported'&&voiceLang!=='tr'){ voiceLang='tr'; return; }
+    if(e==='network'){ if(voiceSessRetry<2) return; toast('Sesli komut için internet bağlantısı gerekli','err'); return; }
+    if(e==='not-allowed'||e==='service-not-allowed') toast('Mikrofon izni verilmedi — uygulama/tarayıcı ayarlarından mikrofona izin ver','err');
+    else if(e==='audio-capture') toast('Mikrofon bulunamadı ya da başka uygulama kullanıyor','err');
+    else toast('Sesli komut hatası: '+e,'err');
+    voiceResumePlaybackIfNeeded();
+  };
+  rec.onend=function(){
+    if(voiceRecognition!==rec) return;                   /* eski oturumun gecikmiş onend'i */
+    if(!st.got&&st.interim&&!st.stop){ st.got=true; voiceRunAlts([st.interim]); }   /* final gelmeden kesildiyse son canlı metni dene */
+    const recoverable=(st.err===''||st.err==='no-speech'||st.err==='network'||st.err==='language-not-supported');
+    if(!st.got&&!st.stop&&voiceListening&&recoverable&&voiceSessRetry<2){
+      voiceSessRetry++; voiceSetSub('Duyamadım, tekrar dinliyorum…');
+      setTimeout(function(){ if(voiceListening&&voiceRecognition===rec&&!voiceStartRec()){ clearTimeout(window.__voiceTotalT); voiceSetListeningUI(false); toast('Sesli komut başlatılamadı, tekrar dener misin?','err'); } },250);
+      return;
+    }
+    clearTimeout(window.__voiceTotalT);
+    if(!st.got&&!st.stop&&recoverable) toast('Ses algılanmadı. Mikrofona biraz yaklaşıp tekrar dene','warn');
+    voiceSetListeningUI(false); voiceResumePlaybackIfNeeded();
+  };
+  voiceRecognition=rec;
+  try{ rec.start(); }
+  catch(e){
+    /* önceki oturum tam kapanmadıysa kısa beklemeyle bir kez daha dene */
+    try{ rec.abort&&rec.abort(); }catch(_){}
+    setTimeout(function(){ try{ if(voiceListening&&voiceRecognition===rec){ const r2=new VoiceSR(); r2.lang=rec.lang; r2.continuous=false; r2.interimResults=true; try{ r2.maxAlternatives=5; }catch(_){}
+      r2.onresult=rec.onresult; r2.onerror=rec.onerror; r2.onend=function(){ voiceRecognition=rec; rec.onend(); }; r2.onaudiostart=rec.onaudiostart; r2.onspeechstart=rec.onspeechstart; r2.start(); } }catch(_){ voiceSetListeningUI(false); toast('Sesli komut başlatılamadı, tekrar dener misin?','err'); } },300);
+  }
+  setTimeout(voiceResumePlaybackIfNeeded,150);
+  return true;
 }
 (function initVoiceButtonSupport(){
   applyVoiceEnabledUI();
@@ -46230,18 +46276,18 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   }
   function micUi(on){ vOn=on; $('mic').classList.toggle('rec',on); }
   function stopVoice(){ try{ if(vrec) vrec.abort(); }catch(e){} vrec=null; micUi(false); }
-  function toggleVoice(){
+  function toggleVoice(retried){
     if(!SR){ toast('Bu tarayıcı sesli komutu desteklemiyor (Chrome kullan).',4000,'err'); return; }
     if(vOn){ stopVoice(); return; }
-    var r=new SR(); vrec=r; r.lang='tr-TR'; r.interimResults=false; r.continuous=false; r.maxAlternatives=3;
-    var got=false;
+    var r=new SR(); vrec=r; r.lang='tr-TR'; r.interimResults=false; r.continuous=false; r.maxAlternatives=5;
+    var got=false, noSp=false;
     r.onresult=function(e){
       var alts=[]; try{ var res=e.results[e.results.length-1]; for(var k=0;k<res.length;k++) alts.push(res[k].transcript); }catch(x){}
       got=true; var said=alts[0]||''; var out=voiceRun(alts);
       toast(out?('🎙️ "'+said+'" → '+out):('🎙️ "'+said+'" anlaşılamadı'),3800,out?'':'err');
     };
-    r.onerror=function(e){ got=true; var c=e&&e.error; toast(c==='not-allowed'||c==='service-not-allowed'?'Mikrofon izni verilmedi':(c==='no-speech'?'Ses algılanmadı':'Sesli komut hatası'+(c?' ('+c+')':'')),3500,'err'); };
-    r.onend=function(){ if(vrec===r){ vrec=null; micUi(false); if(!got) toast('Ses algılanmadı',2500,'err'); } };
+    r.onerror=function(e){ var c=e&&e.error; if(c==='no-speech'||c==='aborted'&&!vOn){ noSp=true; return; } got=true; toast(c==='not-allowed'||c==='service-not-allowed'?'Mikrofon izni verilmedi':(c==='no-speech'?'Ses algılanmadı':'Sesli komut hatası'+(c?' ('+c+')':'')),3500,'err'); };
+    r.onend=function(){ if(vrec===r){ vrec=null; micUi(false); if(!got){ if(!retried){ toast('Duyamadım, tekrar dinliyorum…',2500); setTimeout(function(){ if(!vOn) toggleVoice(true); },250); } else toast('Ses algılanmadı. Mikrofona yaklaşıp tekrar dene',3000,'err'); } } };
     try{ r.start(); micUi(true); toast('🎙️ Dinleniyor… örn: "sonraki kanal", "sesi kıs", "46", "haber kategorisi"',9000); }
     catch(e){ vrec=null; micUi(false); toast('Mikrofon başlatılamadı',3000,'err'); }
   }
@@ -48790,6 +48836,35 @@ html.tv-device #pw,html.tv-device #main,html.tv-device #app,html.tv-device #side
     window.visualViewport.addEventListener('scroll',h);
   }
   window.addEventListener('resize',function(){ var r=R(); if(r&&r.classList.contains('umk-kb')){ clear(); timers.push(setTimeout(run,120)); } });
+})();
+</script>
+
+<script id="umit-live-stall-watchdog">
+/* [fix: "Yayınların bazıları açılmıyor, tamponlanıyor diyor"] Bazı kaynaklarda hata olayı HİÇ gelmiyor: manifest iner ama görüntü başlamıyor ya da
+   yayın ortasında veri akmayıp "Tamponlanıyor..." sonsuza dek dönüyordu; hata gelmediği için yedek zincir (yerinde yeniden dene → proxy → TS → Shaka)
+   hiç devreye girmiyordu. Bekçi: canlı yayında video ilerlemiyorsa (hiç oynamadıysa 8 sn, oynarken takıldıysa 12 sn) hls.js'e sentetik bir ağ
+   hatası yollar → mevcut hata zinciri çalışır (1. tetik: aynı adreste yeniden yükle, 2. tetik: sıradaki yedek yol). Kullanıcı duraklattıysa dokunmaz. */
+(function(){
+  if(window.__umitStallWd) return; window.__umitStallWd=true;
+  var st={h:null,ct:-1,since:0,esc:0,ch:-2};
+  function tick(){
+    try{
+      if(document.hidden) return;
+      if(typeof mediaMode==='undefined'||mediaMode!=='live'||typeof hls==='undefined'||!hls||typeof vid==='undefined'||!vid||typeof Hls==='undefined'){ st.h=null; return; }
+      var n=Date.now(), ct=vid.currentTime||0, ci=(typeof curIdx!=='undefined')?curIdx:-1;
+      if(hls!==st.h||st.ch!==ci){ st={h:hls,ct:ct,since:n,esc:0,ch:ci}; return; }
+      if(vid.paused&&vid.readyState>=3){ st.since=n; st.ct=ct; return; }            /* kullanıcı duraklattı */
+      if(Math.abs(ct-st.ct)>0.05&&vid.readyState>=2){ st.ct=ct; st.since=n; st.esc=0; return; }   /* akıyor */
+      var lim=(ct<0.1)?8000:12000;
+      if(n-st.since<lim*(st.esc+1)) return;
+      st.esc++;
+      try{ setStatus('Yayın açılmıyor, yedek bağlantı deneniyor...','buf'); }catch(e){}
+      var h=hls;
+      h.trigger(Hls.Events.ERROR,{type:Hls.ErrorTypes.NETWORK_ERROR,details:Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT,fatal:true,
+        url:(h.url||''),response:{code:0,text:'stall-watchdog'},reason:'stall-watchdog'});
+    }catch(e){}
+  }
+  setInterval(tick,1000);
 })();
 </script>
 </body>
