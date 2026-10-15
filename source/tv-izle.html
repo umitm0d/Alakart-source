@@ -2921,31 +2921,71 @@ window.__umitPatchHlsLite=function(){
       var L=window.UMIT_NOPROXY_HOSTS||[]; for(var i=0;i<L.length;i++){ if(h===L[i]||h.slice(-(L[i].length+1))==='.'+L[i]) return true; } }catch(e){}
     return false;
   };
-  var NEED={};              /* origin -> proxy sırası (hatırlanan) */
+  var NEED={};              /* origin -> hatırlanan proxy anahtarı (xr|p1|p3|p2|vc) */
   var NEEDN=0;
-  function bases(){
-    var a=[];
-    try{ if(typeof STREAM_PROXY==='string') a.push(STREAM_PROXY); }catch(e){}
-    try{ if(typeof STREAM_PROXY3==='string') a.push(STREAM_PROXY3); }catch(e){}
-    try{ if(typeof STREAM_PROXY2==='string') a.push(STREAM_PROXY2); }catch(e){}
-    try{ if(typeof VERCEL_STREAM_PROXY==='string') a.push(VERCEL_STREAM_PROXY); }catch(e){}
+  /* ══ XTREAM CODES akıllı motoru ══
+     Canlı Xtream adresi: http(s)://host[:port]/[live/]KULLANICI/ŞİFRE/ID[.m3u8|.ts]  (film/dizi /movie|/series ayrı, buraya girmez)
+     1) CORS/ağ engelinde istek önce XTREAM_RESOLVE_PROXY'den (302→token'lı CDN'i SUNUCU tarafında çözer, segmentleri de kendi üzerine yazar),
+        sonra ank → amk → proxy1 → vercel zincirinden denenir. Tarayıcı User-Agent'ı değiştiremediği için proxy'ye VLC kimliği gönderilir
+        (Ayarlar'da özel UA ya da kanalda #EXTVLCOPT UA varsa o kullanılır).
+     2) Panel .m3u8'i hiç sunmuyorsa (404/403/format) aynı hesap için .ts / uzantısız / live-segmentli-segmentsiz varyantlar sırayla denenir
+        (umitXtNext → startHls hata zincirine bağlı). Kapatmak için: window.__umitXtSmart=false */
+  var XTRE=/^(https?:\/\/[^\/]+)\/(live\/)?([^\/?#]+)\/([^\/?#]+)\/(\d+)(?:\.(m3u8|ts))?(\?.*)?$/i;
+  window.umitXtParse=function(u){ var m=XTRE.exec(String(u||'')); if(!m) return null;
+    if(/^(movie|series|timeshift|streaming|hlsr|hls|play|get\.php)$/i.test(m[3])) return null;
+    return {base:m[1],live:!!m[2],user:m[3],pass:m[4],id:m[5],ext:(m[6]||'').toLowerCase(),q:m[7]||''}; };
+  window.umitXtVariants=function(u){
+    var p=window.umitXtParse(u); if(!p) return [];
+    var ex=p.ext==='m3u8'?['ts','','m3u8']:(p.ext==='ts'?['m3u8','']:['m3u8','ts']);
+    var out=[], seen={}; seen[u]=1;
+    function add(live,e){ var v=p.base+'/'+(live?'live/':'')+p.user+'/'+p.pass+'/'+p.id+(e?'.'+e:'')+p.q; if(!seen[v]){ seen[v]=1; out.push(v); } }
+    ex.forEach(function(e){ add(p.live,e); });
+    ['m3u8','ts',''].forEach(function(e){ add(!p.live,e); });
+    return out.slice(0,6);
+  };
+  window.umitXtNext=function(raw,tried){
+    try{
+      if(window.__umitXtSmart===false) return null;
+      var v=window.umitXtVariants(raw);
+      for(var i=0;i<v.length;i++){ if(!tried.has('xv:'+v[i])) return v[i]; }
+    }catch(e){}
+    return null;
+  };
+  function chainFor(url){
+    var a=[], xt=!!window.umitXtParse(url);
+    function pw(base){ return function(u){
+      var ch=null; try{ ch=(typeof curCh!=='undefined')?curCh:null; }catch(e){}
+      try{
+        if(xt){
+          var hasUa=(ch&&ch.httpUserAgent)||(typeof getCustomUserAgent==='function'&&getCustomUserAgent());
+          if(!hasUa) ch=Object.assign({},ch||{},{httpUserAgent:'VLC/3.0.20 LibVLC/3.0.20'});
+        }
+        if(typeof buildStreamProxyUrl==='function') return buildStreamProxyUrl(u,ch,base);
+      }catch(e){}
+      return base+encodeURIComponent(u);
+    }; }
+    try{ if(xt&&typeof XTREAM_RESOLVE_PROXY==='string') a.push({k:'xr',fn:function(u){ return XTREAM_RESOLVE_PROXY+encodeURIComponent(u); }}); }catch(e){}
+    try{ if(typeof STREAM_PROXY==='string') a.push({k:'p1',fn:pw(STREAM_PROXY)}); }catch(e){}
+    try{ if(typeof STREAM_PROXY3==='string') a.push({k:'p3',fn:pw(STREAM_PROXY3)}); }catch(e){}
+    try{ if(typeof STREAM_PROXY2==='string') a.push({k:'p2',fn:pw(STREAM_PROXY2)}); }catch(e){}
+    try{ if(typeof VERCEL_STREAM_PROXY==='string') a.push({k:'vc',fn:pw(VERCEL_STREAM_PROXY)}); }catch(e){}
     return a;
   }
   function isProxied(u){
-    var b=bases(); for(var i=0;i<b.length;i++){ if(u.indexOf(b[i].split('?')[0])===0) return true; }
+    try{
+      var L=[];
+      try{ if(typeof STREAM_PROXY==='string') L.push(STREAM_PROXY.split('?')[0]); }catch(e){}
+      try{ if(typeof STREAM_PROXY2==='string') L.push(STREAM_PROXY2.split('?')[0]); }catch(e){}
+      try{ if(typeof STREAM_PROXY3==='string') L.push(STREAM_PROXY3.split('?')[0]); }catch(e){}
+      try{ if(typeof VERCEL_STREAM_PROXY==='string') L.push(VERCEL_STREAM_PROXY.split('?')[0]); }catch(e){}
+      try{ if(typeof XTREAM_RESOLVE_PROXY==='string') L.push(XTREAM_RESOLVE_PROXY.split('?')[0]); }catch(e){}
+      for(var i=0;i<L.length;i++){ if(u.indexOf(L[i])===0) return true; }
+    }catch(e){}
     return /x-real-ip\.umitm0d\.workers\.dev|workers\.dev\/.*[?&](stream|url)=|vercel\.app\/api\/s\?/.test(u);
   }
   function originOf(u){ var m=/^(https?:\/\/[^\/?#]+)/i.exec(u); return m?m[1].toLowerCase():''; }
-  function wrapUrl(u,idx){
-    var b=bases(); if(idx<0||idx>=b.length) return null;
-    try{
-      var ch=null; try{ ch=(typeof curCh!=='undefined')?curCh:null; }catch(e){}
-      if(typeof buildStreamProxyUrl==='function') return buildStreamProxyUrl(u,ch,b[idx]);
-    }catch(e){}
-    return b[idx]+encodeURIComponent(u);
-  }
   function retryable(err){
-    var c=err&&err.code; return c===0||c===403||c===451||c===undefined;
+    var c=err&&err.code; return c===0||c===403||c===451||c===401||c===406||c===458||c===undefined;
   }
   window.__umitPatchHlsCors=function(){
     try{
@@ -2957,18 +2997,18 @@ window.__umitPatchHlsLite=function(){
         this.cur=this.first; this.all=[this.first]; this.aborted=false; this.context=null;
       }
       CorsLoader.prototype.load=function(context,cfg,cb){
-        var self=this, url=String(context.url||''), n=bases().length, usedFirst=false;
+        var self=this, url=String(context.url||''), chain=chainFor(url), n=chain.length, usedFirst=false;
         self.context=context;
         if(!/^https?:/i.test(url)||isProxied(url)||window.umitNoProxy(url)||!n){ usedFirst=true; self.first.load(context,cfg,cb); return; }
         var origin=originOf(url);
         var start=-1;
-        if(typeof NEED[origin]==='number') start=NEED[origin];
+        if(typeof NEED[origin]==='string'){ for(var q=0;q<n;q++){ if(chain[q].k===NEED[origin]){ start=q; break; } } }
         else if(location.protocol==='https:'&&/^http:/i.test(url)) start=0;
         function attempt(idx){
           if(self.aborted) return;
           var inner, ctx=context, direct=(idx<0);
           if(direct){ inner=usedFirst?new Base(self.cfg):self.first; ctx=context; }
-          else{ inner=usedFirst?new Base(self.cfg):self.first; ctx=Object.assign({},context,{url:wrapUrl(url,idx)}); }
+          else{ inner=usedFirst?new Base(self.cfg):self.first; ctx=Object.assign({},context,{url:chain[idx].fn(url)}); }
           if(inner!==self.first) self.all.push(inner);
           usedFirst=true; self.cur=inner;
           function sync(st){
@@ -2984,8 +3024,8 @@ window.__umitPatchHlsLite=function(){
               sync(st);
               if(!direct){
                 try{ resp.url=url; }catch(e){}
-                if(typeof NEED[origin]!=='number'){ if(NEEDN>200){ NEED={}; NEEDN=0; } NEEDN++; }
-                NEED[origin]=idx;
+                if(typeof NEED[origin]!=='string'){ if(NEEDN>200){ NEED={}; NEEDN=0; } NEEDN++; }
+                NEED[origin]=chain[idx].k;
               }
               cb.onSuccess(resp,self.first.stats,context,nd);
             },
@@ -2993,7 +3033,7 @@ window.__umitPatchHlsLite=function(){
               sync(st);
               var nx=idx+1;
               if(!self.aborted&&retryable(err)&&nx<n){
-                if(!direct&&typeof NEED[origin]==='number'&&NEED[origin]===idx) delete NEED[origin];   /* hatırlanan proxy bozulduysa sıradakine geç */
+                if(!direct&&NEED[origin]===chain[idx].k) delete NEED[origin];   /* hatırlanan proxy bozulduysa sıradakine geç */
                 attempt(nx); return;
               }
               cb.onError(err,context,nd,self.first.stats);
@@ -26317,6 +26357,7 @@ function streamLoadImmediate(rawUrl){
       }
       hls.destroy();hls=null;
 
+      const _xvN=(!isFormatMismatch&&window.umitXtNext)?window.umitXtNext(rawUrl,_liveTried):null;   /* [istek: tüm Xtream linkleri açılsın] .m3u8 yoksa .ts / uzantısız / live-segment varyantları */
       if(isFormatMismatch && !tsWrapTried){
         // Format uyuşmazlığında proxy zinciri (xtreamResolve/streamProxy)
         // tamamen atlanır — proxy üzerinden de aynı ham TS içerik gelir,
@@ -26334,6 +26375,11 @@ function streamLoadImmediate(rawUrl){
       }else if((needsStreamProxy||needsXtreamResolve||rawUrl.startsWith('http:')) && !_liveTried.has('p3')){
         setStatus('Gelişmiş proxy deneniyor...','buf');
         startHls(buildStreamProxyUrl(rawUrl,curCh,STREAM_PROXY3));
+      }else if(_xvN && !(needsXtreamResolve && !_liveTried.has('xr'))){
+        _liveTried.add('xv:'+_xvN);
+        setStatus('Xtream biçimi deneniyor...','buf');
+        if(/\.ts($|\?)/i.test(_xvN) && typeof mpegts!=='undefined') playWithMpegts(_xvN, rawUrl, fallbackOpts);
+        else startHls(_xvN);
       }else if(!needsDirect && !_liveTried.has('p1')){
         setStatus('Proxy üzerinden bağlanıyor...','buf');
         startHls(buildStreamProxyUrl(rawUrl,curCh));
@@ -26916,12 +26962,15 @@ function voiceHandleCommand(rawText,opts){
     const raw=listOrdinalMatch[1];
     const n=/^\d+$/.test(raw)?parseInt(raw,10):ORD_WORDS[raw];
     if(n && pls[n-1]){
+      /* [istek: "sesli komutla 2. listeyi aç dediğimde listeyi yenileyerek açsın"] Önbellekten değil, listeyi yeniden indirerek (Yenile butonuyla aynı yol) açar */
       actPl=n-1; savePls();
+      try{ pls[n-1].loaded=false; }catch(e){}
       if(hls){hls.destroy();hls=null;}
       try{ vid.pause(); vid.removeAttribute('src'); vid.load(); }catch(e){}
       curPlayItem=null;
-      launch();
-      toast(n+'. liste açılıyor: '+pls[n-1].name,'ok');
+      toast(n+'. liste yenilenerek açılıyor: '+pls[n-1].name,'ok');
+      window.__xtNoCache=true;
+      Promise.resolve().then(function(){ return launch(); }).catch(function(){}).then(function(){ window.__xtNoCache=false; try{ toast(n+'. liste yenilendi: '+(pls[n-1]&&pls[n-1].name||''),'ok'); }catch(e){} });
     } else {
       toast(n+'. liste bulunamadı','warn');
     }
@@ -27199,7 +27248,7 @@ function voiceCommandList(){
     {cmd:'"10 saniye ileri sar"', desc:'VOD/dizide ileri sarar (saniye/dakika)'},
     {cmd:'"1 dakika geri sar"', desc:'VOD/dizide geri sarar (saniye/dakika)'},
     {cmd:'"liste değiş" / "liste değiştir"', desc:'Kayıtlı listeler arasında sıradakine geçer'},
-    {cmd:'"birinci liste" / "2. liste"', desc:'Belirtilen sıradaki kayıtlı listeyi açar'},
+    {cmd:'"birinci liste" / "2. liste"', desc:'Belirtilen sıradaki kayıtlı listeyi yenileyerek açar'},
   ];
 }
 /* [bugfix: "Sesli komutlar player butonlarının altında kalıyor"]
