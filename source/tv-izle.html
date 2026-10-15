@@ -38242,6 +38242,42 @@ function buildWorker(days,out,seen){
   });});});
   return n;
 }
+/* Worker (FotMob) maçlarına TheSportsDB eventstv yayıncılarını takım adı + saat ile eşle */
+var GEN={united:1,city:1,real:1,sporting:1,athletic:1,atletico:1,dynamo:1,dinamo:1,inter:1,town:1,rovers:1,wanderers:1,olympic:1,olympique:1,spartak:1,lokomotiv:1,racing:1,union:1,borussia:1,sporting:1};
+function attachApiTv(out,raw){
+  if(!raw||!raw.length)return;
+  var items=raw.map(function(x){
+    var h=String(x.strHomeTeam||''),a=String(x.strAwayTeam||'');
+    if(!h||!a){var p=String(x.strEvent||'').split(/\s+vs\.?\s+|\s+v\s+|\s+-\s+/i);if(p.length>=2){h=p[0];a=p[1];}}
+    var st=startOf(x);
+    return {x:x,t0:teamToks(h),t1:teamToks(a),set:null,start:st,h:h,a:a};
+  });
+  function setOf(toks){var o={};toks.forEach(function(t){o[t]=1;});return o;}
+  items.forEach(function(it){it.s0=setOf(it.t0);it.s1=setOf(it.t1);});
+  out.forEach(function(m){
+    if(m.id.charAt(0)!=='w')return;
+    var mh=teamToks(m.h),ma=teamToks(m.a),mhs=setOf(mh),mas=setOf(ma);
+    items.forEach(function(it){
+      var tOk=!isNaN(it.start),dt=tOk?Math.abs(it.start-m.start):0;
+      if(tOk&&dt>6*36e5)return;
+      /* iki takım da eşleşiyor (ev/deplasman sırası fark etmez) */
+      var both=(teamHit(mh,it.s0)&&teamHit(ma,it.s1))||(teamHit(mh,it.s1)&&teamHit(ma,it.s0))||
+               (teamHit(it.t0,mhs)&&teamHit(it.t1,mas))||(teamHit(it.t0,mas)&&teamHit(it.t1,mhs));
+      var one=false;
+      if(!both&&tOk&&dt<=45*6e4){
+        /* ad farklı yazılmış olabilir (KuPS Kuopio / Kuopion PS): saat tutuyorsa ve bir takım özgün bir sözcükle eşleşiyorsa kabul et */
+        var sides=[[mh,it.s0],[mh,it.s1],[ma,it.s0],[ma,it.s1],[it.t0,mhs],[it.t0,mas],[it.t1,mhs],[it.t1,mas]];
+        for(var i=0;i<sides.length&&!one;i++){
+          var tk=sides[i][0],st=sides[i][1];
+          for(var j=0;j<tk.length;j++)if(st[tk[j]]&&tk[j].length>=5&&!GEN[tk[j]]){one=true;break;}
+        }
+      }
+      if(!both&&!one)return;
+      var n=String(it.x.strChannel||'').trim();if(!n)return;
+      if(!m.tv.some(function(y){return y.n===n;}))m.tv.push({n:n,c:it.x.strCountry||''});
+    });
+  });
+}
 function sortAll(out){
   out.sort(function(x,y){
     if(x.live!==y.live)return x.live?-1:1;
@@ -38257,30 +38293,33 @@ X15.load=function(force){
   var days=[-1,0,1].map(function(o){return new Date(Date.now()+o*864e5).toISOString().slice(0,10).replace(/-/g,'');});
   var pw=Promise.all(days.map(function(d){return fj(wk+'/?date='+d);}));
   var dates=[utcDay(0),utcDay(1)];
-  function sdb(list){
+  function sdb(list,wn){
     var jobs=[];
     list.forEach(function(sp){dates.forEach(function(d){
-      jobs.push(fj(base+'eventsday.php?d='+d+'&s='+sp.api).then(function(j){return {ok:j!==null,t:'e',sp:sp,list:(j&&j.events)||[]};}));
-      jobs.push(fj(base+'eventstv.php?d='+d+'&s='+sp.api).then(function(j){return {ok:j!==null,t:'t',list:(j&&j.tvevents)||[]};}));
+      /* futbol maçları Worker'dan geldiyse eventsday'e gerek yok; ama yayıncı (TV) verisi her durumda API'den alınır */
+      if(sp.k!=='soc'||wn===0)jobs.push(fj(base+'eventsday.php?d='+d+'&s='+sp.api).then(function(j){return {ok:j!==null,t:'e',sp:sp,list:(j&&j.events)||[]};}));
+      jobs.push(fj(base+'eventstv.php?d='+d+'&s='+sp.api).then(function(j){return {ok:j!==null,t:'t',sp:sp,list:(j&&j.tvevents)||[]};}));
     });});
     return Promise.all(jobs);
   }
   pw.then(function(wr){
     var out=[],seen={},wOk=wr.some(function(x){return x!==null;}),wn=buildWorker(wr,out,seen);
     /* futbol Worker'dan geldi; yalnız diğer sporlar (ve Worker erişilemezse futbol da) TheSportsDB'den */
-    var need=SPORTS.filter(function(s){return s.api&&(s.k!=='soc'||wn===0);});
-    return sdb(need).then(function(rs){
-      var evs=[],tv={},ok=wOk?1:0;
+    var need=SPORTS.filter(function(s){return s.api;});
+    return sdb(need,wn).then(function(rs){
+      var evs=[],tv={},ok=wOk?1:0,tvRaw=[];
       rs.forEach(function(r){
         if(r.ok)ok++;
         if(r.t==='e')r.list.forEach(function(e){evs.push({e:e,s:r.sp});});
         else r.list.forEach(function(x){var id=x.idEvent,n=String(x.strChannel||'').trim();if(!id||!n)return;
+          if(r.sp&&r.sp.k==='soc')tvRaw.push(x);
           var a=tv[id]||(tv[id]=[]);if(!a.some(function(y){return y.n===n;}))a.push({n:n,c:x.strCountry||''});});
       });
       ST.loading=false;if(rf)rf.classList.remove('spin');
       if(!wOk&&wn===0)say('Futbol sunucusuna ulaşılamadı (adres/origin izni?), TheSportsDB kullanıldı','warn');
       if(!ok){ST.err=true;if(!ST.all.length){renderList();return;}say('Spor verisi alınamadı, eski liste gösteriliyor','warn');renderList();return;}
       buildSdb(evs,tv,out,seen);
+      try{attachApiTv(out,tvRaw);}catch(e){}
       ST.all=sortAll(out);ST.t=Date.now();renderList();buildEpg();
     });
   });
