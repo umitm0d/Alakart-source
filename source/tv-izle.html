@@ -14796,6 +14796,7 @@ let epgNameIndexLoose=null; // gevşek normalize isim -> gerçek epgData anahtar
 function normEpgName(s){
   if(!s) return '';
   let n=String(s);
+  { const __nb=n.replace(/\[[^\]]*\]|\([^)]*\)/g,' ').trim(); if(__nb.replace(/[^A-Za-z0-9ÇĞİıÖŞÜçğöşü]/g,'').length>=2) n=__nb; } // [fix: EPG eşleşme] "[LIVE DURING EVENTS ONLY]" gibi köşeli/parantezli açıklamalar anahtarı bozmasın
   n=n.replace(/\.[a-z]{1,3}$/i,''); // sondaki ".tr", ".b", ".hd" gibi kaynak/ülke uzantısı (tek harfli sunucu etiketleri dahil)
   n=n.toLocaleUpperCase('tr-TR');
   n=n.replace(/\b(4K|8K|FHD|UHD|HD\+?|SD|TR|TÜRKÇE|LIVE|CANLI|FEED|BACKUP|YEDEK|ALT|B|C|D|720P|1080P|1080I|480P)\b/g,' ');
@@ -14858,37 +14859,69 @@ function buildEpgNameIndex(){
    "TRT1" ⊂ "TRT1HABER" değil ama "TRT1" ⊂ "TRT1B" gibi kaynak ekleri)
    en uzun ortak adaylardan birini dener. Sonuç (id,name) bazında
    önbelleklenir. */
-function __resolveEpgIdBase(id,name){
-  if(id && epgData[id]) return id;
+/* [fix: "EPG eşleşmiyor / önceki kanalın EPG'sinde takılı kalıyor" — ad ile doğrulama]
+   Eski mantık: tvg-id epgData'da varsa HİÇ sorgulamadan kabul ediliyordu. Sağlayıcının M3U'sunda yanlış/kopyalanmış tvg-id
+   (ör. 360 kanalına spor kanalının id'si) varsa o kanal hep yanlış rehberi gösteriyordu. Ayrıca kısmi eşleşme 3 harfli
+   anahtarlarla ("ATV" ⊂ "ATVAVRUPA") ve en uzun anahtarı seçerek yanlış kanalı bulabiliyordu.
+   Yeni mantık: (1) kanal adı ile aday rehber adı UYUMLU mu (__epgNameCompat) kontrol edilir; (2) tvg-id'nin rehber adı kanal adıyla
+   çelişiyorsa ve ada göre güvenilir bir eşleşme varsa ad kazanır; (3) kısmi eşleşme sadece yeterince uzun ve oranı yüksek
+   anahtarlarla, sondaki rakam çakışması (BEIN1 ≠ BEIN10) engellenerek yapılır. */
+function __epgNameCompat(a,b,la,lb){
+  if(!a||!b) return false;
+  if(a===b) return true;
+  if(la&&lb&&la===lb) return true;
+  const sh=a.length<=b.length?a:b, lo=a.length<=b.length?b:a;
+  if(sh.length<4) return false;
+  if(!lo.startsWith(sh)) return false;
+  if(sh.length/lo.length<0.6) return false;
+  if(/[0-9]$/.test(sh) && /^[0-9]/.test(lo.charAt(sh.length))) return false;
+  return true;
+}
+function __epgIdCompatible(id,name){
+  try{
+    if(!id||!epgData[id]) return false;
+    const dns=epgNames[id];
+    if(!dns||!dns.length) return true;           // rehberin adı bilinmiyor → sağlayıcının tvg-id'sine güven
+    if(!name) return true;
+    const k=normEpgName(name), lk=normEpgNameLoose(name);
+    if(!k) return true;
+    if(__epgNameCompat(k,normEpgName(id),lk,normEpgNameLoose(id))) return true;
+    for(let i=0;i<dns.length;i++){ const d=dns[i]; if(__epgNameCompat(k,normEpgName(d),lk,normEpgNameLoose(d))) return true; }
+    return false;
+  }catch(e){ return true; }
+}
+function __epgByName(name){
   if(!name) return null;
+  if(!epgNameIndex) buildEpgNameIndex();
+  const key=normEpgName(name);
+  if(key){
+    if(epgNameIndex[key]) return epgNameIndex[key];
+    const lk0=normEpgNameLoose(name);
+    if(lk0&&epgNameIndexLoose&&epgNameIndexLoose[lk0]) return epgNameIndexLoose[lk0];
+    let best=null,bestScore=0;
+    for(const k in epgNameIndex){
+      if(k.length<4&&key.length<4) continue;
+      if(!__epgNameCompat(key,k,'','')) continue;
+      const sc=Math.min(k.length,key.length)/Math.max(k.length,key.length);
+      if(sc>bestScore){ best=epgNameIndex[k]; bestScore=sc; }
+    }
+    if(best) return best;
+  }
+  const lkey=normEpgNameLoose(name);
+  if(lkey&&epgNameIndexLoose&&epgNameIndexLoose[lkey]) return epgNameIndexLoose[lkey];
+  return null;
+}
+function __resolveEpgIdBase(id,name){
+  if(!name) return (id&&epgData[id])?id:null;
   if(!epgNameIndex) buildEpgNameIndex();
   const cacheKey=id+'|'+name;
   if(_resolveEpgIdCache && cacheKey in _resolveEpgIdCache) return _resolveEpgIdCache[cacheKey];
-  const key=normEpgName(name);
   let result=null;
-  if(key){
-    if(epgNameIndex[key]) result=epgNameIndex[key];
-    else{
-      // Kısmi eşleşme: indeksteki anahtarlardan biri aranan adı (ya da
-      // tersi) baştan itibaren içeriyorsa (ör. "TRT1" ile "TRT1HD" ya da
-      // "TRT1B").
-      let best=null,bestLen=0;
-      for(const k in epgNameIndex){
-        if(k.length<3) continue;
-        if((key.startsWith(k)||k.startsWith(key)) && k.length>bestLen){ best=epgNameIndex[k]; bestLen=k.length; }
-      }
-      result=best;
-    }
-  }
-  // [istek: "Beinsports1 kategorisindeki bütün kanallar Beinsports1
-  // epgsini göstersin"] Sıkı (tam+prefix) eşleşme hiçbir şey bulamadıysa,
-  // son çare olarak gevşek anahtarla (SPORTS/KANAL/TV gibi kategori
-  // kelimeleri atılmış hâliyle) dene — "BEIN 1 FEED" ile
-  // "BEIN SPORTS 1 FEED" gibi sadece marka+numarası ortak olan
-  // varyasyonlar burada birleşir.
-  if(!result){
-    const lkey=normEpgNameLoose(name);
-    if(lkey && epgNameIndexLoose && epgNameIndexLoose[lkey]) result=epgNameIndexLoose[lkey];
+  if(id && epgData[id]){
+    if(__epgIdCompatible(id,name)) result=id;
+    else{ const nb=__epgByName(name); result=(nb&&epgData[nb])?nb:id; }   // tvg-id adla çelişiyor: ada göre bulunan kazanır, bulunamazsa eski davranış
+  }else{
+    result=__epgByName(name);
   }
   if(_resolveEpgIdCache) _resolveEpgIdCache[cacheKey]=result;
   return result;
@@ -14910,7 +14943,7 @@ function resolveEpgId(id,name){
     if(!__rsvC2||t-__rsvC2At>60000||__rsvC2.src!==epgData){ __rsvC2={src:epgData,m:{}}; __rsvC2At=t; }
     const ck=id+'|'+name; if(ck in __rsvC2.m) return __rsvC2.m[ck];
     const key=normEpgName(name), lkey=normEpgNameLoose(name);
-    const cands=new Set(); if(base) cands.add(base); if(id&&epgData[id]) cands.add(id);
+    const cands=new Set(); if(base) cands.add(base); if(id&&epgData[id]&&__epgIdCompatible(id,name)) cands.add(id);
     for(const eid in epgData){
       if(cands.has(eid)) continue;
       let hit=false;
@@ -30074,6 +30107,7 @@ function showChTransition(ch,preview,pos,total){
     if(__lf){ const __m=nowProg.stop?Math.max(0,Math.ceil((+nowProg.stop-__adj)/60000)):0; __lf.textContent=__m>0?(__m>=60?(Math.floor(__m/60)+' sa '+(__m%60?(__m%60)+' dk':'')).trim()+' kaldı':__m+' dk kaldı'):''; }
   } else {
     epgEl.style.display='none';
+    try{ document.getElementById('ct-epg-title').textContent=''; document.getElementById('ct-epg-desc').textContent=''; document.getElementById('ct-prog-fill').style.width='0%'; const __lf0=document.getElementById('ct-epg-left'); if(__lf0) __lf0.textContent=''; }catch(_e){}
   }
   if(!isPrev){ try{ setTimeout(function(){ if(channels[curIdx]===ch) chEpgNotify(ch); },700); }catch(_e){} }
 
