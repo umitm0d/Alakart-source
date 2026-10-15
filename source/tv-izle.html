@@ -2901,12 +2901,129 @@ window.__umitPatchHlsLite=function(){
      GERÇEKTEN yüklenip çalışana kadar bekletiyoruz; render-blocking değil
      (dinamik <script> ekleme doğası gereği non-blocking) ama sıralama artık
      garanti (aşağıdaki streamLoad/launch zinciri bu promise'i await ediyor). -->
+<script id="umit-hls-cors">
+/* [fix: "Oynatıcıyı düzelt, yayınlar CORS sorunu oluyor" — hls.js istek-bazlı CORS kurtarma]
+   Eskiden CORS/mixed-content engeli tüm yayını bozuyor, uygulama ancak yayını baştan başlatıp proxy zincirine geçiyordu. Artık hls.js'in
+   VARSAYILAN yükleyicisi sarılır: her istek (playlist, segment, anahtar) önce doğrudan denenir; CORS / ağ engeli (kod 0) ya da 403/451 gelirse
+   AYNI istek proxy zincirinden (ank → amk → proxy1 → vercel) yeniden denenir. Çalışan proxy, o sunucu (origin) için hatırlanır: sonraki
+   segmentler doğrudan oraya gider, her segmentte boşuna başarısız deneme olmaz. https sayfada http:// adres zaten engelleneceğinden ilk
+   istek doğrudan proxy'den başlar. Proxy playlist'in ham halini dönerse göreli adresler asıl sunucuya göre çözülsün diye response.url
+   asıl adrese geri yazılır (segmentler yine origin kuralıyla proxy'ye gider). Kapatmak için: window.__umitHlsCors=false */
+(function(){
+  /* [istek: "kablonet-worker yayınları sorunsuz izlensin, bu yayınlara proxy kullanmasın"] Bu sunucular zaten kendi CORS-izinli proxy'si olan
+     worker'lar (KabloNet worker: /stream?u= CDN'e kendi IP'siyle bağlanır, playlist/segment adreslerini kendine yazar, CORS başlıklarını verir).
+     Üzerine ikinci bir proxy (ank/amk/proxy1/vercel) koymak çift proxy olur: Cloudflare worker'dan başka bir workers.dev adresine istek
+     1042 hatasıyla reddedilir ve token IP'si bozulur. Bu listedeki adresler HİÇBİR proxy zincirine sokulmaz (buildStreamProxyUrl da aynen döndürür).
+     Yeni worker eklemek için: window.UMIT_NOPROXY_HOSTS.push('alan.adi') */
+  window.UMIT_NOPROXY_HOSTS=window.UMIT_NOPROXY_HOSTS||['kablotv.sadecenjoy.workers.dev'];
+  window.umitNoProxy=function(u){
+    try{ var h=/^https?:\/\/([^\/?#:]+)/i.exec(String(u||'')); if(!h) return false; h=h[1].toLowerCase();
+      var L=window.UMIT_NOPROXY_HOSTS||[]; for(var i=0;i<L.length;i++){ if(h===L[i]||h.slice(-(L[i].length+1))==='.'+L[i]) return true; } }catch(e){}
+    return false;
+  };
+  var NEED={};              /* origin -> proxy sırası (hatırlanan) */
+  var NEEDN=0;
+  function bases(){
+    var a=[];
+    try{ if(typeof STREAM_PROXY==='string') a.push(STREAM_PROXY); }catch(e){}
+    try{ if(typeof STREAM_PROXY3==='string') a.push(STREAM_PROXY3); }catch(e){}
+    try{ if(typeof STREAM_PROXY2==='string') a.push(STREAM_PROXY2); }catch(e){}
+    try{ if(typeof VERCEL_STREAM_PROXY==='string') a.push(VERCEL_STREAM_PROXY); }catch(e){}
+    return a;
+  }
+  function isProxied(u){
+    var b=bases(); for(var i=0;i<b.length;i++){ if(u.indexOf(b[i].split('?')[0])===0) return true; }
+    return /x-real-ip\.umitm0d\.workers\.dev|workers\.dev\/.*[?&](stream|url)=|vercel\.app\/api\/s\?/.test(u);
+  }
+  function originOf(u){ var m=/^(https?:\/\/[^\/?#]+)/i.exec(u); return m?m[1].toLowerCase():''; }
+  function wrapUrl(u,idx){
+    var b=bases(); if(idx<0||idx>=b.length) return null;
+    try{
+      var ch=null; try{ ch=(typeof curCh!=='undefined')?curCh:null; }catch(e){}
+      if(typeof buildStreamProxyUrl==='function') return buildStreamProxyUrl(u,ch,b[idx]);
+    }catch(e){}
+    return b[idx]+encodeURIComponent(u);
+  }
+  function retryable(err){
+    var c=err&&err.code; return c===0||c===403||c===451||c===undefined;
+  }
+  window.__umitPatchHlsCors=function(){
+    try{
+      var H=window.Hls; if(!H||H.__umitCors||window.__umitHlsCors===false) return;
+      var dc=H.DefaultConfig, Base=dc&&dc.loader;
+      if(typeof Base!=='function'){ return; }
+      function CorsLoader(config){
+        this.cfg=config; this.first=new Base(config); this.stats=this.first.stats;
+        this.cur=this.first; this.all=[this.first]; this.aborted=false; this.context=null;
+      }
+      CorsLoader.prototype.load=function(context,cfg,cb){
+        var self=this, url=String(context.url||''), n=bases().length, usedFirst=false;
+        self.context=context;
+        if(!/^https?:/i.test(url)||isProxied(url)||window.umitNoProxy(url)||!n){ usedFirst=true; self.first.load(context,cfg,cb); return; }
+        var origin=originOf(url);
+        var start=-1;
+        if(typeof NEED[origin]==='number') start=NEED[origin];
+        else if(location.protocol==='https:'&&/^http:/i.test(url)) start=0;
+        function attempt(idx){
+          if(self.aborted) return;
+          var inner, ctx=context, direct=(idx<0);
+          if(direct){ inner=usedFirst?new Base(self.cfg):self.first; ctx=context; }
+          else{ inner=usedFirst?new Base(self.cfg):self.first; ctx=Object.assign({},context,{url:wrapUrl(url,idx)}); }
+          if(inner!==self.first) self.all.push(inner);
+          usedFirst=true; self.cur=inner;
+          function sync(st){
+            if(inner===self.first||!st) return;
+            try{
+              var f=self.first.stats;
+              ['aborted','loaded','retry','total','chunkCount','bwEstimate'].forEach(function(k){ f[k]=st[k]; });
+              ['loading','parsing','buffering'].forEach(function(k){ if(st[k]&&f[k]) Object.assign(f[k],st[k]); });
+            }catch(e){}
+          }
+          inner.load(ctx,cfg,{
+            onSuccess:function(resp,st,c,nd){
+              sync(st);
+              if(!direct){
+                try{ resp.url=url; }catch(e){}
+                if(typeof NEED[origin]!=='number'){ if(NEEDN>200){ NEED={}; NEEDN=0; } NEEDN++; }
+                NEED[origin]=idx;
+              }
+              cb.onSuccess(resp,self.first.stats,context,nd);
+            },
+            onError:function(err,c,nd,st){
+              sync(st);
+              var nx=idx+1;
+              if(!self.aborted&&retryable(err)&&nx<n){
+                if(!direct&&typeof NEED[origin]==='number'&&NEED[origin]===idx) delete NEED[origin];   /* hatırlanan proxy bozulduysa sıradakine geç */
+                attempt(nx); return;
+              }
+              cb.onError(err,context,nd,self.first.stats);
+            },
+            onTimeout:function(st,c,nd){ sync(st); cb.onTimeout(self.first.stats,context,nd); },
+            onAbort:function(st,c,nd){ sync(st); if(cb.onAbort) cb.onAbort(self.first.stats,context,nd); },
+            onProgress:cb.onProgress?function(st,c,data,nd){ cb.onProgress(self.first.stats,context,data,nd); }:undefined
+          });
+        }
+        attempt(start);
+      };
+      CorsLoader.prototype.abort=function(){ this.aborted=true; for(var i=0;i<this.all.length;i++){ try{ this.all[i].abort(); }catch(e){} } };
+      CorsLoader.prototype.destroy=function(){ this.aborted=true; for(var i=0;i<this.all.length;i++){ try{ this.all[i].destroy(); }catch(e){} } this.all=[]; };
+      CorsLoader.prototype.getCacheAge=function(){ try{ return this.cur.getCacheAge?this.cur.getCacheAge():null; }catch(e){ return null; } };
+      CorsLoader.prototype.getResponseHeader=function(n){ try{ return this.cur.getResponseHeader?this.cur.getResponseHeader(n):null; }catch(e){ return null; } };
+      var nc=Object.assign({},dc,{loader:CorsLoader});
+      H.DefaultConfig=nc;
+      H.__umitCors=true;
+      window.__umitCorsNeed=NEED;
+    }catch(e){ try{ console.warn('umit hls cors patch:',e); }catch(_){} }
+  };
+})();
+
+</script>
 <script>
 window._hlsReady=new Promise(function(resolve){
   function tryLoadHls(urls,i){
     if(i>=urls.length){resolve(false);return;}
     var s=document.createElement('script');
-    s.onload=function(){ try{ window.__umitPatchHlsLite&&window.__umitPatchHlsLite(); }catch(e){} window.HlsLoaded=true;resolve(true);};
+    s.onload=function(){ try{ window.__umitPatchHlsCors&&window.__umitPatchHlsCors(); }catch(e){} try{ window.__umitPatchHlsLite&&window.__umitPatchHlsLite(); }catch(e){} window.HlsLoaded=true;resolve(true);};
     s.onerror=function(){tryLoadHls(urls,i+1);};
     s.src=urls[i];
     document.head.appendChild(s);
@@ -11883,6 +12000,8 @@ function lookupKnownRefererUa(rawUrl){
   return null;
 }
 function buildStreamProxyUrl(rawUrl, ch, proxyBase){
+  /* [istek: kablonet-worker yayınları proxy'siz] KabloNet worker kendi CORS-izinli proxy'si: üstüne ikinci proxy konmaz (bkz. umit-hls-cors) */
+  try{ if(window.umitNoProxy&&window.umitNoProxy(rawUrl)) return rawUrl; }catch(e){}
   let u = (proxyBase||STREAM_PROXY) + encodeURIComponent(rawUrl);
   const known = lookupKnownRefererUa(rawUrl);
   const referrer = (ch && ch.httpReferrer) || (known && known.referrer);
@@ -24904,6 +25023,7 @@ function playWithMpegts(streamUrl, rawUrl, opts){
     vid.load();
     const proxyUrl=STREAM_PROXY+encodeURIComponent(rawUrl);
     setTimeout(()=>{
+      if(window.umitNoProxy&&window.umitNoProxy(rawUrl)){ _hlsFallbackForTs(rawUrl, rawUrl, opts); return; }   /* proxy'siz host: proxy zinciri atlanır */
       if(!streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
         setStatus('Proxy üzerinden bağlanıyor...','buf');
         playWithMpegts(proxyUrl, rawUrl, opts);
