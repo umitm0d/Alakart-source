@@ -13372,6 +13372,10 @@ const SEZON_RE=/^(.+?)\s*[-–—:]\s*(?:(\d{1,2})\s*\.\s*Sezon|Sezon\s*(\d{1,2}
    yüzden bu bölümler hiçbir sinyale takılmayıp live[]'a düşüyordu. */
 const SEZON_S_RE=/^(.+?)\s*[-–—:]\s*(\d{1,2})\s*\.?\s*S(?:ezon)?(?![A-Za-zÇĞİıÖŞÜçğöşü])\.?\s*(Dublaj|Altyaz[ıiİI]|T[üu]rk[çc]e(?:\s*Dublaj)?|Orijinal)?\s*(?:[-–—:]\s*(.+))?$/i;
 function matchSeasonEpisode(name,group){
+  /* [fix: "1. Bölüm dışındaki bölümler canlı görünüyor"] Unicode (NFC), görünmez/NBSP boşluklar ve isim sonundaki [1080p] / (HD) gibi etiketler kalıpları bozuyordu */
+  name=String(name||'');
+  try{ name=name.normalize('NFC'); }catch(_){}
+  name=name.replace(/[\u00a0\u200b-\u200d\ufeff]/g,' ').replace(/\s{2,}/g,' ').trim();
   const m=name.match(SXE_RE);
   if(m) return {season:parseInt(m[1],10),episode:parseInt(m[2],10)};
   /* [istek: "Özel Bölüm / İlk Bölüm / Son Bölüm / Final Bölüm yazanları dizi olarak ekle"]
@@ -13436,6 +13440,18 @@ function matchSeasonEpisode(name,group){
       const dup=sn.match(/^(.+?)\s*[-–—:]\s*(.+)$/);
       if(dup && dup[1].trim().toLocaleLowerCase('tr-TR')===dup[2].trim().toLocaleLowerCase('tr-TR')) sn=dup[1].trim();
       if(sn) return {season:1,episode:parseInt(q[2],10),explicit:true,seriesName:sn};
+    }
+  }
+  /* Son çare (film grubu hariç): sonda [..] / (..) / kalite etiketi olsa bile "<Ad> N. Bölüm" dizi bölümüdür */
+  if(!isFilmGroup(group)){
+    let nm3=name.replace(/\s*⭐\s*[\d.]+\s*$/,'').trim(), prev;
+    do{ prev=nm3; nm3=nm3.replace(/\s*(?:\[[^\]]*\]|\([^)]*\)|\b(?:4K|UHD|FHD|FULL\s*HD|HD|SD|\d{3,4}p)\b)\s*$/i,'').trim(); }while(nm3!==prev);
+    const q3=nm3.match(/^(.+?)\s*[-–—:|]?\s*(\d{1,4})\s*\.?\s*B[öo]l[üu]m(?:ü)?$/i)||nm3.match(/^(.+?)\s*[-–—:|]?\s*B[öo]l[üu]m\s*(\d{1,4})$/i);
+    if(q3){
+      let sn=q3[1].trim().replace(/\s*[-–—:|]\s*$/,'');
+      const dup=sn.match(/^(.+?)\s*[-–—:|]\s*(.+)$/);
+      if(dup && dup[1].trim().toLocaleLowerCase('tr-TR')===dup[2].trim().toLocaleLowerCase('tr-TR')) sn=dup[1].trim();
+      if(sn) return {season:1,episode:parseInt(q3[2],10),explicit:true,seriesName:sn};
     }
   }
   if(!isDiziGroup(group)) return null;
@@ -13904,7 +13920,7 @@ function plSnapReadRest(key){
     setTimeout(function(){ done(empty); },15000);
     try{
       const db=plSnapDb; if(!db){ done(empty); return; }
-      const r=db.transaction('c').objectStore('c').get('snapr:'+key);
+      const r=db.transaction('c').objectStore('c').get('snapr2:'+key);
       r.onsuccess=function(){ const v=r.result&&r.result.v; done(v?{vod:v.vod||[],series:v.series||[]}:empty); };
       r.onerror=function(){ done(empty); };
     }catch(e){ done(empty); }
@@ -13916,7 +13932,7 @@ async function plSnapGet(key){
   try{
     const db=await xtcDb(); if(!db) return null; plSnapDb=db;
     const rec=await new Promise(res1=>{ let dn=false; const res=v=>{ if(dn)return; dn=true; res1(v); }; setTimeout(()=>res(null),2500);
-      try{ const r=db.transaction('c').objectStore('c').get('snap:'+key); r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null); }catch(e){ res(null); } });
+      try{ const r=db.transaction('c').objectStore('c').get('snap2:'+key); r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null); }catch(e){ res(null); } });
     const v=rec&&rec.v;
     /* Yeni biçim: canlı kanallar küçük kayıtta (hemen açılır), film/dizi ayrı kayıtta (arka planda gelir).
        Eski biçim (tek kayıt, üçü birlikte) da aynen okunur. */
@@ -13936,8 +13952,8 @@ function plSnapSet(key,sp){
     const db=plSnapDb; if(!db||!sp) return;
     if(!(sp.live&&sp.live.length)&&!(sp.vod&&sp.vod.length)&&!(sp.series&&sp.series.length)) return;
     const at=Date.now(), st=db.transaction('c','readwrite').objectStore('c');
-    st.put({at:at,v:{live:sp.live||[],rest:true}},'snap:'+key);
-    st.put({at:at,v:{vod:sp.vod||[],series:sp.series||[]}},'snapr:'+key);
+    st.put({at:at,v:{live:sp.live||[],rest:true}},'snap2:'+key);
+    st.put({at:at,v:{vod:sp.vod||[],series:sp.series||[]}},'snapr2:'+key);
   }catch(e){ try{ console.warn('[snap] yazılamadı',e); }catch(_){} }
 }
 function plSnapRefresh(key,url,delay){
@@ -16608,7 +16624,16 @@ function __umitFbBuild(){
 function __umitFbUrl(){ return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(__umitFbBuild()); }
 function __umitFbRefresh(){
   try{
-    if(!__umitLogoIsFallback) return;
+    if(!__umitLogoIsFallback){
+      if(!__umitLogoTxt) return;
+      var cs2=getComputedStyle(document.documentElement), ck=(cs2.getPropertyValue('--acc')+'|'+cs2.getPropertyValue('--acc2')).trim();
+      if(ck===window.__umitLogoCk) return; window.__umitLogoCk=ck;
+      var o2=__umitLogoLocal, n2=__umitLogoFromText(__umitLogoTxt); if(!n2||n2===o2) return;
+      __umitLogoLocal=n2;
+      document.querySelectorAll('img').forEach(function(im){ if(im.getAttribute('src')===o2) im.src=n2; });
+      try{ if(o2&&o2.indexOf('blob:')===0) setTimeout(function(){ try{URL.revokeObjectURL(o2);}catch(e){} },4000); }catch(e){}
+      return;
+    }
     var old=__umitLogoLocal, nw=__umitFbUrl();
     if(nw===old) return;
     __umitLogoLocal=nw;
@@ -16622,10 +16647,35 @@ try{
     .observe(document.documentElement,{attributes:true,attributeFilter:['data-theme','style','class']});
 }catch(e){}
 const __UMIT_LOGO_LS='umittv_logo_svg_v2';
+var __umitLogoTxt=null;
+/* [fix: "SVG logomuzun rengi tema değişince anlık değişmiyor"] Gerçek logo indirilince renkleri sabit kalıyordu (yalnız yedek logo temayı izliyordu).
+   Artık tüm dolgu/çizgi renkleri aktif temanın --acc/--acc2 degradesine boyanır; tema değişince logo yeniden üretilip tüm <img>'ler güncellenir. */
+function __umitThemeSvg(doc,svg){
+  try{
+    var cs=getComputedStyle(document.documentElement);
+    var g=function(n,d){ var v=(cs.getPropertyValue(n)||'').trim(); return /^#[0-9a-f]{3,8}$/i.test(v)?v:d; };
+    var a=g('--acc','#f97316'), b=g('--acc2','#fbbf24'), NS='http://www.w3.org/2000/svg';
+    var defs=doc.createElementNS(NS,'defs'), lg=doc.createElementNS(NS,'linearGradient');
+    lg.setAttribute('id','umitThemeG'); lg.setAttribute('x1','0'); lg.setAttribute('y1','0'); lg.setAttribute('x2','1'); lg.setAttribute('y2','1');
+    [[0,b],[1,a]].forEach(function(o){ var st=doc.createElementNS(NS,'stop'); st.setAttribute('offset',o[0]); st.setAttribute('stop-color',o[1]); lg.appendChild(st); });
+    defs.appendChild(lg); svg.insertBefore(defs,svg.firstChild);
+    var skip=/^(none|transparent|url\(.*\))$/i, G='url(#umitThemeG)';
+    svg.setAttribute('fill',G);
+    svg.querySelectorAll('*').forEach(function(el){
+      var tn=el.nodeName.toLowerCase(); if(tn==='defs'||tn==='lineargradient'||tn==='radialgradient'||tn==='stop'||tn==='style') return;
+      ['fill','stroke'].forEach(function(at){ var v=el.getAttribute(at); if(v&&!skip.test(v.trim())) el.setAttribute(at,G); });
+      var st=el.getAttribute('style');
+      if(st) el.setAttribute('style',st.replace(/(fill|stroke)\s*:\s*([^;]+)/gi,function(m,k,v){ return skip.test(v.trim())?m:(k+':'+G); }));
+    });
+    var rs=svg.getAttribute('style');
+    if(rs) svg.setAttribute('style',rs.replace(/(fill|stroke)\s*:\s*([^;]+)/gi,function(m,k,v){ return skip.test(v.trim())?m:(k+':'+G); }));
+  }catch(e){}
+}
 function __umitLogoFromText(txt){
   try{
     const doc=new DOMParser().parseFromString(txt,'image/svg+xml'), svg=doc.documentElement;
     if(!svg||svg.nodeName.toLowerCase()!=='svg'||doc.querySelector('parsererror')) return null;
+    __umitThemeSvg(doc,svg);
     let x=0,y=0,w=0,h=0; const vb=(svg.getAttribute('viewBox')||'').trim().split(/[\s,]+/).map(parseFloat);
     if(vb.length===4&&vb.every(isFinite)){x=vb[0];y=vb[1];w=vb[2];h=vb[3];}
     else{w=parseFloat(svg.getAttribute('width'));h=parseFloat(svg.getAttribute('height'));if(!(w>0&&h>0))return null;}
@@ -16656,7 +16706,7 @@ function __umitLogoInit(){
   if(__umitLogoLocal&&!__umitLogoIsFallback) return;
   const got=function(txt,save){
     const u=__umitLogoFromText(txt); if(!u) return false;
-    __umitLogoLocal=u; __umitLogoIsFallback=false; __umitLogoApplyPending();
+    __umitLogoLocal=u; __umitLogoIsFallback=false; __umitLogoTxt=txt; try{ var c0=getComputedStyle(document.documentElement); window.__umitLogoCk=(c0.getPropertyValue('--acc')+'|'+c0.getPropertyValue('--acc2')).trim(); }catch(e){} __umitLogoApplyPending();
     if(save&&txt.length<600000){ try{ localStorage.setItem(__UMIT_LOGO_LS,txt); }catch(e){} }
     return true;
   };
