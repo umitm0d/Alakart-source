@@ -11845,6 +11845,19 @@ const XTREAM_STREAMID_PATTERN = /^https?:\/\/[^/]+\/(?:[^/]+\/)?[^/]+\/[^/]+\/\d
 function isXtreamRedirectUrl(u){
   return XTREAM_STREAMID_PATTERN.test(u);
 }
+/* [fix: "dizi/film basınca yayın hemen başlamıyor"] /series/USER/PASS/ID.ext ve /movie/... linkleri
+   panelde 302 ile token'lı CDN'e yönlenir. Bu desen yukarıdaki regex'e uymadığı için ilk deneme
+   16 sn watchdog + aynı URL'ye 16 sn retry bekliyordu. Artık tanınıyor → kısa watchdog, retry yok. */
+const XTREAM_VOD_PATTERN=/^https?:\/\/[^/]+\/(?:[^/]+\/)?(?:series|movie)\/[^/]+\/[^/]+\/\d+\.[a-z0-9]{2,4}(\?.*)?$/i;
+function isXtreamVodUrl(u){ try{ return XTREAM_VOD_PATTERN.test(String(u||'')); }catch(e){ return false; } }
+const _umitPreconnected=new Set();
+function umitPreconnect(u){
+  try{
+    const o=new URL(u,location.href).origin; if(_umitPreconnected.has(o)) return; _umitPreconnected.add(o);
+    const l=document.createElement('link'); l.rel='preconnect'; l.href=o; l.crossOrigin='anonymous'; document.head.appendChild(l);
+    const d=document.createElement('link'); d.rel='dns-prefetch'; d.href=o; document.head.appendChild(d);
+  }catch(e){}
+}
 // Bu domainler kendi proxy/worker altyapısını barındırır → asla ek proxy'den geçirme
 // NOT: vavoo-tr.umitm0d.workers.dev genel 'workers.dev' deseninin İSTİSNASIdır —
 // bu Worker tarayıcıda CORS engeline takılıp sonsuz "Bağlanıyor..." durumunda kalıyordu
@@ -12675,6 +12688,7 @@ async function xtFetchSeriesInfo(xt,seriesId,onFresh){
 window.xtPrefetchSeries=function(item){
   try{
     if(!item||item.m3uSeasons||typeof curXtream==='undefined'||!curXtream) return;
+    try{ umitPreconnect(xtNormHost(curXtream.host)); }catch(e){}
     const ck=xtSerKey(curXtream,item.id), hit=xtSerInfoCache.get(ck);
     if((hit&&Date.now()-hit.at<10*60*1000)||xtSerInfoPending.has(ck)) return;
     xtcGet('serinfo|'+ck).then(c=>{
@@ -20174,6 +20188,7 @@ function playEpisode(ep,series,skipResumePrompt){
   // oynatma sırasında sezon/bölüm listesi kalmıyor ve "sıradaki bölüm" hiç
   // bulunamıyordu. Sezon listesini oynatma bağlamına ayrıca kopyalıyoruz.
   try{ window.__umitSeriesCtx=umitCaptureSeriesCtx(series); }catch(e){}
+  try{ umitPreconnect(ep.url); }catch(e){}
   openPlayerOverlay(curPlayItem.name, curPlayItem.poster);
   // [bugfix: bkz. playVod'daki aynı isimli not] loadVodStream'den önce
   // kayıtlı ilerleme olup olmadığını öğrenip _resumePending'i baştan
@@ -21700,7 +21715,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     // skipRetry: format/codec düzeyinde kesin bir hata ise (MEDIA_ERR_DECODE/
     // SRC_NOT_SUPPORTED) aynı URL'yi tekrar denemek anlamsız, direkt bir
     // sonraki proxy adımına geçilir.
-    if(!retried && !skipRetry){
+    if(!retried && !skipRetry && !(isXtreamVodUrl(originalUrl) && reason==='zaman aşımı')){
       setTimeout(()=>vodPlayDirectWithFallback(originalUrl,triedUrl,step,true,vodOpts),400);
       return;
     }
@@ -21929,7 +21944,16 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     },15000);
   };
   vid.onabort=()=>{ if(settled) return; advance('abort'); };
-  const watchdog=setTimeout(()=>advance('zaman aşımı'),retried?VOD_DIRECT_RETRY_WATCHDOG_MS:VOD_DIRECT_WATCHDOG_MS);
+  const isXtVodFast=isXtreamVodUrl(originalUrl) && step===0;
+  let watchdog;
+  if(isXtVodFast){
+    watchdog=setTimeout(()=>{
+      if(vid.readyState>=1){ watchdog=setTimeout(()=>advance('zaman aşımı'),10000); }   // sunucu cevap verdi, yavaş ama canlı → biraz daha bekle
+      else advance('zaman aşımı');
+    },7000);
+  }else{
+    watchdog=setTimeout(()=>advance('zaman aşımı'),retried?VOD_DIRECT_RETRY_WATCHDOG_MS:VOD_DIRECT_WATCHDOG_MS);
+  }
   try{ vid.preload='auto'; }catch(e){}
   vid.src=triedUrl;
   vid.load();
