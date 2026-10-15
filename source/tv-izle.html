@@ -25232,6 +25232,9 @@ function tryShakaCandidates(candidates,i,finalRawUrl,opts){
         rebufferingGoal:2,
         retryParameters:{maxAttempts:2,baseDelay:300,timeout:6000}
       },
+      /* [fix: Shaka'da yayın çok küçük çözünürlükte (20p) başlayıp pikselli/kesik görünüyordu] ABR en düşük kaliteyle başlıyordu:
+         başlangıç bant genişliği tahmini yüksek tutulur, yükleme sonrası da en yüksek çözünürlüğe geçilir. */
+      abr:{enabled:true,defaultBandwidthEstimate:80000000},
       manifest:{
         retryParameters:{maxAttempts:2,baseDelay:300,timeout:6000}
       }
@@ -25242,6 +25245,17 @@ function tryShakaCandidates(candidates,i,finalRawUrl,opts){
   }).then(()=>{
     if(settled) return; // load() başarılı ama bu arada error event zaten ilerletmişse dokunma
     vid.play().catch(()=>{});
+    try{
+      const tr=player.getVariantTracks()||[];
+      if(tr.length>1){
+        const best=tr.reduce((a,b)=>((b.height||0)>(a.height||0)||((b.height||0)===(a.height||0)&&(b.bandwidth||0)>(a.bandwidth||0)))?b:a);
+        const act=tr.find(t=>t.active);
+        if(best&&(!act||(act.height||0)<(best.height||0))){
+          player.configure({abr:{enabled:false}});
+          player.selectVariantTrack(best,true);
+        }
+      }
+    }catch(e){}
     setFit(curFit);
     setStatus((channels[curIdx]?.name||''),'ok');
     showSpin(false);
@@ -29988,11 +30002,11 @@ function showChTransition(ch,preview,pos,total){
   const resEl=document.getElementById('ct-tech-res');
   const audEl=document.getElementById('ct-tech-aud');
   const readRes=()=>{
-    if(hls && hls.levels && hls.levels[hls.currentLevel] && hls.levels[hls.currentLevel].height){
+    if(hls && hls.levels && hls.levels[hls.currentLevel] && hls.levels[hls.currentLevel].height>=96){
       const L=hls.levels[hls.currentLevel];
       return {w:L.width,h:L.height};
     }
-    if(vid && vid.videoWidth) return {w:vid.videoWidth,h:vid.videoHeight};
+    if(vid && vid.videoWidth && vid.videoHeight>=96) return {w:vid.videoWidth,h:vid.videoHeight};
     return null;
   };
   // [istek: "Çözünürlüklerine göre 4K 2K FULL HD HD SD diye rozette her
@@ -47437,7 +47451,7 @@ html.umit-lite .chi.chi-pulse::after,html.umit-quiet .chi.chi-pulse::after{anima
   }
   function read(){
     var w=v.videoWidth, h=v.videoHeight, o=window.__chRes;
-    if(!(w>0&&h>0)) return;
+    if(!(w>0&&h>=96)) return;
     if(o&&o.w===w&&o.h===h) return;
     window.__chRes={w:w,h:h,tier:tier(h)}; paint();
   }
@@ -49488,6 +49502,35 @@ html:not(#u):not(#u):not(#u):not(#u) #topbar .tb-btns{padding-top:6px;padding-bo
     if(window.requestAnimationFrame) requestAnimationFrame(function(){ fix(t); });
     setTimeout(function(){ if(document.activeElement===t) fix(t); },70);   /* scrollIntoView sonrası son düzeltme */
   },true);
+})();
+</script>
+<script id="umit-tiny-res-fix">
+/* [fix: "Yayın açmıyor, 20p'de gözüküyor"] Kaynak gerçek yayın yerine minicik (örn. 20p) yer tutucu/hatalı video döndürünce
+   yayın "oynuyor" sayılıp takılıyordu. Çözünürlüğü 96 pikselin altındaki video hatalı kaynak sayılır: yedek adres denenir,
+   yedek yoksa kanal bir kez yeniden yüklenir, o da olmazsa "açılamadı" denir. */
+(function(){
+  var v=document.getElementById('vid'); if(!v) return;
+  var lastCh=null, retried=0;
+  function bad(){ var h=v.videoHeight, w=v.videoWidth; return h>0&&w>0&&(h<96||w<96); }
+  function check(){
+    try{
+      if(typeof mediaMode!=='undefined'&&mediaMode!=='live') return;
+      if(!bad()) return;
+      if(window._shakaPlayer) return; /* Shaka yolunda en iyi kalite seçimi ayrıca yapılıyor */
+      var ch=channels[curIdx]; if(!ch) return;
+      if(lastCh!==ch){ lastCh=ch; retried=0; }
+      v.__umitOpened=false;
+      if(!ch.altUrls||!ch.altUrls.length){
+        var k=String(ch.name||'').toUpperCase();
+        ch.altUrls=channels.filter(function(o){ return o!==ch&&o.url&&o.url!==ch.url&&String(o.name||'').toUpperCase()===k; }).map(function(o){ return {url:o.url,listName:o.group||''}; });
+      }
+      if(ch.altUrls.length&&(ch.__altTried||0)<ch.altUrls.length){ chAltTrying=false; tryNextAltUrl(ch); return; }
+      if(retried<1){ retried++; if(typeof streamLoad==='function') streamLoad(ch.url); return; }
+      if(typeof setStatus==='function') setStatus('Yayın açılamadı','err');
+    }catch(e){}
+  }
+  ['loadedmetadata','resize','playing'].forEach(function(e){ v.addEventListener(e,function(){ setTimeout(check,250); }); });
+  v.addEventListener('emptied',function(){ lastCh=null; });
 })();
 </script>
 </body>
