@@ -26137,6 +26137,24 @@ function umitPickResolvedUrl(j){
   }
   return null;
 }
+let _UMIT_V4=null,_UMIT_V4P=null;
+function umitGetIPv4(){
+  if(_UMIT_V4) return Promise.resolve(_UMIT_V4);
+  if(_UMIT_V4P) return _UMIT_V4P;
+  _UMIT_V4P=new Promise(function(res){
+    let done=false;
+    const fin=function(v){ if(done) return; done=true; clearTimeout(t); if(!v) _UMIT_V4P=null; res(v||''); };
+    const t=setTimeout(function(){ fin(''); },2500);
+    try{
+      fetch('https://api.ipify.org?format=json',{cache:'no-store'}).then(r=>r.json()).then(function(j){
+        const ip=String((j&&j.ip)||'');
+        if(/^\d+\.\d+\.\d+\.\d+$/.test(ip)) _UMIT_V4=ip;
+        fin(_UMIT_V4);
+      }).catch(function(){ fin(''); });
+    }catch(e){ fin(''); }
+  });
+  return _UMIT_V4P;
+}
 function umitResolveUrl(raw){
   const ep=umitResolveEndpoint(raw);
   if(!ep) return Promise.resolve(raw);
@@ -26160,13 +26178,20 @@ function umitResolveUrl(raw){
       .then(j=>{ const u=umitPickResolvedUrl(j); if(!u) throw new Error('bos yanit'); return u; })
       .finally(()=>clearTimeout(tmr));
   }
-  const tries=[];
-  if(UMIT_RESOLVE_WORKER) tries.push([UMIT_RESOLVE_WORKER,10000]);
-  tries.push([direct,6000]);
-  let chain=Promise.reject(new Error('baslangic'));
-  tries.forEach(function(t){ chain=chain.catch(function(prev){ if(prev&&prev.message!=='baslangic') console.warn('KoolResolver adimi basarisiz:',prev.message); return once(t[0],t[1]); }); });
-  return chain
-    .then(u=>{ _UMIT_RESOLVE_CACHE.set(raw,{u:u,t:Date.now()}); return u; })
+  /* [fix: "App24 WebView'da vavoo yayınları açılmıyor"] Worker, IP'li (/sunshine/) yayınlarda imzaya izleyicinin IP'sini yazıyor; ama
+     telefon/WebView Cloudflare'e IPv6 ile bağlanınca cf-connecting-ip IPv6 oluyor, yayın sunucusuna ise IPv4 ile gidiliyor → token IP'si
+     uyuşmuyor, her motor (hls/shaka/dash/videojs/clappr/plyr) 403 alıyor. Çözüm: izleyicinin IPv4'ünü (api.ipify.org yalnız IPv4 döner)
+     bulup worker'a ?ip= ile açıkça veriyoruz (worker bu parametreyi zaten önceliklendiriyor). */
+  return umitGetIPv4().then(function(v4){
+    const tries=[];
+    if(UMIT_RESOLVE_WORKER) tries.push([UMIT_RESOLVE_WORKER+(v4?(UMIT_RESOLVE_WORKER.indexOf('?')>-1?'&':'?')+'ip='+encodeURIComponent(v4):''),10000]);
+    tries.push([direct,6000]);
+    let chain=Promise.reject(new Error('baslangic'));
+    tries.forEach(function(t){ chain=chain.catch(function(prev){ if(prev&&prev.message!=='baslangic') console.warn('KoolResolver adimi basarisiz:',prev.message); return once(t[0],t[1]); }); });
+    return chain;
+  })
+    .then(u=>{ try{ if(typeof vodDebugLog==='function') vodDebugLog('resolve sonucu: '+String(u).slice(0,120)+(/^http:\/\/\d+\.\d+\.\d+\.\d+/i.test(u)?' [IP\'li http yayın; sayfa='+location.protocol+']':''),'info'); }catch(_){}
+      _UMIT_RESOLVE_CACHE.set(raw,{u:u,t:Date.now()}); return u; })
     .catch(e=>{ console.warn('KoolResolver hatasi:',e&&e.message,'| UMIT_RESOLVE_WORKER tanimli mi:',!!UMIT_RESOLVE_WORKER); return raw; });
 }
 function streamLoadImmediate(rawUrl){
