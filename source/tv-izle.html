@@ -25271,6 +25271,25 @@ function _hlsFallbackForTs(streamUrl, rawUrl, opts){
   hls.loadSource(tsWrapUrl);
 }
 
+/* [fix: "mpegts Loader error 403" — hls.js önce aynı adrese gidip sonsuz TS akışını manifest sanarak bağlantıyı/token'ı tüketiyordu,
+   ardından mpegts'in isteği 403 alıyordu] Ham TS döndüğü bilinen yayınlarda hls.js hiç denenmez, ilk (tek) istek doğrudan mpegts'ten gider.
+   Bilinen kalıp: .../sunshine/<token>/hls/index.m3u8. Ayrıca mpegts bir .m3u8 adresini başarıyla çözerse host/ilk-dizin öğrenilir. */
+(function(){
+  var KEY='umit_ts_first_v1', learned={};
+  try{ learned=JSON.parse(localStorage.getItem(KEY)||'{}')||{}; }catch(e){}
+  function inner(u){
+    u=String(u||'');
+    try{ if(/\/p\?(?:[^#]*&)?u=/.test(u)){ var m=u.match(/[?&]u=([^&]+)/); if(m) u=decodeURIComponent(m[1]); } }catch(e){}
+    return u;
+  }
+  function key(u){ var m=inner(u).match(/^https?:\/\/([^\/?#]+)\/([^\/?#]+)/i); return m?(m[1]+'/'+m[2]).toLowerCase():''; }
+  window.__umitTsFirst=function(u){
+    try{ if(/\/sunshine\/[^\/]+\/hls\/index\.m3u8/i.test(inner(u))) return true; var k=key(u); return !!(k&&learned[k]); }catch(e){ return false; }
+  };
+  window.__umitTsLearn=function(u){
+    try{ if(!/\.m3u8/i.test(inner(u))) return; var k=key(u); if(!k||learned[k]) return; learned[k]=Date.now(); localStorage.setItem(KEY,JSON.stringify(learned)); }catch(e){}
+  };
+})();
 function playWithMpegts(streamUrl, rawUrl, opts){
   // [fix: "zincir proxy/format bilgisini kaybediyor"] opts opsiyoneldir —
   // bu fonksiyon hem canlı yayın (startHls, opts ile) hem VOD tarafından
@@ -25405,7 +25424,7 @@ function playWithMpegts(streamUrl, rawUrl, opts){
   };
   window.addEventListener('error',__tsOnUncaught);
   __tsWd=setTimeout(()=>{ if(window._mts===player&&!__tsGotInfo){ __tsCleanup(); console.warn('mpegts: 10 sn içinde veri çözülemedi → yedek zincire geçiliyor'); mpegtsFallbackChain(); } },10000);
-  player.on(mpegts.Events.MEDIA_INFO,()=>{ __tsGotInfo=true; __tsCleanup(); });
+  player.on(mpegts.Events.MEDIA_INFO,()=>{ __tsGotInfo=true; __tsCleanup(); try{ window.__umitTsLearn&&window.__umitTsLearn(streamUrl); }catch(e){} });
 
   player.on(mpegts.Events.ERROR,(errType,errDetail)=>{
     console.error('mpegts hata:',errType,errDetail);
@@ -26410,7 +26429,7 @@ function streamLoadImmediate(rawUrl){
     // wrapRawTsAsHlsPlaylist blob hilesi yerine mpegts.js kullanıyoruz.
     // mpegts.js HTTP üzerinden akan MPEG-TS'i gerçekten demux eder —
     // umit Stream/ExoPlayer'ın native yaptığının web karşılığı.
-    if(isTsExtension && typeof mpegts!=='undefined'){
+    if((isTsExtension || (window.__umitTsFirst&&window.__umitTsFirst(streamUrl))) && typeof mpegts!=='undefined'){
       playWithMpegts(streamUrl, rawUrl, fallbackOpts);
       return;
     }
@@ -26753,6 +26772,7 @@ function streamLoadImmediate(rawUrl){
 
       const _xvN=(!isFormatMismatch&&window.umitXtNext)?window.umitXtNext(rawUrl,_liveTried):null;   /* [istek: tüm Xtream linkleri açılsın] .m3u8 yoksa .ts / uzantısız / live-segment varyantları */
       if(isFormatMismatch && !tsWrapTried){
+        try{ window.__umitTsLearn&&window.__umitTsLearn(streamUrl); }catch(e){}
         // Format uyuşmazlığında proxy zinciri (xtreamResolve/streamProxy)
         // tamamen atlanır — proxy üzerinden de aynı ham TS içerik gelir,
         // sorun erişim değil sunucunun .m3u8 yerine TS döndürmesidir.
