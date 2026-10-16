@@ -10146,6 +10146,15 @@ html:not(#u).tv-device.umit-fs-on.umit-lowend body #sidebar .catbtn{transition:n
           <button data-v="adguard" onclick="asSetDns('adguard')">AdGuard</button>
         </div>
         <div class="as-hint">Yayın engellendiğinde istekler seçilen DoH sağlayıcısı üzerinden çözülmeye çalışılır.</div>
+        <label class="as-toggle-row as-row-as-toggle" for="as-dnsprotect-toggle">
+          <span class="as-toggle-ico">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-1 15l-4-4 1.41-1.41L11 13.17l5.59-5.59L18 9l-7 7z"/></svg>
+          </span>
+          <span class="as-toggle-txt">DNS Koruma (DoH)</span>
+          <input type="checkbox" id="as-dnsprotect-toggle" onchange="asSetDnsProtect(this.checked)">
+          <span class="as-switch"></span>
+        </label>
+        <div class="as-hint" id="as-dnsprotect-hint">Açıkken http yayınların alan adı seçili DoH sağlayıcısıyla çözülür (ISS DNS engelini aşar). https ve proxy yayınlara dokunmaz.</div>
       </div>
 
       <div class="as-sec as-collapse">
@@ -10370,6 +10379,7 @@ let appSettings={
   livePlayer:'internal', // 'internal' | 'external' (canlı TV)
   vodPlayer:'internal', // 'internal' | 'external' (film/dizi harici oynatıcıda — ExoPlayer/VLC/MX)
   dnsProvider:'cloudflare', // 'cloudflare' | 'google' | 'quad9' | 'adguard'
+  dnsProtect:false,      // Ümit DNS Koruma (VPN tabanlı DNS uygulaması) açık/kapalı
   // [istek: görseldeki "Profil & İçerik Ayarları" bölümü]
   hideAdult:true,        // Yetişkin Yayınları Gizle — anahtar kelime bazlı otomatik algı
   childMode:false,       // Çocuk Modu aktif mi (sadece childAllowedCats içindeki kategoriler görünür)
@@ -10747,6 +10757,7 @@ function openAppSettings(){
   try{const _vl=document.getElementById('as-vodlive-toggle'); if(_vl) _vl.checked=(appSettings.vodLiveInternal!==false);}catch(e){}
   asSyncSegUI('as-liveplayer-seg',(appSettings&&appSettings.livePlayer)||'internal');
   asSyncSegUI('as-dns-seg',getDnsProvider());
+  try{const _dp=document.getElementById('as-dnsprotect-toggle'); if(_dp) _dp.checked=!!appSettings.dnsProtect;}catch(e){}
   asSyncSegUI('as-chswitch-seg',getChSwitchMode());
   const chswitchHint=document.getElementById('as-chswitch-hint');
   if(chswitchHint) chswitchHint.textContent=CHSWITCH_HINTS[getChSwitchMode()]||'';
@@ -11444,6 +11455,106 @@ function asSetDns(p){
   saveAppSettings();
   asSyncSegUI('as-dns-seg',p);
   toast('DNS sağlayıcısı kaydedildi: '+p,'ok');
+}
+/* [istek: "tv izleyene dns özelliği, anahtar ile kapat/aç" — APK'sız, uygulama içi]
+   Uygulama içi DNS koruma (DoH): açıkken http:// yayınların alan adı seçili
+   DoH sağlayıcısıyla (Cloudflare/Google/Quad9/AdGuard) çözülüp IP'ye çevrilir;
+   böylece ISS'in DNS engeli/zehirlemesi atlanır. XHR (hls.js) ve fetch
+   seviyesinde çalışır, oynatma zincirine dokunmaz. https:// ve worker
+   proxy adreslerine karışmaz (sertifika/SNI bozulmasın diye). Bir IP isteği
+   hata verirse o alan adı oturum boyunca eski haline döner. */
+(function(){
+  const DOH={cloudflare:'https://cloudflare-dns.com/dns-query',google:'https://dns.google/dns-query',
+             quad9:'https://dns.quad9.net/dns-query',adguard:'https://dns.adguard-dns.com/dns-query'};
+  const cache=new Map(), pend=new Map(), bad=new Set();
+  const on=()=>{ try{return !!(appSettings&&appSettings.dnsProtect);}catch(e){return false;} };
+  const skip=h=>!h||/^(\d+\.){3}\d+$/.test(h)||h.indexOf(':')>=0||/(^localhost$|\.local$|\.workers\.dev$)/i.test(h);
+  function q(host){
+    const parts=host.split('.'); const b=[0x12,0x34,1,0,0,1,0,0,0,0,0,0];
+    parts.forEach(l=>{ b.push(l.length); for(let i=0;i<l.length;i++) b.push(l.charCodeAt(i)&127); });
+    b.push(0,0,1,0,1);
+    return btoa(String.fromCharCode.apply(null,b)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  }
+  function parse(buf){
+    const d=new Uint8Array(buf); let o=12;
+    const skipName=()=>{ while(d[o]){ if((d[o]&0xC0)===0xC0){o+=2;return;} o+=d[o]+1; } o++; };
+    const qd=(d[4]<<8)|d[5], an=(d[6]<<8)|d[7];
+    for(let i=0;i<qd;i++){ skipName(); o+=4; }
+    for(let i=0;i<an;i++){
+      skipName(); const t=(d[o]<<8)|d[o+1]; const ttl=((d[o+4]<<24)|(d[o+5]<<16)|(d[o+6]<<8)|d[o+7])>>>0;
+      const l=(d[o+8]<<8)|d[o+9]; o+=10;
+      if(t===1&&l===4) return {ip:d[o]+'.'+d[o+1]+'.'+d[o+2]+'.'+d[o+3],ttl:Math.max(60,Math.min(ttl,600))};
+      o+=l;
+    }
+    return null;
+  }
+  async function resolve(host){
+    const c=cache.get(host); if(c&&c.exp>Date.now()) return c.ip;
+    if(pend.has(host)) return pend.get(host);
+    const prov=(appSettings&&appSettings.dnsProvider)||'cloudflare';
+    const pr=(async()=>{
+      try{
+        const ctl=new AbortController(); const t=setTimeout(()=>ctl.abort(),4000);
+        const r=await _origFetch(DOH[prov]+'?dns='+q(host),{headers:{Accept:'application/dns-message'},signal:ctl.signal,cache:'no-store'});
+        clearTimeout(t); if(!r.ok) return null;
+        const a=parse(await r.arrayBuffer()); if(!a) return null;
+        cache.set(host,{ip:a.ip,exp:Date.now()+a.ttl*1000}); return a.ip;
+      }catch(e){ return null; } finally{ pend.delete(host); }
+    })();
+    pend.set(host,pr); return pr;
+  }
+  function apply(url){
+    try{
+      if(!on()||typeof url!=='string'||url.slice(0,7).toLowerCase()!=='http://') return url;
+      const m=url.match(/^http:\/\/([^\/:?#]+)/i); if(!m) return url;
+      const h=m[1].toLowerCase(); if(skip(h)||bad.has(h)) return url;
+      const c=cache.get(h);
+      if(!c||c.exp<=Date.now()){ resolve(h); return url; }   // ilk istek eski haliyle, çözüm arkadan
+      return url.replace(m[1],c.ip);
+    }catch(e){ return url; }
+  }
+  const _origFetch=window.fetch.bind(window);
+  window.fetch=async function(input,init){
+    try{
+      if(on()&&typeof input==='string'&&/^http:\/\//i.test(input)){
+        const m=input.match(/^http:\/\/([^\/:?#]+)/i), h=m&&m[1].toLowerCase();
+        if(h&&!skip(h)&&!bad.has(h)){
+          const ip=await resolve(h);
+          if(ip){ try{ return await _origFetch(input.replace(m[1],ip),init); }catch(e){ bad.add(h); } }
+        }
+      }
+    }catch(e){}
+    return _origFetch(input,init);
+  };
+  const _open=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(method,url){
+    const a=arguments;
+    try{
+      if(typeof url==='string'){
+        const nu=apply(url);
+        if(nu!==url){
+          const h=url.match(/^http:\/\/([^\/:?#]+)/i)[1].toLowerCase();
+          this.addEventListener('error',()=>{ bad.add(h); });
+          a[1]=nu;
+        }
+      }
+    }catch(e){}
+    return _open.apply(this,a);
+  };
+  window.__dnsTest=async function(){ const t=Date.now(); const ip=await resolve('example.com'); return ip?{ip,ms:Date.now()-t}:null; };
+  window.__dnsReset=function(){ cache.clear(); bad.clear(); };
+})();
+function asSetDnsProtect(on){
+  appSettings.dnsProtect=!!on;
+  saveAppSettings();
+  const cb=document.getElementById('as-dnsprotect-toggle'); if(cb) cb.checked=!!on;
+  try{ window.__dnsReset&&window.__dnsReset(); }catch(e){}
+  if(!on){ toast('DNS koruma kapatıldı','ok'); return; }
+  toast('DNS koruma test ediliyor…','ok');
+  window.__dnsTest().then(r=>{
+    if(r) toast('DNS koruma açık ('+getDnsProvider()+', '+r.ms+' ms)','ok');
+    else { toast('DNS sağlayıcısına ulaşılamadı — başka sağlayıcı dene','err'); }
+  });
 }
 const CHSWITCH_HINTS={
   smart:'Yeni yayın gerçekten görüntü verene kadar kanal bilgi ekranı açık kalır — siyah ekran veya donuk kare görünmez.',
