@@ -26138,6 +26138,67 @@ function streamLoad(rawUrl){
    Not: tarayıcıda hedef sunucu CORS izni vermezse istek düşer; bu durumda orijinal link eskisi gibi denenir. */
 const _UMIT_RESOLVE_CACHE=new Map();
 const _UMIT_PASS=new Set();
+/* [istek: "yayın açılışı hızlı olsun, önceki/sonraki yayınlar hazır beklesin, kısa ömürlü olduğu için 2 dk'da bir yenilensin"]
+   Vavoo/kool çözümü (token) yavaş adım: ipify + renk worker. Oynayan kanalın önceki ve sonraki kanalı (zap sırasına göre: seçili kategori
+   listesi, yoksa tüm kanallar) arka planda renk worker'dan ÖNCEDEN çözülür, ayrıca çözülen adresin playlist'i ve bir segmenti çekilerek
+   bağlantı/CDN ısıtılır. Kanal değişince çözüm beklenmeden hazır adresle hls.js başlar.
+   Token ömrü kısa olduğundan hazır adres en çok 100 sn geçerli sayılır, ~60-90 sn'de bir yenilenir (2 dk dolmadan). Tek kullanımlıktır
+   (kullanılınca silinir). Yalnız canlı modda, sekme görünürken, ana yayın oynarken ve veri tasarrufu kapalıyken çalışır.
+   Kapatmak için: window.__umitNeighborPrewarm=false */
+const _UMIT_PREWARM=new Map();
+const _UMIT_PW_TTL=100000;
+let _umitPwTmr=null, _umitPwTries=0;
+function umitIsVv(u){ return /kool\.to\/|vavoo\.to\//i.test(String(u||'')); }
+function umitPrewarmTake(o){
+  const e=_UMIT_PREWARM.get(o); _UMIT_PREWARM.delete(o);
+  return (e && Date.now()-e.t<_UMIT_PW_TTL)?e:null;
+}
+function umitNeighborUrls(){
+  const out=[];
+  try{
+    if(!channels||!channels.length||curIdx<0) return out;
+    const lst=filtered, p=(lst&&lst.length)?lst.findIndex(c=>c.__ri===curIdx):-1, idxs=[];
+    if(p>=0){ const n=lst.length; idxs.push(lst[(p+1)%n].__ri, lst[(p-1+n)%n].__ri); }
+    else{ const n=channels.length; idxs.push((curIdx+1)%n,(curIdx-1+n)%n); }
+    idxs.forEach(i=>{ const c=channels[i], u=c&&c.url; if(i!==curIdx && u && umitIsVv(u) && out.indexOf(u)<0) out.push(u); });
+  }catch(e){}
+  return out;
+}
+async function umitWarmFetch(u){
+  const ctl=new AbortController(); const tm=setTimeout(()=>{ try{ctl.abort();}catch(_){} },8000);
+  try{
+    let cur=u;
+    for(let i=0;i<3;i++){
+      const r=await fetch(cur,{signal:ctl.signal}); if(!r.ok) return;
+      const txt=await r.text();
+      if(!/^\s*#EXTM3U/.test(txt)) return;
+      const ln=txt.split(/\r?\n/).map(x=>x.trim()).filter(x=>x&&x[0]!=='#');
+      if(!ln.length) return;
+      if(txt.indexOf('#EXT-X-STREAM-INF')>=0){ cur=new URL(ln[0],cur).toString(); continue; }   /* ana playlist → ilk kalite */
+      const seg=await fetch(new URL(ln[Math.max(0,ln.length-6)],cur).toString(),{signal:ctl.signal});   /* hls.js'in başlayacağı canlı uca yakın segment */
+      if(seg.ok) await seg.arrayBuffer();
+      return;
+    }
+  }catch(e){}finally{ clearTimeout(tm); }
+}
+function umitPrewarmTick(){
+  try{
+    if(window.__umitNeighborPrewarm===false) return;
+    if(document.hidden||mediaMode!=='live'||document.getElementById('umitGridOverlay')) return;
+    const nc=navigator.connection; if(nc&&nc.saveData) return;
+    if(vid && (vid.paused||vid.readyState<3)){ if(_umitPwTries++<10) umitPrewarmSoon(3000); return; }   /* ana yayın oturmadan komşu isteği atılmaz */
+    _umitPwTries=0;
+    const list=umitNeighborUrls(), now=Date.now();
+    _UMIT_PREWARM.forEach((v,k)=>{ if(now-v.t>=_UMIT_PW_TTL||list.indexOf(k)<0) _UMIT_PREWARM.delete(k); });
+    list.forEach((o,i)=>{
+      const e=_UMIT_PREWARM.get(o);
+      if(e && now-e.t<60000) return;   /* taze (60 sn'den genç) → yenileme yok */
+      setTimeout(()=>{ umitResolveUrl(o).then(u=>{ if(u && u!==o){ _UMIT_PREWARM.set(o,{u:u,t:Date.now()}); umitWarmFetch(u); } }).catch(()=>{}); },i*1500);
+    });
+  }catch(e){}
+}
+function umitPrewarmSoon(ms){ clearTimeout(_umitPwTmr); _umitPwTmr=setTimeout(umitPrewarmTick,ms||4000); }
+setInterval(umitPrewarmTick,30000);
 /* Worker adresin: deploy sonrası buraya yaz (örn. https://resolve.KULLANICI.workers.dev/resolve). Boşsa doğrudan kool.to/vavoo.to denenir. */
 const UMIT_RESOLVE_WORKER='https://renk.goldtowerumit1.workers.dev/';
 function umitResolveEndpoint(u){
@@ -26230,7 +26291,8 @@ function streamLoadImmediate(rawUrl){
     /* Çözümleme sürerken (en fazla ~16 sn) eski kanal arkada oynamaya devam edip yeni kanal adının altında görünüyordu → hemen durdur. */
     try{ if(hls){hls.destroy();hls=null;} if(window._mts){try{window._mts.destroy();}catch(e){}window._mts=null;} vid.pause(); vid.removeAttribute('src'); vid.load(); showSpin(true); }catch(_){}
     const _isVv=/kool\.to\/|vavoo\.to\//i.test(_orig);
-    umitResolveUrl(_orig).then(u=>{
+    const _pwE=_isVv?umitPrewarmTake(_orig):null;   /* komşu kanal önceden çözülmüşse çözüm beklenmez */
+    (_pwE?Promise.resolve(_pwE.u):umitResolveUrl(_orig)).then(u=>{
       if(_mySeq!==window.__umitSlSeq) return; // kullanıcı bu arada başka kanala geçti → bu sonucu at
       if(_isVv){
         /* [istek: vavoo/kool → direkt renk worker, yalnız hls.js, alternatif motor yok] */
@@ -26267,6 +26329,7 @@ function streamLoadImmediate(rawUrl){
     ]).then(()=>{ window.__hlsWaitDone=true; if(_hwSeq!==window.__umitSlSeq) return; streamLoadImmediate(rawUrl); });
     return;
   }
+  try{ umitPrewarmSoon(4000); }catch(_){}   /* önceki/sonraki vavoo-kool kanallarını arka planda hazırla */
   window.__umitLastLiveUrl=rawUrl;   /* canlı yayın donma nöbetçisi (umit-live-stall-guard) yeniden bağlanırken kullanır */
   armLiveWatchdog(rawUrl);
   closeEmbedPlayer();
@@ -26863,7 +26926,7 @@ function streamLoadImmediate(rawUrl){
       {
         const _ho=window.__umitHlsOnly;
         if(_ho && _ho.u===rawUrl && _ho.seq===window.__umitSlSeq){
-          try{ _UMIT_RESOLVE_CACHE.delete(_ho.o); }catch(e){}
+          try{ _UMIT_RESOLVE_CACHE.delete(_ho.o); _UMIT_PREWARM.delete(_ho.o); }catch(e){}   /* yeniden denemede hazır adres değil, TAZE çözüm */
           try{ hls.destroy(); }catch(e){} hls=null;
           if(_ho.n<3){
             _ho.n++;
