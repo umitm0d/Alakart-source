@@ -2266,7 +2266,36 @@ window.__umitPatchHlsLite=function(){
           try{ if(window.__umitFastUp!==false){ if(!(c.abrEwmaDefaultEstimate>0)) c.abrEwmaDefaultEstimate=savedBw()||3000000; c.abrBandWidthFactor=Math.max(c.abrBandWidthFactor||0,0.9); c.abrBandWidthUpFactor=Math.max(c.abrBandWidthUpFactor||0,0.85); } }catch(e){}
         }
       }catch(e){}
+      /* [istek: "Yayınları taze çeksin; kanal değiştirince izlediğim yeri tekrar izliyorum"] CANLI yayınların (liveSync ayarlı, VOD olmayan)
+         m3u8 liste istekleri artık her seferinde benzersiz bir sorgu ekiyle (_umf=) çekilir: WebView HTTP önbelleği ve (anahtarı tam adres olan)
+         uç/KV önbellekleri eski listeyi veremez → kanala dönünce canlı uçtan başlar, eski segmentler tekrar oynamaz. Yalnızca liste (.m3u8) istekleri;
+         segmentlere dokunulmaz. Sunucu bu parametreyi reddederse (400/403/404/410/414) oturum boyunca otomatik kapanır. Kapatmak için: window.__umitFreshManifest=false */
+      try{
+        if(window.__umitFreshManifest!==false && cfg && !cfg.vodSeekFriendly && (cfg.liveSyncDurationCount!=null||cfg.liveSyncDuration!=null)){
+          if(c===cfg){ c={}; for(var k2 in (cfg||{})) c[k2]=cfg[k2]; }
+          var _ox=c.xhrSetup;
+          var _isPl=function(u){ return /\.m3u8(\?|#|$)/i.test(u) || (/\/hls\//i.test(u) && !/\/seg\//i.test(u) && !/\.(ts|m4s|aac|mp4|key|vtt|webvtt)(\?|#|$)/i.test(u)); };
+          c.xhrSetup=function(xhr,url){
+            try{
+              if(window.__umitFreshManifest!==false && typeof url==='string' && url.indexOf('_umf=')<0 && _isPl(url)){
+                xhr.open('GET',url+(url.indexOf('?')<0?'?':'&')+'_umf='+Date.now().toString(36),true);
+              }
+            }catch(e){}
+            if(typeof _ox==='function') return _ox.apply(this,arguments);
+          };
+        }
+      }catch(e){}
       var inst=new H(c);
+      try{
+        inst.on(H.Events.ERROR,function(_,d){
+          try{
+            var cd=d&&d.response&&d.response.code, u=(d&&(d.url||(d.context&&d.context.url)))||'';
+            if(/manifestLoadError|levelLoadError/.test((d&&d.details)||'') && [400,403,404,410,414].indexOf(cd)>=0 && String(u).indexOf('_umf=')>=0){
+              window.__umitFreshManifest=false; console.warn('[taze liste] sunucu _umf parametresini reddetti → kapatıldı');
+            }
+          }catch(e){}
+        });
+      }catch(e){}
       if(wantHigh(cfg)) pinPolicy(inst);
       return inst;
     }
@@ -48611,6 +48640,56 @@ html.tv-device #vodSettingsPanel .vs-chev{width:34px;height:34px;font-size:1.5re
     }catch(e){}
   };
   setInterval(function(){ window.__umitStallGuardStep(Date.now()); },2000);
+})();
+</script>
+<script id="umit-av-resync">
+/* [fix: "Vavoo yayınlarında ses kayması oluyor"] Canlı yayında ses-görüntü kayması (TVBox/Android WebView'da zamanla birikir) kendiliğinden düzeltilir.
+   Her 2 sn'de TEK kare örneklenir (requestVideoFrameCallback): ekrana çıkan karenin zaman damgası (mediaTime) ile oynatma saati (currentTime,
+   ses saati) arasındaki fark ölçülür. Fark 0.35 sn'yi art arda 3 örnekte aşarsa tamponun içinde küçük bir "yeniden konumlama" (seek) yapılır:
+   kod çözücü hatları boşalıp ses ile görüntü yeniden hizalanır (bir an kare takılır, yayın tamponu/adresi değişmez). 2 dk içinde kayma tekrar
+   ederse bu sefer hls.recoverMediaError() ile medya hattı sıfırlanır. En sık 45 sn'de bir müdahale. Kare başına maliyet yok (sürekli kare izleyici kurulmaz).
+   Teşhis: konsolda umitAvInfo() → son ölçülen fark/müdahale sayısı. Kapatmak için: window.__umitAvResync=false. */
+(function(){
+  var v=document.getElementById('vid');
+  if(!v||typeof v.requestVideoFrameCallback!=='function') return;
+  var THR=0.35, NEED=3, COOL=45000, bad=0, lastFix=0, fixes=0, lastDrift=null, lastAt=0, pend=false, prevFix=0;
+  function live(){ try{ return mediaMode==='live'; }catch(e){ return false; } }
+  function eligible(){
+    try{
+      return window.__umitAvResync!==false && !document.hidden && live() && !v.paused && !v.ended && !v.seeking &&
+             v.readyState>=3 && v.currentTime>8 && !document.getElementById('umitGridOverlay');
+    }catch(e){ return false; }
+  }
+  function resync(){
+    var now=Date.now(); lastFix=now; bad=0; fixes++;
+    try{
+      if(now-prevFix<120000 && typeof hls!=='undefined' && hls && hls.recoverMediaError){ prevFix=now; hls.recoverMediaError(); console.warn('[AV] kayma sürdü → recoverMediaError'); return; }
+      prevFix=now;
+      var t=v.currentTime, b=v.buffered, ok=false;
+      for(var i=0;i<b.length;i++){ if(t>=b.start(i)&&t+1.5<b.end(i)){ ok=true; break; } }
+      v.currentTime=ok?t+0.1:t;   /* tampon içinde küçük seek → decoder/ses hattı yeniden hizalanır */
+      console.warn('[AV] ses-görüntü kayması düzeltildi (seek)');
+    }catch(e){}
+  }
+  function sample(){
+    if(pend) return; pend=true;
+    var done=false, to=setTimeout(function(){ if(!done) pend=false; },1500);
+    try{
+      v.requestVideoFrameCallback(function(_n,md){
+        done=true; clearTimeout(to); pend=false;
+        try{
+          if(!eligible()||!md||typeof md.mediaTime!=='number'){ bad=0; return; }
+          var d=v.currentTime-md.mediaTime; lastDrift=d; lastAt=Date.now();
+          if(Math.abs(d)>THR) bad++; else if(bad>0) bad--;
+          if(bad>=NEED&&Date.now()-lastFix>COOL) resync();
+        }catch(e){}
+      });
+    }catch(e){ pend=false; }
+  }
+  (function loop(){
+    setTimeout(function(){ try{ if(eligible()) sample(); else bad=0; }catch(e){} loop(); },2000);
+  })();
+  window.umitAvInfo=function(){ return {driftSec:lastDrift,sampledAgoMs:lastAt?Date.now()-lastAt:null,badStreak:bad,interventions:fixes,enabled:window.__umitAvResync!==false}; };
 })();
 </script>
 <script id="umit-tvbox-polish-v8">
