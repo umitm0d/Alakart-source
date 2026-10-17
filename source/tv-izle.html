@@ -26180,7 +26180,8 @@ function umitResolveUrl(raw){
   const ep=umitResolveEndpoint(raw);
   if(!ep) return Promise.resolve(raw);
   const hit=_UMIT_RESOLVE_CACHE.get(raw);
-  if(hit && Date.now()-hit.t<120000) return Promise.resolve(hit.u);
+  /* [istek: vavoo ilk açılıyor, tekrar basınca alternatif motora düşüyor] vavoo/kool çözümü token'lı → önbellekteki eski adres ölü olabiliyor; bunlar her seferinde renk worker'dan TAZE çözülür. */
+  if(hit && Date.now()-hit.t<120000 && !/kool\.to\/|vavoo\.to\//i.test(raw)) return Promise.resolve(hit.u);
   /* Android uygulaması (KoolResolver/smali) isteği OkHttp ile, "User-Agent: MediaHubMX/2" başlığıyla doğrudan atıyor.
      Tarayıcı/WebView'de User-Agent değiştirilemez ve vavoo.to/kool.to CORS izni vermediği için doğrudan istek ya
      "Failed to fetch" olur ya da 15 sn asılıp "signal is aborted" verir. Çözüm: UMIT_RESOLVE_WORKER (resolve-worker.js)
@@ -26223,9 +26224,15 @@ function streamLoadImmediate(rawUrl){
     const _mySeq=window.__umitSlSeq;
     /* Çözümleme sürerken (en fazla ~16 sn) eski kanal arkada oynamaya devam edip yeni kanal adının altında görünüyordu → hemen durdur. */
     try{ if(hls){hls.destroy();hls=null;} if(window._mts){try{window._mts.destroy();}catch(e){}window._mts=null;} vid.pause(); vid.removeAttribute('src'); vid.load(); showSpin(true); }catch(_){}
+    const _isVv=/kool\.to\/|vavoo\.to\//i.test(_orig);
     umitResolveUrl(_orig).then(u=>{
       if(_mySeq!==window.__umitSlSeq) return; // kullanıcı bu arada başka kanala geçti → bu sonucu at
-      if(u===_orig) _UMIT_PASS.add(_orig);
+      if(_isVv){
+        /* [istek: vavoo/kool → direkt renk worker, yalnız hls.js, alternatif motor yok] */
+        const _p=window.__umitHlsOnly;
+        window.__umitHlsOnly={o:_orig,u:u,seq:_mySeq,n:(_p&&_p.o===_orig&&_p.seq===_mySeq)?_p.n:0};
+        if(u===_orig){ _UMIT_PASS.add(_orig); setTimeout(()=>{ _UMIT_PASS.delete(_orig); },4000); }   /* çözüm başarısızsa döngü olmasın; 4 sn sonra yine renk worker denenir */
+      }else if(u===_orig) _UMIT_PASS.add(_orig);
       streamLoadImmediate(u);
     });
     return;
@@ -26703,6 +26710,7 @@ function streamLoadImmediate(rawUrl){
     // olarak çıkarıldı çünkü hem bu hızlı yoldan hem de zincirin sonundaki
     // eski !tsWrapTried dalından çağrılıyor.
     const runTsWrapFallback=()=>{
+      { const _h=window.__umitHlsOnly; if(_h && _h.u===rawUrl && _h.seq===window.__umitSlSeq) return; }   /* vavoo/kool: yalnız hls.js */
       tsWrapTried=true;
       setStatus('TS yayını deneniyor...','buf');
       // [fix: "hiç açılmadı" — manifestParsingError sonrası mpegts.js'e
@@ -26827,6 +26835,24 @@ function streamLoadImmediate(rawUrl){
         try{ hls.destroy(); }catch(e){} hls=null;
         setTimeout(()=>{ try{ if(mediaMode==='live' && window.__umitLastLiveUrl===rawUrl && !hls) startHls(streamUrl); }catch(e){} },250*_rs);
         return;
+      }
+      /* [istek: vavoo/kool yalnız renk worker + hls.js] Başka proxy/alternatif motor YOK: hls.js fatal hata verirse bağlantı renk worker'dan
+         yeni token ile çözülüp hls.js baştan başlatılır (en çok 3 kez), olmazsa hata gösterilir. */
+      {
+        const _ho=window.__umitHlsOnly;
+        if(_ho && _ho.u===rawUrl && _ho.seq===window.__umitSlSeq){
+          try{ _UMIT_RESOLVE_CACHE.delete(_ho.o); }catch(e){}
+          try{ hls.destroy(); }catch(e){} hls=null;
+          if(_ho.n<3){
+            _ho.n++;
+            setStatus('Bağlantı yenileniyor...','buf'); try{ showSpin(true); }catch(e){}
+            const _o=_ho.o, _sq=_ho.seq, _wt=800*_ho.n;
+            setTimeout(()=>{ try{ if(mediaMode==='live' && window.__umitSlSeq===_sq && !hls) streamLoadImmediate(_o); }catch(e){} },_wt);
+          }else{
+            showSpin(false); setStatus('Yayın açılamadı','err');
+          }
+          return;
+        }
       }
       if(fallbackDone)return;
       fallbackDone=true;
