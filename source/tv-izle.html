@@ -26166,6 +26166,7 @@ function umitNeighborUrls(){
     if(p>=0){ const n=lst.length; idxs.push(lst[(p+1)%n].__ri, lst[(p-1+n)%n].__ri); }
     else{ const n=channels.length; idxs.push((curIdx+1)%n,(curIdx-1+n)%n); }
     idxs.forEach(i=>{ const c=channels[i], u=c&&c.url; if(i!==curIdx && u && umitIsVv(u) && out.indexOf(u)<0) out.push(u); });
+    if(window.__umitLowEnd||document.documentElement.classList.contains('tv-device')) out.length=Math.min(out.length,1);   /* TV kutusunda iş yükünü azalt: yalnız sonraki kanal */
   }catch(e){}
   return out;
 }
@@ -26218,6 +26219,26 @@ function umitKillAltEngines(){
     if(h){ h.querySelectorAll('video,audio').forEach(m=>{ try{ m.pause(); m.removeAttribute('src'); m.load(); }catch(e){} }); h.innerHTML=''; }
   }catch(e){}
 }
+(function(){
+  /* [teşhis: "UI donuyor"] 300 ms'den uzun ana iş parçacığı tıkanmalarını (Long Task) o anki motor/tampon/kalite bilgisiyle debug loga yazar.
+     En çok 60 kayıt, 1,5 sn'de en fazla bir satır. Kapatmak için: window.__umitLongTaskLog=false */
+  try{
+    if(typeof PerformanceObserver==='undefined'||window.__umitLongTaskLog===false) return;
+    let last=0, n=0;
+    new PerformanceObserver(function(list){
+      list.getEntries().forEach(function(e){
+        try{
+          if(e.duration<300||n>=60) return;
+          const now=Date.now(); if(now-last<1500) return; last=now; n++;
+          let buf='-'; try{ const b=vid.buffered; if(b&&b.length) buf=(b.end(b.length-1)-vid.currentTime).toFixed(1)+'s'; }catch(_){}
+          let lv='-'; try{ if(hls&&hls.levels&&hls.currentLevel>=0){ const L=hls.levels[hls.currentLevel]; lv=(L.height||'?')+'p'; } }catch(_){}
+          const eng=hls?'hls.js':(window._mts?'mpegts':(window._shakaPlayer?'shaka':(window._dashPlayer?'dash':'native')));
+          vodDebugLog('DONMA: ana iş parçacığı '+Math.round(e.duration)+' ms tıkandı | motor='+eng+' | ileri tampon='+buf+' | kalite='+lv+' | oynuyor='+(!vid.paused),'warn');
+        }catch(_){}
+      });
+    }).observe({entryTypes:['longtask']});
+  }catch(e){}
+})();
 function umitFbStale(u){
   try{
     if(mediaMode!=='live'||!window.__umitLastLiveUrl) return false;
@@ -26628,6 +26649,10 @@ function streamLoadImmediate(rawUrl){
        değerlerinden esinlenilmiş parametreler. ExoPlayer HLS engine
        davranışının web'deki en yakın karşılığı. */
     const _netProf=getNetModeProfile();
+    /* [fix: "UI donuyor, MiBox'ta video oynatıcı dondurmuş olabilir"] Vavoo/kool için eklediğim büyük tampon (60-120 sn) düşük RAM'li TV kutularında
+       bellek/GC baskısı yapıp arayüzü kasabilir; tv-device / lite / düşük donanımda tampon seçili Ağ Modu profilinde kalır (zaman aşımı/yeniden deneme
+       iyileştirmeleri yine geçerli). */
+    const _liteDev=(function(){ const c=document.documentElement.classList; return c.contains('umit-lite')||c.contains('perf-lite')||c.contains('tv-device')||!!window.__umitLowEnd; })();
     /* [istek: "yayın akışı takılıyor, kesilmeden devam etsin"] Vavoo/kool (hls-only) için dayanıklı profil: canlı uçtan daha geride (6 segment) durup
        daha geniş tampon biriktirir, segment/playlist zaman aşımları ve yeniden deneme sayısı artırıldı, tampon boşluklarını daha toleranslı geçer. */
     hls=new Hls({
@@ -26649,8 +26674,8 @@ function streamLoadImmediate(rawUrl){
       // segment yeniden indirilmeden anında görünür; ExoPlayer'ın arka tampon
       // davranışının web karşılığı.
       backBufferLength:(document.documentElement.classList.contains('umit-lite')||document.documentElement.classList.contains('tv-device'))?10:60,
-      maxBufferLength:_hoOn?Math.max(_netProf.maxBufferLength,60):_netProf.maxBufferLength,
-      maxMaxBufferLength:_hoOn?Math.max(_netProf.maxMaxBufferLength,120):_netProf.maxMaxBufferLength,
+      maxBufferLength:(_hoOn&&!_liteDev)?Math.max(_netProf.maxBufferLength,60):_netProf.maxBufferLength,
+      maxMaxBufferLength:(_hoOn&&!_liteDev)?Math.max(_netProf.maxMaxBufferLength,120):_netProf.maxMaxBufferLength,
 
       // ── Başlangıç kalitesi (ExoPlayer AdaptiveTrackSelection karşılığı) ──
       // ExoPlayer ilk segment'ten itibaren tahmini band genişliğini kullanarak
