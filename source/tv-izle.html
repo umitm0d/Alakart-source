@@ -59,7 +59,7 @@ window.addEventListener('keydown',function(e){
 },true);
 </script>
 
-<meta name="umit-build" content="1.7.4.23">
+<meta name="umit-build" content="1.7.4.24">
 <script id="umit-timer-prof">
 /* [teşhis: "Hiremco takılması — hangi zamanlayıcı/animasyon karesi uzun görev yapıyor?"] setInterval/setTimeout/requestAnimationFrame geri çağrıları
    süre ölçümüyle sarılır (en içte, diğer yönetici sarmalayıcılardan ÖNCE kurulur). Yalnızca >=25 ms süren çağrılar kaydedilir;
@@ -13967,7 +13967,7 @@ async function fetchEPGSingleSource(src){
           if(!r.ok){ failLog.push(url+' -> HTTP '+r.status); continue; }
           const xml=await r.text();
           if(!xml || xml.length<50){ failLog.push(url+' -> boş/çok kısa yanıt ('+(xml?xml.length:0)+' byte)'); continue; }
-          const parsed=parseXMLTV(xml);
+          const parsed=await parseXMLTV(xml);
           const chCount=Object.keys(parsed.programmes||{}).length;
           if(chCount===0){
             // XML geçerli ama içinde HİÇ <programme> yoksa (ör. sunucu
@@ -15045,26 +15045,76 @@ async function parseM3UAsync(txt,__a,__b){
 // olarak döndürüyor.
 
 
-function parseXMLTV(xml){
-  const doc=new DOMParser().parseFromString(xml,'application/xml'),res={};
-  doc.querySelectorAll('programme').forEach(p=>{
-    const ch=p.getAttribute('channel');
-    if(!res[ch])res[ch]=[];
-    res[ch].push({start:xd(p.getAttribute('start')),stop:xd(p.getAttribute('stop')),title:p.querySelector('title')?.textContent||'',desc:p.querySelector('desc')?.textContent||''});
-  });
-  // [özellik: "EPG özelliğini ismine göre bulmasını sağla"] XMLTV'deki
-  // <channel id="..."><display-name>...</display-name></channel>
-  // bloklarını da topluyoruz — programme'lerin "channel" attribute'u
-  // (tvg-id) M3U'daki tvg-id ile birebir eşleşmediğinde (ör. "4K TR: TRT 1
-  // HD .b" gibi süslenmiş kanal isimleri), bu isim listesi üzerinden ada
-  // göre eşleştirme yapılabiliyor (bkz. buildEpgNameIndex/resolveEpgId).
-  const names={};
-  doc.querySelectorAll('channel').forEach(c=>{
-    const id=c.getAttribute('id');
-    if(!id) return;
-    const dn=Array.from(c.querySelectorAll('display-name')).map(d=>d.textContent||'').filter(Boolean);
-    if(dn.length){ if(!names[id]) names[id]=[]; names[id]=names[id].concat(dn); }
-  });
+/* [fix v24: "Hiremco/TV box aşırı donuyor"] KÖK SEBEP: eski parseXMLTV tüm XMLTV dosyasını (onlarca MB) DOMParser ile TEK SEFERDE, ana iş
+   parçacığında ağaca çeviriyor, ardından her <programme> için querySelector çalıştırıyordu — kaynak sayısı kadar paralel. Zayıf kutularda bu
+   saniyelerce süren tam donma + bellek patlaması demek (açılışta ve "EPG Yenile"de). Yeni sürüm: DOM kurmaz, metni indexOf ile tarar, her ~20 ms'de
+   olay döngüsüne nefes verir (arayüz akar) ve LİTE/TV modunda yalnızca [şimdi-12 sa, şimdi+48 sa] penceresindeki programları (açıklama ≤400
+   karakter) tutar — bellek ve IndexedDB yazım maliyeti çok düşer. Dönüş biçimi eskisiyle aynı: {programmes, names}. */
+async function parseXMLTV(xml){
+  const de=document.documentElement;
+  const lite=!!((window.umitLiteOn&&window.umitLiteOn())||(!window.__umitLiteOff&&de.classList.contains('tv-device')));
+  const now=Date.now(), lo=lite?now-12*3600e3:-Infinity, hi=lite?now+48*3600e3:Infinity, dmax=lite?400:1e9;
+  const res={}, names={};
+  const ent=function(t){
+    if(!t) return '';
+    if(t.indexOf('<![CDATA[')>=0) return t.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replace(/<[^>]+>/g,'');
+    if(t.indexOf('&')<0) return t;
+    return t.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g,function(m,e){
+      if(e==='amp') return '&'; if(e==='lt') return '<'; if(e==='gt') return '>'; if(e==='quot') return '"'; if(e==='apos') return "'";
+      try{ return String.fromCodePoint(e.charAt(1)==='x'?parseInt(e.slice(2),16):parseInt(e.slice(1),10)); }catch(_){ return m; }
+    });
+  };
+  const inner=function(body,tag){
+    let i=body.indexOf('<'+tag); if(i<0) return '';
+    const c=body.charAt(i+tag.length+1); if(c!=='>'&&c!==' '&&c!=='\n'&&c!=='\t'&&c!=='\r'&&c!=='/') return '';
+    const gt=body.indexOf('>',i); if(gt<0||body.charAt(gt-1)==='/') return '';
+    const e=body.indexOf('</'+tag+'>',gt); if(e<0) return '';
+    return ent(body.slice(gt+1,e));
+  };
+  const attrRe=/([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  const tick=function(){ return new Promise(function(r){ setTimeout(r,0); }); };
+  let t0=performance.now(), pos=0, n=0;
+  const pStart='<programme', pEnd='</programme>';
+  for(;;){
+    const i=xml.indexOf(pStart,pos); if(i<0) break;
+    const gt=xml.indexOf('>',i); if(gt<0) break;
+    if(xml.charAt(gt-1)==='/'){ pos=gt+1; continue; }          /* boş <programme/> */
+    const e=xml.indexOf(pEnd,gt); if(e<0) break;
+    pos=e+pEnd.length;
+    const tag=xml.slice(i+pStart.length,gt);
+    let ch=null, st=null, sp=null, m; attrRe.lastIndex=0;
+    while((m=attrRe.exec(tag))){ const v=m[2]!==undefined?m[2]:m[3]; if(m[1]==='channel') ch=ent(v); else if(m[1]==='start') st=v; else if(m[1]==='stop') sp=v; }
+    if(ch!==null){
+      const stop=xd(sp);
+      if(!(lite&&stop&&+stop<lo)){
+        const start=xd(st);
+        if(!(lite&&start&&+start>hi)){
+          const body=xml.slice(gt+1,e);
+          let desc=inner(body,'desc'); if(desc.length>dmax) desc=desc.slice(0,dmax);
+          (res[ch]||(res[ch]=[])).push({start:start,stop:stop,title:inner(body,'title'),desc:desc});
+        }
+      }
+    }
+    if((++n&127)===0 && performance.now()-t0>20){ await tick(); t0=performance.now(); }
+  }
+  // <channel id="..."><display-name>...</display-name></channel> blokları (isme göre EPG eşleştirme için)
+  /* XMLTV şemasında <channel> blokları <programme>'lerden ÖNCE gelir: yalnızca o başlangıç kısmını tara (dev dosyanın kalanında tek seferlik regex taraması donma yapardı) */
+  const _fp=xml.indexOf(pStart), cxml=_fp>0?xml.slice(0,_fp):xml;
+  const cRe=/<channel\b([^>]*)>([\s\S]*?)<\/channel>/g; let cm; n=0;
+  while((cm=cRe.exec(cxml))){
+    const im=/\bid\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(cm[1]); const id=im?ent(im[1]!==undefined?im[1]:im[2]):'';
+    if(id){
+      const body=cm[2], dn=[]; let k=0;
+      for(;;){
+        const a1=body.indexOf('<display-name',k); if(a1<0) break;
+        const g1=body.indexOf('>',a1); if(g1<0) break;
+        const e1=body.indexOf('</display-name>',g1); if(e1<0) break;
+        const v=ent(body.slice(g1+1,e1)); if(v) dn.push(v); k=e1+15;
+      }
+      if(dn.length){ names[id]=(names[id]||[]).concat(dn); }
+    }
+    if((++n&255)===0 && performance.now()-t0>20){ await tick(); t0=performance.now(); }
+  }
   return {programmes:res, names};
 }
 function xd(s){if(!s)return null;const m=s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-])(\d{2}):?(\d{2}))?/);if(!m)return null;
