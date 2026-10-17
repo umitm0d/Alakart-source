@@ -59,7 +59,7 @@ window.addEventListener('keydown',function(e){
 },true);
 </script>
 
-<meta name="umit-build" content="1.7.4.26">
+<meta name="umit-build" content="1.7.4.27">
 <script id="umit-timer-prof">
 /* [teşhis: "Hiremco takılması — hangi zamanlayıcı/animasyon karesi uzun görev yapıyor?"] setInterval/setTimeout/requestAnimationFrame geri çağrıları
    süre ölçümüyle sarılır (en içte, diğer yönetici sarmalayıcılardan ÖNCE kurulur). Yalnızca >=25 ms süren çağrılar kaydedilir;
@@ -571,7 +571,8 @@ html.umit-lite #chlist .chi, html.umit-lite #vodgrid > *{ contain:layout style; 
 html.umit-lite *::before, html.umit-lite *::after{ backdrop-filter:none!important; -webkit-backdrop-filter:none!important; }
 /* donma bekçisi devreye girdiyse: her şey düz */
 html.umit-quiet-v23 *, html.umit-quiet-v23 *::before, html.umit-quiet-v23 *::after{
-  animation:none!important; transition:none!important; backdrop-filter:none!important; -webkit-backdrop-filter:none!important;
+  animation-duration:.001s!important; animation-delay:0s!important; animation-iteration-count:1!important;
+  transition-duration:0s!important; transition-delay:0s!important; backdrop-filter:none!important; -webkit-backdrop-filter:none!important;
   filter:none!important; text-shadow:none!important;
 }
 html.umit-quiet-v23 *:not(:focus):not(:focus-within):not(.kbd-hi):not(.on){ box-shadow:none!important; }
@@ -23114,6 +23115,9 @@ function showExternalPlayerHint(url,reason){
       // [log kanıtı] Format sorunu DEĞİL: sunucu tüm proxy yollarına HTTP 401 veriyor.
       t.textContent='Sunucu Erişimi Reddetti';
       x.textContent='Bu sunucu (HTTP 401) proxy üzerinden erişime izin vermiyor ve güvenli sayfadan doğrudan bağlanılamıyor. Cihazınızdaki bir video oynatıcıda (VLC, MX Player vb.) açabilirsiniz.';
+    }else if(reason==='hevc'){
+      t.textContent='Görüntü Çözülemiyor';
+      x.textContent='Bu yayının görüntüsü (büyük olasılıkla HEVC/H.265) bu cihazın tarayıcısında çözülemiyor; ses geliyor ama görüntü yok. Diğer oynatıcıları denemek vakit kaybı olur. Cihazınızdaki bir video oynatıcıda (VLC, MX Player vb.) açabilir veya aynı içeriğin H.264 sürümünü seçebilirsiniz.';
     }else{
       t.textContent=m._dflt.t; x.textContent=m._dflt.x;
     }
@@ -51213,6 +51217,63 @@ html[data-umit-gs]:root:root:root #ch-transition .ct-logo-inner{
   background:#c8102e!important;
 }
 </style>
+<script id="umit-novideo-v26">
+/* [fix v26: "Ses var görüntü yok yayınlarda"] Film/dizi (VOD) oynarken ses akıp video karesi hiç çizilmiyorsa (videoWidth=0, çözülen kare=0) sebep çoğunlukla
+   cihazın HEVC/H.265'i çözememesidir. Böyle bir cihazda Shaka→dash.js→Video.js→Clappr→Plyr zinciri (her biri ~30 sn) hiçbir şeyi düzeltemez ve dakikalarca boş döner.
+   Cihaz HEVC desteği YOKSA zincir durdurulur ve net bir açıklama + harici oynatıcı seçeneği gösterilir; destek VARSA zincir olduğu gibi sürer (yalnızca bilgi verilir).
+   Canlı yayında (radyo kanalları görüntüsüz olabilir) hiçbir şey yapmaz. */
+(function(){
+  if(window.__umitNoVid26) return; window.__umitNoVid26=true;
+  var stopItem=null, stopUntil=0;
+  function stopped(){ try{ return Date.now()<stopUntil && stopItem===curPlayItem; }catch(e){ return false; } }
+  function hevcOk(v){
+    var ts=['video/mp4; codecs="hvc1.1.6.L93.B0"','video/mp4; codecs="hev1.1.6.L93.B0"'];
+    for(var i=0;i<ts.length;i++){
+      try{ if(window.MediaSource&&MediaSource.isTypeSupported&&MediaSource.isTypeSupported(ts[i])) return true; }catch(e){}
+      try{ if(v.canPlayType&&v.canPlayType(ts[i])) return true; }catch(e){}
+    }
+    return false;
+  }
+  function wrapChain(){
+    ['runShakaFallback','runDashFallback','runVideojsFallback','runClapprFallback','runPlyrFallback'].forEach(function(n){
+      try{
+        var o=window[n]; if(typeof o!=='function'||o.__umitNV) return;
+        var w=function(){ if(stopped()) return; return o.apply(this,arguments); }; w.__umitNV=1; window[n]=w;
+      }catch(e){}
+    });
+  }
+  function install(){
+    var v=document.getElementById('vid'); if(!v||v.__umitNV26) return; v.__umitNV26=1;
+    wrapChain();
+    var bad=0, firedFor=null;
+    v.addEventListener('timeupdate',function(){
+      try{
+        if(typeof mediaMode==='undefined'||mediaMode==='live') { bad=0; return; }
+        if(v.paused||v.ended||v.seeking||v.readyState<2||v.currentTime<4){ bad=0; return; }
+        var q=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():null;
+        var frames=q?q.totalVideoFrames:0;
+        if(v.videoWidth>0||frames>0){ bad=0; return; }
+        if(++bad<8) return;                    /* ≈2 sn kesintisiz "ses var, kare yok" */
+        if(firedFor===curPlayItem) return; firedFor=curPlayItem;
+        var noHevc=!hevcOk(v);
+        try{ if(typeof vodDebugLog==='function') vodDebugLog('ses var ama görüntü karesi yok (videoWidth=0, kare=0) — cihaz HEVC desteği: '+(noHevc?'YOK':'var'),'warn'); }catch(e){}
+        if(noHevc){
+          stopItem=curPlayItem; stopUntil=Date.now()+180000;
+          try{ v.pause(); }catch(e){}
+          try{ if(typeof showSpin==='function') showSpin(false); }catch(e){}
+          try{ if(typeof setStatus==='function') setStatus('Görüntü çözülemiyor (HEVC)','err'); }catch(e){}
+          var u=''; try{ u=(curPlayItem&&(curPlayItem.url||curPlayItem.stream_url||curPlayItem.src))||v.currentSrc||''; }catch(e){}
+          try{ if(typeof showExternalPlayerHint==='function') showExternalPlayerHint(u,'hevc'); }catch(e){}
+        }else{
+          try{ if(typeof toast==='function') toast('Ses var ama görüntü gelmiyor — diğer oynatıcılar deneniyor','warn'); }catch(e){}
+        }
+      }catch(e){}
+    });
+  }
+  if(document.readyState==='complete') install(); else window.addEventListener('load',install);
+  setTimeout(install,3000);
+})();
+</script>
 </body>
 </html>
  
