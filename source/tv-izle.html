@@ -542,8 +542,20 @@ window.addEventListener('keydown',function(e){
     var sg=chanSig(); if(sg!==sigPrev){ sigPrev=sg; playSince=0; }
     if(window.__umitKumandaMode||(Date.now()-lastRemote<REMOTE_GRACE_MS)) return false;
     if(document.getElementById('umit-upd')) return false;   /* güncelleme modalı açıkken hiçbir şey atlanmaz */
+    if(on&&window.__umitFocus!==false&&window.__umitLagShed!==false&&playSince>0&&!document.hidden&&Date.now()<lagUntil) return true;   /* lag algılandı → yayını koru */
     return on&&window.__umitFocus!==false&&window.__umitQuiet===true&&playSince>0&&(Date.now()-playSince>PLAY_STABLE_MS)&&!document.hidden&&(Date.now()-Math.max(lastIn,window.__umitLastInput||0)>FOCUS_IDLE_MS);
   }
+  /* [istek: \"UI donuyor, yayın donmasın\"] Olay döngüsü gecikmesi (lag) algılanınca (tuşa basış/liste gezintisi sırasında bile) yayın OYNARKEN
+     gerekli olmayan tüm zamanlayıcılar 4 sn tik atlar; ana iş parçacığı yayına (MSE ekleme) kalır. Sağlıklı cihazda lag olmaz → davranış aynı.
+     Kapatmak için: window.__umitLagShed=false */
+  var lagUntil=0, lagLast=performance.now();
+  (function lagLoop(){
+    window.setTimeout(function(){
+      var n=performance.now(), lag=n-lagLast-500; lagLast=n;
+      if(!document.hidden&&lag>120) lagUntil=Date.now()+4000;
+      lagLoop();
+    },500);
+  })();
   window.setInterval=function(fn,ms){
     if(typeof fn!=='function'||(ms!=null&&+ms<=100)) return _si.apply(window,arguments);
     var src=''; try{ src=Function.prototype.toString.call(fn); }catch(e){}
@@ -31593,6 +31605,7 @@ try { window.parent.postMessage({ source: 'umitmod-tv', type: 'tvstate-request' 
     if (gridCache && (now - gridCacheAt) < 120) return gridCache;
     gridCache = buildGrid(getFocusableRects());
     gridCacheAt = now;
+    __gridArm();
     return gridCache;
   }
   const NOISY_VIRT_LIST_IDS = ['chlist', 'vodgrid'];
@@ -31601,8 +31614,10 @@ try { window.parent.postMessage({ source: 'umitmod-tv', type: 'tvstate-request' 
     const c = node.closest ? node.closest('#chlist,#vodgrid') : null;
     return !!c && c !== node;
   }
-  new MutationObserver((mutations) => {
-    if (!gridCache) return;   /* [perf] önbellek zaten boş: tüm body'deki style/class kayıtlarını taramaya gerek yok */
+  /* [perf: TVBox donma] Gözlemci artık yalnızca ızgara önbelleği DOLUYKEN çalışır; önbellek boşalınca kendini keser (body genelinde
+     her style/class değişimi için kayıt üretmeye devam etmesin). Önbellek yeniden kurulunca getGrid() tekrar bağlar. */
+  const __gridMo = new MutationObserver((mutations) => {
+    if (!gridCache) { __gridMo.disconnect(); return; }
     for (const m of mutations) {
       // Sanal listelerin KENDİSİNDEKİ (id="chlist"/"vodgrid") değişiklikler
       // (örn. spacer yüksekliği, innerHTML sıfırlama) her zaman geçerli bir
@@ -31613,9 +31628,13 @@ try { window.parent.postMessage({ source: 'umitmod-tv', type: 'tvstate-request' 
       // ile çalışıyor — bu yüzden onları görmezden geliyoruz.
       if (m.type === 'attributes' && isInsideNoisyVirtList(m.target)) continue;
       gridCache = null;
+      __gridMo.disconnect();
       return;
     }
-  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+  });
+  function __gridArm() {
+    try { __gridMo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] }); } catch (e) {}
+  }
 
   document.addEventListener('keydown', function (e) {
     if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
@@ -48246,14 +48265,16 @@ html.tv-device #sidebar .catbtn,html.umit-fs-on #sidebar .catbtn{min-width:0!imp
     x=Math.max(6,Math.min(vw-w-6,x)); y=Math.max(6,Math.min(vh-h-6,y));
     t.style.left=Math.round(x)+'px'; t.style.top=Math.round(y)+'px';
   }
-  function hideTip(){ visible=false; if(tip) tip.style.display='none'; }
+  var __pk='';
+  function placeIfMoved(b){ var r=b.getBoundingClientRect(), k=Math.round(r.left)+','+Math.round(r.top)+','+Math.round(r.width); if(k===__pk) return; __pk=k; place(b); }   /* [perf] aynı yerdeyse stil yazma/ölçme yok */
+  function hideTip(){ __pk=''; visible=false; if(tip) tip.style.display='none'; }
   function reset(){ hideTip(); cur=null; curName=''; expired=false; clearInterval(poll); poll=0; }
   /* odak bir kategori düğmesine geldi (ya da liste yeniden çizilip yeni düğmeye taşındı) */
   function onCat(b){
     lastSeen=Date.now(); cur=b;
     var name=fullName(b);
     if(name&&name===curName){            /* aynı kategori: süre sıfırlanmaz */
-      if(visible) place(b);
+      if(visible) placeIfMoved(b);
       return;
     }
     curName=name; expired=false; shownAt=Date.now();
@@ -48263,7 +48284,7 @@ html.tv-device #sidebar .catbtn,html.umit-fs-on #sidebar .catbtn{min-width:0!imp
   function tick(){
     var now=Date.now(), b=catOf(document.activeElement);
     if(b){
-      if(b!==cur) onCat(b); else{ lastSeen=now; if(visible) place(b); }
+      if(b!==cur) onCat(b); else{ lastSeen=now; if(visible) placeIfMoved(b); }
       if(visible&&now-shownAt>=MAX_MS){ hideTip(); expired=true; }   /* en fazla 3 sn */
     }else if(now-lastSeen>GRACE_MS){ reset(); }                        /* odak kategorilerden ayrıldı */
   }
@@ -49295,7 +49316,11 @@ html.fs-fallback #main.pwi-on #ov,html.fs-fallback #main.pwi-on #ch-transition{z
     var ri=parseInt(c.dataset.ri,10), ch=(typeof channels!=='undefined')?channels[ri]:null;
     if(!ch||!window.chEpgInfo){ hide(); curRi=-1; return; }
     var inf=window.chEpgInfo(ch), sig=ri+'|'+(inf.cur?inf.cur.title:'')+'|'+inf.st;
-    if(ri===curRi&&sig===lastSig){ if(visible) place(c); return; }
+    if(ri===curRi&&sig===lastSig){
+      if(visible){ var _rr=c.getBoundingClientRect(), _k=Math.round(_rr.left)+','+Math.round(_rr.top)+','+Math.round(_rr.width); if(_k!==window.__umitEpgPk){ window.__umitEpgPk=_k; place(c); } }   /* [perf] aynı yerdeyse stil yazma/ölçme yok */
+      return;
+    }
+    window.__umitEpgPk='';
     curRi=ri; lastSig=sig; expired=false; shownAt=Date.now();
     if(inf.st==='off'||!(truncated(c)||(inf.st!=='ok'))){ hide(); return; }
     fill(ensure(),ch,inf); visible=true; place(c);
