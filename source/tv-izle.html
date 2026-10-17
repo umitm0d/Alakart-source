@@ -59,7 +59,7 @@ window.addEventListener('keydown',function(e){
 },true);
 </script>
 
-<meta name="umit-build" content="1.7.4.24">
+<meta name="umit-build" content="1.7.4.26">
 <script id="umit-timer-prof">
 /* [teşhis: "Hiremco takılması — hangi zamanlayıcı/animasyon karesi uzun görev yapıyor?"] setInterval/setTimeout/requestAnimationFrame geri çağrıları
    süre ölçümüyle sarılır (en içte, diğer yönetici sarmalayıcılardan ÖNCE kurulur). Yalnızca >=25 ms süren çağrılar kaydedilir;
@@ -13905,7 +13905,7 @@ function umitEpgFreshRatio(programmes){
   try{
     const ks=Object.keys(programmes||{}); if(!ks.length) return 0;
     const now=Date.now(); let ok=0;
-    for(const k of ks){ const a=programmes[k]; let last=0; for(let i=0;i<a.length;i++){ const e=a[i]&&a[i].stop?+a[i].stop:0; if(e>last) last=e; } if(last>now+30*60000) ok++; }
+    for(const k of ks){ const a=programmes[k]; if(a.length&&a[a.length-1]&&a[a.length-1].stop&&+a[a.length-1].stop>now+30*60000){ ok++; continue; } let last=0; for(let i=0;i<a.length;i++){ const e=a[i]&&a[i].stop?+a[i].stop:0; if(e>last) last=e; } if(last>now+30*60000) ok++; }
     return ok/ks.length;
   }catch(e){ return 1; }
 }
@@ -13965,9 +13965,9 @@ async function fetchEPGSingleSource(src){
         try{
           const r=await fn();
           if(!r.ok){ failLog.push(url+' -> HTTP '+r.status); continue; }
-          const xml=await r.text();
-          if(!xml || xml.length<50){ failLog.push(url+' -> boş/çok kısa yanıt ('+(xml?xml.length:0)+' byte)'); continue; }
-          const parsed=await parseXMLTV(xml);
+          const __pr=await umitParseXmltvResponse(r);
+          if(!__pr.parsed || __pr.chars<50){ failLog.push(url+' -> boş/çok kısa yanıt ('+__pr.chars+' byte)'); continue; }
+          const parsed=__pr.parsed;
           const chCount=Object.keys(parsed.programmes||{}).length;
           if(chCount===0){
             // XML geçerli ama içinde HİÇ <programme> yoksa (ör. sunucu
@@ -14008,24 +14008,49 @@ async function fetchEPGSingleSource(src){
    8 saat – 3 gün arası kopya yalnızca ağ tamamen başarısız olursa yedek olarak kullanılır. Özel XMLTV adresi değişirse kopya geçersiz.
    "Şimdi Yenile" ve "Önbelleği temizle" kopyayı atlar/siler. Yazma, yayını bölmemek için açılıştan ~20 sn sonra, boşta yapılır. */
 const UMIT_EPG_KEY='epg:multi:v3', UMIT_EPG_FRESH=8*3600*1000, UMIT_EPG_STALE=3*24*3600*1000;
+/* [fix v24] Önbellek artık TEK dev nesne olarak değil ~80 kanallık parçalar halinde yazılır/okunur. Eskiden yüz binlerce programı tek put() ile
+   yazmak (yapısal klonlama ana iş parçacığında eşzamanlı) açılıştan ~20 sn sonra zayıf kutuyu saniyelerce dondurup herkesin "kendiliğinden
+   donuyor" demesine yol açıyordu. Parçalar boşta zamanlarda yazılır; üst kayıt (meta) EN SON yazıldığı için yarım yazım hiç okunmaz. */
+const UMIT_EPG_CHUNK=80;
 async function umitEpgCacheRead(custom){
   try{
     const db=await xtcDb(); if(!db) return null;
-    const rec=await new Promise(res1=>{ let dn=false; const res=v=>{ if(dn)return; dn=true; res1(v); }; setTimeout(()=>res(null),8000);
-      try{ const r=db.transaction('c').objectStore('c').get(UMIT_EPG_KEY); r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null); }catch(e){ res(null); } });
-    const v=rec&&rec.v; if(!v||!v.merged||v.custom!==custom) return null;
+    const getK=function(key){ return new Promise(function(res1){ let dn=false; const res=function(v){ if(dn)return; dn=true; res1(v); }; setTimeout(function(){ res(null); },8000);
+      try{ const r=db.transaction('c').objectStore('c').get(key); r.onsuccess=function(){ res(r.result||null); }; r.onerror=function(){ res(null); }; }catch(e){ res(null); } }); };
+    const rec=await getK(UMIT_EPG_KEY);
+    const v=rec&&rec.v; if(!v||v.custom!==custom) return null;
+    let merged=v.merged;
+    if(!merged&&v.chunks>0){
+      merged={};
+      for(let i=0;i<v.chunks;i++){
+        const c=await getK(UMIT_EPG_KEY+':c'+i); if(!c||!c.v) return null;
+        for(const k in c.v) merged[k]=c.v[k];
+        await new Promise(function(r){ setTimeout(r,0); });
+      }
+    }
+    if(!merged) return null;
     const age=Date.now()-(rec.at||0); if(age>UMIT_EPG_STALE) return null;
     let covers=true;
-    try{ const ks=Object.keys(v.merged).slice(0,40); let ok=0; for(const k of ks){ const a=v.merged[k]; if(a&&a.length&&+a[a.length-1].stop>Date.now()) ok++; } covers=ks.length===0||ok>=ks.length/2; }catch(e){}
-    if(!Object.keys(v.merged).length) return null;
-    return {merged:v.merged,names:v.names||{},fresh:age<UMIT_EPG_FRESH&&covers};
+    try{ const ks=Object.keys(merged).slice(0,40); let ok=0; for(const k of ks){ const a=merged[k]; if(a&&a.length&&+a[a.length-1].stop>Date.now()) ok++; } covers=ks.length===0||ok>=ks.length/2; }catch(e){}
+    if(!Object.keys(merged).length) return null;
+    return {merged:merged,names:v.names||{},fresh:age<UMIT_EPG_FRESH&&covers};
   }catch(e){ return null; }
 }
 function umitEpgCacheWrite(custom,merged,names){
-  setTimeout(function(){
-    (window.requestIdleCallback||function(f){ return setTimeout(f,0); })(async function(){
-      try{ const db=await xtcDb(); if(!db) return; db.transaction('c','readwrite').objectStore('c').put({at:Date.now(),v:{custom:custom,merged:merged,names:names}},UMIT_EPG_KEY); }catch(e){}
-    });
+  setTimeout(async function(){
+    try{
+      const db=await xtcDb(); if(!db) return;
+      const idle=function(){ return new Promise(function(r){ if(window.requestIdleCallback) requestIdleCallback(function(){ r(); },{timeout:1500}); else setTimeout(r,40); }); };
+      const putK=function(key,val){ return new Promise(function(res){ try{ const tx=db.transaction('c','readwrite'); tx.objectStore('c').put(val,key); tx.oncomplete=function(){ res(true); }; tx.onerror=tx.onabort=function(){ res(false); }; }catch(e){ res(false); } }); };
+      const keys=Object.keys(merged), n=Math.ceil(keys.length/UMIT_EPG_CHUNK);
+      for(let i=0;i<n;i++){
+        await idle();
+        const part={}; keys.slice(i*UMIT_EPG_CHUNK,(i+1)*UMIT_EPG_CHUNK).forEach(function(k){ part[k]=merged[k]; });
+        if(!(await putK(UMIT_EPG_KEY+':c'+i,{v:part}))) return;
+      }
+      await idle();
+      await putK(UMIT_EPG_KEY,{at:Date.now(),v:{custom:custom,chunks:n,names:names}});
+    }catch(e){}
   },20000);
 }
 window.umitEpgCacheClear=function(){ try{ xtcDb().then(function(db){ if(db) db.transaction('c','readwrite').objectStore('c').delete(UMIT_EPG_KEY); }); }catch(e){} };
@@ -14070,24 +14095,26 @@ async function fetchEPGMultiSource(){
       return label+': '+Object.keys(res.programmes||{}).length+' kanal';
     });
     console.log('[EPG] Kaynak özeti —',sourceSummary.join(' | '));
-    results.forEach(res=>{
-      if(!res) return;
+    /* [fix v24] Birleştirme/sıralama zayıf cihazda tek parça halinde ana iş parçacığını tutuyordu → ~20 ms dilimlerle, arada nefes vererek yapılır */
+    let __mt=performance.now(); const __my=async function(){ if(performance.now()-__mt>20){ await new Promise(function(r){ setTimeout(r,0); }); __mt=performance.now(); } };
+    for(const res of results){
+      if(!res) continue;
       const {programmes,names}=res;
       for(const ch in programmes){
-        if(!merged[ch]) merged[ch]=[];
-        merged[ch]=merged[ch].concat(programmes[ch]);
+        merged[ch]=merged[ch]?merged[ch].concat(programmes[ch]):programmes[ch];
+        await __my();
       }
       for(const ch in (names||{})){
-        if(!mergedNames[ch]) mergedNames[ch]=[];
-        mergedNames[ch]=mergedNames[ch].concat(names[ch]);
+        mergedNames[ch]=mergedNames[ch]?mergedNames[ch].concat(names[ch]):names[ch];
       }
-    });
+    }
     // Her kanal için programları başlangıç saatine göre sırala — birden
     // fazla kaynaktan gelen aynı kanalın programları karışık sırada
     // birleşmiş olabilir (epgNow/epgUpco sıralı beklemiyor olsa da EPG
     // panelinin kronolojik görünmesi için).
     for(const ch in merged){
       merged[ch].sort((a,b)=>(a.start?+a.start:0)-(b.start?+b.start:0));
+      await __my();
     }
     let _fm=merged, _fn=mergedNames;
     if(!Object.keys(merged).length && _stale && _stale.merged){ _fm=_stale.merged; _fn=_stale.names; console.warn('[EPG] ağ başarısız → eski önbellek kullanıldı'); }
@@ -15050,11 +15077,16 @@ async function parseM3UAsync(txt,__a,__b){
    saniyelerce süren tam donma + bellek patlaması demek (açılışta ve "EPG Yenile"de). Yeni sürüm: DOM kurmaz, metni indexOf ile tarar, her ~20 ms'de
    olay döngüsüne nefes verir (arayüz akar) ve LİTE/TV modunda yalnızca [şimdi-12 sa, şimdi+48 sa] penceresindeki programları (açıklama ≤400
    karakter) tutar — bellek ve IndexedDB yazım maliyeti çok düşer. Dönüş biçimi eskisiyle aynı: {programmes, names}. */
-async function parseXMLTV(xml){
+/* Akışlı çekirdek: getChunk() sıradaki metin parçasını (veya bitince null) döndürür. Tamamlanan <programme>/<channel> öğeleri işlenip tampondan
+   atılır — dev XMLTV hiçbir zaman bütünüyle belleğe alınmaz / tek seferde çözülmez (r.text() zayıf kutuda saniyelerce ana iş parçacığını tutuyordu). */
+async function umitXmltvCore(getChunk){
   const de=document.documentElement;
   const lite=!!((window.umitLiteOn&&window.umitLiteOn())||(!window.__umitLiteOff&&de.classList.contains('tv-device')));
   const now=Date.now(), lo=lite?now-12*3600e3:-Infinity, hi=lite?now+48*3600e3:Infinity, dmax=lite?400:1e9;
   const res={}, names={};
+  /* Hızlı eleme: tarih nesnesi üretmeden, 14 haneli yyyymmddhhmmss metinlerini karşılaştır (±15 sa saat dilimi payıyla) */
+  const dg=function(t){ return new Date(t).toISOString().replace(/\D/g,'').slice(0,14); };
+  const loS=lite?dg(lo-15*3600e3):'', hiS=lite?dg(hi+15*3600e3):'';
   const ent=function(t){
     if(!t) return '';
     if(t.indexOf('<![CDATA[')>=0) return t.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replace(/<[^>]+>/g,'');
@@ -15073,49 +15105,88 @@ async function parseXMLTV(xml){
   };
   const attrRe=/([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
   const tick=function(){ return new Promise(function(r){ setTimeout(r,0); }); };
-  let t0=performance.now(), pos=0, n=0;
-  const pStart='<programme', pEnd='</programme>';
-  for(;;){
-    const i=xml.indexOf(pStart,pos); if(i<0) break;
-    const gt=xml.indexOf('>',i); if(gt<0) break;
-    if(xml.charAt(gt-1)==='/'){ pos=gt+1; continue; }          /* boş <programme/> */
-    const e=xml.indexOf(pEnd,gt); if(e<0) break;
-    pos=e+pEnd.length;
-    const tag=xml.slice(i+pStart.length,gt);
-    let ch=null, st=null, sp=null, m; attrRe.lastIndex=0;
-    while((m=attrRe.exec(tag))){ const v=m[2]!==undefined?m[2]:m[3]; if(m[1]==='channel') ch=ent(v); else if(m[1]==='start') st=v; else if(m[1]==='stop') sp=v; }
-    if(ch!==null){
-      const stop=xd(sp);
-      if(!(lite&&stop&&+stop<lo)){
-        const start=xd(st);
-        if(!(lite&&start&&+start>hi)){
-          const body=xml.slice(gt+1,e);
-          let desc=inner(body,'desc'); if(desc.length>dmax) desc=desc.slice(0,dmax);
-          (res[ch]||(res[ch]=[])).push({start:start,stop:stop,title:inner(body,'title'),desc:desc});
+  let t0=performance.now(), n=0, buf='', pos=0, more=true, icC=null;
+  while(true){
+    for(;;){
+      const ip=buf.indexOf('<programme',pos);
+      /* sonraki <channel> konumu önbelleklenir: yoksa her programme'de tüm tamponu yeniden taramak O(n²) olurdu */
+      if(icC===null||(icC>=0&&icC<pos)){
+        let q=buf.indexOf('<channel',pos);
+        while(q>=0){ const c=buf.charAt(q+8); if(c===' '||c==='>'||c==='/'||c==='\n'||c==='\t'||c==='\r') break; q=buf.indexOf('<channel',q+8); }
+        icC=q;
+      }
+      const ic=icC;
+      let i, isP;
+      if(ip<0&&ic<0){ pos=Math.max(pos,buf.length-12); break; }
+      if(ic<0||(ip>=0&&ip<ic)){ i=ip; isP=true; } else { i=ic; isP=false; }
+      const gt=buf.indexOf('>',i); if(gt<0){ pos=i; break; }
+      const tag=buf.slice(i+(isP?10:8),gt);
+      if(buf.charAt(gt-1)==='/'){
+        pos=gt+1;
+        if(!isP){ attrRe.lastIndex=0; }
+        continue;
+      }
+      const endTag=isP?'</programme>':'</channel>';
+      const e=buf.indexOf(endTag,gt); if(e<0){ pos=i; break; }
+      const bodyStart=gt+1;
+      pos=e+endTag.length;
+      let m; attrRe.lastIndex=0;
+      if(isP){
+        let ch=null, st=null, sp=null;
+        while((m=attrRe.exec(tag))){ const v=m[2]!==undefined?m[2]:m[3]; if(m[1]==='channel') ch=ent(v); else if(m[1]==='start') st=v; else if(m[1]==='stop') sp=v; }
+        if(ch!==null && !(lite && ((sp&&sp.length>=14&&sp.slice(0,14)<loS)||(st&&st.length>=14&&st.slice(0,14)>hiS)))){
+          const stop=xd(sp);
+          if(!(lite&&stop&&+stop<lo)){
+            const start=xd(st);
+            if(!(lite&&start&&+start>hi)){
+              const body=buf.slice(bodyStart,e);
+              let desc=inner(body,'desc'); if(desc.length>dmax) desc=desc.slice(0,dmax);
+              (res[ch]||(res[ch]=[])).push({start:start,stop:stop,title:inner(body,'title'),desc:desc});
+            }
+          }
+        }
+      }else{
+        let id=''; while((m=attrRe.exec(tag))){ if(m[1]==='id'){ id=ent(m[2]!==undefined?m[2]:m[3]); break; } }
+        if(id){
+          const body=buf.slice(bodyStart,e), dn=[]; let k=0;
+          for(;;){
+            const a1=body.indexOf('<display-name',k); if(a1<0) break;
+            const g1=body.indexOf('>',a1); if(g1<0) break;
+            const e1=body.indexOf('</display-name>',g1); if(e1<0) break;
+            const v=ent(body.slice(g1+1,e1)); if(v) dn.push(v); k=e1+15;
+          }
+          if(dn.length) names[id]=(names[id]||[]).concat(dn);
         }
       }
+      if((++n&63)===0 && performance.now()-t0>20){ await tick(); t0=performance.now(); }
     }
-    if((++n&127)===0 && performance.now()-t0>20){ await tick(); t0=performance.now(); }
-  }
-  // <channel id="..."><display-name>...</display-name></channel> blokları (isme göre EPG eşleştirme için)
-  /* XMLTV şemasında <channel> blokları <programme>'lerden ÖNCE gelir: yalnızca o başlangıç kısmını tara (dev dosyanın kalanında tek seferlik regex taraması donma yapardı) */
-  const _fp=xml.indexOf(pStart), cxml=_fp>0?xml.slice(0,_fp):xml;
-  const cRe=/<channel\b([^>]*)>([\s\S]*?)<\/channel>/g; let cm; n=0;
-  while((cm=cRe.exec(cxml))){
-    const im=/\bid\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(cm[1]); const id=im?ent(im[1]!==undefined?im[1]:im[2]):'';
-    if(id){
-      const body=cm[2], dn=[]; let k=0;
-      for(;;){
-        const a1=body.indexOf('<display-name',k); if(a1<0) break;
-        const g1=body.indexOf('>',a1); if(g1<0) break;
-        const e1=body.indexOf('</display-name>',g1); if(e1<0) break;
-        const v=ent(body.slice(g1+1,e1)); if(v) dn.push(v); k=e1+15;
-      }
-      if(dn.length){ names[id]=(names[id]||[]).concat(dn); }
-    }
-    if((++n&255)===0 && performance.now()-t0>20){ await tick(); t0=performance.now(); }
+    buf=buf.slice(pos); pos=0; icC=null;
+    if(!more) break;
+    const c=await getChunk();
+    if(c===null||c===undefined){ more=false; continue; }
+    buf+=c; icC=null;
+    if(performance.now()-t0>20){ await tick(); t0=performance.now(); }
   }
   return {programmes:res, names};
+}
+async function parseXMLTV(xml){
+  let given=false;
+  return umitXmltvCore(async function(){ if(given) return null; given=true; return xml; });
+}
+/* Yanıtı akış olarak oku (destek yoksa r.text()'e düş). {parsed, chars} döner. */
+async function umitParseXmltvResponse(r){
+  if(r&&r.body&&typeof r.body.getReader==='function'&&typeof TextDecoder!=='undefined'){
+    const rd=r.body.getReader(), td=new TextDecoder('utf-8'); let tot=0, fin=false;
+    const parsed=await umitXmltvCore(async function(){
+      if(fin) return null;
+      const x=await rd.read();
+      if(x.done){ fin=true; const t=td.decode(); tot+=t.length; return t||null; }
+      const t=td.decode(x.value,{stream:true}); tot+=t.length; return t;
+    });
+    return {parsed:parsed, chars:tot};
+  }
+  const xml=await r.text();
+  return {parsed:(xml&&xml.length>=50)?await parseXMLTV(xml):null, chars:xml?xml.length:0};
 }
 function xd(s){if(!s)return null;const m=s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-])(\d{2}):?(\d{2}))?/);if(!m)return null;
   /* [fix: "EPG hep yanlış"] XMLTV zamanındaki saat dilimi (+0000/+0300) eskiden yok sayılıp yerel saat varsayılıyordu → UTC veren kaynaklarda saatler kayıyordu. Artık ofset varsa UTC'ye çevrilip doğru an elde ediliyor. */
@@ -15149,7 +15220,9 @@ let epgNameIndexLoose=null; // gevşek normalize isim -> gerçek epgData anahtar
    varyasyonları tek bir normalize isme (ör. "BEİNSPORTS1") inip otomatik
    olarak aynı EPG kaydını paylaşıyor; bu davranış tüm kanallar için
    genel bir kural, sadece BEIN'e özel değil. */
-function normEpgName(s){
+const __nenC=new Map();
+function normEpgName(s){ if(!s) return ''; let r=__nenC.get(s); if(r===undefined){ r=normEpgName_raw(s); if(__nenC.size>20000) __nenC.clear(); __nenC.set(s,r); } return r; }
+function normEpgName_raw(s){
   if(!s) return '';
   let n=String(s);
   { const __nb=n.replace(/\[[^\]]*\]|\([^)]*\)/g,' ').trim(); if(__nb.replace(/[^A-Za-z0-9ÇĞİıÖŞÜçğöşü]/g,'').length>=2) n=__nb; } // [fix: EPG eşleşme] "[LIVE DURING EVENTS ONLY]" gibi köşeli/parantezli açıklamalar anahtarı bozmasın
@@ -15172,7 +15245,9 @@ function normEpgName(s){
    iner. Sadece tam ve prefix eşleşme SONUÇSUZ kalırsa devreye giriyor
    (ör. "TRT1" ile "TRT1HABER" gibi FARKLI kanalları yanlışlıkla
    birleştirmeyi önlemek için önce daha sıkı kurallar deneniyor). */
-function normEpgNameLoose(s){
+const __nelC=new Map();
+function normEpgNameLoose(s){ if(!s) return normEpgNameLoose_raw(s); let r=__nelC.get(s); if(r===undefined){ r=normEpgNameLoose_raw(s); if(__nelC.size>20000) __nelC.clear(); __nelC.set(s,r); } return r; }
+function normEpgNameLoose_raw(s){
   let n=normEpgName(s);
   n=n.replace(/(SPORTS?|SPOR|TV|CHANNEL|KANAL|HABER|NEWS)/g,'');
   return n;
@@ -15316,6 +15391,23 @@ function __resolveEpgIdBase(id,name){
    olan (yoksa en geç biten) kayıt seçiliyor. */
 function __epgCover(a,now){ if(!a||!a.length) return 0; let last=0; for(let i=0;i<a.length;i++){ const p=a[i]; if(!p||!p.start||!p.stop) continue; const sx=+p.start,ex=+p.stop; if(sx<=now&&ex>now) return 2e15+ex; if(ex>last) last=ex; } return last>now?1e15+last:last; }
 let __rsvC2=null, __rsvC2At=0;
+/* [fix v24] resolveEpgId her kanal için TÜM EPG kimliklerini (binlerce) tarıyordu (kanal × EPG kimliği × normalize). Zayıf kutuda EPG yenilenince
+   ve her dakika önbellek düşünce ana iş parçacığını saniyelerce tutuyordu. Artık isim → kimlik dizini bir kez kurulur, eşleşme O(1)'dir;
+   sonuç eski taramayla birebir aynıdır (adaylar epgData sırasıyla eklenir). */
+let __rsvIdx=null;
+function __rsvIndex(){
+  if(__rsvIdx&&__rsvIdx.src===epgData&&__rsvIdx.nm===epgNames) return __rsvIdx;
+  const n=Object.create(null), l=Object.create(null), pos=Object.create(null); let p=0;
+  const add=function(m,k,eid){ const a=m[k]||(m[k]=[]); if(a[a.length-1]!==eid) a.push(eid); };
+  for(const eid in epgData){
+    pos[eid]=p++;
+    const k0=normEpgName(eid);
+    if(k0){ add(n,k0,eid); add(l,normEpgNameLoose(eid),eid); }
+    const dns=epgNames&&epgNames[eid];
+    if(dns) for(let i=0;i<dns.length;i++){ const k=normEpgName(dns[i]); if(k){ add(n,k,eid); add(l,normEpgNameLoose(dns[i]),eid); } }
+  }
+  return (__rsvIdx={src:epgData,nm:epgNames,n:n,l:l,pos:pos});
+}
 function resolveEpgId(id,name){
   const base=__resolveEpgIdBase(id,name);
   try{
@@ -15328,13 +15420,11 @@ function resolveEpgId(id,name){
     const ck=id+'|'+name; if(ck in __rsvC2.m) return __rsvC2.m[ck];
     const key=normEpgName(name), lkey=normEpgNameLoose(name);
     const cands=new Set(); if(base) cands.add(base); if(id&&epgData[id]&&__epgIdCompatible(id,name)) cands.add(id);
-    for(const eid in epgData){
-      if(cands.has(eid)) continue;
-      let hit=false;
-      const k0=normEpgName(eid); if(k0&&(k0===key||normEpgNameLoose(eid)===lkey)) hit=true;
-      if(!hit){ const dns=epgNames[eid]; if(dns) for(let i=0;i<dns.length;i++){ const k=normEpgName(dns[i]); if(k&&(k===key||normEpgNameLoose(dns[i])===lkey)){ hit=true; break; } } }
-      if(hit) cands.add(eid);
-    }
+    { const ix=__rsvIndex(), hs=new Set();
+      if(key&&ix.n[key]) ix.n[key].forEach(function(e){ hs.add(e); });
+      if(ix.l[lkey]) ix.l[lkey].forEach(function(e){ hs.add(e); });
+      const arr=Array.from(hs).sort(function(a,b){ return ix.pos[a]-ix.pos[b]; });
+      for(let i=0;i<arr.length;i++){ if(!cands.has(arr[i])) cands.add(arr[i]); } }
     let best=base, bs=base&&epgData[base]?__epgCover(epgData[base],now):-1;
     cands.forEach(function(c){ const sc=__epgCover(epgData[c],now); if(sc>bs){ bs=sc; best=c; } });
     __rsvC2.m[ck]=best; return best;
