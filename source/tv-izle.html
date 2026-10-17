@@ -22623,7 +22623,7 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
      tampon (20sn; aynı dakikada tekrar takılırsa 40sn, en çok 60sn)
      birikince devam ettir. Böylece sık mikro-takılma yerine seyrek ve
      uzun beklemeler olur. 45sn'de hedef dolmasa da devam eder. */
-  let pbActive=false, pbTimer=null, pbTarget=20, pbLast=0, pbOwnPlay=false;
+  let pbActive=false, pbTimer=null, pbTarget=6, pbLast=0, pbOwnPlay=false, pbWaitT=null, pbSeekAt=0;
   const pbAhead=()=>{ try{ const b=vid.buffered,t=vid.currentTime; for(let i=0;i<b.length;i++){ if(t>=b.start(i)-0.3 && t<=b.end(i)+0.3) return Math.max(0,b.end(i)-t);} }catch(e){} return 0; };
   const pbStop=(doPlay)=>{
     if(!pbActive) return;
@@ -22634,7 +22634,8 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
     if(pbActive||vid.seeking||vid.ended||vid.paused) return;
     if(vid.currentTime<2) return;
     const now=Date.now();
-    pbTarget=(now-pbLast<60000)?Math.min(60,pbTarget+20):20;
+    /* [fix: "film kendi kendine duruyor, sarma anlık olmuyor"] Eski: her 'waiting'te filmi duraklatıp 20-60 sn tampon bekliyordu. Artık kısa (6→12→24 sn) ve sarmadan sonra hiç devreye girmez. */
+    pbTarget=(now-pbLast<60000)?Math.min(24,pbTarget+6):6;
     pbLast=now;
     pbActive=true;
     const t0=now;
@@ -22645,14 +22646,19 @@ function vodPlayDirectWithFallback(originalUrl,triedUrl,step,retried,vodOpts){
       if(vid.readyState===0||vid.error||vid.ended){ pbStop(false); return; }
       const ah=pbAhead();
       setStatus('Ön tamponlanıyor '+Math.min(ah,pbTarget).toFixed(0)+'/'+pbTarget+' sn','buf');
-      if(ah>=pbTarget || Date.now()-t0>45000) pbStop(true);
+      if(ah>=pbTarget || Date.now()-t0>15000) pbStop(true);
     },500);
   };
   vid.addEventListener('play',()=>{ if(pbActive && !pbOwnPlay){ pbStop(false); } });
   vid.addEventListener('emptied',()=>{ pbStop(false); });
+  /* Sarma: tampon beklemesi başladıysa bırak (video duraklı kalmasın), 12 sn boyunca ön-tamponlama yapma */
+  vid.addEventListener('seeking',()=>{ pbSeekAt=Date.now(); clearTimeout(pbWaitT); pbStop(true); });
+  vid.addEventListener('playing',()=>{ clearTimeout(pbWaitT); });
   vid.onwaiting=()=>{
     showSpin(true);setStatus('Tamponlanıyor...','buf');
-    if(settled && !midPlaybackRecovering) pbStart();
+    /* Kısa mikro-takılmada duraklatma yok: 2 sn boyunca hâlâ bekliyorsa ve yakın zamanda sarma yapılmadıysa ön-tamponla */
+    clearTimeout(pbWaitT);
+    if(settled && !midPlaybackRecovering) pbWaitT=setTimeout(()=>{ if(Date.now()-pbSeekAt>12000 && !vid.seeking && !vid.paused && vid.readyState<3) pbStart(); },2000);
     if(!settled||midPlaybackRecovering) return;
     clearMidWait();
     midWaitT=setTimeout(()=>{
