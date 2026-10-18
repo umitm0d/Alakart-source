@@ -11977,16 +11977,31 @@ function findLastPlIdx(){
    script'ler çalışmadan ÖNCE başlangıç kararını verebiliyordu (özellikle yavaş TV kutusunda sayfa ayrıştırılırken) → fonksiyon henüz yok,
    kayıt hiç denenmeden canlı kanal açılıyordu. Artık geri yükleme burada (ana script'te) ve başlangıç, sayfa tamamen yüklenene
    (DOMContentLoaded) kadar bekletiliyor. Kayıt ayrıca oynatma sırasında ilerleme kaydıyla birlikte yedekten de yazılır. */
+/* [fix: "dizi/film izlerken güncelle modalı → Yenile → canlı yayın gibi açılıyor"] Yenile'ye basılınca oynayan film/bölümün konumu kaydedilir ve
+   'güncelleme sonrası devam' bayrağı konur; açılışta bu bayrak varsa (3 dk içinde) "sonradan canlı izlenmiş" ve "5 sn ilerleme" kontrolleri atlanır. */
+function umitPeekReloadFlag(){ try{ const t=parseInt(localStorage.getItem('umittv_resume_after_update')||'0',10)||0; return !!t && Date.now()-t<180000; }catch(e){ return false; } }
+function umitFlagVodForReload(){
+  try{
+    if(typeof mediaMode==='undefined'||mediaMode==='live'||!curPlayItem||!curPlayItem.url) return;
+    const c=curPlayItem, kind=c.kind==='ep'?'ep':'vod';
+    try{ if(vid && vid.currentTime>=5) saveProgress(kind,c.id,vid.currentTime,isFinite(vid.duration)?vid.duration:0); }catch(e){}
+    try{ umitNoteLastVod(true); }catch(e){}
+    localStorage.setItem('umittv_resume_after_update',String(Date.now()));
+  }catch(e){}
+}
+window.umitFlagVodForReload=umitFlagVodForReload;
 function umitRestoreLastVodNow(pl){
+  const _forced=umitPeekReloadFlag();
+  try{ localStorage.removeItem('umittv_resume_after_update'); }catch(e){}
   const why=(m)=>{ try{ umitDiagLog('Son izlenen film/dizi açılmadı: '+m); }catch(e){} return false; };
   let r=null;
   try{ r=JSON.parse(localStorage.getItem('umittv_lastvod')||'null'); }catch(e){ return false; }
   if(!r) return why('kayıt yok');
   if(r.pl!==plKeyOf(pl)) return why('liste farklı');
-  try{ const la=parseInt(localStorage.getItem('umittv_lastlive_at')||'0',10)||0; if(la&&r.at&&la>r.at) return why('sonradan canlı izlenmiş'); }catch(e){}
+  try{ const la=parseInt(localStorage.getItem('umittv_lastlive_at')||'0',10)||0; if(!_forced&&la&&r.at&&la>r.at) return why('sonradan canlı izlenmiş'); }catch(e){}
   try{
-    if(r.k==='vod'&&r.item){ if(!hasResumableProgress('vod',r.item.id)) return why('film ilerlemesi yok'); playVod(r.item,true); umitStartVodFs(); return true; }
-    if(r.k==='ep'&&r.ep&&r.series){ if(!hasResumableProgress('ep',r.ep.id)) return why('bölüm ilerlemesi yok'); playEpisode(r.ep,r.series,true); umitStartVodFs(); return true; }
+    if(r.k==='vod'&&r.item){ if(!_forced&&!hasResumableProgress('vod',r.item.id)) return why('film ilerlemesi yok'); playVod(r.item,true); umitStartVodFs(); return true; }
+    if(r.k==='ep'&&r.ep&&r.series){ if(!_forced&&!hasResumableProgress('ep',r.ep.id)) return why('bölüm ilerlemesi yok'); playEpisode(r.ep,r.series,true); umitStartVodFs(); return true; }
   }catch(e){ console.warn('Son film/dizi açılamadı',e); }
   return false;
 }
@@ -12002,8 +12017,8 @@ function umitStartVodFs(){
   try{ umitTvMaybeAutoFullscreen(); }catch(e){}
 }
 /* Oynayan film/bölümü "son izlenen" olarak yedekten yazar (playVod/playEpisode sarmalayıcısı çalışmasa bile kayıt olsun). */
-function umitNoteLastVod(){
-  if(!isLastChEnabled()||!curPlayItem||!curPlayItem.url) return;
+function umitNoteLastVod(force){
+  if((!force&&!isLastChEnabled())||!curPlayItem||!curPlayItem.url) return;
   try{
     const c=curPlayItem, key=plKeyOf(pls[actPl]);
     const old=JSON.parse(localStorage.getItem('umittv_lastvod')||'null');
@@ -14277,7 +14292,7 @@ async function launch(_triedPlIdxs){
       /* [istek: "açılışta son izlenen canlı/dizi/film ile başlasın; ayarlardan açılıp kapatılabilsin; istersen Canlı TV / Diziler / Filmler ile başlasın"]
          Anahtar AÇIK: son izlenen (canlı kanal, dizi bölümü ya da film) kaldığı yerden açılır.
          Anahtar KAPALI ya da kayıtlı son izlenen yoksa: ayarlardaki başlangıç sekmesi (Canlı TV / Diziler / Filmler) açılır. */
-      if(isLastChEnabled()){ try{ __vodDone=!!umitRestoreLastVodNow(pl); }catch(_){} }
+      if(isLastChEnabled()||umitPeekReloadFlag()){ try{ __vodDone=!!umitRestoreLastVodNow(pl); }catch(_){} }
       if(!__vodDone){
         let __si=lastIdx>=0?lastIdx:0; if(isDiziCh(channels[__si])){ const __k=channels.findIndex(c=>!isDiziCh(c)); if(__k>=0) __si=__k; }
         const __sm=umitStartMode();
@@ -25612,7 +25627,18 @@ function playWithMpegts(streamUrl, rawUrl, opts){
     vid.removeAttribute('src');
     vid.load();
     const proxyUrl=STREAM_PROXY+encodeURIComponent(rawUrl);
+    /* [fix: canlı yayın — mpegts yolu ölü https_port'ta takılıp x-real-ip worker'ı hiç denemiyordu]
+       1) https_port adresi (örn. :25463) başarısızsa host 30 dk "kötü" işaretlenir. */
+    let _wasHs=false;
+    try{ const _hu=(typeof xtHttpsUpgradeUrl==='function')?null:null; const _m=String(streamUrl).match(/^https:\/\/([^\/:]+):(\d+)\//i); if(_m && /^http:/i.test(String(rawUrl)) && String(rawUrl).indexOf(_m[1])>=0 && String(rawUrl).indexOf(':'+_m[2]+'/')<0){ _wasHs=true; window.__xtHttpsBad=window.__xtHttpsBad||{}; window.__xtHttpsBad[_m[1]]=Date.now(); } }catch(e){}
     setTimeout(()=>{
+      /* 2) Xtream yönlendirmeli link: önce x-real-ip worker (http:2095 → sunucu taraflı çözüm), sonra ank/amk proxy'leri */
+      if(opts && opts.needsXtreamResolve && /^http:/i.test(String(rawUrl)) && typeof XTREAM_RESOLVE_PROXY==='string'
+         && String(streamUrl).indexOf(XTREAM_RESOLVE_PROXY)!==0 && !streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
+        setStatus('Yedek bağlantı deneniyor...','buf');
+        playWithMpegts(XTREAM_RESOLVE_PROXY+encodeURIComponent(rawUrl), rawUrl, opts);
+        return;
+      }
       if(window.umitNoProxy&&window.umitNoProxy(rawUrl)){ _hlsFallbackForTs(rawUrl, rawUrl, opts); return; }   /* proxy'siz host: proxy zinciri atlanır */
       if(!streamUrl.includes(STREAM_PROXY) && !streamUrl.includes(STREAM_PROXY2)){
         setStatus('Proxy üzerinden bağlanıyor...','buf');
@@ -41848,6 +41874,7 @@ function tvKeyName(ev){
       return;
     }
     save(pg.sig);
+    try{ if(window.umitFlagVodForReload) window.umitFlagVodForReload(); }catch(e){}
     try{ if(window.caches){ var ks=await caches.keys(); await Promise.all(ks.map(function(k){ return caches.delete(k); })); } }catch(e){}
     try{ await fetch(RELOAD_URL,{cache:'reload'}); }catch(e){}   // HTTP önbelleğindeki asıl girdiyi yenile
     location.reload();
