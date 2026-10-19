@@ -17299,6 +17299,36 @@ function renderCh(){
   list.classList.toggle('list',chViewEff()==='list');
   list.classList.toggle('grid',chViewEff()!=='list');
   updChDelCatBtn();
+  /* [perf: "kanal listesinde gezinirken (kategori/arama/liste yenileme) yayın 1 sn donuyor"]
+     KÖK NEDEN: Eskiden her renderCh() tüm kart havuzunu söküp (≈10-60 kart × ~35 düğüm) sıfırdan kuruyordu; MIBOX4 gibi kutularda yeni düğümlerin
+     stil+yerleşimi 0.8-1.2 sn ana iş parçacığını kilitliyor, HLS/MSE besleme durup yayın donuyordu (perfrec: chVirtRenderNow 946 ms, LoAF 1.0-1.3 sn).
+     ÇÖZÜM: havuz sağlamsa (spacer yerinde, odak listede değil) mevcut düğümler yeniden kullanılır; yalnız içerikleri doldurulur (kaydırmadaki aynı yol). */
+  const __sp0=list.firstElementChild;
+  let __reuse=false;
+  try{
+    __reuse=!!(filtered.length && __sp0 && __sp0.id==='chlist-spacer' && list.children.length===1 &&
+      chVirtState.pool.length>0 && chVirtState.pool[0].parentNode===__sp0 && !list.contains(document.activeElement));
+  }catch(_e){ __reuse=false; }
+  if(__reuse){
+    for(let i=0;i<chVirtState.pool.length;i++){ chVirtState.pool[i].__chSig=null; }
+    chLastLogoUrl=new WeakMap();
+    list.style.position='';
+    list.scrollTop=0;
+    chVirtState.cols=0; // ölçümü zorla yeniden yaptır
+    chVirtRenderNow(true);
+    requestAnimationFrame(()=>{
+      const m=chMeasure(list);
+      if(Math.abs(m.cardW-chVirtState.cardW)>1 || m.cols!==chVirtState.cols){
+        chVirtState.cols=0;
+        chVirtRenderNow(true);
+      }
+    });
+    if(!chVirtState.ro){
+      chVirtState.ro=new ResizeObserver(()=>scheduleChVirtRender());
+      chVirtState.ro.observe(list);
+    }
+    return;
+  }
   chVirtState.pool.forEach(d=>d.remove());
   chVirtState.pool=[];
   chLastLogoUrl=new WeakMap();
@@ -44697,7 +44727,13 @@ html.tv-device #xtTopPop{font-size:1rem;width:min(520px,70vw);}
   },true);
   ['focusin','click','touchend'].forEach(function(n){ document.addEventListener(n,function(){ /* [perf v1.7.4.28] kirli sayfada setTimeout(0) zorunlu yerleşim yapıyordu; kare başında (rAF) okuma ücretsiz */ requestAnimationFrame(fix); setTimeout(fix,250); },true); });
   window.addEventListener('resize',fix); window.addEventListener('orientationchange',fix);
-  setInterval(fix,1500);
+  /* [perf] LİTE/TV kutusunda 1.5 sn'de bir scrollTop okumak, sayfa kirliyken zorunlu yerleşim (perfrec: 916 ms) tetikliyordu.
+     overflow:clip kabuğu zaten kaydırmayı yasaklıyor; focusin/click/resize yolları fix()'i çalıştırmaya devam eder. */
+  setInterval(function(){
+    var cl=document.documentElement.classList;
+    if(cl.contains('tv-device')||cl.contains('umit-lite')||cl.contains('perf-lite')) return;
+    fix();
+  },1500);
 })();
 </script>
 <script id="umit-topbar-guard">
@@ -50611,7 +50647,16 @@ html body #chpanel-search #srch{padding-right:48px!important;}
       list.classList.toggle('jump-up',up);
       list.classList.toggle('jump-ok',m>list.clientHeight*0.8);
     }
-    function sched(){ if(!t) t=setTimeout(upd,80); }
+    function sched(){
+      if(t) return;
+      /* [perf] scrollHeight/clientHeight okuması kirli sayfada zorunlu yerleşim yapar (perfrec: DIV#chlist.onscroll 56-140 ms).
+         LİTE/TV'de ölçüm gezinme/basılı tutma bitene kadar ertelenir. */
+      var cl=document.documentElement.classList, slow=cl.contains('tv-device')||cl.contains('umit-lite')||cl.contains('perf-lite');
+      t=setTimeout(function(){
+        if(slow&&window.__chHoldActive&&window.__chHoldActive()){ t=null; sched(); return; }
+        upd();
+      },slow?420:80);
+    }
     list.addEventListener('scroll',sched,{passive:true});
     try{ new MutationObserver(sched).observe(list,{childList:true}); }catch(e){}
     try{ new ResizeObserver(sched).observe(list); }catch(e){}
