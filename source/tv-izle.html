@@ -641,7 +641,7 @@ html.umit-lite *:not(:focus):not(.kbd-hi):not(.on){ box-shadow:none!important; t
     if(on&&window.__umitFocus!==false&&window.__umitLagShed!==false&&playSince>0&&!document.hidden&&Date.now()<lagUntil) return true;   /* lag algılandı → yayını koru */
     /* [perf: Geri ile tam ekran ↔ normal geçişi] Geçiş penceresinde (umit-fs-exit-lean işaretler) gerekli olmayan zamanlayıcılar tik atlar:
        aksi hâlde sayfa "kirliyken" yerleşim okuyan ara zamanlayıcılar 0,3-1,2 sn'lik zorunlu yerleşim yaptırıyordu. Lag algılaması geç kalıyordu. */
-    if(on&&window.__umitFocus!==false&&window.__umitFsTrimTick!==false&&playSince>0&&!document.hidden&&Date.now()<(window.__umitFsTransUntil||0)) return true;
+    if(on&&window.__umitFocus!==false&&window.__umitFsTrimTick===true&&playSince>0&&!document.hidden&&Date.now()<(window.__umitFsTransUntil||0)) return true;
     return on&&window.__umitFocus!==false&&window.__umitQuiet===true&&playSince>0&&(Date.now()-playSince>PLAY_STABLE_MS)&&!document.hidden&&(Date.now()-Math.max(lastIn,window.__umitLastInput||0)>FOCUS_IDLE_MS);
   }
   /* [istek: \"UI donuyor, yayın donmasın\"] Olay döngüsü gecikmesi (lag) algılanınca (tuşa basış/liste gezintisi sırasında bile) yayın OYNARKEN
@@ -48357,6 +48357,13 @@ html.umit-fs-on.umit-fs-list:not(.mm-nonlive):not(.vod-skin) body #sidebar{trans
   }
   setInterval(tick,400);
   document.addEventListener('fullscreenchange',tick);
+  /* [fix: tam ekrandan normale geçişte üst menü geç geliyor] html.umk-watch #topbar{display:none} yalnızca 400 ms'lik interval ile kalkıyordu (CSS tam ekranda
+     fullscreenchange hiç gelmez). Tam ekran durumu değişince anında güncelle. */
+  try{
+    var __wf=document.documentElement.classList.contains('fs-fallback');
+    new MutationObserver(function(){ var n=document.documentElement.classList.contains('fs-fallback'); if(n!==__wf){ __wf=n; tick(); } })
+      .observe(document.documentElement,{attributes:true,attributeFilter:['class']});
+  }catch(e){}
 })();
 </script>
 <!-- WATCH-MODE:END -->
@@ -51533,62 +51540,53 @@ html.umit-vidlean #pw video{will-change:auto!important; transform:none!important
 })();
 </script>
 <script id="umit-fs-exit-lean">
-/* [perf: "Geri tuşu döngüsünde tam ekran ↔ normal geçişte takılma"] MIBOX4 (2 GB, Mali-450) ölçümü: html.fs-fallback değişince tam sayfa
-   stil+yerleşim ~470-600 ms; üstüne her geçişte kanal listesi 3 kez (rAF + fullscreenchange + 280 ms) zorla ölçülüp çiziliyordu
-   (kanal çizimi 250-500 ms) ve bu çizimler Geri basışının hemen ardına biniyordu (tuş→ekran 810 ms).
-   ÇÖZÜM: Geçiş penceresinde gelen tüm "zorla ölç" çizimleri BİRLEŞTİRİLİR: tek bir çizim, geçiş sakinleşince ve bir kare boşta
-   kalınca yapılır. Video/yerleşim önce görünür, liste hemen ardından tek seferde çizilir. Çizim bitince Geri kapısı da
-   (__umitFsBusyUntil) uzatılır → çizim sürerken basılan Geri'ler yığılmaz. Kapatmak için: window.__umitLeanFs=false */
+/* [perf: "Geri tuşu döngüsünde tam ekran ↔ normal geçişte takılma"] Geçişte kanal listesi 3 kez (rAF + fullscreenchange + 280 ms) zorla ölçülüp çiziliyordu.
+   Artık geçiş penceresinde İLK zorla-ölç çizimi hemen yapılır (liste gecikmez); aynı pencerede gelen YİNELENEN çizimler, panel genişliği değişmediyse atlanır.
+   Pencere ve Geri kapısı için window.__umitFsTransUntil / __umitFsBusyUntil işaretlenir. Kapatmak için: window.__umitLeanFs=false */
 (function(){
   if(window.__umitLeanFsInit) return; window.__umitLeanFsInit=true;
   var R=document.documentElement;
-  var transUntil=0, timer=0, pendingArgs=null, orig=null, running=false;
+  var transUntil=0, orig=null, running=false, ranInWin=false, winW=-1, winCols=0;
   function now(){ return Date.now(); }
-  function mark(ms){ var t=now()+(ms||450); if(t>transUntil) transUntil=t; window.__umitFsTransUntil=transUntil+700; }
+  function mark(ms){
+    var n=now(); if(n>=transUntil){ ranInWin=false; winW=-1; }
+    var t=n+(ms||300); if(t>transUntil) transUntil=t;
+    window.__umitFsTransUntil=transUntil;
+  }
   function bump(ms){ var t=now()+ms; if(t>(window.__umitFsBusyUntil||0)) window.__umitFsBusyUntil=t; }
-  /* geçiş başladı işaretleri */
-  ['fullscreenchange','webkitfullscreenchange'].forEach(function(n){ document.addEventListener(n,function(){ mark(450); },true); });
+  function lw(){ try{ var l=document.getElementById('chlist'); return l?l.clientWidth:0; }catch(e){ return 0; } }
+  ['fullscreenchange','webkitfullscreenchange'].forEach(function(n){ document.addEventListener(n,function(){ mark(300); },true); });
   try{
     var wf=R.classList.contains('fs-fallback');
-    new MutationObserver(function(){ var n=R.classList.contains('fs-fallback'); if(n!==wf){ wf=n; mark(450); } })
+    new MutationObserver(function(){ var n=R.classList.contains('fs-fallback'); if(n!==wf){ wf=n; mark(300); } })
       .observe(R,{attributes:true,attributeFilter:['class']});
   }catch(e){}
-  function flush(){
-    timer=0;
-    if(!pendingArgs) return;
-    var left=transUntil-now();
-    if(left>0){ timer=setTimeout(flush,Math.min(left+30,400)); return; }
-    var a=pendingArgs; pendingArgs=null;
-    var run=function(){
-      try{ running=true; orig.apply(window,a); }catch(e){} finally{ running=false; }
-      bump(120);   /* çizim sürerken basılan Geri'ler yutulsun */
-    };
-    /* bir kare boşta: video/yerleşim önce görünsün */
-    requestAnimationFrame(function(){ setTimeout(run,0); });
-  }
   function install(){
     if(typeof window.chVirtRenderNow!=='function'||window.chVirtRenderNow.__umitLean) return false;
     orig=window.chVirtRenderNow;
     var w=function(force){
-      if(window.__umitLeanFs===false||running||now()>=transUntil) {
-        /* geçiş dışı: normal akış (kaydırma/ok tuşu çizimleri aynen) */
-        return orig.apply(this,arguments);
-      }
-      /* geçiş içi: yalnız "zorla ölç" ya da sütun sayısı sıfırlanmış (yeniden ölçüm gerektiren) çağrıları ertele */
+      if(window.__umitLeanFs===false||running||now()>=transUntil) return orig.apply(this,arguments);
       var needMeasure=!!force;
       try{ needMeasure=needMeasure||(typeof chVirtState!=='undefined'&&!chVirtState.cols); }catch(e){}
       if(!needMeasure) return orig.apply(this,arguments);
-      pendingArgs=[true];
-      if(!timer) timer=setTimeout(flush,Math.max(60,transUntil-now()+30));
+      if(!ranInWin){
+        ranInWin=true; var r;
+        try{ running=true; r=orig.apply(this,arguments); }finally{ running=false; }
+        winW=lw(); try{ winCols=chVirtState.cols; }catch(e){}
+        bump(120);
+        return r;
+      }
+      /* aynı geçişte yinelenen çizim: panel genişliği aynıysa ilk çizim geçerli → atla (sütun sayısı sıfırlanmışsa geri yaz) */
+      if(lw()===winW&&winCols){ try{ chVirtState.cols=winCols; }catch(e){} return; }
+      return orig.apply(this,arguments);
     };
     w.__umitLean=true;
     window.chVirtRenderNow=w;
     return true;
   }
-  /* Profil kaydı gibi başka sarmalayıcılar yüklendikten sonra en dışa tak */
   if(!install()) document.addEventListener('DOMContentLoaded',install);
   window.addEventListener('load',function(){ setTimeout(install,0); });
-  window.umitLeanFsInfo=function(){ return {pending:!!pendingArgs,transMs:Math.max(0,transUntil-now())}; };
+  window.umitLeanFsInfo=function(){ return {transMs:Math.max(0,transUntil-now()),ranInWin:ranInWin}; };
 })();
 </script>
 </body>
