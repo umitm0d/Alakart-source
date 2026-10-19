@@ -6004,9 +6004,14 @@ html.tv-device .wtw-roll,html.perf-lite .wtw-roll,html.umit-lite .wtw-roll{box-s
    .dm-body'nin position:relative ata konteynerinde tanımlı olmalı; burada
    doğrudan .detail-modal'a veriyoruz ki dönüş gerçekten "derinlikli"
    görünsün. */
+/* [özellik: tek animasyon ayarı] Tüm flip süreleri/easing buradan; JS (umitAnim) aynı değerleri okur.
+   TV/lite modda kısalır, "hareketi azalt" açıkken kapanır. */
+:root{--umit-flip-dur:420ms;--umit-flip-ease:cubic-bezier(.22,1,.36,1);--umit-dm-out:220ms;--umit-dm-in:320ms;}
+html.umit-lite{--umit-flip-dur:280ms;--umit-dm-out:150ms;--umit-dm-in:220ms;}
+@media (prefers-reduced-motion:reduce){:root,html.umit-lite{--umit-flip-dur:0ms;--umit-dm-out:0ms;--umit-dm-in:0ms;}}
 .detail-modal{perspective:1400px;}
 .dm-body{transform-style:preserve-3d;}
-.dm-body.dm-flip-out{transition:transform .22s cubic-bezier(.4,0,1,1),opacity .22s ease;transform:translateY(0) scale(1) rotateY(-90deg);opacity:0;}
+.dm-body.dm-flip-out{transition:transform var(--umit-dm-out) cubic-bezier(.4,0,1,1),opacity var(--umit-dm-out) ease;transform:translateY(0) scale(1) rotateY(-90deg);opacity:0;}
 .dm-body.dm-flip-in{transform:translateY(0) scale(1) rotateY(90deg);opacity:0;}
 
 /* ══ VOD/DİZİ AYARLAR PANELİ ══ — ekran görüntüsündeki mobil oynatıcı
@@ -6285,7 +6290,7 @@ html.vod-skin #ppbtn svg{width:26px;height:26px;}
    kendi ayarlar/PiP menüsü (.vs-topbar) zaten aynı köşede duruyor ve bu
    ikisi çakışıyordu. VOD modunda tamamen gizleniyor. */
 html.vod-skin #umitMediaBtnBar{display:none!important;}
-.dm-body.dm-flip-in.dm-flip-settle{transition:transform .32s cubic-bezier(.16,1,.3,1),opacity .28s ease;transform:translateY(0) scale(1) rotateY(0deg);opacity:1;}
+.dm-body.dm-flip-in.dm-flip-settle{transition:transform var(--umit-dm-in) cubic-bezier(.16,1,.3,1),opacity var(--umit-dm-in) ease;transform:translateY(0) scale(1) rotateY(0deg);opacity:1;}
 
 /* ══ DİZİ DETAY: sezon/bölüm listesi (kartın içinde açılır) ══ */
 #seriesdetail{padding:16px;overflow-y:auto;height:100%;}
@@ -18052,6 +18057,19 @@ function vcCreatePoolCard(){
   return d;
 }
 let vcLastPoster=new WeakMap();
+/* Yalnızca izleme ilerlemesi (devam et etiketi + çubuk) tazelenir — afiş/başlık/konum dokunulmaz, titreme olmaz. */
+function vcRefreshCardState(d){
+  const it=d&&d._item, els=d&&d._els; if(!it||!els) return;
+  const prog=d._isVod?getProgress('vod',it.id):null;
+  if(prog&&prog.duration){
+    const pct=Math.min(100,Math.round(prog.time/prog.duration*100));
+    els.resumeTag.style.display='flex';els.resumeTag.innerHTML=SVG_CLOCK+fmtMinLeft(prog.time,prog.duration);
+    els.resume.style.display='';els.resumeFill.style.width=pct+'%';
+  }else{ els.resumeTag.style.display='none';els.resume.style.display='none'; }
+}
+function vcRefreshVisibleState(){
+  try{ vodVirtState.pool.forEach(function(d){ if(d.style.display!=='none') vcRefreshCardState(d); }); }catch(e){}
+}
 function vcFillPoolCard(d,item,isVod,showTypeBadge){
   d.dataset.itemId=item.id;
   d.style.width=vodVirtState.cardW+'px';
@@ -18441,6 +18459,8 @@ document.getElementById('vodgrid').addEventListener('click',(ev)=>{
 function dmFlipTo(renderFn){
   const body=document.getElementById('dmBody');
   if(!body){renderFn();return;}
+  const __A=umitAnim();
+  if(!__A.out){renderFn();return;}
   body.classList.add('dm-flip-out');
   setTimeout(()=>{
     renderFn();
@@ -18454,8 +18474,8 @@ function dmFlipTo(renderFn){
         body.classList.add('dm-flip-settle');
       });
     });
-    setTimeout(()=>{body.classList.remove('dm-flip-in','dm-flip-settle');},360);
-  },220);
+    setTimeout(()=>{body.classList.remove('dm-flip-in','dm-flip-settle');},__A.in+40);
+  },__A.out);
 }
 async function openSeriesDetail(series){
   if(dmCurItem&&!dmCurIsVod&&String(dmCurItem.id)===String(series.id)){
@@ -20880,7 +20900,7 @@ function flyPosterIntoModal(originCardEl){
    dönüştürülmüş/scroll dışı kalmış) ya da .dm-poster gizliyse (fragman
    oynatılıyorken genişlemiş durumda vs.) sessizce atlanır — modal
    yine de normal fade+slide ile kapanır. */
-function flyPosterBackToOrigin(originCardEl){
+function flyPosterBackToOrigin(originCardEl,onDone){
   if(!originCardEl||!document.body.contains(originCardEl)) return false;
   const dmPosterBox=document.querySelector('#detailModal .dm-poster');
   if(!dmPosterBox) return false;
@@ -20893,30 +20913,64 @@ function flyPosterBackToOrigin(originCardEl){
   const srcImg=dmPosterBox.querySelector('img');
   const srcUrl=srcImg&&srcImg.src?srcImg.src:'';
   toRect.__radius=getComputedStyle(originPoster).borderRadius;
-  _dmFlipFly(dmPosterBox,fromRect,toRect,srcUrl,dmPosterBox,null,originPoster);
+  _dmFlipFly(dmPosterBox,fromRect,toRect,srcUrl,dmPosterBox,onDone||null,originPoster);
   return true;
 }
 
-/* [özellik: "geri tuşu döngüsüne ve dizi/film kartlarda geriye dönüşlerde flip animasyonu"]
-   Detaydan/oynatıcıdan Geri ile listeye dönünce, dönülen kart Y ekseninde 3D çevrilir.
-   Yalnızca transform (WAAPI) — bloklamaz, Geri'yi geciktirmez; bitince hiçbir stil kalmaz. */
+/* ══ GERİ DÖNÜŞ: konum + odak + flip ══
+   umitAnim(): süreleri CSS değişkenlerinden okur (tek ayar noktası).
+   umitRevealCard(item,originEl): sanal listede kart ekran dışındaysa satıra kaydırır, kartı bulur (havuz düğümü
+   başka öğeye devredilmiş olabileceğinden öğe → düğüm eşlemesi _item ile yapılır).
+   umitFlipCardBack(card,delay): kartı Y ekseninde çevirir (yalnızca transform, bloklamaz, bitince stil kalmaz). */
+function umitAnim(){
+  const cs=getComputedStyle(document.documentElement);
+  const ms=n=>{ const v=parseFloat(cs.getPropertyValue(n)); return isFinite(v)?v:0; };
+  return {flip:ms('--umit-flip-dur')||0, out:ms('--umit-dm-out')||0, in:ms('--umit-dm-in')||0,
+          ease:(cs.getPropertyValue('--umit-flip-ease')||'').trim()||'cubic-bezier(.22,1,.36,1)'};
+}
+function umitRevealCard(item,originEl){
+  try{
+    if(originEl&&originEl.isConnected&&(!item||originEl._item===item)){
+      const r=originEl.getBoundingClientRect();
+      if(r.width>2&&r.height>2){
+        const vh=window.innerHeight||800;
+        if(r.top<0||r.bottom>vh){ try{ originEl.scrollIntoView({block:'center'}); }catch(_){} }
+        return originEl;
+      }
+    }
+    if(!item) return null;
+    const list=vodVirtState.list||[]; const idx=list.indexOf(item);
+    const wrap=document.getElementById('vodgrid-wrap');
+    if(idx<0||!wrap||wrap.clientHeight<2) return null;
+    const cols=Math.max(1,vodVirtState.cols||1);
+    const rowH=Math.max(120,(vodVirtState.rowH||0)+(typeof VOD_ROW_GAP!=='undefined'?VOD_ROW_GAP:0));
+    const top=Math.floor(idx/cols)*rowH;
+    if(top<wrap.scrollTop||top+rowH>wrap.scrollTop+wrap.clientHeight){
+      wrap.scrollTop=Math.max(0,top-Math.max(0,(wrap.clientHeight-rowH)/2));
+    }
+    vodVirtRenderNow();
+    const c=vodVirtState.pool.find(d=>d._item===item&&d.style.display!=='none');
+    return c||null;
+  }catch(e){ return null; }
+}
 function umitFlipCardBack(card,delay){
   if(!card) return;
+  const A=umitAnim(); if(!A.flip) return;
   setTimeout(function(){
     try{
       if(!card.isConnected||!card.animate) return;
       const r=card.getBoundingClientRect(); if(r.width<2||r.height<2) return;
-      if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches) return;
       card.animate(
         [{transform:'perspective(700px) rotateY(-90deg) scale(.96)',opacity:.2},
          {transform:'perspective(700px) rotateY(12deg) scale(1.03)',opacity:1,offset:.7},
          {transform:'perspective(700px) rotateY(0deg) scale(1)',opacity:1}],
-        {duration:420,easing:'cubic-bezier(.22,1,.36,1)'});
+        {duration:A.flip,easing:A.ease});
     }catch(e){}
   },delay||0);
 }
 function closeDetailModal(fromPopstate){
-  try{ vodVirtState.gen=(vodVirtState.gen||0)+1; setTimeout(function(){ try{ scheduleVodVirtRender(); }catch(e){} },380); }catch(e){}   /* favori/izlendi rozetleri tazelensin */
+  const __dmItem=dmCurItem;
+  try{ setTimeout(function(){ try{ vcRefreshVisibleState(); }catch(e){} },380); }catch(e){}   /* izleme rozetleri tazelensin (kartlar yeniden doldurulmaz) */
   try{ if(actorModalOpen()) closeActorModal(true); }catch(_){}
   dmFetchToken++; // devam eden TMDB isteklerini geçersiz kıl
   closeDmTrailer(); // açık fragman varsa arkada çalmaya devam etmesin
@@ -20939,9 +20993,13 @@ function closeDetailModal(fromPopstate){
   const __dmFast=(function(){ const c=document.documentElement.classList; return c.contains('tv-device')||c.contains('perf-lite')||c.contains('umit-lite'); })();
   const __dmOrigin=dmCurOriginEl;
   try{ document.getElementById('detailModal').classList.remove('dm-fly'); }catch(_){}
-  if(!__dmFast) flyPosterBackToOrigin(dmCurOriginEl);
-  window.__umitLastCard=__dmOrigin||window.__umitLastCard;
-  if(__dmOrigin&&!(typeof curPlayItem!=='undefined'&&curPlayItem&&mediaMode!=='live')) umitFlipCardBack(__dmOrigin,__dmFast?30:380);
+  /* Geri dönüş: kart ekran dışındaysa kaydır, düğümü öğeden çöz; afiş uçuşu inince kart flip yapar (TV/lite'ta anında) */
+  const __dmBackCard=umitRevealCard(__dmItem,__dmOrigin)||__dmOrigin;
+  window.__umitLastItem=__dmItem||null;
+  const __dmPlayingNow=(typeof curPlayItem!=='undefined'&&curPlayItem&&mediaMode!=='live');
+  let __flew=false;
+  if(!__dmFast) __flew=flyPosterBackToOrigin(__dmBackCard,function(){ if(!__dmPlayingNow) umitFlipCardBack(__dmBackCard,0); });
+  if(!__flew&&!__dmPlayingNow) umitFlipCardBack(__dmBackCard,30);
   // Kapanış animasyonu: '.dm-in' kaldırılınca CSS transition tersine
   // oynuyor (solma + aşağı kayma); transition süresi kadar bekleyip
   // GERÇEKTEN display:none yapıyoruz — aksi halde modal anında kaybolup
@@ -20955,7 +21013,7 @@ function closeDetailModal(fromPopstate){
   try{
     const __a=document.activeElement; if(__a&&__a!==document.body&&dmEl.contains(__a)) __a.blur();
     const __playing=(mediaMode!=='live'&&!!curPlayItem);
-    if(!__playing&&__dmOrigin&&__dmOrigin.isConnected&&__dmOrigin.tabIndex>=0) __dmOrigin.focus({preventScroll:true});
+    if(!__playing&&__dmBackCard&&__dmBackCard.isConnected&&__dmBackCard.tabIndex>=0) __dmBackCard.focus({preventScroll:true});
   }catch(_){}
 }
 
@@ -21107,7 +21165,7 @@ function umitEnsureVodViewRendered(n){
 }
 function umitAfterVodClose(){
   const de=document.documentElement;
-  try{ vodVirtState.gen=(vodVirtState.gen||0)+1; scheduleVodVirtRender(); }catch(e){}   /* izleme ilerlemesi/rozetler tazelensin */
+  try{ vcRefreshVisibleState(); }catch(e){}   /* izleme ilerlemesi tazelensin (kartlar yeniden doldurulmaz) */
   de.classList.remove('vod-full','umit-resume-fs'); window.__umitResumedVod=false;
   if(document.fullscreenElement||document.webkitFullscreenElement||de.classList.contains('fs-fallback')){
     window.__umitFsUserExit=Date.now();
@@ -21141,6 +21199,7 @@ function closeVodPlayer(fromPopstate){
   ++vodDirectAttemptToken;
   vsClearExtSubs();
   vid.pause(); vid.removeAttribute('src'); vid.load();
+  const __pi=curPlayItem;
   curPlayItem=null;
   document.documentElement.classList.remove('vod-skin');
   // Ayarlar paneli/zamanlayıcıları/kilidi VOD kapanınca temizle — canlı
@@ -21162,7 +21221,21 @@ function closeVodPlayer(fromPopstate){
   umitOverlayClosed(fromPopstate);
   if(window.__umitDiziFromLive){ window.__umitDiziFromLive=false; try{ setMediaMode('live'); }catch(e){} }
   try{ umitAfterVodClose(); }catch(e){}
-  try{ const __c=window.__umitLastCard; if(__c) umitFlipCardBack(__c,260); }catch(e){}
+  /* Geri dönüş: oynatılan öğenin kartına kaydır + odakla + flip (öğe eşleşmiyorsa hiçbir şey yapma) */
+  try{
+    let it=window.__umitLastItem; window.__umitLastItem=null;
+    if(it&&__pi&&__pi.kind==='vod'&&String(it.id)!==String(__pi.id)) it=null;
+    if(!it&&__pi&&__pi.kind==='vod') it=(vodVirtState.list||[]).find(x=>String(x.id)===String(__pi.id))||null;
+    if(it&&mediaMode!=='live') setTimeout(function(){
+      try{
+        if(umitAnyOverlayOpen()) return;
+        const c=umitRevealCard(it,null); if(!c) return;
+        const a=document.activeElement;
+        if((!a||a===document.body||!a.closest||!a.closest('#vodview'))&&c.tabIndex>=0) c.focus({preventScroll:true});
+        umitFlipCardBack(c,0);
+      }catch(e){}
+    },120);
+  }catch(e){}
 }
 
 /* [özellik: "yayın açıkken keşif/dizi/filmlere basıldığında video
