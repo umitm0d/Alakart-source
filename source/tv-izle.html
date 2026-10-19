@@ -763,7 +763,12 @@ html.umit-lite *:not(:focus):not(.kbd-hi):not(.on){ box-shadow:none!important; t
   window.__umitFsBusyUntil=0;
   function isBack(ev){ var k=ev.key,c=ev.keyCode; return k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Escape'||c===4||c===27||c===111; }
   window.addEventListener('keydown',function(ev){
-    if(Date.now()>=window.__umitFsBusyUntil||!isBack(ev)) return;
+    if(!isBack(ev)) return;
+    /* [fix: Geri döngüsü seri olsun] Takılma sırasında kuyrukta bekleyen basışlar takılma bitince işlenirken Date.now() çoktan
+       süresi dolmuş görünüyordu → fazladan geçiş biniyordu. Artık basışın GERÇEK zamanı (ev.timeStamp) ölçülür. */
+    var evWall=Date.now();
+    try{ if(ev.timeStamp>0&&performance.timeOrigin) evWall=Math.min(evWall,performance.timeOrigin+ev.timeStamp); }catch(e){}
+    if(evWall>=window.__umitFsBusyUntil) return;
     ev.preventDefault(); ev.stopImmediatePropagation();
   },true);
 })();
@@ -51505,6 +51510,64 @@ html.umit-vidlean #pw video{will-change:auto!important; transform:none!important
   },2000);
 })();
 </script>
+<script id="umit-fs-exit-lean">
+/* [perf: "Geri tuşu döngüsünde tam ekran ↔ normal geçişte takılma"] MIBOX4 (2 GB, Mali-450) ölçümü: html.fs-fallback değişince tam sayfa
+   stil+yerleşim ~470-600 ms; üstüne her geçişte kanal listesi 3 kez (rAF + fullscreenchange + 280 ms) zorla ölçülüp çiziliyordu
+   (kanal çizimi 250-500 ms) ve bu çizimler Geri basışının hemen ardına biniyordu (tuş→ekran 810 ms).
+   ÇÖZÜM: Geçiş penceresinde gelen tüm "zorla ölç" çizimleri BİRLEŞTİRİLİR: tek bir çizim, geçiş sakinleşince ve bir kare boşta
+   kalınca yapılır. Video/yerleşim önce görünür, liste hemen ardından tek seferde çizilir. Çizim bitince Geri kapısı da
+   (__umitFsBusyUntil) uzatılır → çizim sürerken basılan Geri'ler yığılmaz. Kapatmak için: window.__umitLeanFs=false */
+(function(){
+  if(window.__umitLeanFsInit) return; window.__umitLeanFsInit=true;
+  var R=document.documentElement;
+  var transUntil=0, timer=0, pendingArgs=null, orig=null, running=false;
+  function now(){ return Date.now(); }
+  function mark(ms){ var t=now()+(ms||450); if(t>transUntil) transUntil=t; }
+  function bump(ms){ var t=now()+ms; if(t>(window.__umitFsBusyUntil||0)) window.__umitFsBusyUntil=t; }
+  /* geçiş başladı işaretleri */
+  ['fullscreenchange','webkitfullscreenchange'].forEach(function(n){ document.addEventListener(n,function(){ mark(450); },true); });
+  try{
+    var wf=R.classList.contains('fs-fallback');
+    new MutationObserver(function(){ var n=R.classList.contains('fs-fallback'); if(n!==wf){ wf=n; mark(450); } })
+      .observe(R,{attributes:true,attributeFilter:['class']});
+  }catch(e){}
+  function flush(){
+    timer=0;
+    if(!pendingArgs) return;
+    var left=transUntil-now();
+    if(left>0){ timer=setTimeout(flush,Math.min(left+30,400)); return; }
+    var a=pendingArgs; pendingArgs=null;
+    var run=function(){
+      try{ running=true; orig.apply(window,a); }catch(e){} finally{ running=false; }
+      bump(120);   /* çizim sürerken basılan Geri'ler yutulsun */
+    };
+    /* bir kare boşta: video/yerleşim önce görünsün */
+    requestAnimationFrame(function(){ setTimeout(run,0); });
+  }
+  function install(){
+    if(typeof window.chVirtRenderNow!=='function'||window.chVirtRenderNow.__umitLean) return false;
+    orig=window.chVirtRenderNow;
+    var w=function(force){
+      if(window.__umitLeanFs===false||running||now()>=transUntil) {
+        /* geçiş dışı: normal akış (kaydırma/ok tuşu çizimleri aynen) */
+        return orig.apply(this,arguments);
+      }
+      /* geçiş içi: yalnız "zorla ölç" ya da sütun sayısı sıfırlanmış (yeniden ölçüm gerektiren) çağrıları ertele */
+      var needMeasure=!!force;
+      try{ needMeasure=needMeasure||(typeof chVirtState!=='undefined'&&!chVirtState.cols); }catch(e){}
+      if(!needMeasure) return orig.apply(this,arguments);
+      pendingArgs=[true];
+      if(!timer) timer=setTimeout(flush,Math.max(60,transUntil-now()+30));
+    };
+    w.__umitLean=true;
+    window.chVirtRenderNow=w;
+    return true;
+  }
+  /* Profil kaydı gibi başka sarmalayıcılar yüklendikten sonra en dışa tak */
+  if(!install()) document.addEventListener('DOMContentLoaded',install);
+  window.addEventListener('load',function(){ setTimeout(install,0); });
+  window.umitLeanFsInfo=function(){ return {pending:!!pendingArgs,transMs:Math.max(0,transUntil-now())}; };
+})();
+</script>
 </body>
 </html>
- 
