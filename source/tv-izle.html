@@ -25818,6 +25818,54 @@ function runNativeHlsLastResort(finalRawUrl,opts){
   vid.oncanplay=()=>{showSpin(false);setStatus((channels[curIdx]?.name||''),'ok');hideControls();setFit(curFit);};
 }
 
+/* [fix: "bizim playerda açılmıyor, harici playerda açılıyor" — loglarda HTTP 200 + manifestParsingError "no EXTM3U delimiter"]
+   hls.js 1.x manifest gövdesi KESİNLİKLE '#EXTM3U' ile başlamıyorsa (başta BOM / boşluk / satır başı / yorum, ya da gövdenin tek satır URL ya da
+   JSON ({"url":...}) olması) fatal hata verir; VLC/ExoPlayer gibi harici playerlar bunu tolere eder. Bu yükleyici hls.js'in varsayılan
+   yükleyicisini sarar ve yalnızca metin (playlist) yanıtlarını, hls.js'e vermeden önce düzeltir:
+     1) '#EXTM3U' gövdenin içinde bir yerdeyse → öncesi kırpılır (BOM/boşluk/çöp)
+     2) gövde tek bir URL / JSON / HTML içinde URL taşıyorsa → o URL'ye işaret eden sahte master playlist üretilir (hls.js yönlendirmeyi izler)
+     3) hiçbiri değilse → gövdenin ilk 160 karakteri debug loguna yazılır (teşhis) ve yanıt aynen bırakılır. */
+function umitFixPlaylistBody(txt,ctxUrl){
+  if(typeof txt!=='string') return txt;
+  if(txt.indexOf('#EXTM3U')===0) return txt;
+  const i=txt.indexOf('#EXTM3U');
+  if(i>0){
+    try{ vodDebugLog('m3u8 gövdesi temizlendi (başta '+i+' bayt çöp/BOM)','warn'); }catch(_){}
+    return txt.slice(i);
+  }
+  const flat=txt.replace(/^﻿/,'').replace(/\\\//g,'/');
+  let u=null, m=flat.match(/https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*/i);
+  if(m) u=m[0];
+  if(!u){
+    const one=flat.trim();
+    if(/^https?:\/\/[^\s"'<>]+$/i.test(one)) u=one;
+    else if(one.charAt(0)==='{'||one.charAt(0)==='['){ m=flat.match(/"(?:url|stream|link|src|source|hls|m3u8|playlist)[a-z_]*"\s*:\s*"(https?:\/\/[^"]+)"/i); if(m) u=m[1]; }
+  }
+  if(u && u!==ctxUrl){
+    try{ vodDebugLog('manifest gövdesi URL taşıyor → yönlendiriliyor: '+u.slice(0,160),'warn'); }catch(_){}
+    return '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\n'+u+'\n';
+  }
+  try{ vodDebugLog('manifest gövdesi çözülemedi ('+txt.length+' bayt): '+txt.replace(/[\r\n\t]+/g,' ').slice(0,160),'error'); }catch(_){}
+  return txt;
+}
+function umitSafePlaylistLoader(){
+  try{
+    const Base=(typeof Hls!=='undefined'&&Hls.DefaultConfig&&Hls.DefaultConfig.loader)||null;
+    if(!Base) return null;
+    return class UmitSafeLoader extends Base{
+      load(context,config,callbacks){
+        if(!context || context.responseType==='arraybuffer' || context.frag) return super.load(context,config,callbacks);
+        const orig=callbacks.onSuccess;
+        const cb=Object.assign({},callbacks,{onSuccess:function(resp,stats,ctx,nd){
+          try{ if(resp && typeof resp.data==='string') resp.data=umitFixPlaylistBody(resp.data,(ctx&&ctx.url)||context.url); }catch(e){}
+          return orig.call(this,resp,stats,ctx,nd);
+        }});
+        return super.load(context,config,cb);
+      }
+    };
+  }catch(e){ return null; }
+}
+
 function wrapRawTsAsHlsPlaylist(tsUrl){
   const playlist =
     '#EXTM3U\n'+
@@ -26374,10 +26422,12 @@ function streamLoadImmediate(rawUrl){
     const _liteDev=(function(){ const c=document.documentElement.classList; return c.contains('umit-lite')||c.contains('perf-lite')||c.contains('tv-device')||!!window.__umitLowEnd; })();
     /* [istek: "yayın akışı takılıyor, kesilmeden devam etsin"] Vavoo/kool (hls-only) için dayanıklı profil: canlı uçtan daha geride (6 segment) durup
        daha geniş tampon biriktirir, segment/playlist zaman aşımları ve yeniden deneme sayısı artırıldı, tampon boşluklarını daha toleranslı geçer. */
+    const _safeLdr=umitSafePlaylistLoader();   /* BOM/boşluk/URL/JSON gövdeli manifestleri hls.js'e vermeden düzeltir (bkz. umitFixPlaylistBody) */
     hls=new Hls({
       // ── Temel ──
       enableWorker:true,
       lowLatencyMode:false,
+      loader:_safeLdr||Hls.DefaultConfig.loader,
 
       // ── Canlı yayın senkronu (ExoPlayer LiveConfiguration karşılığı) ──
       // ExoPlayer varsayılan live window: 3 segment (liveSyncDurationCount)
