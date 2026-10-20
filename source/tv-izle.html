@@ -3120,7 +3120,13 @@ window.__umitPatchHlsLite=function(){
     try{ if(/^https?:\/\/\d+\.\d+\.\d+\.\d+(:\d+)?\/sunshine\//i.test(String(u||''))) return true; }catch(e){}
     try{ var h=/^https?:\/\/([^\/?#:]+)/i.exec(String(u||'')); if(!h) return false; h=h[1].toLowerCase();
       var L=window.UMIT_NOPROXY_HOSTS||[]; for(var i=0;i<L.length;i++){ if(h===L[i]||h.slice(-(L[i].length+1))==='.'+L[i]) return true; } }catch(e){}
+    /* [fix: "Kablo yayınlarda harici playera yönlendiriyor"] kablo*.workers.dev (kablotv, kablotv2, kabloxx…) hepsi kendi CORS'lu proxy'si olan KabloNet worker'ları:
+       listede tek tek yazılı olmasalar da ikinci proxy zincirine (→ 1042 / token bozulması → hata → "Cihazda Aç") sokulmaz */
+    try{ if(window.umitIsKabloUrl&&window.umitIsKabloUrl(u)) return true; }catch(e){}
     return false;
+  };
+  window.umitIsKabloUrl=function(u){
+    try{ return /^https?:\/\/kablo[^\/?#:]*\.workers\.dev(?=[\/?#:]|$)/i.test(String(u||'')); }catch(e){ return false; }
   };
   var NEED={};              /* origin -> hatırlanan proxy anahtarı (xr|p1|p3|p2|vc) */
   var NEEDN=0;
@@ -23215,6 +23221,15 @@ function copyVodDebugLog(){
 
 let fmtModalUrl='';
 function showExternalPlayerHint(url,reason){
+  /* [fix: "Kablo yayınlarda harici playera yönlendiriyor"] Canlıda KabloNet worker yayınları için otomatik "Cihazda Aç" penceresi hiç açılmaz
+     (kullanıcı isterse oynatıcıdaki "Harici Oynatıcı" butonuyla yine açabilir). HEVC (görüntü çözülemiyor) istisna: orada harici oynatıcı gerçekten tek çare. */
+  try{
+    if(reason!=='hevc' && typeof mediaMode!=='undefined' && mediaMode==='live' && window.umitIsKabloUrl
+       && (window.umitIsKabloUrl(url) || window.umitIsKabloUrl((typeof channels!=='undefined'&&channels[curIdx]&&channels[curIdx].url)||''))){
+      try{ showSpin(false); }catch(_){}
+      return;
+    }
+  }catch(_){}
   /* [fix: "playerda yayını izlerken birden harici playera yönlendiriyor"] Geçici bir video hatası/zamanlayıcı canlı yayın sağlıklı
      oynarken bile tam ekran "Cihazda Aç" penceresini açıp odağı ona veriyordu; kumandada OK'a basınca intent:// ile harici oynatıcıya
      atıyordu. Canlıda: yayın şu an sağlıklı oynuyorsa hiç açılmaz; değilse 3,5 sn beklenir, o sürede toparlandıysa açılmaz. */
@@ -26606,6 +26621,7 @@ function streamLoadImmediate(rawUrl){
      tükenince TS-wrap → Shaka zincirine geçilir. */
   const _liveTried=new Set();
   let _liveRestartTries=0;   /* startHls çağrıları arasında kalıcı: aynı adreste yerinde yeniden başlatma hakkı */
+  let _kbTries=0;            /* Kablo worker yayınları: aynı adreste (taze token'la) yeniden deneme hakkı */
   // [fix: Xtream canlı yayın Store (https) içine gömülüyken açılmıyor] http:// yayın https
   // sayfada mixed-content ile engellenir, proxy'ler de çoğu panelden 401/403 alır. Panel
   // https_port bildiriyorsa (xtServerInfo) ilk deneme tarayıcının KENDİ IP'sinden https://.
@@ -27049,6 +27065,27 @@ function streamLoadImmediate(rawUrl){
           return;
         }
       }
+      /* [fix: "Kablo yayınlarda harici playera yönlendiriyor"] KabloNet worker yayını (kablo*.workers.dev) hls.js'te fatal hata verince eskiden
+         genel yedek zincire (TS-wrap → mpegts.js → native → "Cihazda Aç" modalı) düşülüyordu. Worker zaten m3u8 verdiği için bu motorların hiçbiri
+         yardımcı olamıyor, sadece birkaç saniye bekletip harici oynatıcı ekranını açıyordu. Artık: aynı adres baştan 3 kez (artan beklemeyle)
+         denenir — /live/<uid>.m3u8 her denemede taze token çözer — olmazsa harici oynatıcıya GİTMEDEN "Yayın açılamadı" yazılır. */
+      try{
+        if(window.umitIsKabloUrl&&window.umitIsKabloUrl(rawUrl)){
+          const _kc=(d.response&&d.response.code!=null)?d.response.code:'?';
+          try{ window.__lastHlsErr={details:d.details,code:_kc,url:(d.frag&&d.frag.url)||d.url||streamUrl,at:Date.now()}; }catch(e){}
+          try{ console.error('HLS hatası (Kablo): details='+d.details+' | HTTP='+_kc+' | deneme='+(_kbTries+1)+'/4'); }catch(e){}
+          try{ hls.destroy(); }catch(e){} hls=null;
+          if(_kbTries<3){
+            _kbTries++;
+            const _kn=_kbTries;
+            setStatus('Bağlantı yenileniyor...','buf'); try{ showSpin(true); }catch(e){}
+            setTimeout(()=>{ try{ if(mediaMode==='live' && window.__umitLastLiveUrl===rawUrl && !hls) startHls(streamUrl); }catch(e){} },700*_kn);
+          }else{
+            showSpin(false); setStatus('Yayın açılamadı'+(_kc!=='?'?' (HTTP '+_kc+')':''),'err');
+          }
+          return;
+        }
+      }catch(e){}
       if(fallbackDone)return;
       fallbackDone=true;
       try{ if(_xtHttps && streamUrl===_xtHttps){ window.__xtHttpsBad=window.__xtHttpsBad||{}; window.__xtHttpsBad[new URL(streamUrl).hostname]=Date.now(); vodDebugLog('CANLI: https_port çalışmıyor → 30 dk atlanacak: '+new URL(streamUrl).host,'warn'); } }catch(_){}
