@@ -27815,7 +27815,42 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         await umitAfterLink(res.user || user, 'E-posta bağlandı. Doğrulama maili gönderildi; mailindeki linke basıp doğrula.');
       } catch (e) { alert(umitLinkErrMsg(e)); }
     }
+    // [güvenlik] Bot, kodu alınca bağlantıyı HEMEN kurmaz: burada e-posta hesabının sahibine "Bu Telegram'ı sen mi bağlıyorsun?"
+    // diye sorulur. Onaylamazsa (ya da bu isteği o başlatmadıysa) bağlantı kurulmaz.
+    async function umitTgCall(action, extra) {
+      const u = firebaseAuth && firebaseAuth.currentUser;
+      if (!u) return null;
+      const idToken = await u.getIdToken();
+      const r = await fetch(FORUM_PUSH_WORKER_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ action, idToken }, extra || {})) });
+      return r.json().catch(() => null);
+    }
+    function umitTgStopPolling() { if (window.__umitTgPoll) { clearInterval(window.__umitTgPoll); window.__umitTgPoll = null; } }
+    function umitTgStartPolling() {
+      umitTgStopPolling();
+      let n = 0;
+      window.__umitTgPoll = setInterval(async () => {
+        if (++n > 160) { umitTgStopPolling(); return; }
+        if (document.hidden || window.__umitTgAsking) return;
+        let d = null;
+        try { d = await umitTgCall('getTgLinkPending'); } catch (e) { return; }
+        if (!d || !d.ok || !d.pending) return;
+        window.__umitTgAsking = true;
+        try {
+          const pd = d.pending;
+          const who = (pd.name || 'Bilinmeyen') + (pd.username ? ' (@' + pd.username + ')' : '');
+          const ok = confirm('Telegram bağlantı isteği:\n\n' + who + '\n\nBu Telegram hesabını bu üyeliğe SEN mi bağlıyorsun?' +
+            (pd.transfer ? '\n\n⚠️ Telegram girişin bu hesaba taşınacak; eski Telegram-only hesaba giremezsin.' : '') +
+            '\n\nSen başlatmadıysan İptal\'e bas.');
+          const res = await umitTgCall('answerTgLink', { approve: !!ok });
+          umitTgStopPolling();
+          if (ok && res && res.ok) { alert('Telegram hesabın bağlandı.'); try { location.reload(); } catch (e) {} }
+          else if (ok) { alert('Bağlanamadı: ' + ((res && res.error) || 'hata') + (res && res.error === 'NOT_IN_GROUP' ? ' (Telegram grubuna katılmalısın)' : '')); }
+        } catch (e) {}
+        window.__umitTgAsking = false;
+      }, 4000);
+    }
     async function umitOpenTelegramLink() {
+      try { umitTgStartPolling(); } catch (e) {}
       try {
         const idToken = await firebaseAuth.currentUser.getIdToken();
         const r = await fetch(FORUM_PUSH_WORKER_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'createTgLink', idToken }) });
@@ -27876,6 +27911,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return { ok: false, error: lastErr };
     }
     async function umitFillTelegramBox(uid, force) {
+      try { umitTgStartPolling(); } catch (e) {}
       const cached = force ? null : umitTgCachedCode(uid);
       if (cached) { umitTgShowCode(cached); return; }
       if (!window.__umitTgInflight) {
