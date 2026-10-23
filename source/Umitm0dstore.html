@@ -28529,6 +28529,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       umitDevBlockPersist(cur);                  // cihaz ID'si (IndexedDB) + sunucu kaydı
     }
+    // Cihazdaki engel işareti bayatsa (işaretteki üyenin engelini admin kaldırdıysa) siler.
+    // Worker 'checkBlockedUid' yalnızca o üyenin hâlâ banlı/erişimi kapalı olup olmadığını söyler;
+    // hâlâ engelliyse işaret kalır (yeni hesapla engel aşma korunur).
+    let __umitDevVerifyBusy = false;
+    async function umitDevBlockVerifyStale(fu) {
+      try {
+        if (__umitDevVerifyBusy || !fu) return;
+        if (typeof FORUM_PUSH_WORKER_URL === 'undefined' || !FORUM_PUSH_WORKER_URL) return;
+        let last = 0; try { last = Number(sessionStorage.getItem('umitDevVerifyAt') || 0); } catch (e) {}
+        if (Date.now() - last < 15000) return;
+        __umitDevVerifyBusy = true;
+        try { sessionStorage.setItem('umitDevVerifyAt', String(Date.now())); } catch (e) {}
+        const res = await fetch(FORUM_PUSH_WORKER_URL, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'checkBlockedUid', uid: fu })
+        });
+        const d = await res.json().catch(() => null);
+        if (d && d.ok && d.blocked === false) {
+          umitDevBlockClear();
+          try { await umitDevBlockForget(); } catch (e) {}
+          try { localStorage.removeItem('umitDevChkOk'); } catch (e) {}
+          location.reload();
+        }
+      } catch (e) {} finally { __umitDevVerifyBusy = false; }
+    }
     function umitDevBlockClear() {
       try { localStorage.removeItem('umitmodDevBlock'); } catch (e) {}
       try { document.cookie = 'umitmodDevBlock=; max-age=0; path=/; SameSite=Lax'; } catch (e) {}
@@ -28674,7 +28699,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (fu && u && u.email === ADMIN_EMAIL) { umitDevBlockClear(); }
         else if (fu && u && u.uid && u.email !== ADMIN_EMAIL && !(val && val.banned === true) && !accessOnly) {
           if (fu === u.uid) umitDevBlockClear();   // engellenen hesap, engeli kalkmış halde geri döndü
-          else accessOnly = true;                   // aynı cihazdan başka hesapla giriş: cihaz engelli
+          else { accessOnly = true; try { umitDevBlockVerifyStale(fu); } catch (e) {} }  // aynı cihazdan başka hesapla giriş: cihaz engelli (engel hâlâ geçerli mi kontrol edilir)
         }
       } catch (e) {}
       window.__umitAccessOnly = accessOnly;
@@ -28705,6 +28730,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         try { sessionStorage.setItem('umitAccessRecheck', '1'); } catch (e) {}
         location.reload();
       });
+      try { umitDevBlockVerifyStale(umitDevBlockUid()); } catch (e) {}
       window.__umitAccessLocked = true;
       document.body.classList.add('umitAccessLocked');
       umitAccessStopEverything();
