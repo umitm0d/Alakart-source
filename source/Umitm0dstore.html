@@ -27756,6 +27756,65 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <div style="color:#6a6a78; font-size:10.5px; margin-top:6px;">Buton açılmazsa bu kodu botuna elle yaz.</div>
       </div>`;
     }
+    // [istek] Telegram ile giriş yapan (e-postasız) üye, aynı hesaba Gmail / e-posta bağlayabilsin. Firebase linkWithCredential:
+    // uid DEĞİŞMEZ, mevcut hesap/Telegram bağlantısı/üyelik korunur; sadece giriş yöntemi eklenir.
+    function umitLinkErrMsg(e) {
+      const c = (e && e.code) || '';
+      if (c === 'auth/credential-already-in-use' || c === 'auth/email-already-in-use')
+        return 'Bu Gmail/e-posta zaten başka bir üyeliğe ait. O hesapla giriş yapıp "Telegram hesabını bağla" ile Telegram\'ı o hesaba bağlayabilirsin.';
+      if (c === 'auth/provider-already-linked') return 'Bu hesaba zaten bir e-posta bağlı.';
+      if (c === 'auth/weak-password') return 'Şifre en az 6 karakter olmalı.';
+      if (c === 'auth/invalid-email') return 'Geçersiz e-posta adresi.';
+      if (c === 'auth/requires-recent-login') return 'Güvenlik için çıkış yapıp Telegram ile tekrar girdikten sonra dene.';
+      return 'Bağlanamadı: ' + ((e && (e.message || e.code)) || 'bilinmeyen hata');
+    }
+    async function umitAfterLink(user, msg) {
+      try { if (user && user.email) await firebaseDB.ref('users/' + user.uid + '/email').set(String(user.email).slice(0, 100)); } catch (e) {}
+      alert(msg);
+      try { location.reload(); } catch (e) {}
+    }
+    async function umitLinkGoogle() {
+      const user = firebaseAuth && firebaseAuth.currentUser;
+      if (!user) { alert('Önce giriş yapmalısın.'); return; }
+      try {
+        let res = null;
+        const validId = typeof GOOGLE_WEB_CLIENT_ID === 'string' && GOOGLE_WEB_CLIENT_ID.indexOf('.apps.googleusercontent.com') > 0;
+        if (validId) {
+          try {
+            await loadGisScript();
+            const accessToken = await new Promise((resolve, reject) => {
+              const client = google.accounts.oauth2.initTokenClient({
+                client_id: GOOGLE_WEB_CLIENT_ID, scope: 'openid email profile',
+                callback: (r) => (r && r.access_token) ? resolve(r.access_token) : reject(new Error('gis-nontoken')),
+                error_callback: (err) => reject(new Error(err && err.type === 'popup_closed' ? 'gis-closed' : 'gis-error'))
+              });
+              client.requestAccessToken({ prompt: 'select_account' });
+            });
+            res = await user.linkWithCredential(firebase.auth.GoogleAuthProvider.credential(null, accessToken));
+          } catch (e) {
+            if (e && e.message === 'gis-closed') return;
+            if (e && e.code) throw e;
+            res = null;
+          }
+        }
+        if (!res) res = await user.linkWithPopup(new firebase.auth.GoogleAuthProvider());
+        await umitAfterLink(res.user || user, 'Gmail hesabın bağlandı. Artık Gmail ile de girebilirsin.');
+      } catch (e) { alert(umitLinkErrMsg(e)); }
+    }
+    async function umitLinkEmail() {
+      const user = firebaseAuth && firebaseAuth.currentUser;
+      if (!user) { alert('Önce giriş yapmalısın.'); return; }
+      const email = (prompt('Bağlanacak e-posta adresin:') || '').trim();
+      if (!email) return;
+      const pw = prompt('Bu e-posta için bir şifre belirle (en az 6 karakter):') || '';
+      if (!pw) return;
+      try {
+        try { firebaseAuth.languageCode = 'tr'; } catch (e) {}
+        const res = await user.linkWithCredential(firebase.auth.EmailAuthProvider.credential(email, pw));
+        try { await (res.user || user).sendEmailVerification(); } catch (e) {}
+        await umitAfterLink(res.user || user, 'E-posta bağlandı. Doğrulama maili gönderildi; mailindeki linke basıp doğrula.');
+      } catch (e) { alert(umitLinkErrMsg(e)); }
+    }
     async function umitOpenTelegramLink() {
       try {
         const idToken = await firebaseAuth.currentUser.getIdToken();
@@ -32922,6 +32981,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div style="color:#6a6a78; font-size:10.5px; margin-top:4px;">Bu ID herkese açık — sadece profilini bulmak için kullanılır, TV girişi için tek başına yeterli değildir.</div>
         </div>
         ${(userData.telegram && userData.telegram.id) ? `<div style="display:flex; align-items:center; gap:8px; background:rgba(42,171,238,0.08); border:1px solid rgba(42,171,238,0.3); border-radius:12px; padding:10px 12px;"><i class="fab fa-telegram" style="color:#2aabee; font-size:18px;"></i><span style="color:var(--text); font-size:13px;">Telegram: <b>${escapeHtml(userData.telegram.name || '')}</b>${userData.telegram.username ? ' <span style="color:#8a8a98;">@' + escapeHtml(userData.telegram.username) + '</span>' : ''}</span></div>` : `<button type="button" onclick="umitOpenTelegramLink()" style="display:flex; align-items:center; justify-content:center; gap:8px; width:100%; background:rgba(42,171,238,0.12); border:1px solid rgba(42,171,238,0.35); color:#2aabee; border-radius:12px; padding:10px 12px; font-size:13px; font-weight:700; cursor:pointer;"><i class="fab fa-telegram"></i> Telegram hesabını bağla</button>`}
+        ${(firebaseAuth && firebaseAuth.currentUser && !firebaseAuth.currentUser.email) ? `<div style="background:rgba(255,176,32,0.08); border:1px solid rgba(255,176,32,0.3); border-radius:12px; padding:10px 12px;">
+          <div style="color:#ffb020; font-size:12px; font-weight:700; margin-bottom:4px;"><i class="fas fa-envelope"></i> E-posta / Gmail bağla</div>
+          <div style="color:var(--text); font-size:12px; line-height:1.45; margin-bottom:8px;">Telegram ile girdin. Gmail veya e-postanı bu hesaba bağla; böylece aynı hesapla hem Telegram'dan hem Gmail/e-posta ile girebilirsin.</div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" onclick="umitLinkGoogle()" style="flex:1; min-width:130px; background:rgba(234,67,53,0.14); border:1px solid rgba(234,67,53,0.4); color:#ff7a6b; border-radius:10px; padding:9px; font-size:12.5px; font-weight:700; cursor:pointer;"><i class="fab fa-google"></i> Gmail bağla</button>
+            <button type="button" onclick="umitLinkEmail()" style="flex:1; min-width:130px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.18); color:var(--text); border-radius:10px; padding:9px; font-size:12.5px; font-weight:700; cursor:pointer;"><i class="fas fa-at"></i> E-posta + şifre</button>
+          </div>
+        </div>` : ''}
         <div style="background:rgba(79,168,255,0.06); border:1px solid rgba(79,168,255,0.2); border-radius:12px; padding:12px;">
           <div style="color:#8a8a98; font-size:11.5px; margin-bottom:6px;"><i class="fas fa-tv"></i> TV / Kod ile Giriş</div>
           <div id="profileTvPinDisplay" style="display:none; align-items:center; gap:10px; background:rgba(255,255,255,0.05); border-radius:10px; padding:10px; margin-bottom:8px;">
