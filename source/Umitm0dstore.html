@@ -27745,11 +27745,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     const TELEGRAM_REQUIRED = true;
     function umitTelegramBoxHtml() {
       const ok = TELEGRAM_BOT_USERNAME.indexOf('__') !== 0;
+      let __c0 = null;
+      try { __c0 = umitTgCachedCode(firebaseAuth.currentUser && firebaseAuth.currentUser.uid); } catch (e) {}
       return `<div id="umitTgBox" style="margin-top:14px; background:rgba(42,171,238,0.10); border:1px solid rgba(42,171,238,0.35); border-radius:12px; padding:12px; text-align:left;">
         <div style="color:#2aabee; font-size:12px; font-weight:700; margin-bottom:6px;"><i class="fab fa-telegram"></i> Telegram grubuyla otomatik onay</div>
         <div style="color:var(--text); font-size:12.5px; line-height:1.5;">Telegram grubumuzda üyeysen onayı beklemeden otomatik alırsın. Aşağıdaki butona bas, açılan sohbette <b>Başlat</b>'a dokun.</div>
-        <div style="color:#8a8a98; font-size:11.5px; margin-top:6px;">Doğrulama kodun (10 dk geçerli): <b id="umitTgMemberId" style="color:var(--text); user-select:all;">...</b></div>
-        ${ok ? `<a id="umitTgLink" href="https://t.me/${TELEGRAM_BOT_USERNAME}" target="_blank" rel="noopener" style="display:flex; align-items:center; justify-content:center; gap:8px; margin-top:10px; background:rgba(42,171,238,0.18); border:1px solid rgba(42,171,238,0.45); color:#2aabee; border-radius:10px; padding:10px; font-size:13px; font-weight:700; text-decoration:none;"><i class="fab fa-telegram"></i> Telegram'da Doğrula</a>` : ''}
+        <div style="color:#8a8a98; font-size:11.5px; margin-top:6px;">Doğrulama kodun (10 dk geçerli): <b id="umitTgMemberId" style="color:var(--text); user-select:all;">${__c0 || '...'}</b></div>
+        ${ok ? `<a id="umitTgLink" href="https://t.me/${TELEGRAM_BOT_USERNAME}${__c0 ? '?start=' + __c0 : ''}" target="_blank" rel="noopener" style="display:flex; align-items:center; justify-content:center; gap:8px; margin-top:10px; background:rgba(42,171,238,0.18); border:1px solid rgba(42,171,238,0.45); color:#2aabee; border-radius:10px; padding:10px; font-size:13px; font-weight:700; text-decoration:none;"><i class="fab fa-telegram"></i> Telegram'da Doğrula</a>` : ''}
         <div style="color:#6a6a78; font-size:10.5px; margin-top:6px;">Buton açılmazsa bu kodu botuna elle yaz.</div>
       </div>`;
     }
@@ -27762,20 +27764,66 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         window.open('https://t.me/' + TELEGRAM_BOT_USERNAME + '?start=' + encodeURIComponent(d.code), '_blank');
       } catch (e) { alert('Telegram bağlantısı başlatılamadı.'); }
     }
-    async function umitFillTelegramBox(uid) {
+    // [fix: "Doğrulama kodu çıkmıyor / hemen kayboluyor"] Kod artık uid bazlı önbelleğe alınır (10 dk'lık geçerlilik
+    // süresince aynı kod kullanılır), eşzamanlı çağrılar tek istekte birleştirilir, kutu yeniden çizilince kod anında
+    // geri yazılır ve hata olursa 3 kez otomatik denenir; yine olmazsa koda dokunarak elle yeniden denenir.
+    function umitTgCachedCode(uid) {
       try {
-        const idToken = await firebaseAuth.currentUser.getIdToken();
-        const r = await fetch(FORUM_PUSH_WORKER_URL, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'createTgLink', idToken })
-        });
-        const d = await r.json();
-        const el = document.getElementById('umitTgMemberId');
-        if (!d || !d.ok || !d.code) { if (el) el.textContent = 'alınamadı, sayfayı yenile'; return; }
-        if (el) el.textContent = d.code;
-        const a = document.getElementById('umitTgLink');
-        if (a) a.href = 'https://t.me/' + TELEGRAM_BOT_USERNAME + '?start=' + encodeURIComponent(d.code);
+        const m = window.__umitTgMem;
+        if (m && m.uid === uid && m.exp > Date.now() + 30000) return m.code;
       } catch (e) {}
+      try {
+        const o = JSON.parse(sessionStorage.getItem('umitTgLinkCode') || 'null');
+        if (o && o.uid === uid && o.exp > Date.now() + 30000) return o.code;
+      } catch (e) {}
+      return null;
+    }
+    function umitTgStoreCode(uid, code) {
+      const o = { uid, code, exp: Date.now() + 9 * 60 * 1000 };
+      window.__umitTgMem = o;
+      try { sessionStorage.setItem('umitTgLinkCode', JSON.stringify(o)); } catch (e) {}
+    }
+    function umitTgShowCode(code) {
+      const el = document.getElementById('umitTgMemberId');
+      if (el) { el.textContent = code; el.onclick = null; el.style.cursor = ''; }
+      const a = document.getElementById('umitTgLink');
+      if (a) a.href = 'https://t.me/' + TELEGRAM_BOT_USERNAME + '?start=' + encodeURIComponent(code);
+    }
+    function umitTgShowError(uid, msg) {
+      const el = document.getElementById('umitTgMemberId');
+      if (!el) return;
+      el.textContent = (msg || 'alınamadı') + ' — tekrar dene (dokun)';
+      el.style.cursor = 'pointer';
+      el.onclick = () => { el.textContent = '...'; umitFillTelegramBox(uid, true); };
+    }
+    async function umitFetchTgCode() {
+      let lastErr = 'alınamadı';
+      for (let i = 0; i < 3; i++) {
+        try {
+          const u = firebaseAuth.currentUser;
+          if (!u) { lastErr = 'oturum yok'; break; }
+          const idToken = await u.getIdToken(i > 0);
+          const r = await fetch(FORUM_PUSH_WORKER_URL, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'createTgLink', idToken })
+          });
+          const d = await r.json().catch(() => null);
+          if (d && d.ok && d.code) return { ok: true, code: d.code };
+          lastErr = (d && d.error) ? String(d.error).slice(0, 60) : ('HTTP ' + r.status);
+        } catch (e) { lastErr = 'bağlantı hatası'; }
+        await new Promise(res => setTimeout(res, 1200 * (i + 1)));
+      }
+      return { ok: false, error: lastErr };
+    }
+    async function umitFillTelegramBox(uid, force) {
+      const cached = force ? null : umitTgCachedCode(uid);
+      if (cached) { umitTgShowCode(cached); return; }
+      if (!window.__umitTgInflight) {
+        window.__umitTgInflight = umitFetchTgCode().finally(() => { window.__umitTgInflight = null; });
+      }
+      const res = await window.__umitTgInflight;
+      if (res && res.ok) { umitTgStoreCode(uid, res.code); umitTgShowCode(res.code); }
+      else umitTgShowError(uid, res && res.error);
     }
     function openEmailFormForMobile() {
       const form = document.getElementById('authGateEmailForm');
