@@ -10397,6 +10397,8 @@ body.low-perf .alarm-text {
        runDiscoveryStep() artık TV'de JS tarafında hiç açılmıyor, ama olası bir
        gösterim isteğine karşı (ör. ileride kod değişir de unutulursa) kesin
        bir CSS kilidi olarak da display:none !important bırakıyoruz. */
+    /* "Nereden keşfettin" penceresi kaldırıldı: her koşulda gizli */
+    #discoverySourceOverlay { display: none !important; }
     html.tv-device #discoverySourceOverlay {
       display: none !important;
     }
@@ -33766,7 +33768,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
 
     // ---------- Telegram ile giriş (grup üyeliği doğrulanır, hesap otomatik açılır/onaylanır) ----------
+    // Oturum kodu localStorage'da saklanır: kullanıcı Telegram'a geçerken sayfa arka planda donsa ya da
+    // yeniden yüklense bile geri dönünce yoklama kaldığı yerden devam eder.
     let tgLoginPollTimer = null;
+    let tgLoginBusy = false;
     function tgLoginStopPolling() { if (tgLoginPollTimer) { clearInterval(tgLoginPollTimer); tgLoginPollTimer = null; } }
     function tgLoginMsg(text, color) {
       const el = document.getElementById('authGateError');
@@ -33775,12 +33780,61 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       el.textContent = text;
       el.style.display = 'block';
     }
+    function tgLoginSaved() {
+      try { const v = JSON.parse(localStorage.getItem('umitTgLogin') || 'null'); if (v && v.code && Date.now() - v.at < 10 * 60 * 1000) return v; } catch (e) {}
+      return null;
+    }
+    function tgLoginClear() { try { localStorage.removeItem('umitTgLogin'); } catch (e) {} }
+    async function tgLoginCheckOnce(code) {
+      if (tgLoginBusy) return;
+      tgLoginBusy = true;
+      try {
+        const rr = await fetch(FORUM_PUSH_WORKER_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'tgLoginCheck', code }) });
+        if (rr.status === 410) { tgLoginStopPolling(); tgLoginClear(); tgLoginMsg('Süre doldu. Tekrar dene.'); return; }
+        if (!rr.ok) return; // 429/ağ sorunu: sonraki yoklamada tekrar dene
+        const dd = await rr.json();
+        if (dd.status === 'approved' && dd.token) {
+          tgLoginStopPolling(); tgLoginClear();
+          tgLoginMsg('Doğrulandı, giriş yapılıyor...', '#00ff88');
+          try {
+            await firebaseAuth.signInWithCustomToken(dd.token);
+          } catch (e) {
+            console.error('Telegram girişi (custom token) başarısız:', e);
+            tgLoginMsg('Giriş tamamlanamadı: ' + (e && (e.code || e.message) ? (e.code || e.message) : e));
+          }
+        } else if (dd.status === 'denied') {
+          tgLoginStopPolling(); tgLoginClear();
+          tgLoginMsg(dd.reason === 'BANNED' ? 'Bu hesap için giriş yapılamıyor.' : 'Giriş reddedildi.');
+        }
+      } catch (e) { /* ağ hatası: bir sonraki yoklamada tekrar denenir */ }
+      finally { tgLoginBusy = false; }
+    }
+    function tgLoginStartPolling(code) {
+      tgLoginStopPolling();
+      tgLoginCheckOnce(code);
+      tgLoginPollTimer = setInterval(() => {
+        const sv = tgLoginSaved();
+        if (!sv || sv.code !== code) { tgLoginStopPolling(); return; }
+        tgLoginCheckOnce(code);
+      }, 2000);
+    }
+    function tgLoginResume() {
+      if (currentUser) return;
+      const sv = tgLoginSaved();
+      if (!sv || !firebaseAuth) return;
+      tgLoginMsg('Telegram doğrulaması kontrol ediliyor...', '#2aabee');
+      tgLoginStartPolling(sv.code);
+    }
+    // Sayfaya/uygulamaya geri dönülünce hemen kontrol et; ayrıca sayfa açılışında kayıtlı oturumu sürdür.
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) tgLoginResume(); });
+    window.addEventListener('focus', () => { tgLoginResume(); });
+    setTimeout(tgLoginResume, 1500);
     document.getElementById('authGateTgLoginBtn')?.addEventListener('click', async () => {
       if (!firebaseAuth) { tgLoginMsg('Bağlantı hazır değil, birkaç saniye sonra tekrar dene.'); return; }
       if (TELEGRAM_BOT_USERNAME.indexOf('__') === 0) { tgLoginMsg('Telegram girişi şu an hazır değil.'); return; }
       tgLoginStopPolling();
       const btn = document.getElementById('authGateTgLoginBtn');
-      // Popup engellenmesin diye sekmeyi tıklamayla eşzamanlı açıyoruz; adresi sonra dolduracağız.
+      // Popup engellenmesin diye yeni sekmeyi tıklamayla eşzamanlı açıyoruz; adresi sonra dolduracağız.
       let tab = null;
       try { tab = window.open('about:blank', '_blank'); } catch (e) {}
       try {
@@ -33789,26 +33843,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const r = await fetch(FORUM_PUSH_WORKER_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'tgLoginStart' }) });
         const d = await r.json();
         if (!d || !d.ok || !d.code) { try { tab && tab.close(); } catch (e) {} tgLoginMsg('Telegram girişi başlatılamadı. Biraz sonra tekrar dene.'); return; }
-        const url = 'https://t.me/' + TELEGRAM_BOT_USERNAME + '?start=' + encodeURIComponent(d.code);
-        if (tab) { try { tab.location.href = url; } catch (e) { window.location.href = url; } } else { window.location.href = url; }
-        tgLoginMsg('Telegram açılınca botta "Başlat"a bas. Burada otomatik giriş yapılacak...', '#2aabee');
-        const startedAt = Date.now();
-        tgLoginPollTimer = setInterval(async () => {
-          if (Date.now() - startedAt > 10 * 60 * 1000) { tgLoginStopPolling(); tgLoginMsg('Süre doldu. Tekrar dene.'); return; }
-          try {
-            const rr = await fetch(FORUM_PUSH_WORKER_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'tgLoginCheck', code: d.code }) });
-            const dd = await rr.json();
-            if (!dd || dd.ok === false) { if (rr.status === 410) { tgLoginStopPolling(); tgLoginMsg('Süre doldu. Tekrar dene.'); } return; }
-            if (dd.status === 'approved' && dd.token) {
-              tgLoginStopPolling();
-              tgLoginMsg('Doğrulandı, giriş yapılıyor...', '#00ff88');
-              await firebaseAuth.signInWithCustomToken(dd.token);
-            } else if (dd.status === 'denied') {
-              tgLoginStopPolling();
-              tgLoginMsg(dd.reason === 'BANNED' ? 'Bu hesap için giriş yapılamıyor.' : 'Giriş reddedildi.');
-            }
-          } catch (e) { /* ağ hatası: bir sonraki yoklamada tekrar denenir */ }
-        }, 2500);
+        try { localStorage.setItem('umitTgLogin', JSON.stringify({ code: d.code, at: Date.now() })); } catch (e) {}
+        tgLoginMsg('Telegram açılınca botta "Başlat"a bas, sonra buraya dön. Otomatik giriş yapılacak...', '#2aabee');
+        tgLoginStartPolling(d.code);
+        const tgUrl = 'https://t.me/' + TELEGRAM_BOT_USERNAME + '?start=' + encodeURIComponent(d.code);
+        if (tab) {
+          try { tab.location.href = tgUrl; } catch (e) { tab = null; }
+        }
+        if (!tab) {
+          // Yeni sekme açılamadıysa (popup engeli) tıklanabilir bağlantı göster; bu sayfa açık kalır.
+          const el = document.getElementById('authGateError');
+          if (el) { el.style.color = '#2aabee'; el.innerHTML = '<a href="' + tgUrl + '" target="_blank" rel="noopener" style="color:#2aabee; font-weight:700; text-decoration:underline;">Telegram\'ı aç</a> ve botta "Başlat"a bas. Sonra buraya dön.'; el.style.display = 'block'; }
+        }
       } catch (e) {
         try { tab && tab.close(); } catch (e2) {}
         tgLoginMsg('Telegram girişi başlatılamadı: ' + (e && e.message ? e.message : e));
