@@ -26826,6 +26826,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           console.warn('Auth persistence LOCAL ayarlanamadı (bazı TV WebView\'lerinde IndexedDB kısıtlı olabilir):', e && e.message);
         });
         handleGoogleRedirectResult();
+        handleGoogleHashReturn();
         try { umitDevBlockHydrate(); } catch (e) {}
         try { firebaseAuth.onIdTokenChanged(u => { if (u) umitAuthSaveBackup(u); }); } catch (e) {}
         firebaseAuth.onAuthStateChanged(async user => {
@@ -27708,6 +27709,49 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         document.head.appendChild(sc);
       });
     }
+    // [fix: mobil tarayıcıda (Opera vb.) GIS popup'ı yeni sekme olarak açılıp window.opener bağlantısı
+    // kopuyor ve accounts.google.com/gsi/transform beyaz ekranda kalıyor] Mobilde popup yerine
+    // tam sayfa yönlendirme (implicit flow) kullanılır; firebaseapp.com handler'ı yine kullanılmaz.
+    // Google Cloud Console > Credentials > Web client > "Authorized redirect URIs" listesine
+    // sitenin tam adresi (location.origin + location.pathname) eklenmeli.
+    const GOOGLE_MOBILE_REDIRECT = false;
+    function openEmailFormForMobile() {
+      const form = document.getElementById('authGateEmailForm');
+      if (form) form.style.display = 'flex';
+      const gateError = document.getElementById('authGateError');
+      if (gateError) {
+        gateError.style.color = '#ffb020';
+        gateError.textContent = 'Telefonda kayıt ve giriş e-posta ile yapılır. E-posta ve şifreni yazıp "Kayıt Ol" (hesabın varsa "Giriş Yap") butonuna bas.';
+        gateError.style.display = 'block';
+      }
+      try { (document.getElementById('authGateEmailInput') || form).scrollIntoView({ block: 'center' }); } catch (e) {}
+    }
+    function googleRedirectLogin() {
+      const state = Math.random().toString(36).slice(2) + Date.now();
+      localStorage.setItem('g_oauth_state', state);
+      const p = new URLSearchParams({
+        client_id: GOOGLE_WEB_CLIENT_ID,
+        redirect_uri: location.origin + location.pathname,
+        response_type: 'token',
+        scope: 'openid email profile',
+        prompt: 'select_account',
+        state
+      });
+      location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + p;
+    }
+
+    async function handleGoogleHashReturn() {
+      if (!location.hash.includes('access_token=') || !firebaseAuth) return;
+      const h = new URLSearchParams(location.hash.slice(1));
+      history.replaceState(null, '', location.pathname + location.search);
+      if (h.get('state') !== localStorage.getItem('g_oauth_state')) return;
+      localStorage.removeItem('g_oauth_state');
+      try {
+        await firebaseAuth.signInWithCredential(
+          firebase.auth.GoogleAuthProvider.credential(null, h.get('access_token')));
+      } catch (e) { alert('Giriş yapılamadı: ' + e.message); }
+    }
+
     async function signInWithGoogleGIS() {
       await loadGisScript();
       const accessToken = await new Promise((resolve, reject) => {
@@ -27734,7 +27778,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // [fix: Opera/Chromium'da "missing initial state" — firebaseapp.com handler popup'ı github.io'dan
       // bölümlenmiş storage yüzünden state'i bulamıyor] Web Client ID girilmişse Google Identity Services
       // (accounts.google.com, firebaseapp.com handler'ı hiç kullanılmaz) ile giriş yapılır.
-      if (typeof GOOGLE_WEB_CLIENT_ID === 'string' && GOOGLE_WEB_CLIENT_ID.indexOf('__') !== 0 && GOOGLE_WEB_CLIENT_ID.indexOf('.apps.googleusercontent.com') > 0) {
+      const validId = typeof GOOGLE_WEB_CLIENT_ID === 'string'
+        && GOOGLE_WEB_CLIENT_ID.indexOf('__') !== 0
+        && GOOGLE_WEB_CLIENT_ID.indexOf('.apps.googleusercontent.com') > 0;
+      if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+        // Mobil tarayıcılarda Google girişi beyaz ekranda kalıyordu: kayıt/giriş uygulama
+        // içindeki e-posta formundan yapılır. Google yönlendirmesini tekrar denemek için
+        // GOOGLE_MOBILE_REDIRECT = true yapılabilir (Cloud Console redirect URI ayarı gerekir).
+        if (validId && GOOGLE_MOBILE_REDIRECT) { googleRedirectLogin(); return; }
+        openEmailFormForMobile();
+        return;
+      }
+      if (validId) {
         try {
           await signInWithGoogleGIS();
           return;
@@ -33720,7 +33775,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const email = (emailInput?.value || '').trim();
       const password = passInput?.value || '';
 
-      if (gateError) gateError.style.display = 'none';
+      if (gateError) { gateError.style.display = 'none'; gateError.style.color = '#ff6b6b'; }
       if (!email || !password) {
         if (gateError) { gateError.textContent = 'E-posta ve şifre gerekli.'; gateError.style.display = 'block'; }
         return;
