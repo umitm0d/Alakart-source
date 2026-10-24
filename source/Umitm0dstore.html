@@ -37772,6 +37772,14 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // gerçek bir "kaydet" diyaloğu/indirme olarak çalışır.
     async function forceDownloadUrl(url, fileName) {
       try {
+        const _ua = (navigator.userAgent || '').toLowerCase();
+        if (_ua.includes('okhttp') || (_ua.includes('android') && _ua.includes('wv'))) {
+          const l = document.createElement('a');
+          l.href = url; l.download = fileName || 'dosya'; l.style.display = 'none';
+          document.body.appendChild(l); l.click();
+          setTimeout(function () { try { l.remove(); } catch (e) {} }, 800);
+          return true;
+        }
         const res = await fetch(url, { mode: 'cors' });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const blob = await res.blob();
@@ -55993,14 +56001,77 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return `<div class="forum-attach-list">${list.map((att, i) => renderForumAttachmentChip(att, postId, i)).join('')}</div>`;
     }
 
-    function downloadForumAttachment(att) {
+    // [fix] App24/okhttp WebView'de data: / blob: URL'ye <a download> ile gitmek
+    // uygulamayı çökertiyor. WebView'de navigasyon yapmadan: önce Web Share (dosya),
+    // olmazsa içerik penceresi (Kopyala / Paylaş). Normal tarayıcıda blob indirme.
+    function forumAttToBlob(att) {
+      const m = /^data:([^;,]*)(;base64)?,(.*)$/s.exec(att.data || '');
+      if (!m) throw new Error('Geçersiz veri');
+      const bin = m[2] ? atob(m[3]) : decodeURIComponent(m[3]);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new Blob([bytes], { type: m[1] || 'text/plain' });
+    }
+    function forumShowTextModal(name, text, blob) {
+      const old = document.getElementById('forumAttTextModal'); if (old) old.remove();
+      const m = document.createElement('div');
+      m.id = 'forumAttTextModal';
+      m.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.88);display:flex;align-items:center;justify-content:center;padding:12px;';
+      const box = document.createElement('div');
+      box.style.cssText = 'width:100%;max-width:640px;max-height:92vh;display:flex;flex-direction:column;gap:8px;background:#14161c;border:1px solid #00ff88;border-radius:14px;padding:12px;';
+      const t = document.createElement('div');
+      t.style.cssText = 'color:#00ff88;font-weight:700;word-break:break-all;';
+      t.textContent = name;
+      const ta = document.createElement('textarea');
+      ta.readOnly = true; ta.value = text;
+      ta.style.cssText = 'flex:1;min-height:40vh;width:100%;background:#0b0c10;color:#e6e6e6;border:1px solid #333;border-radius:8px;padding:8px;font:12px monospace;resize:none;';
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;gap:8px;';
+      const mk = (label, bg, fg) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = label; b.style.cssText = 'flex:1;padding:12px;border:0;border-radius:10px;font-weight:700;background:' + bg + ';color:' + fg + ';'; return b; };
+      const copyB = mk('Kopyala', '#00ff88', '#000');
+      const shareB = mk('Paylaş', '#2a2e38', '#fff');
+      const closeB = mk('Kapat', '#2a2e38', '#fff');
+      copyB.onclick = async () => {
+        let ok = false;
+        try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {}
+        if (!ok) { try { ta.focus(); ta.select(); ta.setSelectionRange(0, text.length); ok = document.execCommand('copy'); } catch (e) {} }
+        showToast(ok ? 'Kopyalandı' : 'Kopyalanamadı, metni seçip elle kopyalayın', ok ? 'success' : 'error');
+      };
+      shareB.onclick = async () => {
+        try {
+          if (navigator.share) {
+            const f = new File([blob], name, { type: 'text/plain' });
+            if (navigator.canShare && navigator.canShare({ files: [f] })) await navigator.share({ files: [f], title: name });
+            else await navigator.share({ title: name, text: text });
+          } else showToast('Paylaşım desteklenmiyor, Kopyala\'yı kullanın', 'error');
+        } catch (e) {}
+      };
+      closeB.onclick = () => m.remove();
+      row.append(copyB, shareB, closeB);
+      box.append(t, ta, row); m.appendChild(box); document.body.appendChild(m);
+    }
+    async function downloadForumAttachment(att) {
       try {
-        const link = document.createElement('a');
-        link.href = att.data; // data:mime;base64,... formatında saklanıyor
-        link.download = att.name || 'dosya';
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+        const blob = forumAttToBlob(att);
+        const name = att.name || 'dosya';
+        const ua = (navigator.userAgent || '').toLowerCase();
+        const isWV = ua.includes('okhttp') || (ua.includes('android') && ua.includes('wv'));
+        if (!isWV) {
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url; link.download = name; link.style.display = 'none';
+          document.body.appendChild(link); link.click();
+          setTimeout(() => { try { link.remove(); } catch (e) {} URL.revokeObjectURL(url); }, 1500);
+          return;
+        }
+        try {
+          if (navigator.share && navigator.canShare) {
+            const f = new File([blob], name, { type: blob.type || 'text/plain' });
+            if (navigator.canShare({ files: [f] })) { await navigator.share({ files: [f], title: name }); return; }
+          }
+        } catch (e) { if (e && e.name === 'AbortError') return; }
+        const text = await blob.text();
+        forumShowTextModal(name, text, blob);
       } catch (e) {
         console.error('Dosya indirilemedi:', e);
         showToast('Dosya indirilemedi', 'error');
