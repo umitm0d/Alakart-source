@@ -17357,16 +17357,24 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
       fitAR();
       el.classList.add('bi-play');
       fadeMusic();
-      v.muted = false;
-      var pr;
-      try { pr = v.play(); } catch(e) {}
-      if (pr && pr.catch) pr.catch(function(){
-        // Tarayıcı sesli otomatik oynatmayı engelledi: sessiz başlat, "Sesi aç" düğmesi göster.
-        v.muted = true;
-        snd.classList.add('bi-show');
-        var p2; try { p2 = v.play(); } catch(e) {}
-        if (p2 && p2.catch) p2.catch(function(){ close('error'); });
-      });
+      // Tek play() çağrısı: önce SESSİZ başlat (otomatik oynatma her zaman izinli), sonra sesi açmayı dene.
+      // Eskiden sesli play() reddedilince ikinci play() çağrılıyordu; bu bazı WebView'larda videoyu baştan başlatıyordu.
+      v.muted = true;
+      var pr; try { pr = v.play(); } catch(e) {}
+      if (pr && pr.catch) pr.catch(function(){ close('error'); });
+      var onFirstPlaying = function(){
+        v.removeEventListener('playing', onFirstPlaying);
+        try { v.muted = false; } catch(e) {}
+        timers.push(setTimeout(function(){
+          if (closed) return;
+          if (v.paused && !v.ended) {            // tarayıcı sesli devamı engelledi: sessize al, kaldığı yerden sürdür
+            v.muted = true;
+            try { v.play(); } catch(e) {}
+            snd.classList.add('bi-show');
+          } else if (v.muted) { snd.classList.add('bi-show'); }
+        }, 300));
+      };
+      v.addEventListener('playing', onFirstPlaying);
     }
     function finish(){
       if (closed || ending) return;
@@ -17377,6 +17385,13 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
         timers.push(setTimeout(function(){ close('done'); }, C.endMs));
       } else close('done');
     }
+    // Koruma: video beklenmedik şekilde başa sarılırsa (kaynak yeniden yüklenmesi vb.) kaldığı yere dön.
+    var lastT = 0;
+    v.addEventListener('timeupdate', function(){
+      var t = v.currentTime;
+      if (!ending && !v.ended && lastT > 1 && t < lastT - 1) { try { v.currentTime = lastT; } catch(e) {} return; }
+      if (t > lastT) lastT = t;
+    });
     v.addEventListener('loadedmetadata', fitAR);
     v.addEventListener('ended', finish);
     v.addEventListener('error', function(){ close('error'); });
@@ -17388,7 +17403,9 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
     function autoUnmute(){
       if (closed || !snd.classList.contains('bi-show')) return;
       v.muted = false; snd.classList.remove('bi-show');
-      try { var pp = v.play(); if (pp && pp.catch) pp.catch(function(){ v.muted = true; snd.classList.add('bi-show'); }); } catch(e) {}
+      if (v.paused && !v.ended) {   // sadece durmuşsa devam ettir (oynuyorsa play() çağırma)
+        try { var pp = v.play(); if (pp && pp.catch) pp.catch(function(){ v.muted = true; snd.classList.add('bi-show'); }); } catch(e) {}
+      }
     }
     snd.addEventListener('click', autoUnmute);
     // Ekrana dokunma / tıklama: sesi aç (Geç düğmesi yine kendi işini yapar)
@@ -17401,7 +17418,7 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
     // Kaynak: önbellekte varsa yerelden (anında), yoksa ağdan. Yazı animasyonu sürerken arkada yüklenir.
     (function pick(){
       var done = false;
-      function go(u, b){ if (done || closed) return; done = true; blobUrl = b || ''; v.src = u; try { v.load(); } catch(e) {} }
+      function go(u, b){ if (done || closed) return; done = true; blobUrl = b || ''; if (v.getAttribute('src') === u) return; v.src = u; try { v.load(); } catch(e) {} }
       var to = setTimeout(function(){ go(C.src); }, 350);
       try {
         if (window.caches && caches.open) {
