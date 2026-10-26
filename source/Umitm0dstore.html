@@ -65106,6 +65106,24 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // Rules (dmMeta.otherPhoto) en fazla 300 karakter + https kabul ediyor; Firebase
+    // Storage gibi uzun foto linkleri bu sınırı aşınca alıcının dmMeta kaydı HİÇ
+    // yazılmıyor ve mesaj alıcının listesinde görünmüyordu. Uygun değilse boş gönder.
+    function dmMetaPhoto(url) {
+      const u = safePhotoUrl(url);
+      return (u && u.length <= 300) ? u : '';
+    }
+    // Meta yazımı bir sebeple reddedilirse foto olmadan bir kez daha dene.
+    async function dmWriteMeta(uid, threadId, data) {
+      const ref = firebaseDB.ref('dmMeta/' + uid + '/' + threadId);
+      try { await ref.update(data); return true; }
+      catch (e1) {
+        console.error('dmMeta yazılamadı (' + uid + '):', e1);
+        try { const d2 = Object.assign({}, data, { otherPhoto: '' }); await ref.update(d2); return true; }
+        catch (e2) { console.error('dmMeta yedek yazım da başarısız:', e2); return false; }
+      }
+    }
+
     async function dmSendMessage() {
       // Aktif olarak bir mesaj düzenleniyorsa gönder butonu/Enter tuşu yeni
       // mesaj oluşturmak yerine düzenlemeyi kaydetsin.
@@ -65152,10 +65170,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
         const lastMessagePreview = text ? text.slice(0, 80) : (hasFile ? '📎 ' + (dmSelectedFileName || 'Dosya') : '');
         // Alıcının kendi listesindeki özet + okunmamış sayacı.
-        await firebaseDB.ref('dmMeta/' + otherUid + '/' + threadId).update({
+        const recipientMetaOk = await dmWriteMeta(otherUid, threadId, {
           otherUid: currentUser.uid,
           otherName: myName,
-          otherPhoto: myPhoto,
+          otherPhoto: dmMetaPhoto(myPhoto),
           lastMessage: lastMessagePreview,
           lastHasImage: hasImage,
           lastHasFile: hasFile,
@@ -65164,10 +65182,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           unreadCount: firebase.database.ServerValue.increment(1)
         });
         // Kendi listemizdeki özet (unreadCount'u SIFIR tutuyoruz — kendi gönderdiğimiz mesaj bizim için "okunmuş").
-        await firebaseDB.ref('dmMeta/' + currentUser.uid + '/' + threadId).update({
+        await dmWriteMeta(currentUser.uid, threadId, {
           otherUid,
           otherName: (otherName || 'Kullanıcı').slice(0, 60),
-          otherPhoto: safePhotoUrl(otherPhoto) || '',
+          otherPhoto: dmMetaPhoto(otherPhoto),
           lastMessage: lastMessagePreview,
           lastHasImage: hasImage,
           lastHasFile: hasFile,
@@ -65176,6 +65194,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           unreadCount: 0
         });
 
+        if (!recipientMetaOk) showToast('Mesaj gönderildi ama alıcının listesine işlenemedi, tekrar dene.', 'error');
         // Worker'a bildirim tetikle (worker tarafında 'dmFeed' tipini okuyan bir blok
         // eklenmesi gerekir — bkz. forum-push-worker.js; eklenmeden bu çağrı zararsızca hiçbir şey yapmaz).
         try { triggerPush('dmFeed', otherUid + '/' + threadId + '/' + msgRef.key); } catch (pErr) { dlog('DM push tetiklenemedi:', pErr && pErr.message); }
@@ -65371,6 +65390,58 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }
 
+    // Eksik dmMeta kayıtlarını (kullanıcıların "Mesajlar" listesi) dmThreads'ten yeniden kurar.
+    // Eskiden meta yazımı reddedilen konuşmalar kullanıcıların listesinde görünmüyordu.
+    // Sadece admin; mevcut meta kayıtlarına dokunmaz, yalnızca eksik olanları yazar.
+    async function adminRepairDmMeta(btn) {
+      if (!currentUser || currentUser.email !== ADMIN_EMAIL) { showToast('Sadece admin', 'error'); return; }
+      if (!confirm('Eksik DM liste kayıtları dmThreads\'ten yeniden oluşturulacak. Devam edilsin mi?')) return;
+      const orig = btn ? btn.innerHTML : '';
+      if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Onarılıyor...'; }
+      try {
+        const snap = await firebaseDB.ref('dmThreads').once('value');
+        const threads = snap.val() || {};
+        const metaCache = {}; const nameCache = {};
+        const getMeta = async uid => { if (!metaCache[uid]) metaCache[uid] = (await firebaseDB.ref('dmMeta/' + uid).once('value')).val() || {}; return metaCache[uid]; };
+        const getIdx = async uid => { if (nameCache[uid] === undefined) nameCache[uid] = (await firebaseDB.ref('forumUserIndex/' + uid).once('value')).val() || {}; return nameCache[uid]; };
+        const updates = {}; let created = 0;
+        for (const [threadId, node] of Object.entries(threads)) {
+          const uids = threadId.split('_');
+          if (uids.length !== 2) continue;
+          const msgs = Object.values(node || {}).filter(m => m && typeof m === 'object' && m.from && m.ts && (m.text || m.image || m.file)).sort((a, b) => a.ts - b.ts);
+          if (!msgs.length) continue;
+          const last = msgs[msgs.length - 1];
+          const readTs = (node && node.readTs) || {};
+          for (let i = 0; i < 2; i++) {
+            const uid = uids[i], other = uids[1 - i];
+            const metas = await getMeta(uid);
+            if (metas[threadId]) continue;
+            const idx = await getIdx(other);
+            const photo = safePhotoUrl(idx.photoURL || '');
+            const unread = msgs.filter(m => m.from !== uid && m.ts > (Number(readTs[uid]) || 0)).length;
+            const hasImage = !!last.image, hasFile = !!last.file;
+            updates['dmMeta/' + uid + '/' + threadId] = {
+              otherUid: other,
+              otherName: String(idx.name || 'Kullanıcı').slice(0, 60),
+              otherPhoto: photo.length <= 300 ? photo : '',
+              lastMessage: last.text ? String(last.text).slice(0, 80) : (hasFile ? '📎 ' + String(last.fileName || 'Dosya').slice(0, 70) : ''),
+              lastHasImage: hasImage, lastHasFile: hasFile,
+              lastTs: last.ts, lastSenderUid: last.from, unreadCount: unread
+            };
+            created++;
+          }
+        }
+        if (created) await firebaseDB.ref().update(updates);
+        showToast(created ? created + ' eksik liste kaydı onarıldı' : 'Eksik kayıt yok, hepsi yerinde', 'success');
+      } catch (e) {
+        console.error('DM onarımı başarısız:', e);
+        showToast('Onarım başarısız: ' + ((e && e.code) || (e && e.message) || 'hata'), 'error');
+      } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = orig; }
+      }
+    }
+    window.adminRepairDmMeta = adminRepairDmMeta;
+
     function renderAdminDmTab() {
       if (adminActiveTab !== 'dm') return;
       const list = document.getElementById('adminPanelList');
@@ -65383,6 +65454,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         <div class="dm-admin-section-header">
           <div class="dm-admin-section-title"><i class="fas fa-envelope-open-text"></i> DM Konuşmaları</div>
           <div class="dm-admin-section-sub">${adminDmThreadsCache.length} konuşma · mesaj, resim ve dosyaları görüntüleyip indirebilirsin</div>
+          <button type="button" id="adminDmRepairBtn" onclick="adminRepairDmMeta(this)" style="margin-top:10px; background:rgba(74,222,128,0.12); border:1px solid rgba(74,222,128,0.4); color:#4ade80; border-radius:10px; padding:8px 12px; font-size:12px; font-weight:700; cursor:pointer;"><i class="fas fa-screwdriver-wrench"></i> Eksik DM listelerini onar</button>
         </div>`;
       if (adminDmThreadsCache.length === 0) {
         list.innerHTML = headerHtml + '<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:20px 0;">Hiç özel mesaj yok.</div>';
