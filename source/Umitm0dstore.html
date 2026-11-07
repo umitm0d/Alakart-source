@@ -1568,6 +1568,31 @@ window.umitDiagLog=function(msg){
     .live-player-video.video-contain { object-fit: contain; }
     .live-player-video.video-cover { object-fit: cover; }
     .live-player-video.video-none { object-fit: fill; }
+    /* [Player Engine v2] Video her zaman wrap'i tam kaplar (kayma/taşma önlemi) */
+    .live-player-video { position: absolute; inset: 0; width: 100%; height: 100%; max-width: 100%; }
+    .live-buffering-badge {
+      position: absolute; left: 50%; top: calc(env(safe-area-inset-top, 0px) + 96px);
+      transform: translateX(-50%) translateY(-6px); z-index: 6; pointer-events: none;
+      display: flex; align-items: center; gap: 8px; padding: 7px 14px; border-radius: 999px;
+      background: rgba(10,10,14,0.62); color: #fff; font: 600 12.5px/1 system-ui, sans-serif;
+      -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+      border: 1px solid rgba(255,255,255,0.14); opacity: 0; transition: opacity .25s, transform .25s;
+    }
+    .live-buffering-badge.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    .live-buffering-badge i { width: 12px; height: 12px; border-radius: 50%;
+      border: 2px solid rgba(255,255,255,0.25); border-top-color: #00ff88; animation: liveBallSpin .8s linear infinite; }
+    .live-hud {
+      position: absolute; left: 50%; transform: translateX(-50%); z-index: 5; pointer-events: none;
+      bottom: calc(124px + env(safe-area-inset-bottom, 0px));
+      display: none; align-items: center; gap: 10px; padding: 6px 12px; border-radius: 999px; white-space: nowrap;
+      background: rgba(10,10,14,0.55); color: rgba(255,255,255,0.92); font: 600 11.5px/1 system-ui, sans-serif;
+      -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.12);
+    }
+    .live-hud.show { display: inline-flex; }
+    .live-hud .dot { width: 8px; height: 8px; border-radius: 50%; background: #00ff88; box-shadow: 0 0 8px currentColor; }
+    .live-hud .dot.warn { background: #ffa502; } .live-hud .dot.bad { background: #ff4757; }
+    .live-hud b { font-weight: 700; color: #fff; }
+    html.tv-device .live-buffering-badge, html.tv-device .live-hud { -webkit-backdrop-filter: none; backdrop-filter: none; transition: none; }
     .live-player-controls {
       position: absolute; inset: 0;
       display: flex; align-items: flex-end; justify-content: center;
@@ -18925,6 +18950,7 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
     <div class="live-player-wrap" id="livePlayerWrap">
       <video class="live-player-video video-contain" id="livePlayerVideo" playsinline autoplay autopictureinpicture></video>
       <div class="live-player-loading" id="livePlayerLoading"><i class="fas fa-circle-notch"></i></div>
+      <div class="live-buffering-badge" id="liveBufferingBadge"><i></i><span>Yayın toparlanıyor…</span></div>
       <div class="live-player-error" id="livePlayerError">
         <i class="fas fa-triangle-exclamation"></i>
         <div id="livePlayerErrorText">Yayın açılamadı, bağlantı kesilmiş olabilir.</div>
@@ -18950,6 +18976,7 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
         <span class="live-channel-banner-sig">Ümitmod</span>
       </div>
       <div class="live-player-controls" id="livePlayerControls">
+        <div class="live-hud" id="liveHud"><span class="dot" id="liveHudDot"></span><span id="liveHudText"></span></div>
         <div class="live-player-btn-row-wrap">
           <div class="live-player-scroll-hint left" id="liveCtrlScrollLeft"><i class="fas fa-chevron-left"></i></div>
           <div class="live-player-btn-row" id="livePlayerBtnRow">
@@ -41398,6 +41425,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // döndürür — umidotivi'deki aynı varsayım. Cloudflare Workers (workers.dev)
       // yanında Deno Deploy (deno.net/deno.dev) üzerindeki resolver'lar da dahil.
       if (u.includes('workers.dev') || u.includes('deno.net') || u.includes('deno.dev')) return true;
+      // [Player Engine v2] vaybe.php?url=...vavoo.to/vavoo-iptv/play/... gibi PHP
+      // köprüleri uzantısız HLS döner; önceden HLS sayılmadığı için native
+      // <video>'ya düşüp kasıyordu. Artık HLS.js (watchdog + ABR) ile açılır.
+      if (/vavoo|vaybe/.test(u)) return true;
       return u.includes('.m3u8') || u.includes('/live/') || u.includes('/hls/') || u.includes('playlist');
     }
     function liveUrlNeedsProxy(url) {
@@ -42471,6 +42502,143 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // olmadan açılan TV/diğer cihazlarda NotAllowedError fırlatır), videoyu
     // SESSİZE alıp tekrar dener — böylece ekran siyah kalmaz, en azından
     // görüntü sessiz başlar ve kullanıcı "sesi aç" düğmesiyle açabilir.
+
+    // ==================== PLAYER ENGINE v2 ====================
+    // Güçlü HLS.js profili, donma bekçisi (watchdog), canlı kenara dönüş,
+    // tampon göstergesi ve istatistik çubuğu (HUD). Tüm UI yazımları hafif.
+    function liveProLoadPolicies() {
+      const mk = (ttfb, load, nTo, nEr) => ({ default: {
+        maxTimeToFirstByteMs: ttfb, maxLoadTimeMs: load,
+        timeoutRetry: { maxNumRetry: nTo, retryDelayMs: 0, maxRetryDelayMs: 0 },
+        errorRetry: { maxNumRetry: nEr, retryDelayMs: 1000, maxRetryDelayMs: 8000, backoff: 'exponential' }
+      } });
+      return { manifestLoadPolicy: mk(10000, 20000, 2, 3), playlistLoadPolicy: mk(8000, 15000, 3, 8), fragLoadPolicy: mk(10000, 30000, 3, 6) };
+    }
+    function liveProHlsConfig() {
+      return Object.assign({
+        enableWorker: true, lowLatencyMode: false,
+        maxBufferLength: 40, maxMaxBufferLength: 80, backBufferLength: 20, maxBufferHole: 0.5,
+        liveSyncDurationCount: 4, liveMaxLatencyDurationCount: 12,
+        maxLiveSyncPlaybackRate: 1.08,            // gecikmeyi atlamadan, hafif hızlanarak kapat
+        nudgeOffset: 0.1, nudgeMaxRetry: 8, highBufferWatchdogPeriod: 2,
+        startFragPrefetch: true, capLevelToPlayerSize: false,
+        abrEwmaDefaultEstimate: 1500000, abrBandWidthFactor: 0.85, abrBandWidthUpFactor: 0.6
+      }, liveProLoadPolicies());
+    }
+    function livePeekText(res, maxBytes) {
+      // Canlı akışın tamamını okumak yerine ilk birkaç KB'a bakıp bağlantıyı kes.
+      if (!res.body || !res.body.getReader) return res.text();
+      const reader = res.body.getReader(), dec = new TextDecoder(); let out = '';
+      return (function pump() {
+        return reader.read().then(r => {
+          if (r.done) return out;
+          out += dec.decode(r.value, { stream: true });
+          if (out.length >= maxBytes) { try { reader.cancel(); } catch (e) {} return out; }
+          return pump();
+        });
+      })();
+    }
+    function liveSetBuffering(on) { document.getElementById('liveBufferingBadge')?.classList.toggle('show', !!on); }
+    function liveJumpToLiveEdge(video, hls, minGap) {
+      try {
+        let t = null;
+        if (hls && typeof hls.liveSyncPosition === 'number' && !isNaN(hls.liveSyncPosition)) t = hls.liveSyncPosition;
+        else if (video.buffered && video.buffered.length) t = video.buffered.end(video.buffered.length - 1) - 0.5;
+        if (t && t - video.currentTime > minGap) video.currentTime = t;
+      } catch (e) {}
+    }
+    function liveHealVideoLayout() {
+      // Video kutusu wrap'ten kaymışsa (WebView yüzey hatası) yeniden yerleştir.
+      const v = document.getElementById('livePlayerVideo'), w = document.getElementById('livePlayerWrap');
+      if (!v || !w || !w.classList.contains('show')) return;
+      const a = v.getBoundingClientRect(), b = w.getBoundingClientRect();
+      if (!a.width || Math.abs(a.left - b.left) > 2 || Math.abs(a.width - b.width) > 2) {
+        v.style.display = 'none'; void v.offsetWidth; v.style.display = '';
+      }
+    }
+    function liveUpdateHud(video, hls) {
+      const hud = document.getElementById('liveHud'), ctrl = document.getElementById('livePlayerControls');
+      if (!hud || !ctrl) return;
+      if (ctrl.classList.contains('hidden-controls') || !hls) { hud.classList.remove('show'); return; }
+      const lvl = hls.levels && hls.levels[hls.currentLevel];
+      let buf = 0;
+      try { if (video.buffered.length) buf = Math.max(0, video.buffered.end(video.buffered.length - 1) - video.currentTime); } catch (e) {}
+      const lat = (typeof hls.latency === 'number' && !isNaN(hls.latency)) ? hls.latency : null;
+      let dropped = 0; try { dropped = (video.getVideoPlaybackQuality && video.getVideoPlaybackQuality().droppedVideoFrames) || 0; } catch (e) {}
+      const parts = [];
+      if (lvl && lvl.height) parts.push('<b>' + lvl.height + 'p</b>');
+      if (lvl && lvl.bitrate) parts.push((lvl.bitrate / 1e6).toFixed(1) + ' Mb/s');
+      parts.push('Tampon <b>' + buf.toFixed(0) + 'sn</b>');
+      if (lat !== null) parts.push('Gecikme ' + lat.toFixed(0) + 'sn');
+      if (dropped > 30) parts.push('Atlanan ' + dropped);
+      document.getElementById('liveHudText').innerHTML = parts.join(' · ');
+      const dot = document.getElementById('liveHudDot');
+      dot.className = 'dot' + (buf < 2 ? ' bad' : buf < 6 ? ' warn' : '');
+      hud.classList.add('show');
+    }
+    let liveWdIntervalId = null, liveWdState = null, liveWdRestartCount = 0;
+    function liveStopWatchdog() {
+      if (liveWdIntervalId) { clearInterval(liveWdIntervalId); liveWdIntervalId = null; }
+      const st = liveWdState; liveWdState = null;
+      if (st && st.cleanup) st.cleanup();
+      liveSetBuffering(false);
+      document.getElementById('liveHud')?.classList.remove('show');
+    }
+    function liveStartWatchdog(video, hls, nativeReload) {
+      liveStopWatchdog();
+      const isTv = liveIsTvDevice();
+      const st = { last: -1, frozen: 0, level: 0, ok: 0, bufTimer: null };
+      const onWait = () => {
+        if (st.bufTimer || video.paused) return;
+        st.bufTimer = setTimeout(() => { st.bufTimer = null; if (!video.paused) liveSetBuffering(true); }, 1200);
+      };
+      const onOk = () => {
+        if (st.bufTimer) { clearTimeout(st.bufTimer); st.bufTimer = null; }
+        liveSetBuffering(false); st.frozen = 0; st.level = 0; liveHealVideoLayout();
+      };
+      const onOnline = () => { try { if (hls) { hls.startLoad(-1); liveJumpToLiveEdge(video, hls, 3); } else if (nativeReload) nativeReload(); } catch (e) {} };
+      const onVis = () => { if (!document.hidden) { liveJumpToLiveEdge(video, hls, 8); liveSafePlay(video); } };
+      video.addEventListener('waiting', onWait); video.addEventListener('stalled', onWait);
+      video.addEventListener('playing', onOk); video.addEventListener('canplay', onOk);
+      window.addEventListener('online', onOnline); document.addEventListener('visibilitychange', onVis);
+      st.cleanup = () => {
+        if (st.bufTimer) clearTimeout(st.bufTimer);
+        video.removeEventListener('waiting', onWait); video.removeEventListener('stalled', onWait);
+        video.removeEventListener('playing', onOk); video.removeEventListener('canplay', onOk);
+        window.removeEventListener('online', onOnline); document.removeEventListener('visibilitychange', onVis);
+      };
+      liveWdState = st;
+      liveWdIntervalId = setInterval(() => {
+        if (document.hidden || !liveIsWatchOpen) return;
+        if (video.paused || video.ended || video.seeking) { st.frozen = 0; st.last = video.currentTime; return; }
+        const t = video.currentTime;
+        if (Math.abs(t - st.last) < 0.05) st.frozen++;
+        else { st.frozen = 0; st.level = 0; liveSetBuffering(false); if (++st.ok >= 15) liveWdRestartCount = 0; }
+        st.last = t;
+        if (hls && typeof hls.latency === 'number' && hls.latency > (isTv ? 25 : 20)) liveJumpToLiveEdge(video, hls, 8);
+        if (!isTv) liveUpdateHud(video, hls);
+        if (st.frozen < 2) return;              // ~4 sn ilerleme yok → kademeli kurtarma
+        st.frozen = 0; st.ok = 0; st.level++;
+        liveSetBuffering(true);
+        console.warn('[Live][watchdog] donma, kurtarma seviyesi', st.level);
+        if (hls) {
+          if (st.level === 1) { liveJumpToLiveEdge(video, hls, 0); liveSafePlay(video); }
+          else if (st.level === 2) { try { hls.recoverMediaError(); } catch (e) {} }
+          else if (st.level === 3) { try { hls.swapAudioCodec(); hls.recoverMediaError(); } catch (e) {} }
+          else if (st.level === 4) { try { hls.stopLoad(); hls.startLoad(-1); } catch (e) {} liveJumpToLiveEdge(video, hls, 0); }
+          else {
+            liveWdRestartCount++;
+            if (liveWdRestartCount >= 2 && liveAutoSwitchOnFreeze()) return;
+            const u = liveCurrentPlayingUrl; if (u) liveStartPlayerForUrl(u);
+          }
+        } else {
+          if (st.level === 1) liveSafePlay(video);
+          else if (st.level === 2 && nativeReload) nativeReload();
+          else { liveWdRestartCount++; if (liveWdRestartCount >= 2 && liveAutoSwitchOnFreeze()) return; if (nativeReload) nativeReload(); }
+        }
+      }, 2000);
+    }
+
     function liveSafePlay(video) {
       if (!video) return;
       const attempt = video.play();
@@ -42728,6 +42896,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const errorEl = document.getElementById('livePlayerError');
       if (!video) { if (onDispatched) onDispatched(); return; }
       liveUnmuteHintShown = false;
+      video.__nativeTried = false;
       loadingEl?.classList.add('show');
       errorEl?.classList.remove('show');
       const errorTextEl = document.getElementById('livePlayerErrorText');
@@ -42762,7 +42931,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // Proxy/relay Worker linkleri (workers.dev) genelde zaten kendi
       // tarafında doğrulama yapıyor ve CORS'a takılmıyor — bunlarda ön
       // kontrolü atlayıp doğrudan oynatıcıya giriyoruz (gecikme yaratmasın).
-      const skipPreflight = (url || '').toLowerCase().includes('workers.dev');
+      const skipPreflight = /workers\.dev|vavoo|vaybe/i.test(url || '');
       if (skipPreflight || typeof fetch !== 'function') {
         liveDispatchToPlayer(url, video, loadingEl, errorEl);
         if (onDispatched) onDispatched();
@@ -42771,7 +42940,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
       const timeoutId = controller ? setTimeout(() => controller.abort(), 4000) : null;
       fetch(url, { method: 'GET', signal: controller ? controller.signal : undefined })
-        .then(res => res.text())
+        .then(res => livePeekText(res, 2048))
         .then(text => {
           if (timeoutId) clearTimeout(timeoutId);
           if (liveCurrentPlayingUrl !== url) { if (onDispatched) onDispatched(); return; } // bu arada değişti, sonucu yok say
@@ -42973,14 +43142,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           // gerçek ölçülen bant genişliğine güvenip daha hızlı/normal yükselir.
           abrBandWidthUpFactor: 1.0,
           testBandwidth: true
-        } : {
-          maxBufferLength: 60,
-          maxMaxBufferLength: 90,
-          liveSyncDurationCount: 5,
-          liveMaxLatencyDurationCount: 10,
-          backBufferLength: 30,
-          maxBufferHole: 0.5
-        };
+        } : liveProHlsConfig();
+        if (isTv) Object.assign(hlsConfig, liveProLoadPolicies(), { maxLiveSyncPlaybackRate: 1.05 });
         const hls = new Hls(hlsConfig);
         liveHlsInstance = hls;
         hls.loadSource(effectiveUrl);
@@ -43041,6 +43204,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             } catch (e) {}
           }
           liveSafePlay(video);
+          liveStartWatchdog(video, hls, null);
           // TV'de kalite menüsü inşası (DOM oluşturma + layout) ana thread'i
           // video ilk kare boyanırken meşgul edip görünür bir "takılma" hissi
           // yaratıyordu — ilk kareyi boyamaya öncelik verip menüyü bir sonraki
@@ -43126,6 +43290,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           hls.__stallCount = 0;
           hls.__restartCount = 0;
+          hls.__retried = false; hls.__mediaRetried = 0;
         });
         hls.on(Hls.Events.ERROR, (event, data) => {
           // [fix: "TVBox'ta canlı yayında ses var, görüntü yok"] KÖK NEDEN:
@@ -43262,9 +43427,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                 return;
               } catch (e) {}
             }
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !hls.__mediaRetried) {
-              hls.__mediaRetried = true;
-              try { hls.recoverMediaError(); return; } catch (e) {}
+            if (data.details === 'manifestParsingError' && !video.__nativeTried) {
+              // HLS değil (ör. doğrudan medya akışı) → bir kez native <video> ile dene.
+              video.__nativeTried = true;
+              const nu = liveCurrentPlayingUrl;
+              if (nu) { liveDestroyPlayer({ keepUrl: true }); liveStartNativeMediaWithFallback(nu); return; }
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && (hls.__mediaRetried || 0) < 2) {
+              hls.__mediaRetried = (hls.__mediaRetried || 0) + 1;
+              try { if (hls.__mediaRetried === 2) hls.swapAudioCodec(); hls.recoverMediaError(); return; } catch (e) {}
             }
             tryNextOrFail(data);
           }
@@ -43346,6 +43517,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             clearTimeout(stallTimeout);
             loadingEl?.classList.remove('show');
             if (typeof liveEnforceFullscreenSize === 'function') liveEnforceFullscreenSize();
+            liveStartWatchdog(video, null, () => { try { const u = video.currentSrc || video.src; video.src = u; video.load(); liveSafePlay(video); } catch (e) {} });
           }).catch(e => {
             if (e && e.name === 'AbortError') return;
             if (settled || liveNativePlaybackActive === false) return;
@@ -44244,6 +44416,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // (video.src'i yeni yayının üzerine yazmamasını) sağlıyoruz.
       liveNativePlaybackActive = false;
       liveStopDelayIndicator();
+      liveStopWatchdog();
       if (!keepUrl) liveCurrentPlayingUrl = null;
       if (livePlayerTimeoutId) { clearTimeout(livePlayerTimeoutId); livePlayerTimeoutId = null; }
       if (liveBufferStallTimeoutId) { clearTimeout(liveBufferStallTimeoutId); liveBufferStallTimeoutId = null; }
@@ -44937,6 +45110,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }, 150);
     }
     window.addEventListener('resize', liveEnforceFullscreenSizeDebounced);
+    window.addEventListener('resize', () => setTimeout(liveHealVideoLayout, 400));
+    document.addEventListener('fullscreenchange', () => setTimeout(liveHealVideoLayout, 400));
+    document.getElementById('livePlayerVideo')?.addEventListener('loadedmetadata', () => setTimeout(liveHealVideoLayout, 200));
     window.addEventListener('orientationchange', () => setTimeout(liveEnforceFullscreenSize, 300));
     function liveRenderTvboxBtn() {
       const btn = document.getElementById('liveTvboxBtn');
