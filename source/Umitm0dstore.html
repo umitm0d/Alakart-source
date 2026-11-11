@@ -43753,6 +43753,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         } : liveProHlsConfig();
         if (isTv) Object.assign(hlsConfig, liveProLoadPolicies(), { maxLiveSyncPlaybackRate: 1.05 });
         const hls = new Hls(hlsConfig);
+        try { window.umitHlsWatch && window.umitHlsWatch(hls); } catch (e) {}
         liveHlsInstance = hls;
         hls.loadSource(effectiveUrl);
         hls.attachMedia(video);
@@ -74885,6 +74886,88 @@ html.umit-live-open #liveWatchOverlay *, html.umit-live-open .live-mini-player *
     if (o && window.MutationObserver) new MutationObserver(sync).observe(o, {attributes:true, attributeFilter:['class']});
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
+})();
+
+/* [ÜmitMod v3] Hata raporu (Telegram), uyarlanabilir HLS ve görsel lazy-load */
+(function(){
+  'use strict';
+  var WORKER = 'https://store.umitm0d.workers.dev';
+  var sent = {}, count = 0, t0 = Date.now();
+  function dev(){
+    var h = document.documentElement.classList.contains('tv-device') ? 'TV' : 'Mobil/PC';
+    var m = navigator.deviceMemory ? navigator.deviceMemory + 'GB' : '?';
+    return h + ' ' + m + '/' + (navigator.hardwareConcurrency || '?') + 'c ' + screen.width + 'x' + screen.height;
+  }
+  function report(kind, msg){
+    try{
+      msg = String(msg || '').slice(0, 200);
+      var k = kind + '|' + msg;
+      if (!msg || sent[k] || count >= 5 || Date.now() - t0 < 4000) return;
+      sent[k] = 1; count++;
+      var ua = (navigator.userAgent.match(/Chrome\/[\d.]+|Android [\d.]+/g) || []).join(' ') + ' ' + dev();
+      fetch(WORKER, { method:'POST', headers:{'Content-Type':'application/json'}, keepalive:true,
+        body: JSON.stringify({ action:'clientReport', report:{ kind:kind, msg:msg, ua:ua } }) }).catch(function(){});
+    }catch(e){}
+  }
+  window.umitReport = report;
+  window.addEventListener('error', function(e){
+    if (e && e.target && e.target !== window) return; // kaynak yükleme hataları gürültü
+    report('js', (e.message || 'error') + ' @' + String(e.filename || '').split('/').pop() + ':' + (e.lineno || 0));
+  });
+  window.addEventListener('unhandledrejection', function(e){
+    var r = e && e.reason; report('promise', (r && (r.message || r)) || 'rejection');
+  });
+
+  /* Uyarlanabilir HLS: takılma olursa kaliteyi bir kademe indir, 90 sn sorunsuzsa kademeli geri aç */
+  window.umitHlsWatch = function(hls){
+    try{
+      var stalls = [], cap = -1, lastDrop = 0;
+      var E = window.Hls && window.Hls.Events;
+      if (!E) return;
+      hls.on(E.ERROR, function(_, d){
+        if (!d) return;
+        if (d.details === 'bufferStalledError' || d.details === 'fragBufferStalled') {
+          var now = Date.now();
+          stalls = stalls.filter(function(t){ return now - t < 60000; }); stalls.push(now);
+          if (stalls.length >= 2 && now - lastDrop > 15000 && hls.levels && hls.levels.length > 1) {
+            var cur = hls.currentLevel >= 0 ? hls.currentLevel : hls.loadLevel;
+            if (cur > 0) { cap = cur - 1; hls.autoLevelCapping = cap; lastDrop = now; stalls = []; }
+          }
+        }
+        if (d.fatal) report('hls', d.type + '/' + d.details + (d.response && d.response.code ? ' ' + d.response.code : ''));
+      });
+      var iv = setInterval(function(){
+        if (!hls.media) { clearInterval(iv); return; }
+        if (cap >= 0 && Date.now() - lastDrop > 90000) {
+          cap++; if (!hls.levels || cap >= hls.levels.length - 1) { cap = -1; hls.autoLevelCapping = -1; }
+          else hls.autoLevelCapping = cap;
+          lastDrop = Date.now();
+        }
+      }, 15000);
+      hls.on(E.DESTROYING, function(){ clearInterval(iv); });
+    }catch(e){}
+  };
+
+  /* Görseller: ekran dışındakiler tembel yüklensin, çözme ana iş parçacığını tıkamasın */
+  function tune(img){
+    try{
+      if (img.__umT) return; img.__umT = 1;
+      if (!img.hasAttribute('decoding')) img.decoding = 'async';
+      if (!img.hasAttribute('loading') && !img.closest('#appSplashScreen,#liveWatchOverlay,#authGate,.splash-flag,header')) img.loading = 'lazy';
+    }catch(e){}
+  }
+  function scan(root){ (root.querySelectorAll ? root.querySelectorAll('img') : []).forEach(tune); }
+  function start(){
+    scan(document);
+    if (!window.MutationObserver) return;
+    new MutationObserver(function(ms){
+      for (var i=0;i<ms.length;i++) for (var j=0;j<ms[i].addedNodes.length;j++){
+        var n = ms[i].addedNodes[j]; if (n.nodeType !== 1) continue;
+        if (n.tagName === 'IMG') tune(n); else scan(n);
+      }
+    }).observe(document.body, {childList:true, subtree:true});
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();
 </script>
 </body>
