@@ -37454,6 +37454,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (c === 'NETWORK') return 'sunucuya ulaşılamadı';
       if (c === 'BAD_RESPONSE') return 'sunucu hatalı yanıt verdi, HTTP ' + (le.status || '?');
       if (c === 'RATE_LIMITED' || le.status === 429) return 'çok sık denendi, birkaç saniye bekleyip tekrar dene';
+      if (c === 'NO_URL') return 'bu uygulamanın indirme adresi sunucuda yok, admin\'e bildir';
+      if (c === 'NOT_FOUND') return 'uygulama sunucu listesinde bulunamadı, listeyi yenileyip tekrar dene';
       if (c === 'NOT_APPROVED' || le.status === 403) {
         if (le.liveApproved === false) return 'hesabın henüz onaylanmamış, admin onayını bekle';
         return 'sunucu hesabını doğrulayamadı, çıkış yapıp tekrar giriş yap (HTTP ' + (le.status || 403) + ')';
@@ -37483,9 +37485,25 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return list;
     }
     // Tek uygulamanın gerçek indirme linki (onay kontrolü sunucuda). Başarısızsa null.
-    async function resolveAppUrl(appId) {
-      const r = await umitWorkerAuthed('getAppDownload', { appId });
-      return (r && r.ok && r.url) ? r.url : null;
+    async function resolveAppUrl(appId, appName) {
+      // [fix: "bir indirmeden sonra başka uygulamada NOT_FOUND / 404"] Liste yenilenince/yeni APK eklenince id'ler
+      // kayabiliyor. Ad da gönderilir (Worker ad eşleşmesine düşer); yine NOT_FOUND ise liste sunucudan
+      // yeniden çekilip uygulama ADIYLA güncel id bulunarak bir kez daha denenir.
+      if (!appName) { try { const a = allApps.find(x => x.id === appId || String(x.id) === String(appId)); appName = a && a.name; } catch (e) {} }
+      let r = await umitWorkerAuthed('getAppDownload', { appId, appName: appName || undefined });
+      if (r && r.ok && r.url) return r.url;
+      const le = window.__umitLastWorkerError;
+      if (appName && le && le.action === 'getAppDownload' && (le.error === 'NOT_FOUND' || le.status === 404)) {
+        try {
+          const fresh = await fetchAppsList();
+          const m = fresh && fresh.find(a => a && String(a.name || '').trim().toLowerCase() === String(appName).trim().toLowerCase());
+          if (m) {
+            r = await umitWorkerAuthed('getAppDownload', { appId: m.id, appName });
+            if (r && r.ok && r.url) return r.url;
+          }
+        } catch (e) {}
+      }
+      return null;
     }
     let allApps = [];
     // [fix: "umitm0d.json'a eklenen yeni APK uygulamada/hero'da görünmüyor"]
@@ -39054,7 +39072,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       statusEl.innerHTML = '<i class="fas fa-circle-notch fa-spin"></i> Gönderiliyor...';
       try {
-        const sendUrl = await resolveAppUrl(currentDetailApp.id);
+        const sendUrl = await resolveAppUrl(currentDetailApp.id, currentDetailApp.name);
         if (!sendUrl) throw new Error('URL_UNAVAILABLE');
         await firebaseDB.ref('remoteDownloads/' + code).push({
           url: sendUrl,
@@ -39644,7 +39662,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         showToast('İndirme linki bulunamadı', 'error');
         return;
       }
-      const qrUrl = await resolveAppUrl(currentDetailApp.id);
+      const qrUrl = await resolveAppUrl(currentDetailApp.id, currentDetailApp.name);
       if (!qrUrl) { showToast(umitDlFailMsg(), 'error'); return; }
       document.getElementById('qrDownloadAppName').textContent = currentDetailApp.name;
       const canvasWrap = document.getElementById('qrDownloadCanvas');
@@ -40708,7 +40726,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           e.stopPropagation();
           dlog('İndirme butonu tıklandı, ID:', appId);
           const appRef = allApps.find(a => a.id === appId);
-          const url = await resolveAppUrl(appId);
+          const url = await resolveAppUrl(appId, name);
           if (!url) { showToast(umitDlFailMsg(), 'error'); return; }
           downloadAndInstallAPK(url, name, appId, appRef && appRef.image);
         });
@@ -41071,7 +41089,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('detailDownload').addEventListener('click', async () => {
       if (currentDetailApp) {
         const app = currentDetailApp;
-        const url = await resolveAppUrl(app.id);
+        const url = await resolveAppUrl(app.id, app.name);
         if (!url) { showToast(umitDlFailMsg(), 'error'); return; }
         downloadAndInstallAPK(url, app.name, app.id, app.image);
         closeAppDetail();
@@ -62055,11 +62073,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           });
         });
       }
+      // Konum: editörün altına sığmıyorsa üstüne aç; yüksekliği boş alana göre sınırla (kaydırılabilir).
       const rect = forumApkMentionActiveEditable.getBoundingClientRect();
-      dd.style.left = Math.round(rect.left) + 'px';
-      dd.style.top = Math.round(rect.bottom + 4) + 'px';
-      dd.style.width = Math.round(Math.min(300, rect.width)) + 'px';
+      const vh = window.innerHeight || document.documentElement.clientHeight;
+      const vw = window.innerWidth || document.documentElement.clientWidth;
+      const spaceBelow = vh - rect.bottom - 12;
+      const spaceAbove = rect.top - 12;
+      const openUp = spaceBelow < 200 && spaceAbove > spaceBelow;
+      const maxH = Math.max(140, Math.min(360, openUp ? spaceAbove : spaceBelow));
+      const w = Math.round(Math.min(340, Math.max(220, rect.width), vw - 16));
+      dd.style.width = w + 'px';
+      dd.style.maxHeight = maxH + 'px';
+      dd.style.left = Math.round(Math.max(8, Math.min(rect.left, vw - w - 8))) + 'px';
       dd.style.display = 'block';
+      if (openUp) {
+        dd.style.top = 'auto';
+        dd.style.bottom = Math.round(vh - rect.top + 4) + 'px';
+      } else {
+        dd.style.bottom = 'auto';
+        dd.style.top = Math.round(rect.bottom + 4) + 'px';
+      }
+      dd.scrollTop = 0;
     }
 
     function forumUpdateApkMentionDropdownHighlight() {
@@ -62121,10 +62155,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       forumApkMentionActiveRange = info;
       const q = info.query;
       const all = (typeof allApps !== 'undefined' && allApps) || [];
-      const matches = (q
-        ? all.filter(a => (a.name || '').toLowerCase().includes(q))
-        : all.slice(0, 30)
-      ).slice(0, 8);
+      // [fix: "! yapınca store'daki bütün uygulamalar gözükmüyor"] Liste 8 öğeyle kesiliyordu ve açılır kutu
+      // ekranın altına taşıp kırpılıyordu. Artık TÜM uygulamalar listelenir (kutu kaydırılabilir), arama
+      // Türkçe harflere duyarsızdır (İ/ı/ş/ğ...), başı eşleşenler önce gelir.
+      const fold = (t) => String(t || '').replace(/İ/g, 'i').replace(/I/g, 'i').replace(/ı/g, 'i').toLowerCase()
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      const fq = fold(q);
+      let matches = all.filter(a => a && a.name);
+      if (fq) {
+        matches = matches.filter(a => fold(a.name).includes(fq))
+          .sort((a, b) => (fold(b.name).startsWith(fq) ? 1 : 0) - (fold(a.name).startsWith(fq) ? 1 : 0));
+      }
+      matches = matches.slice(0, 200);
       forumRenderApkMentionDropdown(matches);
     }
 
