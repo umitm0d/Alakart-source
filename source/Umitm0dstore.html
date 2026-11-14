@@ -19216,6 +19216,83 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
       img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
     })();
   </script>
+
+  <style id="umitKickCss">
+    html.umit-kick-lock body > *:not(#authGate):not(script):not(style):not(link):not(meta) { display: none !important; }
+    .umit-kick-chip { display:inline-flex; align-items:center; gap:3px; margin-left:5px; padding:1px 7px; border-radius:999px;
+      font-size:10px; font-weight:800; letter-spacing:.3px; white-space:nowrap; vertical-align:middle;
+      background:rgba(255,176,32,.16); color:#ffb020; border:1px solid rgba(255,176,32,.45); }
+  </style>
+  <script id="umitKickCore">
+    // ===== KICK ÇEKİRDEĞİ =====
+    // Sunucu saati: istemci saati yanlışsa kick ekranı geç/hiç gelmiyordu.
+    window.__umitSrvOffset = 0;
+    function umitNow() { return Date.now() + (window.__umitSrvOffset || 0); }
+    function umitKickActive(until) { until = Number(until || 0); return until > 0 && until > umitNow(); }
+    function umitFmtRemain(ms) {
+      if (!ms || ms <= 0) return 'birazdan bitiyor';
+      const t = Math.ceil(ms / 1000);
+      if (t >= 86400) { const d = Math.floor(t / 86400), h = Math.floor((t % 86400) / 3600); return d + ' gün' + (h ? ' ' + h + ' saat' : ''); }
+      if (t >= 3600) { const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60); return h + ' saat' + (m ? ' ' + m + ' dk' : ''); }
+      const m = Math.floor(t / 60), sn = t % 60;
+      return (m ? m + ' dk ' : '') + sn + ' sn';
+    }
+    function umitFmtShort(ms) {
+      const m = Math.ceil(ms / 60000);
+      if (m >= 1440) return Math.floor(m / 1440) + 'g ' + Math.floor((m % 1440) / 60) + 's';
+      if (m >= 60) return Math.floor(m / 60) + 's ' + (m % 60) + 'dk';
+      return m <= 1 ? '<1 dk' : m + ' dk';
+    }
+    // Herkese açık kick listesi: system/kickedUsers/{uid} = { until }
+    window.__umitKickMap = {};
+    function umitKickChipHtml(uid) {
+      try {
+        const e = uid && window.__umitKickMap[uid];
+        if (!e || !umitKickActive(e.until)) return '';
+        return '<span class="umit-kick-chip" data-kick-until="' + Number(e.until) + '" title="Geçici olarak uzaklaştırıldı">⏳ KİCKLİ · ' + umitFmtShort(e.until - umitNow()) + '</span>';
+      } catch (err) { return ''; }
+    }
+    function umitKickRemember(user, until, reason) {
+      try { localStorage.setItem('umitKickCache', JSON.stringify({ uid: user.uid, email: user.email || '', until: Number(until), reason: reason || '' })); } catch (e) {}
+    }
+    function umitKickForget() { try { localStorage.removeItem('umitKickCache'); } catch (e) {} }
+    function umitKickLock(on) {
+      document.documentElement.classList.toggle('umit-kick-lock', !!on);
+    }
+    // renderAuthUI her çağrıldığında en başta çalışır.
+    function umitKickGate(user, banned, kicked, kickedUntil, kickReason) {
+      const restricted = !!(user && (banned || kicked));
+      window.__umitRestricted = restricted;
+      umitKickLock(!!(user && kicked && !banned));
+      if (user && kicked && !banned) {
+        umitKickRemember(user, kickedUntil, kickReason);
+        try { if (typeof scheduleKickExpiryRecheck === 'function') scheduleKickExpiryRecheck(user, kickedUntil); } catch (e) {}
+      } else if (user) {
+        umitKickForget();
+      }
+      if (user && !kicked && window.__umitKickSkippedActivation) {
+        window.__umitKickSkippedActivation = false;
+        setTimeout(() => location.reload(), 300);
+      }
+      const c = document.getElementById('appContent');
+      if (restricted && c && c.style.display !== 'none') c.style.display = 'none';
+    }
+    // Kick ekranındaki canlı geri sayım + rozet süreleri
+    setInterval(() => {
+      try {
+        const r = document.getElementById('umitKickRemain');
+        if (r) {
+          const left = Number(r.getAttribute('data-until')) - umitNow();
+          r.textContent = umitFmtRemain(left);
+          if (left <= 0 && !r.dataset.done) { r.dataset.done = '1'; if (typeof umitKickProbe === 'function') umitKickProbe(true); }
+        }
+        document.querySelectorAll('.umit-kick-chip').forEach(ch => {
+          const left = Number(ch.getAttribute('data-kick-until')) - umitNow();
+          if (left <= 0) ch.remove(); else ch.textContent = '⏳ KİCKLİ · ' + umitFmtShort(left);
+        });
+      } catch (e) {}
+    }, 1000);
+  </script>
   <script>
     // [fix] Splash (bayrak+küp) ekranı SADECE bu cihazda daha önce en az bir kez
     // ONAYLANMIŞ bir üye görülmüşse gösterilsin isteniyor. Hiç üye olmamış, üyelik
@@ -29352,6 +29429,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // bağlantı kurulduğunda renderAuthUI zaten gerçek durumla ekranı güncelleyecektir.
       const existing = await withTimeout(userStatusFirstSnapPromise, 8000, 'userStatus zaman aşımı').catch(() => null);
       const isNew = !existing;
+      // [fix: kick] Kick'i süren kullanıcı için profil/cihaz/bildirim/presence akışı hiç başlamaz, içerik açılmaz.
+      // Kick bitince (ya da admin kaldırınca) renderAuthUI sayfayı temiz bir yüklemeyle yeniler.
+      if (existing && umitKickActive(Number(existing.kickedUntil || 0))) {
+        window.__umitKickSkippedActivation = true;
+        return;
+      }
       // FIX: "Banlı kullanıcı 3-5 saniye de olsa içeri girebiliyor" — kaynağı burasıydı.
       // Kullanıcı banlıysa renderAuthUI (watchUserStatus içinde) zaten authGate'i açıp
       // içeriği gizliyordu, AMA bu fonksiyon (activateVerifiedUser) o kontrolden BAĞIMSIZ
@@ -29442,6 +29525,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           stillBannedCheck = freshSnap.val() === true;
         } catch (e) { /* okunamazsa güvenli tarafta kal, aşağıdaki normal akışa devam */ }
         if (stillBannedCheck) return; // renderAuthUI zaten banned ekranını gösteriyor/gösterecek
+        if (window.__umitRestricted) return; // [fix: kick] kick/ban sürüyorsa cihaz-limiti bloğu içeriği ASLA açmaz
         // ÖNEMLİ: TV'de QR/kod ile giriş, custom token doğrulanır doğrulanmaz
         // (bkz. showAuthGateApprovingTransition) marka temalı "Ümit, girişinizi
         // onaylıyor..." ekranını gösteriyordu — ama bu noktada cihaz limiti
@@ -29834,7 +29918,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const approved = val.approved === true;
         const banned = umitBannedOrAccess(val, user);
         const kickedUntil = Number(val.kickedUntil || 0);
-        const kicked = kickedUntil > Date.now();
+        const kicked = umitKickActive(kickedUntil);
         // [fix: "İsim admin panelinden değiştirilse bile yeni mesajlarda eski
         // (Google hesap) adı çıkıyor"] bkz. currentUserDbName tanımındaki not.
         // Bu dinleyici zaten users/{uid}/name'i canlı izliyor; admin ismi
@@ -29960,7 +30044,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const approved = val.approved === true;
         const banned = umitBannedOrAccess(val, currentUser);
         const kickedUntil = Number(val.kickedUntil || 0);
-        const kicked = kickedUntil > Date.now();
+        const kicked = umitKickActive(kickedUntil);
         window.__umitTgLinked = !!(val && val.telegram && val.telegram.id);
         renderAuthUI(currentUser, approved, banned, kicked, kickedUntil, val.kickReason || '', val.name || '', val.photoURL || '', val.banReason || '', val.wasGhost === true, val.ghostInfo || null);
       }).catch(e => dlog('[Auth] visibilitychange durum tazeleme başarısız:', e && e.message));
@@ -29973,7 +30057,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let kickExpiryTimer = null;
     function scheduleKickExpiryRecheck(user, kickedUntil) {
       if (kickExpiryTimer) { clearTimeout(kickExpiryTimer); kickExpiryTimer = null; }
-      const ms = kickedUntil - Date.now();
+      const ms = kickedUntil - umitNow();
       if (ms <= 0 || ms > 24 * 60 * 60 * 1000) return; // aşırı uzun sürelerde zamanlayıcı kurma
       kickExpiryTimer = setTimeout(() => {
         if (!userStatusRef || !currentUser || currentUser.uid !== user.uid) return;
@@ -29982,7 +30066,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const approved = val.approved === true;
           const banned = umitBannedOrAccess(val, user);
           const stillUntil = Number(val.kickedUntil || 0);
-          const stillKicked = stillUntil > Date.now();
+          const stillKicked = umitKickActive(stillUntil);
           window.__umitTgLinked = !!(val && val.telegram && val.telegram.id);
           renderAuthUI(user, approved, banned, stillKicked, stillUntil, val.kickReason || '', undefined, undefined, val.banReason || '', val.wasGhost === true, val.ghostInfo || null);
           if (!banned && !stillKicked) {
@@ -31375,6 +31459,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           tgGate = true;
         }
       } catch (e) {}
+      // [fix: kick yiyen kullanıcıda uygulama bir süre açık kalıyordu] Kick/ban durumu HER render'da
+      // en başta uygulanır: içerik + body altındaki tüm overlay'ler kapanır, kick önbelleğe yazılır.
+      try { umitKickGate(user, banned, kicked, kickedUntil, kickReason); } catch (e) {}
       // [yeni] Oturum yok ama bu cihaz daha önce erişim engeliyle işaretlenmiş (çerez/localStorage):
       // giriş ekranı yerine erişim engeli ekranı gösterilir.
       if (!user) {
@@ -31552,6 +31639,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         if (gate) { gate.style.display = 'flex'; gate.classList.remove('authGateClosed'); }
         if (content) content.style.display = 'none';
         if (gateSignInBtn) gateSignInBtn.style.display = 'none';
+        try { umitStopMediaBehindGate(); } catch (e) {}
+        try { const tvEl = document.getElementById('tvView'); if (tvEl && tvEl.style.display !== 'none' && typeof closeTv === 'function') closeTv(true); } catch (e) {}
         if (typeof liveIsWatchOpen !== 'undefined' && liveIsWatchOpen && typeof liveCloseWatch === 'function') {
           liveCloseWatch();
         }
@@ -31561,15 +31650,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         }
         if (gatePending) {
           gatePending.style.display = 'block';
-          const remainingMs = Math.max(0, (kickedUntil || 0) - Date.now());
-          const remainingText = formatDurationTr(remainingMs);
+          const remainingMs = Math.max(0, (kickedUntil || 0) - umitNow());
+          const remainingText = umitFmtRemain(remainingMs);
           const safeReason = kickReason ? escapeHtml(kickReason) : 'Belirtilmedi';
           gatePending.innerHTML = `
             <i class="fas fa-user-clock" style="color:#ffb020; font-size:22px; margin-bottom:8px; display:block;"></i>
             Geçici olarak uygulamadan uzaklaştırıldın.<br>
             <span style="color:#6a6a78; font-size:11.5px;">${escapeHtml(user.email || '')}</span><br>
             <span style="color:var(--text); font-size:12.5px; display:block; margin-top:8px;">Gerekçe: ${safeReason}</span>
-            <span style="color:#ffb020; font-size:12.5px; display:block; margin-top:4px;">Kalan süre: ${remainingText}</span>
+            <span style="color:#ffb020; font-size:12.5px; display:block; margin-top:4px;">Kalan süre: <b id="umitKickRemain" data-until="${Number(kickedUntil) || 0}">${remainingText}</b></span>
             <button id="authGateSignOutBtn2" style="margin-top:14px; background:none; border:1px solid rgba(255,255,255,0.15); color:#b0b0c0; border-radius:10px; padding:8px 16px; font-size:12px; cursor:pointer; display:block; margin-left:auto; margin-right:auto;">Çıkış yap</button>
           `;
           document.getElementById('authGateSignOutBtn2')?.addEventListener('click', signOutUser);
@@ -31684,7 +31773,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                   const v = snap.val() || {};
                   const stillBanned = v.banned === true;
                   const stillKickedUntil = Number(v.kickedUntil || 0);
-                  const stillKicked = stillKickedUntil > Date.now();
+                  const stillKicked = umitKickActive(stillKickedUntil);
                   if (!stillBanned && !stillKicked) { if (content) content.style.display = ''; }
                 }).catch(() => { if (content) content.style.display = ''; });
               } else {
@@ -31724,7 +31813,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
                   const v = snap.val() || {};
                   const stillBanned = v.banned === true;
                   const stillKickedUntil = Number(v.kickedUntil || 0);
-                  const stillKicked = stillKickedUntil > Date.now();
+                  const stillKicked = umitKickActive(stillKickedUntil);
                   if (!stillBanned && !stillKicked) { if (content) content.style.display = ''; }
                 }).catch(() => { if (content) content.style.display = ''; });
               } else {
@@ -31753,7 +31842,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             if (!currentUser || currentUser.uid !== user.uid || !firebaseDB) return;
             firebaseDB.ref('users/' + user.uid).once('value').then(snap => {
               const v = snap.val() || {};
-              const ok = v.approved === true && v.banned !== true && v.accessBlocked !== true && !(Number(v.kickedUntil || 0) > Date.now());
+              const ok = v.approved === true && v.banned !== true && v.accessBlocked !== true && !umitKickActive(Number(v.kickedUntil || 0));
               if (!ok || !currentUser || currentUser.uid !== user.uid) return;
               try { delete g.dataset.approving; delete g.dataset.approvingCloseScheduled; } catch (e) {}
               g.style.display = 'none'; g.classList.add('authGateClosed');
@@ -36655,7 +36744,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (adminUsersFilter === 'offline') return u.online ? false : true;
           if (adminUsersFilter === 'banned' && u.banned !== true) return false;
           if (adminUsersFilter === 'accessblocked' && u.accessBlocked !== true) return false;
-          if (adminUsersFilter === 'kicked' && !(Number(u.kickedUntil || 0) > Date.now())) return false;
+          if (adminUsersFilter === 'kicked' && !umitKickActive(Number(u.kickedUntil || 0))) return false;
           if (adminUsersSearchTerm) {
             const haystack = ((u.name || '') + ' ' + (u.email || '') + ' ' + (u.memberId || '')).toLocaleLowerCase('tr-TR');
             if (!haystack.includes(adminUsersSearchTerm)) return false;
@@ -36691,7 +36780,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           const isBroadcaster = liveIsBroadcasterUidCached(u.uid);
           const isSupporter = forumIsSupporterUidCached(u.uid);
           const kickedUntil = Number(u.kickedUntil || 0);
-          const isKicked = kickedUntil > Date.now();
+          const isKicked = umitKickActive(kickedUntil);
           // DÜZELTME: Onaylar sekmesindeki aynı korumayı (isim eksikse onay kilitli) burada
           // da uyguluyoruz — bu liste (Kullanıcılar/Presence paneli) daha önce hiç kontrol
           // etmeden "Onayla" butonunu aktif bırakıyordu, forceNickname akışını atlamış bir
@@ -36926,6 +37015,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             try {
               if (kickAction === 'unkick') {
                 await firebaseDB.ref('users/' + uid).update({ kickedUntil: null, kickReason: null });
+                await firebaseDB.ref('system/kickedUsers/' + uid).remove().catch(() => {});
                 showToast('Kick kaldırıldı', 'success');
                 loadAdminUsersPresence();
                 return;
@@ -36933,13 +37023,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               const result = await customKickPrompt(btn.getAttribute('data-name') || '');
               if (!result) return; // iptal
               const { minutes, reason } = result;
-              const kickedUntil = Date.now() + minutes * 60000;
+              const kickedUntil = umitNow() + minutes * 60000;
               await firebaseDB.ref('users/' + uid).update({
                 kickedUntil,
                 kickReason: reason,
                 kickedBy: currentUser ? currentUser.uid : null,
-                kickedAt: Date.now()
+                kickedAt: umitNow()
               });
+              // Herkese açık kick rozeti için (sadece bitiş zamanı; gerekçe gizli kalır)
+              await firebaseDB.ref('system/kickedUsers/' + uid).set({ until: kickedUntil }).catch(() => {});
               await firebaseDB.ref('presence/' + uid).remove().catch(() => {});
               await resetUserPointsAndRank(uid);
               showToast('Kullanıcı ' + formatDurationTr(minutes * 60000) + ' süreyle atıldı', 'success');
@@ -41051,7 +41143,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return `
           <div data-comment-id="${escapeHtml(c.id)}" style="background: rgba(255,255,255,0.04); border-radius: 10px; padding: 8px 10px;">
             <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px; color: var(--primary); margin-bottom:4px;">
-              <span style="display:flex; align-items:center;">${photo}${safeName}</span>
+              <span style="display:flex; align-items:center;">${photo}${safeName}${umitKickChipHtml(c.uid)}</span>
               <span style="display:flex; align-items:center; color: var(--text-secondary);">${date}${editedTag}${editBtn}${deleteBtn}${quoteBtn}</span>
             </div>
             ${replyQuoteHTML}
@@ -48683,9 +48775,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function forumRankBadgeHtml(points, uid) {
       // Destekçi rozeti (admin tarafından atanır), rütbe/admin/mod rozetinden bağımsız
       // bir "ek" statü — bu yüzden diğer rozetlerin YANINA ekleniyor, yerine geçmiyor.
-      const supporterChip = (uid && forumIsSupporterUidCached(uid))
+      const supporterChip = ((uid && forumIsSupporterUidCached(uid))
         ? ` <span class="rank-badge rank-supporter">💜 ÜMİTMOD DESTEKÇİSİ</span>`
-        : '';
+        : '') + umitKickChipHtml(uid);
       // [fix] forumAdminUid (system/adminUid) her zaman zamanında dolmayabilir
       // (ör. dinleyici henüz bağlanmadıysa) — bu durumda en azından GİRİŞ YAPMIŞ
       // kullanıcının KENDİ gönderisi söz konusuysa, e-postasını ADMIN_EMAIL ile
@@ -57209,7 +57301,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const safeUid = escapeHtml(m.uid || '');
         const sohbetFrameCls = (typeof forumRankFrameClass === 'function' && m.uid) ? forumRankFrameClass(0, m.uid, true) : '';
         const roleCls = sohbetUserRoleClass(m.uid);
-        const roleChipHtml = sohbetUserRoleChipHtml(roleCls);
+        const roleChipHtml = sohbetUserRoleChipHtml(roleCls) + umitKickChipHtml(m.uid);
         const avatarHtml = photo
           ? `<span class="sohbet-msg-avatar ${sohbetFrameCls} forum-user-trigger" data-uid="${safeUid}" data-user-name="${safeName}" style="cursor:pointer; display:flex; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; ${isGrouped ? 'visibility:hidden;' : ''}"><img loading="lazy" decoding="async" src="${escapeHtml(photo)}" alt="" style="width:100%; height:100%; object-fit:cover; border-radius:50%; pointer-events:none;" draggable="false"></span>`
           : isBotMsg
@@ -76838,6 +76930,88 @@ html.umit-live-open #liveWatchOverlay *, html.umit-live-open .live-mini-player *
     if (open && open !== msg) open.classList.remove('actions-open');
     msg.classList.toggle('actions-open');
   });
+})();
+</script>
+
+<script id="umitKickLate">
+(function () {
+  // (a) Cihazda kayıtlı aktif kick varsa, sunucu cevabını beklemeden (küp dönerken) kick ekranını göster.
+  function showCachedKick() {
+    try {
+      const raw = localStorage.getItem('umitKickCache'); if (!raw) return;
+      const k = JSON.parse(raw);
+      if (!k || !(Number(k.until) > Date.now())) { umitKickForget(); return; }
+      window.__umitRestricted = true;
+      umitKickLock(true);
+      const gate = document.getElementById('authGate'), pend = document.getElementById('authGatePending');
+      const sp = document.getElementById('appSplashScreen'); if (sp) sp.style.display = 'none';
+      const content = document.getElementById('appContent'); if (content) content.style.display = 'none';
+      if (!gate || !pend) return;
+      ['authGateLoading','authGateError','authGateSignInBtn','authGateVerifyEmail','authGateEmailToggleBtn','authGateCodeToggleBtn'].forEach(id => { const e = document.getElementById(id); if (e) e.style.display = 'none'; });
+      gate.style.display = 'flex'; gate.classList.remove('authGateClosed');
+      pend.style.display = 'block';
+      const left = Number(k.until) - Date.now();
+      pend.innerHTML = '<i class="fas fa-user-clock" style="color:#ffb020; font-size:22px; margin-bottom:8px; display:block;"></i>Geçici olarak uygulamadan uzaklaştırıldın.<br>' +
+        '<span style="color:#6a6a78; font-size:11.5px;">' + String(k.email || '').replace(/[<>&"]/g, '') + '</span><br>' +
+        '<span style="color:#ffb020; font-size:12.5px; display:block; margin-top:8px;">Kalan süre: <b id="umitKickRemain" data-until="' + Number(k.until) + '">' + umitFmtRemain(left) + '</b></span>';
+    } catch (e) {}
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', showCachedKick); else showCachedKick();
+
+  // (b) Guard: kick/ban sürerken HİÇBİR kod yolu appContent'i açamaz.
+  function installGuard() {
+    const c = document.getElementById('appContent'); if (!c) return;
+    new MutationObserver(() => { if (window.__umitRestricted && c.style.display !== 'none') c.style.display = 'none'; })
+      .observe(c, { attributes: true, attributeFilter: ['style'] });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', installGuard); else installGuard();
+
+  // (c) Sunucu saati farkı + herkese açık kick listesi (rozetler) — Firebase hazır olunca bir kez bağlanır.
+  let wired = false;
+  function wire() {
+    if (wired) return;
+    if (typeof firebaseReady === 'undefined' || !firebaseReady || typeof firebaseDB === 'undefined' || !firebaseDB) return;
+    wired = true;
+    try { firebaseDB.ref('.info/serverTimeOffset').on('value', s => { window.__umitSrvOffset = Number(s.val()) || 0; }); } catch (e) {}
+    try { firebaseDB.ref('.info/connected').on('value', s => { if (s.val() === true) umitKickProbe(false); }); } catch (e) {}
+    try {
+      firebaseDB.ref('system/kickedUsers').on('value', snap => {
+        window.__umitKickMap = snap.val() || {};
+        try { if (typeof renderForumTopicsList === 'function') renderForumTopicsList(); } catch (e) {}
+        try { if (typeof currentForumTopicId !== 'undefined' && currentForumTopicId && typeof forumTopicsCache !== 'undefined') { const t = forumTopicsCache.find(x => x.id === currentForumTopicId); if (t && typeof renderForumTopicHeader === 'function') renderForumTopicHeader(t); } } catch (e) {}
+        try { if (typeof forumLastPostsList !== 'undefined' && forumLastPostsList && typeof renderForumPosts === 'function') renderForumPosts(forumLastPostsList); } catch (e) {}
+        try { if (typeof sohbetReRenderIfRoleCacheChanged === 'function') sohbetReRenderIfRoleCacheChanged(); } catch (e) {}
+      }, err => { try { dlog('[Kick] system/kickedUsers dinlenemedi:', err && err.message); } catch (e) {} });
+    } catch (e) {}
+  }
+  setInterval(wire, 800);
+
+  // (d) Periyodik / olay tabanlı doğrulama: dinleyici askıda kalsa bile kick en geç ~15 sn içinde yakalanır.
+  let probing = false;
+  window.umitKickProbe = async function (force) {
+    if (probing || typeof currentUser === 'undefined' || !currentUser || typeof firebaseReady === 'undefined' || !firebaseReady) return;
+    probing = true;
+    const uid = currentUser.uid;
+    try {
+      const [k, b] = await Promise.all([
+        firebaseDB.ref('users/' + uid + '/kickedUntil').once('value'),
+        firebaseDB.ref('users/' + uid + '/banned').once('value')
+      ]);
+      if (!currentUser || currentUser.uid !== uid) return;
+      const active = umitKickActive(Number(k.val() || 0));
+      const banned = b.val() === true;
+      if (force || ((active || banned) !== !!window.__umitRestricted)) {
+        const snap = await firebaseDB.ref('users/' + uid).once('value');
+        if (!currentUser || currentUser.uid !== uid || !snap.exists()) return;
+        const val = snap.val() || {};
+        const kU = Number(val.kickedUntil || 0);
+        window.__umitTgLinked = !!(val.telegram && val.telegram.id);
+        renderAuthUI(currentUser, val.approved === true, umitBannedOrAccess(val, currentUser), umitKickActive(kU), kU, val.kickReason || '', val.name || '', val.photoURL || '', val.banReason || '', val.wasGhost === true, val.ghostInfo || null);
+      }
+    } catch (e) {} finally { probing = false; }
+  };
+  setInterval(() => { if (!document.hidden) umitKickProbe(false); }, 15000);
+  ['online', 'focus', 'pageshow'].forEach(ev => window.addEventListener(ev, () => umitKickProbe(false)));
 })();
 </script>
 </body>
