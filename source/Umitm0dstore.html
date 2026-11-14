@@ -29500,6 +29500,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       watchSelfDeviceRegistration(user); // cihaz kaydı silinirse (admin/limit ekranı) anında oturumu kapat
       watchCommentedApps(user); // users/{uid}/commentedApps → cihazlar arası senkron liste
       registerFcmToken(user); // arka planda push token'ını kaydet (hata olursa sessiz geçer)
+      try { setTimeout(() => { try { umitNotifyNudgeInit(user); } catch (e) {} try { umitAdminPendingInit(); } catch (e) {} }, 6000); } catch (e) {}
       // Bu cihaz (TV PIN ile giriş yapılan Android TV dahil) artık kimliği belli
       // olduğu için canlı yayın senkronizasyon komutlarını dinlemeye başlayabilir.
       if (typeof liveInitSyncListener === 'function') liveInitSyncListener();
@@ -32991,6 +32992,19 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
             <button id="adminAppNotifyBtn" style="background:rgba(255,193,7,0.15); border:1px solid rgba(255,193,7,0.45); color:#ffd24a; border-radius:10px; padding:11px; font-size:13.5px; font-weight:700; cursor:pointer;">
               <i class="fas fa-box-open"></i> Bu Uygulama İçin Bildirim Gönder
             </button>
+            <div style="color:#9a9aa8; font-size:12px;">Yeni uygulama yüklenince:</div>
+            <select id="adminAppNotifyMode" class="admin-broadcast-input" onchange="adminSetAppNotifyMode(this.value)">
+              <option value="auto">Otomatik gönder (≤10 dk)</option>
+              <option value="confirm">Önce bana sor (onay kartı)</option>
+            </select>
+          </div>
+          <div style="border-top:1px solid rgba(255,255,255,0.08); margin-top:6px; padding-top:12px; display:flex; flex-direction:column; gap:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <b style="color:#fff; font-size:13px;">📊 Bildirim sağlığı</b>
+              <button onclick="renderAdminNotifyHealth()" style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.15); color:#ccc; border-radius:8px; padding:5px 10px; font-size:12px; cursor:pointer;">Yenile</button>
+            </div>
+            <div id="adminNotifyHealthBox" style="font-size:12.5px;"></div>
+            <div id="adminNotifyHealthStatus" style="font-size:11.5px; min-height:14px;"></div>
           </div>
         </div>
       `;
@@ -33003,6 +33017,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           : '<option value="">Uygulama listesi yüklenmedi</option>';
         document.getElementById('adminAppNotifyBtn')?.addEventListener('click', sendAdminAppNotify);
       } catch (e) { console.error('Uygulama bildirim paneli hazırlanamadı:', e); }
+      try { renderAdminNotifyHealth(); } catch (e) {}
       const msgEl = document.getElementById('adminBroadcastMessage');
       const countEl = document.getElementById('adminBroadcastCharCount');
       msgEl?.addEventListener('input', () => {
@@ -33011,7 +33026,32 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.getElementById('adminBroadcastSendBtn')?.addEventListener('click', sendAdminBroadcast);
     }
 
-    // Admin: seçili uygulama için push + Telegram bildirimini Worker'daki 'notifyAppManual' ucuyla elle gönderir.
+    // ==================== ADMİN: UYGULAMA BİLDİRİMİ (push + Telegram) ====================
+    function umitEsc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+    // Çekirdek: önce push (notifyAppManual), sonra Telegram'ı parça parça (notifyAppTg). onUpdate(html, renk) ilerlemeyi bildirir.
+    async function adminAppNotifyCore(appId, onUpdate) {
+      const r = await umitWorkerAuthed('notifyAppManual', { appId });
+      if (!r || !r.ok) { onUpdate('Gönderilemedi: ' + umitEsc((r && (r.error || r.note)) || 'bilinmeyen hata'), '#ff6b6b'); return false; }
+      const sent = Number(r.sent) || 0;
+      let dmOk = 0, dmFail = 0, total = 0, lastErr = '', grp = '', offset = 0, blockedN = 0, blockedMsg = '';
+      const run = String(Date.now());
+      const paint = (extra) => onUpdate(`Push: <b>${sent}</b> cihaz` + (r.note ? ' — ' + umitEsc(r.note) : '') + `<br>Telegram DM: <b>${dmOk}</b>/${total || '?'} üye` + (dmFail ? ` (${dmFail} hata${lastErr ? ': ' + umitEsc(lastErr) : ''})` : '') + `<br>Telegram grup: <b>${umitEsc(grp || '-')}</b>` + (blockedN ? `<br>🚫 Botu engelleyen: <b>${blockedN}</b> üye — ${umitEsc(blockedMsg || 'kaydedildi')}` : '') + (extra ? '<br>' + umitEsc(extra) : ''), '#00ff88');
+      paint('Telegram gönderiliyor...');
+      for (let guard = 0; guard < 20; guard++) {
+        let t = await umitWorkerAuthed('notifyAppTg', { appId, offset, run });
+        if (!t || !t.ok) { await new Promise(res => setTimeout(res, 1500)); t = await umitWorkerAuthed('notifyAppTg', { appId, offset, run }); }
+        if (!t || !t.ok) { paint('Telegram hatası: ' + ((t && (t.error || t.err)) || 'bilinmeyen') + (t && t.status ? ' (HTTP ' + t.status + ')' : '')); return false; }
+        if (t.group) grp = t.group;
+        total = t.total || 0; if (t.blocked) blockedN += t.blocked; if (t.blockedWarned) blockedMsg = t.blockedWarned;
+        dmOk += t.ok || 0; dmFail += t.fail || 0; if (t.lastErr) lastErr = t.lastErr;
+        if (t.err) { paint(t.err); return false; }
+        offset = t.next;
+        if (t.done) { paint('Tamamlandı'); return true; }
+        paint('Telegram gönderiliyor... ' + offset + '/' + total);
+      }
+      return true;
+    }
+
     async function sendAdminAppNotify() {
       const sel = document.getElementById('adminAppNotifySelect');
       const st = document.getElementById('adminAppNotifyStatus');
@@ -33023,33 +33063,142 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (btn) { btn.disabled = true; btn.style.opacity = '0.6'; }
       if (st) { st.textContent = 'Gönderiliyor...'; st.style.color = '#9a9aa8'; }
       try {
-        const r = await umitWorkerAuthed('notifyAppManual', { appId });
-        if (r && r.ok) {
-          const sent = Number(r.sent) || 0;
-          const esc = v => String(v == null ? '' : v).replace(/</g, '&lt;');
-          let dmOk = 0, dmFail = 0, total = 0, lastErr = '', grp = '', offset = 0, blockedN = 0, blockedMsg = '';
-          const run = String(Date.now());
-          const paint = (extra) => { st.style.color = '#00ff88'; st.innerHTML = `Push: <b>${sent}</b> cihaz` + (r.note ? ' — ' + esc(r.note) : '') + `<br>Telegram DM: <b>${dmOk}</b>/${total || '?'} üye` + (dmFail ? ` (${dmFail} hata${lastErr ? ': ' + esc(lastErr) : ''})` : '') + `<br>Telegram grup: <b>${esc(grp || '-')}</b>` + (blockedN ? `<br>🚫 Botu engelleyen: <b>${blockedN}</b> üye — ${esc(blockedMsg || 'kaydedildi')}` : '') + (extra ? '<br>' + esc(extra) : ''); };
-          paint('Telegram gönderiliyor...');
-          for (let guard = 0; guard < 20; guard++) {
-            let t = await umitWorkerAuthed('notifyAppTg', { appId, offset, run });
-            if (!t || !t.ok) { await new Promise(r => setTimeout(r, 1500)); t = await umitWorkerAuthed('notifyAppTg', { appId, offset, run }); } // geçici hata: bir kez daha dene
-            if (!t || !t.ok) { paint('Telegram hatası: ' + ((t && (t.error || t.err)) || 'bilinmeyen') + (t && t.status ? ' (HTTP ' + t.status + ')' : '')); break; }
-            if (t.group) grp = t.group;
-            total = t.total || 0; if (t.blocked) blockedN += t.blocked; if (t.blockedWarned) blockedMsg = t.blockedWarned; dmOk += t.ok || 0; dmFail += t.fail || 0; if (t.lastErr) lastErr = t.lastErr;
-            if (t.err) { paint(t.err); break; }
-            offset = t.next;
-            if (t.done) { paint('Tamamlandı'); break; }
-            paint('Telegram gönderiliyor... ' + offset + '/' + total);
-          }
-        } else {
-          if (st) { st.textContent = 'Gönderilemedi: ' + ((r && (r.error || r.note)) || 'bilinmeyen hata'); st.style.color = '#ff6b6b'; }
-        }
+        await adminAppNotifyCore(appId, (html, color) => { if (st) { st.style.color = color; st.innerHTML = html; } });
       } catch (e) {
         if (st) { st.textContent = 'Gönderilemedi: ' + (e && e.message); st.style.color = '#ff6b6b'; }
       } finally {
         if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+        try { renderAdminNotifyHealth(); } catch (e) {}
       }
+    }
+
+    // ==================== ADMİN: BİLDİRİM SAĞLIĞI PANELİ ====================
+    async function renderAdminNotifyHealth() {
+      const box = document.getElementById('adminNotifyHealthBox');
+      if (!box) return;
+      box.innerHTML = '<span style="color:#9a9aa8;">Yükleniyor...</span>';
+      const r = await umitWorkerAuthed('notifyHealth');
+      if (!box.isConnected) return;
+      if (!r || !r.ok) { box.innerHTML = '<span style="color:#ff6b6b;">Alınamadı: ' + umitEsc((r && r.error) || 'bilinmeyen') + '</span>'; return; }
+      const h = r.health || {};
+      const row = (label, val, color) => `<div style="display:flex; justify-content:space-between; gap:10px; padding:4px 0; border-bottom:1px solid rgba(255,255,255,0.05);"><span style="color:#b8b8c6;">${label}</span><b style="color:${color || '#fff'}; text-align:right;">${val}</b></div>`;
+      box.innerHTML =
+        row('Onaylı üye', h.approved + ' / ' + h.users) +
+        row('🔔 Push alan', h.pushMembers + ' üye · ' + h.pushDevices + ' cihaz', '#00ff88') +
+        row('✈️ Telegram bağlı', h.tgLinked + ' üye (yeni uygulama açık: ' + h.tgAppOn + ')', '#2aabee') +
+        row('İkisi de açık', h.both, '#00ff88') +
+        row('Yalnız push', h.onlyPush) + row('Yalnız Telegram', h.onlyTg) +
+        row('⚠️ Hiçbirinden alamayan', h.noChannel, h.noChannel ? '#ffb020' : '#00ff88') +
+        row('🚫 Botu engelleyen', h.tgBlocked + (h.blockedNames && h.blockedNames.length ? ' (' + umitEsc(h.blockedNames.join(', ')) + ')' : ''), h.tgBlocked ? '#ff6b6b' : '#00ff88') +
+        row('🌙 Sessiz saati açık', h.quiet);
+      const modeSel = document.getElementById('adminAppNotifyMode');
+      if (modeSel) modeSel.value = h.mode === 'confirm' ? 'confirm' : 'auto';
+    }
+    async function adminSetAppNotifyMode(mode) {
+      const st = document.getElementById('adminNotifyHealthStatus');
+      const r = await umitWorkerAuthed('setAppNotifyMode', { mode });
+      if (st) { st.textContent = (r && r.ok) ? (mode === 'confirm' ? 'Onay modu açık: yeni uygulama gelince sana sorulacak.' : 'Otomatik mod: yeni uygulama ≤10 dk içinde kendiliğinden bildirilir.') : 'Mod kaydedilemedi.'; st.style.color = (r && r.ok) ? '#00ff88' : '#ff6b6b'; }
+    }
+
+    try { window.renderAdminNotifyHealth = renderAdminNotifyHealth; window.adminSetAppNotifyMode = adminSetAppNotifyMode; } catch (e) {} // satır içi onclick için
+    // ==================== ADMİN: "YENİ UYGULAMA YÜKLENDİ — GÖNDERİLSİN Mİ?" KARTI ====================
+    let __umitAdminPendingTimer = null, __umitAdminPendingLast = 0;
+    async function umitAdminPendingCheck(force) {
+      try {
+        if (!currentUser || currentUser.email !== ADMIN_EMAIL) return;
+        if (!force && Date.now() - __umitAdminPendingLast < 120000) return;
+        __umitAdminPendingLast = Date.now();
+        const r = await umitWorkerAuthed('appNotifyPending');
+        if (!r || !r.ok || !Array.isArray(r.pending)) return;
+        const skip = (() => { try { return JSON.parse(sessionStorage.getItem('umitPendingSkip') || '[]'); } catch (e) { return []; } })();
+        const a = r.pending.find(x => !skip.includes(x.id));
+        const old = document.getElementById('umitAdminPendingCard');
+        if (!a) { if (old && !old.dataset.busy) old.remove(); return; }
+        if (old) { if (old.dataset.appId === a.id || old.dataset.busy) return; old.remove(); }
+        const el = document.createElement('div');
+        el.id = 'umitAdminPendingCard'; el.dataset.appId = a.id;
+        el.style.cssText = 'position:fixed; left:12px; right:12px; top:12px; z-index:99990; background:#1b1b24; border:1px solid rgba(255,193,7,0.55); border-radius:14px; padding:12px 14px; box-shadow:0 8px 30px rgba(0,0,0,0.5); color:#fff; font-size:13px; max-width:520px; margin:0 auto;';
+        el.innerHTML = `<div style="font-weight:700; margin-bottom:4px;">📦 ${umitEsc(a.name)}${a.version ? ' v' + umitEsc(a.version) : ''} yüklendi</div>
+          <div style="color:#b8b8c6; margin-bottom:10px;">${r.mode === 'confirm' ? 'Üyelere bildirim gönderilsin mi?' : 'Otomatik gidecek (≤10 dk). Şimdi göndermek ister misin?'}</div>
+          <div id="umitAdminPendingMsg" style="font-size:12px; margin-bottom:8px; display:none;"></div>
+          <div style="display:flex; gap:8px;">
+            <button id="umitAdminPendingSend" style="flex:1; background:rgba(255,193,7,0.2); border:1px solid rgba(255,193,7,0.6); color:#ffd24a; border-radius:10px; padding:9px; font-weight:700; cursor:pointer;">🔔 Şimdi Gönder</button>
+            <button id="umitAdminPendingLater" style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.15); color:#ccc; border-radius:10px; padding:9px 14px; cursor:pointer;">Sonra</button>
+          </div>`;
+        document.body.appendChild(el);
+        const close = () => { try { const s = JSON.parse(sessionStorage.getItem('umitPendingSkip') || '[]'); s.push(a.id); sessionStorage.setItem('umitPendingSkip', JSON.stringify(s)); } catch (e) {} el.remove(); };
+        el.querySelector('#umitAdminPendingLater').onclick = close;
+        el.querySelector('#umitAdminPendingSend').onclick = async () => {
+          const b = el.querySelector('#umitAdminPendingSend'), m = el.querySelector('#umitAdminPendingMsg');
+          b.disabled = true; b.style.opacity = '0.6'; el.dataset.busy = '1'; m.style.display = 'block';
+          try {
+            const ok = await adminAppNotifyCore(a.id, (html, color) => { m.style.color = color; m.innerHTML = html; });
+            if (ok) setTimeout(() => el.remove(), 6000);
+          } catch (e) { m.style.color = '#ff6b6b'; m.textContent = 'Gönderilemedi: ' + (e && e.message); }
+          finally { b.disabled = false; b.style.opacity = '1'; delete el.dataset.busy; }
+        };
+      } catch (e) { console.error('Bekleyen uygulama kontrolü:', e); }
+    }
+    function umitAdminPendingInit() {
+      try {
+        if (!currentUser || currentUser.email !== ADMIN_EMAIL) return;
+        setTimeout(() => umitAdminPendingCheck(true), 5000);
+        if (!__umitAdminPendingTimer) {
+          __umitAdminPendingTimer = setInterval(() => { if (document.visibilityState === 'visible') umitAdminPendingCheck(false); }, 300000);
+          document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') umitAdminPendingCheck(false); });
+        }
+      } catch (e) {}
+    }
+
+    // ==================== ÜYE: "BİLDİRİMLERİ AÇ / TELEGRAM'A BAĞLA" ÖNERİSİ ====================
+    // Push token'ı olmayan ve/veya Telegram'a bağlı olmayan üyeye kapatılabilir bir kart gösterir (kapatınca 3 gün sessiz).
+    async function umitNotifyNudgeInit(user) {
+      try {
+        if (!user || window.__umitAccessLocked || window.__umitNudgeShown) return;
+        try { if (Date.now() < (Number(localStorage.getItem('umitNudgeUntil')) || 0)) return; } catch (e) {}
+        const notifSupported = typeof Notification !== 'undefined';
+        let hasToken = false, tgOk = false, tokenKnown = true;
+        try { hasToken = (await firebaseDB.ref('fcmTokens/' + user.uid).once('value')).exists(); } catch (e) { tokenKnown = false; }
+        try { tgOk = (await firebaseDB.ref('users/' + user.uid + '/telegram/id').once('value')).exists(); } catch (e) { tgOk = true; /* okunamadıysa rahatsız etme */ }
+        const pushOk = !notifSupported || (Notification.permission === 'granted' && (hasToken || !tokenKnown));
+        const needPush = notifSupported && !pushOk;
+        const needTg = !tgOk;
+        if (!needPush && !needTg) return;
+        window.__umitNudgeShown = true;
+        const el = document.createElement('div');
+        el.id = 'umitNotifyNudge';
+        el.style.cssText = 'position:fixed; left:12px; right:12px; bottom:76px; z-index:99980; background:#1b1b24; border:1px solid rgba(42,171,238,0.5); border-radius:14px; padding:12px 14px; box-shadow:0 8px 30px rgba(0,0,0,0.5); color:#fff; font-size:13px; max-width:520px; margin:0 auto;';
+        const denied = notifSupported && Notification.permission === 'denied';
+        el.innerHTML = `<button id="umitNudgeClose" aria-label="Kapat" style="position:absolute; top:6px; right:8px; background:none; border:none; color:#9a9aa8; font-size:18px; cursor:pointer;">×</button>
+          <div style="font-weight:700; margin-bottom:4px; padding-right:20px;">🔔 Yeni uygulamalardan haberdar ol</div>
+          <div style="color:#b8b8c6; margin-bottom:10px;">Yeni uygulama ve güncellemeleri kaçırma${needPush ? ' — bu cihazda bildirim kapalı' : ''}${needTg ? (needPush ? ', ' : ' — ') + 'Telegram bağlı değil' : ''}.</div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            ${needPush ? `<button id="umitNudgePush" style="flex:1; min-width:130px; background:rgba(0,255,136,0.12); border:1px solid rgba(0,255,136,0.4); color:#00ff88; border-radius:10px; padding:9px; font-weight:700; cursor:pointer;">🔔 Bildirimleri aç</button>` : ''}
+            ${needTg ? `<button id="umitNudgeTg" style="flex:1; min-width:130px; background:rgba(42,171,238,0.15); border:1px solid rgba(42,171,238,0.45); color:#2aabee; border-radius:10px; padding:9px; font-weight:700; cursor:pointer;">✈️ Telegram'a bağla</button>` : ''}
+          </div>
+          <div id="umitNudgeMsg" style="font-size:12px; margin-top:8px; display:none;"></div>`;
+        document.body.appendChild(el);
+        const msg = (t, c) => { const m = el.querySelector('#umitNudgeMsg'); m.style.display = 'block'; m.style.color = c || '#b8b8c6'; m.textContent = t; };
+        const snooze = () => { try { localStorage.setItem('umitNudgeUntil', String(Date.now() + 3 * 24 * 3600 * 1000)); } catch (e) {} el.remove(); };
+        el.querySelector('#umitNudgeClose').onclick = snooze;
+        const pushBtn = el.querySelector('#umitNudgePush');
+        if (pushBtn) pushBtn.onclick = async () => {
+          try {
+            let perm = Notification.permission;
+            if (perm === 'default') perm = await Notification.requestPermission();
+            if (perm === 'denied') { msg('Bildirim izni engelli. Tarayıcı/uygulama ayarlarından bu site için bildirimlere izin ver, sonra sayfayı yenile.', '#ffb020'); return; }
+            if (perm === 'granted') {
+              await registerFcmToken(currentUser);
+              msg('Bildirimler açıldı ✅', '#00ff88');
+              pushBtn.remove();
+              if (!el.querySelector('#umitNudgeTg')) setTimeout(() => el.remove(), 2500);
+            }
+          } catch (e) { msg('Bildirim açılamadı: ' + (e && e.message), '#ff6b6b'); }
+        };
+        const tgBtn = el.querySelector('#umitNudgeTg');
+        if (tgBtn) tgBtn.onclick = () => { try { umitOpenTelegramLink(); } catch (e) { msg('Telegram bağlantı ekranı açılamadı.', '#ff6b6b'); return; } setTimeout(() => el.remove(), 800); };
+        if (denied && pushBtn) pushBtn.textContent = '🔔 Bildirim iznini aç';
+      } catch (e) { console.error('Bildirim önerisi:', e); }
     }
 
     let lastBroadcastSentAt = 0;
