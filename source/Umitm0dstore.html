@@ -34608,26 +34608,33 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // system/maintenance düğümünü canlı dinler; aktifse (ve kullanıcı admin değilse)
     // tam ekran bakım overlay'ini gösterir ve geri sayımı başlatır. Süre dolunca
     // overlay otomatik kapanır (admin manuel kapatmayı unutsa bile kullanıcı beklemez).
-    // [DM kapatma] system/dmDisabled: { active: bool, message?: string } — aktifken admin hariç kimse DM gönderemez.
+    // [Admin meşgul] system/dmDisabled: { active: bool, message?: string } — aktifken kullanıcılar ADMİNE DM gönderemez
+    // (kullanıcılar kendi aralarında yazışmaya devam eder). Admin kendi tarafında her zaman yazabilir.
     let dmDisabledState = { active: false, message: '' };
     let dmDisabledRef = null;
-    function dmIsDisabledForMe() {
-      return !!(dmDisabledState.active && !(currentUser && currentUser.email === ADMIN_EMAIL));
+    let dmAdminUid = null;
+    function dmAdminBusyBlocks(otherUid) {
+      if (!dmDisabledState.active || !dmAdminUid || !otherUid) return false;
+      if (currentUser && (currentUser.email === ADMIN_EMAIL || currentUser.uid === dmAdminUid)) return false;
+      return otherUid === dmAdminUid;
     }
     function dmDisabledMessage() {
-      return dmDisabledState.message || 'Özel mesajlar şu anda yönetici tarafından kapatıldı.';
+      return dmDisabledState.message || 'Admin şu anda meşgül, DM kabul etmiyor. Lütfen daha sonra tekrar deneyiniz.';
+    }
+    function dmUpdateBusyUi() {
+      const inp = document.getElementById('dmMessageInput');
+      if (!inp) return;
+      if (!inp.dataset.origPh) inp.dataset.origPh = inp.placeholder || '';
+      inp.placeholder = dmAdminBusyBlocks(typeof dmActiveOtherUid !== 'undefined' ? dmActiveOtherUid : null) ? 'Admin şu anda meşgül, DM kabul etmiyor' : inp.dataset.origPh;
     }
     function initDmDisabledWatcher() {
       if (!firebaseReady || dmDisabledRef) return;
+      firebaseDB.ref('system/adminUid').on('value', snap => { dmAdminUid = snap.val() || null; dmUpdateBusyUi(); }, () => {});
       dmDisabledRef = firebaseDB.ref('system/dmDisabled');
       dmDisabledRef.on('value', snap => {
         const v = snap.val();
         dmDisabledState = { active: !!(v && v.active === true), message: (v && v.message) ? String(v.message) : '' };
-        const inp = document.getElementById('dmMessageInput');
-        if (inp) {
-          if (!inp.dataset.origPh) inp.dataset.origPh = inp.placeholder || '';
-          inp.placeholder = dmIsDisabledForMe() ? 'Özel mesajlar şu anda kapalı' : inp.dataset.origPh;
-        }
+        dmUpdateBusyUi();
       }, () => {});
     }
     let maintenanceRef = null;
@@ -67782,6 +67789,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.getElementById('dmNewMsgHeaderBtn').style.display = 'none';
       document.getElementById('dmGalleryHeaderBtn').style.display = '';
       document.getElementById('dmSearchHeaderBtn').style.display = '';
+      dmUpdateBusyUi();
       document.getElementById('dmMessagesList').innerHTML = '<div class="dm-empty-state"><i class="fas fa-spinner fa-spin"></i></div>';
 
       // Karşı tarafın en güncel adı/fotoğrafı users/ kökünde — forumUserIndex
@@ -68563,7 +68571,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       // mesaj oluşturmak yerine düzenlemeyi kaydetsin.
       if (dmEditingMsgId) { return dmSaveEditedMessage(); }
       if (dmSending) return;
-      if (dmIsDisabledForMe()) { showToast(dmDisabledMessage(), 'error'); return; }
+      if (dmAdminBusyBlocks(dmActiveOtherUid)) { showToast(dmDisabledMessage(), 'error'); return; }
       if (!currentUser) { showToast('Mesaj göndermek için giriş yapmalısın', 'error'); return; }
       if (!firebaseReady || !firebaseDB) { showToast('Bağlantı hazır değil, birazdan tekrar dene.', 'error'); return; }
       if (!dmActiveThreadId || !dmActiveOtherUid) return;
@@ -68652,7 +68660,6 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // findUserModal'ın kullandığı kaynakla aynı — ekstra bir Firebase düğümü gerektirmiyor.
     let dmUserPickerAllUsers = null; // [{uid,name,photoURL}] — ilk açılışta bir kez çekilip önbelleğe alınır
     function dmOpenUserPicker() {
-      if (dmIsDisabledForMe()) { showToast(dmDisabledMessage(), 'error'); return; }
       const modal = document.getElementById('dmUserPickerModal');
       if (!modal) return;
       modal.style.display = 'flex';
@@ -68903,7 +68910,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       try {
         if (turnOff) await firebaseDB.ref('system/dmDisabled').set(Object.assign({ active: true, uid: currentUser.uid, ts: Date.now() }, msg ? { message: msg } : {}));
         else await firebaseDB.ref('system/dmDisabled').set({ active: false, uid: currentUser.uid, ts: Date.now() });
-        showToast(turnOff ? 'DM\'ler kapatıldı' : 'DM\'ler açıldı');
+        showToast(turnOff ? 'Meşgul moduna geçtin, kullanıcılar sana DM atamaz' : 'DM kabul etmeye başladın');
         setTimeout(() => { try { renderAdminDmTab(); } catch (e) {} }, 400);
       } catch (e) {
         showToast('Değiştirilemedi: ' + (e && e.message ? e.message : 'hata'), 'error');
@@ -68923,9 +68930,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           <div class="dm-admin-section-title"><i class="fas fa-envelope-open-text"></i> DM Konuşmaları</div>
           <div class="dm-admin-section-sub">${adminDmThreadsCache.length} konuşma · mesaj, resim ve dosyaları görüntüleyip indirebilirsin</div>
           <div style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">
-            <input id="adminDmDisabledMsg" type="text" maxlength="200" class="admin-broadcast-input" placeholder="Kullanıcıya gösterilecek mesaj (isteğe bağlı)" value="${escapeHtml(dmDisabledState.message || '')}">
+            <input id="adminDmDisabledMsg" type="text" maxlength="200" class="admin-broadcast-input" placeholder="Kullanıcıya gösterilecek mesaj (boşsa: Admin şu anda meşgül, DM kabul etmiyor...)" value="${escapeHtml(dmDisabledState.message || '')}">
             <button type="button" onclick="adminToggleDmDisabled(this)" style="background:${dmDisabledState.active ? 'rgba(0,255,136,0.15)' : 'rgba(255,80,80,0.12)'}; border:1px solid ${dmDisabledState.active ? 'rgba(0,255,136,0.4)' : 'rgba(255,80,80,0.4)'}; color:${dmDisabledState.active ? '#00ff88' : '#ff6b6b'}; border-radius:10px; padding:10px 12px; font-size:12.5px; font-weight:700; cursor:pointer;">
-              <i class="fas ${dmDisabledState.active ? 'fa-lock-open' : 'fa-ban'}"></i> ${dmDisabledState.active ? 'DM\'leri tekrar aç (şu an KAPALI)' : 'DM\'leri herkese kapat (şu an açık)'}
+              <i class="fas ${dmDisabledState.active ? 'fa-lock-open' : 'fa-ban'}"></i> ${dmDisabledState.active ? 'Meşgul modunu kapat (şu an MEŞGUL)' : 'Meşgul ol: bana DM gelmesin (şu an açık)'}
             </button>
           </div>
           <button type="button" id="adminDmRepairBtn" onclick="adminRepairDmMeta(this)" style="margin-top:10px; background:rgba(74,222,128,0.12); border:1px solid rgba(74,222,128,0.4); color:#4ade80; border-radius:10px; padding:8px 12px; font-size:12px; font-weight:700; cursor:pointer;"><i class="fas fa-screwdriver-wrench"></i> Eksik DM listelerini onar</button>
