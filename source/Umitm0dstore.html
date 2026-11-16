@@ -38753,9 +38753,54 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const le = window.__umitLastWorkerError;
       return 'İndirme linki alınamadı (' + umitWorkerErrText(le && le.action === 'getAppDownload' ? le : null) + ')';
     }
+    // ---- Üyelere özel sunucu adresleri: HTML'de adres YOK, giriş + onay sonrası Worker'dan (getServers) gelir.
+    // Yalnızca bellekte tutulur (localStorage/IndexedDB'ye yazılmaz); çıkışta silinir.
+    let __umitSrvPromise = null;
+    function umitApplyServers(s) {
+      if (!s) return;
+      window.__UMIT_SRV = s;
+      const set = (fn) => { try { fn(); } catch (e) {} };
+      set(() => { LIVE_STREAM_PROXY = s.liveProxy || ''; });
+      set(() => { LIVE_STREAM_PROXY2 = s.liveProxy2 || ''; });
+      set(() => { LIVE_STREAM_PROXY3 = s.liveProxy3 || ''; });
+      set(() => { FUTBOL_DATA_PROXY_URL = s.futbolProxy || ''; FUTBOL_MATCH_DETAIL_PROXY_URL = s.futbolProxy || ''; });
+      set(() => { UMIT_INDIRICI_APK_URL = s.indiriciApk || ''; });
+      set(() => { VT_RESULTS_URL = s.vtResults || ''; });
+      set(() => { FREE_LINK_LIST_URL = s.freeLinkList || ''; });
+    }
+    function umitClearServers() {
+      umitApplyServers({});
+      window.__UMIT_SRV = null;
+    }
+    function umitLoadServers(force) {
+      if (window.__UMIT_SRV && !force) return Promise.resolve(window.__UMIT_SRV);
+      if (__umitSrvPromise) return __umitSrvPromise;
+      __umitSrvPromise = (async () => {
+        try {
+          const r = await umitWorkerAuthed('getServers');
+          if (r && r.ok && r.servers) { umitApplyServers(r.servers); return r.servers; }
+        } catch (e) {}
+        return null;
+      })().then(v => { __umitSrvPromise = null; return v; });
+      return __umitSrvPromise;
+    }
+    window.umitLoadServers = umitLoadServers;
+    // Oturum açılana / onaylanana kadar aralıklı dene (en fazla ~2 dk), çıkışta adresleri sil.
+    (function () {
+      let tries = 0;
+      setInterval(() => {
+        try {
+          if (typeof currentUser === 'undefined' || !currentUser) { if (window.__UMIT_SRV) umitClearServers(); tries = 0; return; }
+          if (window.__UMIT_SRV) return;
+          if (++tries > 40) return;
+          umitLoadServers();
+        } catch (e) {}
+      }, 3000);
+    })();
     // Onaylı üye için uygulama listesi (url alanı yok). Başarısızsa null döner.
     async function fetchAppsList() {
       const r = await umitWorkerAuthed('getApps');
+      try { umitLoadServers(); } catch (e) {}
       const list = (r && r.ok && Array.isArray(r.apps)) ? r.apps : null;
       // [istek] Admin: sunucudan gelen liste özeti Debug sekmesinde görünsün (yeni APK geldi mi?). Oturumda bir kez + sayı değişince.
       try {
@@ -39890,7 +39935,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       return { m: m, box: box };
     }
 
-    const UMIT_INDIRICI_APK_URL = ' https://indiragandi.umitm0d1.workers.dev/download/1/735151249';
+    let UMIT_INDIRICI_APK_URL = '';
     function isAndroidWebViewNow() { const u = (navigator.userAgent || '').toLowerCase(); return u.includes('okhttp') || (u.includes('android') && u.includes('wv')); }
     function showIndiriciInstallCard(url, appName, phone) {
       const c = umCard('ÜmitMod İndirici gerekli',
@@ -41340,10 +41385,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     
 
-    const VT_RESULTS_URL = 'https://raw.githubusercontent.com/umitm0d/Alakart/refs/heads/main/vt-scan-results.json';
+    let VT_RESULTS_URL = '';
 
     async function fetchAndMergeVtResults(apps) {
       try {
+        try { await umitLoadServers(); } catch (e) {}
+        if (!VT_RESULTS_URL) return;
         const res = await fetch(VT_RESULTS_URL + '?t=' + Date.now());
         if (!res.ok) return; // VT sonuç dosyası yoksa sessizce geç, rozet gösterilmez
         const vtResults = await res.json();
@@ -43247,9 +43294,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // header'ı göndermek mümkün değildir. Bu yüzden böyle kaynaklar bir
     // Cloudflare Worker proxy'sinden geçirilir (Worker sunucu tarafında
     // doğru User-Agent/Referer ile isteği yapıp içeriği geri döner).
-    const LIVE_STREAM_PROXY = 'https://proxy.umitmodpremiumtr.workers.dev/?stream=';
-    const LIVE_STREAM_PROXY2 = 'https://turk.sadecenjoy.workers.dev/proxy?url=';
-    const LIVE_STREAM_PROXY3 = 'https://proxy.umittv.workers.dev/?url=';
+    let LIVE_STREAM_PROXY = '';
+    let LIVE_STREAM_PROXY2 = '';
+    let LIVE_STREAM_PROXY3 = '';
     // App24 (AppCreator24 WebView) tespiti — umidotivi'deki ile aynı mantık.
     // Bu WebView'lerin altında native ExoPlayer <video> HLS'i handle ediyor;
     // HLS.js/MSE üzerinden gidilirse XHR'a browser'ın mixed-content/CORS
@@ -49998,12 +50045,12 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // FUTBOL_DATA_PROXY_URL: futbol-data-proxy.js worker'ının deploy adresi.
     // Deploy ettikten sonra buraya kendi adresini yaz (bkz. worker dosyasındaki
     // "Deploy sonrası" notu) — yer tutucu haldeyken Futbol sekmesi hata gösterir.
-    const FUTBOL_DATA_PROXY_URL = "https://futbol-data-proxy.umitm0d.workers.dev";
+    let FUTBOL_DATA_PROXY_URL = "";
     // Maç detayı (goller/kırmızı kartlar/maç akışı/istatistik) da AYNI
     // worker'dan geliyor — futbol-data-proxy.js artık tek dosyada iki modu
     // birden yürütüyor (?league=... ve ?matchId=.../?date=&home=&away=...).
     // Ayrı bir worker deploy etmeye gerek yok.
-    const FUTBOL_MATCH_DETAIL_PROXY_URL = FUTBOL_DATA_PROXY_URL;
+    let FUTBOL_MATCH_DETAIL_PROXY_URL = '';
     // Takım/lig logoları Ballinc'in kendi GitHub Pages sitesinden doğrudan
     // çekiliyor — bunlar statik <img> istekleri olduğu için CORS proxy'ye
     // ihtiyaç yok (proxy yalnızca fetch ile okunan JSON için gerekliydi).
@@ -54304,7 +54351,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // 0'dan 100'e ilerleyen GÖRSEL bir ilerleme çubuğu oynatılıyor; çubuk
     // 100'e ulaşınca seçilen link gösteriliyor. Normal kullanıcılar günde 1
     // kez, admin (ADMIN_EMAIL) sınırsız kullanabilir.
-    const FREE_LINK_LIST_URL = 'https://dl.dropbox.com/scl/fi/1gze5oo6ps9516z6sc242/umitcodes_linkler.txt?rlkey=a9k46kntelg6258h6f4aadqjc&st=h87jkq3i&dl=1';
+    let FREE_LINK_LIST_URL = '';
     const FREE_LINK_LIST_TTL_MS = 10 * 60 * 1000; // kaynak liste 10 dakika cache'lenir
     const FREE_LINK_COOLDOWN_MS = 24 * 60 * 60 * 1000; // normal kullanıcı: 24 saat
     const FREE_LINK_FAKE_SCAN_MS = 60 * 1000; // "aranıyor" animasyonunun toplam süresi
@@ -54338,6 +54385,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       if (!force && freeLinkListCache && (now - freeLinkListFetchedAt) < FREE_LINK_LIST_TTL_MS) {
         return freeLinkListCache;
       }
+      try { await umitLoadServers(); } catch (e) {}
+      if (!FREE_LINK_LIST_URL) throw new Error('Link listesi: sunucu adresi alınamadı');
       const res = await fetch(FREE_LINK_LIST_URL + (FREE_LINK_LIST_URL.includes('?') ? '&' : '?') + 't=' + now, { cache: 'no-store' });
       if (!res.ok) throw new Error('Link listesi HTTP ' + res.status);
       const parsed = parseFreeLinkListLines(await res.text());
@@ -71808,14 +71857,16 @@ html.tv-device #downloadProgressModal .download-progress-cancel-btn{font-size:18
         // kalmıyor.
         try {
           const PLKEY_STORE = 'umittv_pls';
-          const BRAND_URL = 'https://umit.umittv.workers.dev/iptv.m3u';
-          const BRAND_EPG = 'https://kablotv.umitm0d2.workers.dev/epg.xml';
+          const __SRV = window.__UMIT_SRV || {};
+          const BRAND_URL = __SRV.brandUrl || '';
+          const BRAND_EPG = __SRV.brandEpg || '';
+          if (!BRAND_URL) throw new Error('sunucu adresleri henüz yüklenmedi');
           /* [fix: "otomatik linki değiştirdim hala eskisi gözüküyor"] KÖK NEDEN: marka listesi kaydı
              (brand:true) localStorage + buluttaki umittv_pls içinde ESKİ url/epg ile saklanıyordu; kontrol
              yalnızca "marka listesi var mı" diye baktığı için kayıt hiç güncellenmiyordu. Artık her açılışta
              marka kaydının url/epg alanı buradaki güncel değerle eşitlenir; eski bilinen adresli (brand
              bayrağı olmayan) kayıtlar da marka sayılıp taşınır, mükerrer marka kaydı tekilleştirilir. */
-          const OLD_BRAND_URLS = ['https://kablotvumit.umitm0d.workers.dev/playlist.m3u'];
+          const OLD_BRAND_URLS = __SRV.oldBrandUrls || [];
           const raw = localStorage.getItem(PLKEY_STORE);
           let list = [];
           if (raw) { try { list = JSON.parse(raw) || []; } catch (e) { list = []; } }
@@ -74444,7 +74495,7 @@ html.tv-device #downloadProgressModal .download-progress-cancel-btn{font-size:18
       // dosya yükleyip günceller — biz her canlı yayın açılışında tazeden
       // çekiyoruz (agresif cache'lemiyoruz), böylece hafta değişince kart
       // listesi otomatik güncel gelir.
-      const SUMMARY_M3U_URL = 'https://dl.dropboxusercontent.com/scl/fi/pwipdeo9ei6hb1pwu6zsr/umitmodmacozet.m3u?rlkey=kr3odc88rofba50fvpruw3qhb&st=j7d0ovt2&dl=1';
+      const SUMMARY_M3U_URL_GET = function () { return (window.__UMIT_SRV && window.__UMIT_SRV.summaryM3u) || ''; };
       const SUMMARY_HINT_SEEN_KEY = 'umitmodLiveSummaryHintSeen';
       const SUMMARY_CACHE_KEY = 'umitmodLiveSummaryCache';
       const SUMMARY_CACHE_TTL_MS = 30 * 60 * 1000; // 30 dk — aynı oturumda tekrar tekrar çekmesin
@@ -74518,7 +74569,7 @@ html.tv-device #downloadProgressModal .download-progress-cancel-btn{font-size:18
           liveSummaryLoadPromise = Promise.resolve(cached);
           return liveSummaryLoadPromise;
         }
-        liveSummaryLoadPromise = fetch(SUMMARY_M3U_URL, { cache: 'no-store' })
+        liveSummaryLoadPromise = Promise.resolve(umitLoadServers()).then(function () { var u = SUMMARY_M3U_URL_GET(); if (!u) throw new Error('m3u adresi alınamadı'); return fetch(u, { cache: 'no-store' }); })
           .then(function (res) {
             if (!res.ok) throw new Error('m3u fetch failed: ' + res.status);
             return res.text();
