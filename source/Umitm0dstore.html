@@ -79385,5 +79385,111 @@ html.um-adapt .app-card *, html.um-adapt .app-card *::before, html.um-adapt .app
   });
 })();
 </script>
+<script id="perfGovernor">
+/* ===== Yüksek performans: görsellerden ödün vermeden kasma/donma önleyici =====
+   · Ekranda OLMAYAN sonsuz animasyonlar duraklatılır (zaten görünmüyor → görsel fark yok, GPU/CPU rahatlar)
+   · Sekme arka plandayken tüm animasyonlar durur
+   · Görseller ana iş parçacığını bloklamadan çözülür (decoding=async), liste görselleri tembel yüklenir
+   · Tüm işler boşta (idle) dilimlerde yapılır; kullanıcı etkileşimini asla bekletmez */
+(function(){
+  if (window.__pgInit) return; window.__pgInit = true;
+  var idle = window.requestIdleCallback || function(fn){ return setTimeout(function(){ fn({ timeRemaining:function(){ return 8; } }); }, 60); };
+
+  var st = document.createElement('style');
+  st.textContent =
+    '.pg-off,.pg-off::before,.pg-off::after{animation-play-state:paused !important;}' +
+    'html.pg-hidden *,html.pg-hidden *::before,html.pg-hidden *::after{animation-play-state:paused !important;}';
+  document.head.appendChild(st);
+
+  document.addEventListener('visibilitychange', function(){
+    document.documentElement.classList.toggle('pg-hidden', document.hidden);
+  });
+
+  /* 1) Sonsuz animasyonu olan seçicileri stil sayfalarından topla */
+  var sels = [];
+  function strip(sel){
+    return sel.replace(/::?(before|after|marker|placeholder|selection|first-line|first-letter|-webkit-[a-z-]+)/g, '').trim();
+  }
+  function walk(rules){
+    for (var i = 0; i < rules.length; i++) {
+      var r = rules[i];
+      try {
+        if (r.cssRules && r.type !== 1) { walk(r.cssRules); continue; }
+        if (r.type !== 1 || !r.style) continue;
+        var a = (r.style.animation || '') + ' ' + (r.style.animationIterationCount || '');
+        if (a.indexOf('infinite') < 0) continue;
+        if (/^\s*(none|0s)/.test(r.style.animation || '') ) continue;
+        r.selectorText.split(',').forEach(function(s){
+          s = strip(s);
+          if (s && s.indexOf(':hover') < 0 && s.indexOf(':active') < 0 && s.indexOf(':focus') < 0 && sels.indexOf(s) < 0) sels.push(s);
+        });
+      } catch(e){}
+    }
+  }
+  function collect(){
+    sels = [];
+    for (var i = 0; i < document.styleSheets.length; i++) {
+      try { walk(document.styleSheets[i].cssRules); } catch(e){}
+    }
+    /* geçersiz seçicileri ele */
+    sels = sels.filter(function(s){ try { document.querySelector(s); return true; } catch(e){ return false; } });
+  }
+
+  /* 2) Görünürlüğe göre duraklat/sürdür */
+  var seen = new WeakSet();
+  var io = ('IntersectionObserver' in window) ? new IntersectionObserver(function(entries){
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i];
+      e.target.classList.toggle('pg-off', !e.isIntersecting);
+    }
+  }, { rootMargin: '120px' }) : null;
+
+  function scan(){
+    if (!io || !sels.length) return;
+    var queue = sels.slice(), added = 0;
+    (function step(dl){
+      while (queue.length && (!dl || dl.timeRemaining() > 2)) {
+        var s = queue.shift(), list;
+        try { list = document.querySelectorAll(s); } catch(e){ continue; }
+        for (var i = 0; i < list.length; i++) {
+          var el = list[i];
+          if (!seen.has(el)) { seen.add(el); io.observe(el); added++; }
+        }
+      }
+      if (queue.length) idle(step);
+    })();
+  }
+
+  /* 3) Görseller: ana iş parçacığını bloklama */
+  function fixImgs(nodes){
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (n.nodeType !== 1) continue;
+      var imgs = n.tagName === 'IMG' ? [n] : (n.querySelectorAll ? n.querySelectorAll('img') : []);
+      for (var j = 0; j < imgs.length; j++) {
+        var im = imgs[j];
+        if (!im.hasAttribute('decoding')) im.decoding = 'async';
+        if (!im.hasAttribute('loading') && im.closest && im.closest('#appsGrid,#forumTopicsList,#sohbetMessages')) im.loading = 'lazy';
+      }
+    }
+  }
+
+  var pending = false, pendNodes = [];
+  new MutationObserver(function(muts){
+    for (var i = 0; i < muts.length; i++) for (var j = 0; j < muts[i].addedNodes.length; j++) pendNodes.push(muts[i].addedNodes[j]);
+    if (pending) return;
+    pending = true;
+    setTimeout(function(){
+      pending = false;
+      var nodes = pendNodes; pendNodes = [];
+      idle(function(){ fixImgs(nodes); scan(); });
+    }, 700);
+  }).observe(document.body, { childList:true, subtree:true });
+
+  function start(){ collect(); scan(); fixImgs([document.body]); }
+  if (document.readyState === 'complete') idle(start); else window.addEventListener('load', function(){ setTimeout(function(){ idle(start); }, 800); });
+  window.__pgStats = function(){ return { selectors: sels.length, paused: document.querySelectorAll('.pg-off').length }; };
+})();
+</script>
 </body>
 </html>
