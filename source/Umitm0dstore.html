@@ -79045,5 +79045,232 @@ html.um-adapt .app-card *, html.um-adapt .app-card *::before, html.um-adapt .app
   }, { capture: true, passive: true });
 })();
 </script>
+<style id="pinnedWheelCss">
+/* ===== [Sabit Konular] 3D çark (360°) carousel ===== */
+#forumView #forumPinnedList.pw-on{
+  display:block !important; position:relative !important; overflow:hidden !important;
+  padding:0 !important; margin:0 -16px !important; gap:0 !important;
+  scroll-snap-type:none !important; will-change:auto !important;
+  touch-action:pan-y; user-select:none; -webkit-user-select:none;
+  -webkit-tap-highlight-color:transparent; contain:layout style;
+}
+#forumView #forumPinnedList .pw-ring{
+  position:absolute; inset:0; transform-style:preserve-3d; will-change:transform;
+  backface-visibility:hidden;
+}
+#forumView #forumPinnedList.pw-on .forum-topic-card{
+  position:absolute !important; left:50%; top:14px; margin:0 !important;
+  max-width:none !important; scroll-snap-align:none !important;
+  backface-visibility:hidden; -webkit-backface-visibility:hidden;
+  will-change:transform,opacity; cursor:grab;
+}
+#forumView #forumPinnedList.pw-on.pw-drag .forum-topic-card{ cursor:grabbing; }
+#forumView #forumPinnedList.pw-moving .avatar-frame-admin,
+#forumView #forumPinnedList.pw-moving .avatar-frame-admin::before,
+#forumView #forumPinnedList.pw-moving .avatar-frame-admin::after,
+#forumView #forumPinnedList.pw-moving .avatar-frame-mod,
+#forumView #forumPinnedList.pw-moving .avatar-frame-mod::before,
+#forumView #forumPinnedList.pw-moving .avatar-frame-mod::after,
+#forumView #forumPinnedList.pw-moving .avatar-frame-supporter,
+#forumView #forumPinnedList.pw-moving .avatar-frame-supporter::before,
+#forumView #forumPinnedList.pw-moving .avatar-frame-supporter::after{ animation-play-state:paused !important; }
+.pw-dots{ position:absolute; left:0; right:0; bottom:7px; display:flex; justify-content:center; gap:6px; z-index:5; pointer-events:auto; }
+.pw-dot{ width:6px; height:6px; border-radius:6px; background:rgba(255,255,255,.28); border:0; padding:0;
+  transition:width .25s ease, background .25s ease; cursor:pointer; }
+.pw-dot.on{ width:20px; background:#ffc24a; }
+</style>
+<script id="pinnedWheelJs">
+/* ===== [Sabit Konular] 3D çark: sürükle/fırlat, yaylı snap, otomatik dönüş ===== */
+(function(){
+  var list = document.getElementById('forumPinnedList');
+  if (!list || list._pwInit) return;
+  list._pwInit = true;
+
+  var reduce = false;
+  try { reduce = matchMedia('(prefers-reduced-motion: reduce)').matches; } catch(e){}
+  var PAD_TOP = 14, PAD_BOT = 28, RAD = Math.PI / 180;
+  var S = { theta:0, target:0, vel:0, n:0, step:0, w:0, R:0, ring:null, cards:[], dots:[],
+            raf:0, last:0, drag:null, swallow:false, pauseUntil:0, visible:true, front:-1 };
+
+  function mod(a, n){ return ((a % n) + n) % n; }
+  function frontIdx(){ return S.n ? mod(Math.round(S.theta / S.step), S.n) : 0; }
+
+  function render(){
+    if (!S.ring) return;
+    S.ring.style.transform = 'translateZ(' + (-S.R) + 'px) rotateY(' + (-S.theta) + 'deg)';
+    if (S.n > 1) {
+      for (var i = 0; i < S.n; i++) {
+        var a = mod(i * S.step - S.theta + 180, 360) - 180;
+        var c = Math.max(0, Math.cos(a * RAD));
+        S.cards[i].style.opacity = (0.3 + 0.7 * Math.pow(c, 1.4)).toFixed(3);
+      }
+      var f = frontIdx();
+      if (f !== S.front) {
+        S.front = f;
+        for (var d = 0; d < S.dots.length; d++) S.dots[d].classList.toggle('on', d === f);
+      }
+    }
+  }
+
+  function layout(){
+    if (!S.n || !S.ring) return;
+    var cw = list.clientWidth;
+    if (!cw) return;
+    var w = Math.min(330, Math.round(cw * 0.84));
+    S.w = w;
+    S.R = S.n > 1 ? Math.max(w / 2 / Math.tan(Math.PI / S.n), w * 0.72) : 0;
+    list.style.perspective = Math.round(Math.max(900, w * 3)) + 'px';
+    var maxH = 0, i, c;
+    for (i = 0; i < S.n; i++) {
+      c = S.cards[i];
+      c.style.width = w + 'px';
+      c.style.marginLeft = (-w / 2) + 'px';
+      c.style.height = 'auto';
+    }
+    for (i = 0; i < S.n; i++) maxH = Math.max(maxH, S.cards[i].offsetHeight);
+    for (i = 0; i < S.n; i++) {
+      c = S.cards[i];
+      c.style.height = maxH + 'px';
+      c.style.transform = 'rotateY(' + (i * S.step) + 'deg) translateZ(' + S.R + 'px)';
+    }
+    list.style.height = (maxH + PAD_TOP + PAD_BOT) + 'px';
+    render();
+  }
+
+  /* ---- animasyon döngüsü (yaylı, kritik sönümlü) ---- */
+  var K = 0.00008, C = 2 * Math.sqrt(K);
+  function tick(t){
+    var dt = Math.min(32, t - S.last || 16); S.last = t;
+    if (!S.drag || !S.drag.locked) {
+      S.vel += (K * (S.target - S.theta) - C * S.vel) * dt;
+      S.theta += S.vel * dt;
+      if (Math.abs(S.target - S.theta) < 0.04 && Math.abs(S.vel) < 0.0004) {
+        var k = Math.round(S.target / 360) * 360;
+        S.theta = S.target = S.target - k; S.vel = 0;
+        render(); S.raf = 0; list.classList.remove('pw-moving');
+        return;
+      }
+    }
+    render();
+    S.raf = requestAnimationFrame(tick);
+  }
+  function go(){
+    list.classList.add('pw-moving');
+    if (!S.raf) { S.last = performance.now(); S.raf = requestAnimationFrame(tick); }
+  }
+  function goTo(i){
+    var k = Math.round(S.target / S.step);
+    var d = mod(i - mod(k, S.n) + S.n / 2, S.n) - S.n / 2;
+    S.target = (k + Math.round(d)) * S.step;
+    S.pauseUntil = Date.now() + 9000;
+    go();
+  }
+
+  /* ---- sürükleme ---- */
+  function onDown(e){
+    if (S.n < 2) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    S.drag = { id:e.pointerId, x0:e.clientX, y0:e.clientY, th0:S.theta, locked:false, s:[[e.timeStamp, e.clientX]] };
+    S.pauseUntil = Date.now() + 9000;
+  }
+  function onMove(e){
+    var d = S.drag; if (!d || e.pointerId !== d.id) return;
+    var dx = e.clientX - d.x0, dy = e.clientY - d.y0;
+    if (!d.locked) {
+      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.1) {
+        d.locked = true; d.th0 = S.theta - 0; d.x0 = e.clientX; dx = 0;
+        try { list.setPointerCapture(e.pointerId); } catch(x){}
+        list.classList.add('pw-drag'); S.vel = 0; go();
+      } else if (Math.abs(dy) > 10) { S.drag = null; return; }
+      else return;
+    }
+    var dpp = S.step / (S.w * 0.75);
+    S.theta = d.th0 - dx * dpp; S.target = S.theta;
+    d.s.push([e.timeStamp, e.clientX]);
+    while (d.s.length > 2 && e.timeStamp - d.s[0][0] > 100) d.s.shift();
+  }
+  function onUp(e){
+    var d = S.drag; if (!d || e.pointerId !== d.id) return;
+    S.drag = null; list.classList.remove('pw-drag');
+    if (!d.locked) return;
+    try { list.releasePointerCapture(e.pointerId); } catch(x){}
+    S.swallow = true; setTimeout(function(){ S.swallow = false; }, 350);
+    var a = d.s[0], b = d.s[d.s.length - 1], v = 0;
+    if (b[0] - a[0] > 5 && e.timeStamp - b[0] < 80) v = -(b[1] - a[1]) / (b[0] - a[0]) * (S.step / (S.w * 0.75));
+    v = Math.max(-1.4, Math.min(1.4, v));
+    var proj = Math.max(-2 * S.step, Math.min(2 * S.step, v * 220));
+    S.vel = v * 0.6;
+    S.target = Math.round((S.theta + proj) / S.step) * S.step;
+    go();
+  }
+  list.addEventListener('pointerdown', onDown, { passive:true });
+  list.addEventListener('pointermove', onMove, { passive:true });
+  list.addEventListener('pointerup', onUp, { passive:true });
+  list.addEventListener('pointercancel', onUp, { passive:true });
+
+  /* tıklama: sürüklemeden sonra yut; yan karta dokununca öne getir */
+  list.addEventListener('click', function(e){
+    if (S.swallow) { e.stopPropagation(); e.preventDefault(); return; }
+    if (S.n < 2) return;
+    var card = e.target.closest && e.target.closest('.forum-topic-card');
+    if (!card) return;
+    var i = S.cards.indexOf(card);
+    if (i > -1 && i !== frontIdx()) { e.stopPropagation(); e.preventDefault(); goTo(i); }
+  }, true);
+
+  /* ---- kurulum (kartlar her yeniden çizildiğinde) ---- */
+  function build(){
+    var cards = Array.prototype.slice.call(list.querySelectorAll(':scope > .forum-topic-card'));
+    if (!cards.length) return;
+    var prevN = S.n;
+    var ring = document.createElement('div'); ring.className = 'pw-ring';
+    cards.forEach(function(c){ ring.appendChild(c); });
+    list.innerHTML = ''; list.appendChild(ring);
+    list.classList.add('pw-on');
+    S.ring = ring; S.cards = cards; S.n = cards.length; S.step = 360 / S.n; S.front = -1;
+    if (prevN !== S.n) { S.theta = S.target = 0; S.vel = 0; }
+    S.dots = [];
+    if (S.n > 1) {
+      var wrap = document.createElement('div'); wrap.className = 'pw-dots';
+      for (var i = 0; i < S.n; i++) (function(i){
+        var b = document.createElement('button'); b.className = 'pw-dot'; b.type = 'button';
+        b.setAttribute('aria-label', (i + 1) + '. sabit konu');
+        b.addEventListener('click', function(ev){ ev.stopPropagation(); goTo(i); });
+        wrap.appendChild(b); S.dots.push(b);
+      })(i);
+      list.appendChild(wrap);
+    }
+    layout();
+    [250, 900, 2200].forEach(function(ms){ setTimeout(layout, ms); });
+  }
+
+  var mo = new MutationObserver(function(){
+    if (list.querySelector(':scope > .forum-topic-card')) build();
+    else if (!list.children.length) { list.classList.remove('pw-on'); list.style.height = ''; S.n = 0; S.ring = null; }
+  });
+  mo.observe(list, { childList:true });
+  /* chip'ler (video süresi vb.) sonradan eklenince yükseklik yeniden ölçülür */
+  var lt; new MutationObserver(function(){ clearTimeout(lt); lt = setTimeout(layout, 160); })
+    .observe(list, { childList:true, subtree:true });
+
+  if (window.ResizeObserver) new ResizeObserver(function(){ layout(); }).observe(list.parentNode || list);
+  window.addEventListener('resize', layout);
+  window.addEventListener('orientationchange', function(){ setTimeout(layout, 200); });
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(layout);
+
+  if (window.IntersectionObserver) new IntersectionObserver(function(en){ S.visible = en[0].isIntersecting; }).observe(list);
+
+  /* ---- otomatik dönüş: sessizce, etkileşim yokken ---- */
+  if (!reduce) setInterval(function(){
+    if (S.n < 2 || document.hidden || !S.visible || S.drag || S.raf) return;
+    if (!list.offsetParent || Date.now() < S.pauseUntil) return;
+    var fv = document.getElementById('forumView');
+    if (fv && fv.classList.contains('fr-scrolling')) return;
+    S.target += S.step; go();
+  }, 4200);
+
+  build();
+})();
+</script>
 </body>
 </html>
