@@ -289,6 +289,21 @@ fs.writeFileSync(outPath, html, 'utf8');
   console.log('✅ Umitm0dTam1Ka.html obfuscate edilerek yazıldı');
 }
 
+// ---- ÜmitTV uygulama içi güncelleme manifestosu ----
+// Bu dosya JS değil, düz veri (versionCode/versionName/url/notes); obfuscate edilmez,
+// olduğu gibi dist/ köküne kopyalanır ki Umitm0dTam1Ka.html ile aynı adreste yayınlansın
+// (https://umitm0d.github.io/Alakart/umittv_update.json). Uygulama bunu periyodik okuyup
+// yeni bir sürüm varsa kullanıcıya indir/kur diyaloğu gösterir.
+{
+  const updSrcPath = path.join(path.dirname(srcPath), 'umittv_update.json');
+  if (fs.existsSync(updSrcPath)) {
+    fs.copyFileSync(updSrcPath, path.join(outDir, 'umittv_update.json'));
+    console.log('✅ umittv_update.json dist/ köküne kopyalandı');
+  } else {
+    console.warn(`UYARI: ${updSrcPath} bulunamadı, umittv_update.json kopyalanmadı.`);
+  }
+}
+
 
 console.log(`\n✅ Tamamlandı: ${outPath}`);
 console.log(`Orijinal boyut: ${(fs.statSync(srcPath).size / 1024).toFixed(1)} KB`);
