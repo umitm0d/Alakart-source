@@ -58235,15 +58235,27 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const topicCardHtml = (m.topicId && m.topicTitle)
           ? `<div class="sohbet-topic-card" data-open-topic-id="${escapeHtml(String(m.topicId))}" role="button"><i class="fas fa-comments stc-ico"></i><div class="stc-body"><div class="stc-lbl">Forum konusu</div><div class="stc-title">${escapeHtml(String(m.topicTitle))}</div></div><i class="fas fa-chevron-right" style="color:var(--text-secondary); font-size:12px;"></i></div>`
           : '';
-        const videoHtml = m.video
-          ? `<div class="sohbet-video-wrap" data-video-src="${escapeHtml(m.video)}" role="button" tabindex="0" title="Büyük ekranda izle"><video class="sohbet-msg-video" src="${escapeHtml(m.video)}#t=0.1" playsinline muted preload="metadata" controlsList="nodownload" disablePictureInPicture oncontextmenu="return false"></video><span class="svw-play"><i class="fas fa-play"></i></span><span class="svw-expand"><i class="fas fa-expand"></i></span></div>`
+        // [fix] Telegram köprüsünden gelen videolar farklı alan adlarıyla gelebiliyor
+        // (video / videoUrl / media...). Hepsi okunur; böylece "🎬 Video" yazan boş
+        // balon yerine gerçek video oynatıcı görünür.
+        const tgVideoUrl = (() => {
+          const cand = [m.video, m.videoUrl, m.videoURL, m.video_url, m.tgVideo,
+            Array.isArray(m.videos) ? m.videos[0] : null,
+            m.media && (m.media.video || m.media.videoUrl || (/video/i.test(String(m.media.type || '')) ? m.media.url : null)),
+            (/video/i.test(String(m.mediaType || m.fileType || '')) ? (m.mediaUrl || m.fileUrl) : null)];
+          for (const v of cand) { if (typeof v === 'string' && /^https?:\/\//i.test(v.trim())) return v.trim(); }
+          return '';
+        })();
+        const videoPlaceholderOnly = !!tgVideoUrl && /^\s*(🎬\s*)?video\s*$/i.test(String(m.text || ''));
+        const videoHtml = tgVideoUrl
+          ? `<div class="sohbet-video-wrap" data-video-src="${escapeHtml(tgVideoUrl)}" role="button" tabindex="0" title="Büyük ekranda izle"><video class="sohbet-msg-video" src="${escapeHtml(tgVideoUrl)}#t=0.1" playsinline muted preload="metadata" controlsList="nodownload" disablePictureInPicture oncontextmenu="return false"></video><span class="svw-play"><i class="fas fa-play"></i></span><span class="svw-expand"><i class="fas fa-expand"></i></span></div>`
           : '';
         return `${dateDividerHtml}<div class="sohbet-msg${isOwn ? ' own-msg' : ''}${isGrouped ? ' grouped' : ''}" data-uid="${safeUid}" data-msg-id="${escapeHtml(id)}">
           ${avatarHtml}
           <div class="sohbet-msg-body ${roleCls}${m.announcement ? ' sohbet-msg-announcement' : ''}${m.isYenilik ? ' sohbet-msg-yenilik' : ''}${isBotMsg ? ' sohbet-msg-bot' : ''}">
             ${headHtml}
             ${quoteHtml}
-            ${String(m.text || '').trim() ? `<div class="sohbet-msg-text" data-msg-text-id="${escapeHtml(id)}">${textHtml}</div>` : ''}
+            ${(String(m.text || '').trim() && !videoPlaceholderOnly) ? `<div class="sohbet-msg-text" data-msg-text-id="${escapeHtml(id)}">${textHtml}</div>` : ''}
             ${m.source === 'telegram' ? `<div class="sohbet-msg-source-tg" title="Bu mesaj Telegram grubundan geldi"><i class="fab fa-telegram-plane"></i> Telegram</div>` : ''}
             ${topicCardHtml}
             ${imageHtml}
@@ -79090,6 +79102,10 @@ html.um-adapt .app-card *, html.um-adapt .app-card *::before, html.um-adapt .app
 .pw-dot{ width:6px; height:6px; border-radius:6px; background:rgba(255,255,255,.28); border:0; padding:0;
   transition:width .25s ease, background .25s ease; cursor:pointer; }
 .pw-dot.on{ width:20px; background:#ffc24a; }
+/* [fix] Düşük performansta sabit konular: düz yatay kaydırma, kartlar üst üste binmez */
+body.low-perf #forumView #forumPinnedList.forum-pinned-list{ display:flex !important; flex-direction:row; overflow-x:auto !important; overflow-y:hidden; height:auto !important; perspective:none !important; contain:none !important; will-change:auto !important; scroll-snap-type:x proximity !important; }
+body.low-perf #forumView #forumPinnedList .forum-topic-card{ position:relative !important; left:auto !important; top:auto !important; flex:0 0 auto; width:84% !important; max-width:330px !important; height:auto !important; opacity:1 !important; will-change:auto !important; cursor:pointer; }
+body.low-perf #forumView #forumPinnedList .pw-dots{ display:none !important; }
 </style>
 <script id="pinnedWheelJs">
 /* ===== [Sabit Konular] 3D çark: sürükle/fırlat, yaylı snap, otomatik dönüş ===== */
@@ -79253,7 +79269,26 @@ html.um-adapt .app-card *, html.um-adapt .app-card *::before, html.um-adapt .app
     })(i);
     list.appendChild(wrap);
   }
+  /* [fix] Düşük performans modu `transform:none!important` ile 3D çarkı bozuyordu
+     (kartlar üst üste yığılıp yazılar iç içe giriyordu). Bu modda çark hiç kurulmaz;
+     kartlar düz yatay kaydırmalı satır olarak kalır. Mod sonradan değişirse çark
+     sökülür / yeniden kurulur. */
+  function isLow(){ try { return !!(document.body && document.body.classList.contains('low-perf')); } catch(e){ return false; } }
+  function unwheel(){
+    if (S.raf) { cancelAnimationFrame(S.raf); S.raf = 0; }
+    if (S.ring) {
+      var cs = Array.prototype.slice.call(S.ring.children);
+      list.innerHTML = '';
+      cs.forEach(function(c){ c.style.opacity = ''; list.appendChild(c); });
+    }
+    var d = list.querySelector('.pw-dots'); if (d) d.remove();
+    list.classList.remove('pw-on', 'pw-moving', 'pw-drag');
+    list.style.height = ''; list.style.perspective = '';
+    ['--pw-w','--pw-off','--pw-R','--pw-step','--pw-h'].forEach(function(k){ list.style.removeProperty(k); });
+    S.ring = null; S.n = 0; S.cards = []; S.dots = []; S.theta = S.target = S.vel = 0;
+  }
   function build(){
+    if (isLow()) { if (S.ring) unwheel(); return; }
     var cards = Array.prototype.slice.call(list.querySelectorAll('.forum-topic-card'));
     if (!cards.length) return;
     var prevN = S.n;
@@ -79271,9 +79306,16 @@ html.um-adapt .app-card *, html.um-adapt .app-card *::before, html.um-adapt .app
   var mo = new MutationObserver(function(){
     if (list.querySelector(':scope > .forum-topic-card')) build();
     else if (S.ring && S.ring.children.length !== S.n) resync();
+    else if (isLow() && S.ring) unwheel();
     else if (!list.children.length) { list.classList.remove('pw-on'); list.style.height = ''; S.n = 0; S.ring = null; }
   });
   mo.observe(list, { childList:true });
+  try {
+    new MutationObserver(function(){
+      if (isLow()) { if (S.ring) unwheel(); }
+      else if (!S.ring && list.querySelector('.forum-topic-card')) build();
+    }).observe(document.body, { attributes:true, attributeFilter:['class'] });
+  } catch(e){}
   /* chip'ler (video süresi vb.) sonradan eklenince yükseklik yeniden ölçülür */
   var lt; new MutationObserver(function(){ clearTimeout(lt); lt = setTimeout(layout, 160); })
     .observe(list, { childList:true, subtree:true });
@@ -79287,7 +79329,7 @@ html.um-adapt .app-card *, html.um-adapt .app-card *::before, html.um-adapt .app
 
   /* ---- otomatik dönüş: sessizce, etkileşim yokken ---- */
   if (!reduce) setInterval(function(){
-    if (S.n < 2 || document.hidden || !S.visible || S.drag || S.raf) return;
+    if (S.n < 2 || document.hidden || !S.visible || S.drag || S.raf || isLow()) return;
     if (!list.offsetParent || Date.now() < S.pauseUntil) return;
     var fv = document.getElementById('forumView');
     if (fv && fv.classList.contains('fr-scrolling')) return;
@@ -79489,6 +79531,193 @@ html.um-adapt .app-card *, html.um-adapt .app-card *::before, html.um-adapt .app
   function start(){ collect(); scan(); fixImgs([document.body]); }
   if (document.readyState === 'complete') idle(start); else window.addEventListener('load', function(){ setTimeout(function(){ idle(start); }, 800); });
   window.__pgStats = function(){ return { selectors: sels.length, paused: document.querySelectorAll('.pg-off').length }; };
+})();
+</script>
+<script id="thermalGuard">
+/* ===== Isınma Koruması (Thermal Guard) =====
+   Sorun: orta seviye işlemcili telefonlarda (örn. Samsung A80) sürekli çalışan animasyonlar ve
+   backdrop-filter/blur katmanları cihazı ısıtıyor; ısınan SoC kendini yavaşlatınca (throttle) UI kasıyor.
+   Çözüm: kendi kendine devreye girer, KALICI tercih yazmaz, süre dolunca kendiliğinden geri alır.
+   Sinyaller:
+     · Compute Pressure API (PressureObserver) varsa: cpu "serious" → Seviye 1, "critical" → Seviye 2
+     · Yoksa kare hızı (rAF) örneklemesi: art arda yavaş örnekler → Seviye 1 / Seviye 2
+   Seviye 1 (hafif): backdrop-filter, will-change, ağır blur arka planlar ve süs animasyonları kapanır
+   Seviye 2 (sert):  Seviye 1 + mevcut body.low-perf modu geçici olarak açılır
+   Geri dönüş: bekleme süresi (S1: 4 dk, S2: 8 dk) dolunca bir kademe iner; hemen tekrar zorlanırsa süre x2 (en çok x4).
+   Kullanıcı Perf rozetine elle dokunursa kontrol kullanıcıya geçer. TV cihazlarda zaten low-perf olduğu için çalışmaz. */
+(function(){
+  if (window.__tgInit) return; window.__tgInit = true;
+  var html = document.documentElement;
+  if (html.classList.contains('tv-device')) return;
+
+  var LS_KEY = 'umitThermalGuard';
+  var HOLD1 = 4 * 60e3, HOLD2 = 8 * 60e3, WARMUP = 15000, SAMPLE_MS = 3000;
+  var WARN_MS = 26, BAD_MS = 42, NEED = 3;           // WARN: ~<38 fps, BAD: ~<24 fps, NEED: art arda örnek sayısı
+
+  var level = 0, until = 0, backoff = 1, lastRelease = 0;
+  var hist = [], skip = 0, owned = false, badgeSet = false, lastToast = 0, pressureState = '';
+  var timer = 0, sampling = false, rafId = 0, tLast = 0, tStart = 0, sum = 0, cnt = 0;
+
+  /* ---- CSS (Seviye 1) ---- */
+  var st = document.createElement('style');
+  st.id = 'thermalGuardCss';
+  st.textContent =
+    'html.thermal-soft *,html.thermal-soft *::before,html.thermal-soft *::after{' +
+      '-webkit-backdrop-filter:none !important;backdrop-filter:none !important;will-change:auto !important;' +
+      'animation-iteration-count:1 !important;}' +
+    /* Yükleme göstergeleri ve kayan yazı çalışmaya devam etsin */
+    'html.thermal-soft .fa-spin,html.thermal-soft .loading-spinner,html.thermal-soft #marqueeBarInner,' +
+    'html.thermal-soft .live-player-loading i,html.thermal-soft .live-buffering-badge i,html.thermal-soft .ump-loading i,' +
+    'html.thermal-soft .toast-notification.downloading i,' +
+    'html.thermal-soft .download-progress-track.indeterminate .download-progress-fill,' +
+    'html.thermal-soft .poll-create-btn-submit.loading::after{animation-iteration-count:infinite !important;}' +
+    /* En pahalı blur (26-28px) süs katmanları */
+    'html.thermal-soft .ump-poster-bg,html.thermal-soft #authGate::before{display:none !important;}';
+  document.head.appendChild(st);
+
+  /* ---- Rozet / bildirim ---- */
+  function perfText(){ return document.getElementById('perfText'); }
+  function updateBadge(l){
+    var t = perfText(), tg = document.getElementById('perfToggle');
+    if (!t || !tg) return;
+    if (l > 0 && !document.body.classList.contains('low-perf') || (l === 2 && owned)) {
+      t.textContent = 'Isınma Koruması'; tg.style.borderColor = '#ff6b35'; badgeSet = true;
+    } else if (badgeSet) {
+      var manualLow = document.body.classList.contains('low-perf');
+      t.textContent = manualLow ? 'Düşük Performans' : 'Yüksek Performans';
+      tg.style.borderColor = manualLow ? '#ffa502' : 'rgba(0, 255, 136, 0.15)';
+      badgeSet = false;
+    }
+  }
+  function toast(msg, force){
+    var now = Date.now();
+    if (!force && lastToast && now - lastToast < 3 * 60e3) return;
+    lastToast = now;
+    try { if (typeof showToast === 'function') showToast(msg, 'info'); } catch (e) {}
+  }
+  (function(){
+    var tg = document.getElementById('perfToggle');
+    if (!tg) return;
+    tg.addEventListener('click', function(){ owned = false; badgeSet = false; }); // elle dokunuldu: kontrol kullanıcıda
+  })();
+
+  /* ---- Seviye uygulama ---- */
+  function apply(l){
+    html.classList.toggle('thermal-soft', l >= 1);
+    if (l === 2) {
+      if (!document.body.classList.contains('low-perf')) {
+        document.body.classList.add('low-perf'); owned = true;
+        try { if (typeof liveCloseChatPanel === 'function') liveCloseChatPanel(); } catch (e) {}
+      }
+    } else if (owned) {
+      document.body.classList.remove('low-perf'); owned = false;
+    }
+    updateBadge(l);
+  }
+  function save(){
+    try {
+      if (level > 0) localStorage.setItem(LS_KEY, JSON.stringify({ l: level, until: until, b: backoff }));
+      else localStorage.removeItem(LS_KEY);
+    } catch (e) {}
+  }
+  function setLevel(l, why, silent){
+    if (l === level) return;
+    var prev = level, now = Date.now();
+    level = l;
+    if (l > prev) {
+      if (lastRelease && now - lastRelease < 10 * 60e3) backoff = Math.min(backoff * 2, 4); else backoff = 1;
+    }
+    until = now + (l === 2 ? HOLD2 : l === 1 ? HOLD1 : 0) * backoff;
+    if (l === 0) lastRelease = now;
+    hist = []; skip = 1;
+    apply(l); save();
+    try { console.info('[thermalGuard] seviye ' + prev + ' → ' + l + ' (' + why + ')'); } catch (e) {}
+    if (!silent && l > prev) {
+      toast(l === 2 ? 'Telefon ısınmış olabilir — hafif mod geçici olarak açıldı'
+                    : 'Cihaz zorlanıyor — blur ve süs animasyonları geçici olarak kapatıldı', l === 2);
+    }
+  }
+
+  /* ---- Kare hızı örnekleme (kısa pencereler; sürekli rAF döngüsü ısıtmasın diye aralıklı) ---- */
+  function schedule(ms){ clearTimeout(timer); timer = setTimeout(cycle, ms); }
+  function stopSample(){ sampling = false; if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } }
+  function tick(ts){
+    if (!sampling) return;
+    if (!tStart) tStart = ts;
+    if (tLast) { var d = ts - tLast; sum += d > 200 ? 200 : d; cnt++; }
+    tLast = ts;
+    if (ts - tStart >= SAMPLE_MS) { sampling = false; rafId = 0; finish(cnt >= 8 ? sum / cnt : 0); return; }
+    rafId = requestAnimationFrame(tick);
+  }
+  function startSample(){
+    if (sampling || document.hidden) return;
+    sampling = true; tLast = 0; tStart = 0; sum = 0; cnt = 0;
+    rafId = requestAnimationFrame(tick);
+  }
+  function lastN(n, pred){
+    if (hist.length < n) return false;
+    for (var i = hist.length - n; i < hist.length; i++) if (!pred(hist[i])) return false;
+    return true;
+  }
+  function finish(avg){
+    if (document.hidden) return;
+    if (!avg) { schedule(5000); return; }              // yeterli kare yok (arka plan kısıtlaması vb.)
+    if (skip > 0) { skip--; schedule(1500); return; }  // seviye değişiminden sonra ilk örnek yerleşme süresi
+    hist.push(avg > BAD_MS ? 2 : avg > WARN_MS ? 1 : 0);
+    if (hist.length > NEED) hist.shift();
+    /* Kademeli: önce hafif (S1); S1 açıkken hâlâ art arda çok kötüyse sert (S2) */
+    if (level === 0 && lastN(NEED, function(s){ return s >= 1; })) setLevel(1, 'fps ' + Math.round(avg) + 'ms');
+    else if (level === 1 && lastN(NEED, function(s){ return s === 2; })) setLevel(2, 'fps ' + Math.round(avg) + 'ms');
+    schedule(hist.length && hist[hist.length - 1] > 0 ? 1500 : 12000);
+  }
+  function pressureOk(){ return pressureState !== 'serious' && pressureState !== 'critical'; }
+  function cycle(){
+    if (document.hidden) return;                        // görünür olunca visibilitychange yeniden başlatır
+    if (level > 0 && Date.now() >= until && pressureOk()) setLevel(level - 1, 'soğuma süresi doldu');
+    if (level === 2) { schedule(15000); return; }       // sert modda örneklemeye gerek yok, sadece soğuma beklenir
+    if (performance.now() < WARMUP) { schedule(5000); return; }
+    startSample();
+  }
+
+  document.addEventListener('visibilitychange', function(){
+    if (document.hidden) { stopSample(); clearTimeout(timer); }
+    else { hist = []; skip = 1; schedule(1500); }
+  });
+
+  /* ---- Compute Pressure API (destekleyen tarayıcılarda doğrudan CPU sıkışıklığı sinyali) ---- */
+  try {
+    if ('PressureObserver' in window) {
+      var po = new PressureObserver(function(recs){
+        var s = recs && recs.length ? recs[recs.length - 1].state : '';
+        pressureState = s;
+        if (s === 'critical') setLevel(2, 'pressure critical');
+        else if (s === 'serious') setLevel(Math.max(level, 1), 'pressure serious');
+      });
+      var pr = po.observe('cpu', { sampleInterval: 2000 });
+      if (pr && pr.catch) pr.catch(function(){});
+    }
+  } catch (e) {}
+
+  /* ---- Önceki oturumdan kalan koruma (sayfa yenilense bile sıcak cihazda hemen hafif başla) ---- */
+  try {
+    var raw = localStorage.getItem(LS_KEY);
+    if (raw) {
+      var s = JSON.parse(raw);
+      if (s && s.l > 0 && s.until > Date.now()) {
+        backoff = s.b || 1;
+        level = s.l; until = s.until; skip = 1;
+        apply(level);
+      } else localStorage.removeItem(LS_KEY);
+    }
+  } catch (e) {}
+
+  /* ---- Test/hata ayıklama: konsoldan __tg.force(0|1|2) ve __tg.status() ---- */
+  window.__tg = {
+    force: function(l){ setLevel(l | 0, 'manuel', true); },
+    status: function(){ return { level: level, backoff: backoff, kalanSn: Math.max(0, Math.round((until - Date.now()) / 1000)), hist: hist.slice(), pressure: pressureState, low: document.body.classList.contains('low-perf'), owned: owned }; }
+  };
+
+  schedule(WARMUP);
 })();
 </script>
 </body>
