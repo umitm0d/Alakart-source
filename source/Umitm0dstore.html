@@ -20343,7 +20343,7 @@ html.tv-device.umit-fast-tv-pending #appSplashScreen { display: none !important;
               // alanına odaklan (kumandayla direkt yazmaya başlanabilsin;
               // TV'nin kendi ekran klavyesi bu input odaklanınca otomatik açılır).
               panelPin.scrollTop = 0;
-              setTimeout(() => { try { (document.querySelector('#authGatePinPad button[data-k="1"]') || document.getElementById('authGatePinInput'))?.focus(); } catch (e) {} }, 60);
+              setTimeout(() => { try { (document.querySelector('#authGatePinPad button[data-k="1"]') || (document.documentElement.classList.contains('tv-device') ? null : document.getElementById('authGatePinInput')))?.focus(); } catch (e) {} }, 60);
             } else if (showQr) {
               setTimeout(() => { try { (qrBackBtn || tabQrBtn).focus(); } catch (e) {} }, 60);
             }
@@ -31616,6 +31616,29 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           Ümit, girişinizi onaylıyor...
         `;
       }
+      // [fix: onay sonrası TV'de ekran klavyesi açılıyor] Geçiş ekranında hiçbir input odak almasın.
+      try {
+        const ae = document.activeElement; if (ae && ae.tagName === 'INPUT') ae.blur();
+        if (!window.__umitApprFocusGuard) {
+          window.__umitApprFocusGuard = true;
+          document.addEventListener('focusin', (ev) => {
+            const g = document.getElementById('authGate'); const t = ev.target;
+            if (g && g.dataset.approving === '1' && t && t.tagName === 'INPUT' && g.contains(t)) { try { t.blur(); } catch (e) {} }
+          }, true);
+        }
+      } catch (e) {}
+      // [teşhis] 10 sn sonra hâlâ bu ekrandaysak nedenini ekrana yaz.
+      try {
+        clearTimeout(window.__umitApprDiagT);
+        window.__umitApprDiagT = setTimeout(() => { try {
+          const g = document.getElementById('authGate'); const p = document.getElementById('authGatePending');
+          if (!g || g.style.display === 'none' || g.dataset.approving !== '1' || !p) return;
+          const u = (typeof firebaseAuth !== 'undefined' && firebaseAuth) ? firebaseAuth.currentUser : null;
+          let d = document.getElementById('umitApprDiag');
+          if (!d) { d = document.createElement('div'); d.id = 'umitApprDiag'; d.style.cssText = 'margin-top:10px;font-size:12px;opacity:.75;'; p.appendChild(d); }
+          d.textContent = 'Teşhis: oturum=' + (u ? 'var (' + String(u.uid).slice(0, 6) + ')' : 'YOK') + ' · 10 sn geçti, üyelik (RTDB) yanıtı bekleniyor';
+        } catch (e) {} }, 10000);
+      } catch (e) {}
     }
 
     let __authGateScrollLocked = false;
@@ -38328,7 +38351,17 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
               stopTvQrPolling();
               if (statusEl) statusEl.innerHTML = '<i class="fas fa-check" style="color:#00ff88;"></i> Onaylandı, giriş yapılıyor...';
               try { sessionStorage.setItem('umitmodWelcomeForce', '1'); } catch (e) {}
-              await firebaseAuth.signInWithCustomToken(chkData.token);
+              try {
+                await firebaseAuth.signInWithCustomToken(chkData.token);
+              } catch (se) {
+                // [fix: "QR onaylandı diyor ama login ekranı duruyor"] Polling zaten durdurulmuştu ve hata
+                // aşağıdaki boş catch'e düşüp yutuluyordu → ekran sonsuza dek "Onaylandı..." kalıyordu.
+                const sc = (se && (se.code || se.message)) || 'bilinmiyor';
+                if (typeof pushDebugLog === 'function') pushDebugLog('error', '[TV QR] signInWithCustomToken başarısız: ' + sc, se && se.stack, true);
+                if (statusEl) statusEl.innerHTML = '<i class="fas fa-triangle-exclamation" style="color:#ff6b6b;"></i> Giriş tamamlanamadı (' + escapeHtml(String(sc)) + '), yeni kod alınıyor...';
+                setTimeout(() => { try { startTvQrLogin(); } catch (e2) {} }, 3000);
+                return;
+              }
               // Token doğrulanır doğrulanmaz QR/PIN formunu kaldırıp marka temalı
               // "onaylanıyor" geçişine dön — onAuthStateChanged'ın gerçek approved
               // durumunu DB'den öğrenmesini beklerken form arkada asılı kalmasın.
