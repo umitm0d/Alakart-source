@@ -210,6 +210,15 @@
     return t[code] || 'Giriş yapılamadı, bilgileri kontrol et.';
   }
   // Worker'dan gelen custom token → Firebase oturumu (REST) → kaydet (hatırla) → uygulamaya geç
+  // signInWithCustomToken REST cevabında localId YOK (sadece idToken/refreshToken): uid'yi JWT'den al.
+  function uidFromJwt(t) {
+    try {
+      var b = String(t).split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (b.length % 4) b += '=';
+      var p = JSON.parse(decodeURIComponent(escape(atob(b))));
+      return p.user_id || p.sub || p.uid || null;
+    } catch (e) { return null; }
+  }
   function finishLogin(customToken) {
     return tfetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=' + API_KEY, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -217,7 +226,9 @@
     }, 15000).then(function (r) {
       return r.json().catch(function () { return null; }).then(function (j) {
         if (!r.ok || !j || !j.idToken || !j.refreshToken) throw new Error('Oturum açılamadı, tekrar dene.');
-        lset(AUTH_KEY, JSON.stringify({ uid: j.localId, idToken: j.idToken, refreshToken: j.refreshToken,
+        var uid = j.localId || uidFromJwt(j.idToken);
+        if (!uid) throw new Error('Oturum açılamadı (kullanıcı kimliği okunamadı), tekrar dene.');
+        lset(AUTH_KEY, JSON.stringify({ uid: uid, idToken: j.idToken, refreshToken: j.refreshToken,
           exp: Date.now() + (Number(j.expiresIn || 3600) * 1000) }));
         if (!ownRecord()) throw new Error('Oturum cihaza kaydedilemedi (depolama dolu olabilir). Uygulama verilerini temizleyip tekrar dene.');
         sset('umitGateJL', '1');
