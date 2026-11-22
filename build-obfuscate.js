@@ -304,6 +304,21 @@ fs.writeFileSync(outPath, html, 'utf8');
   }
 }
 
+// ---- Modlamaya karşı uzak kapatma anahtarı ----
+// Düz veri ({"enabled":true} ve isteğe bağlı "sig":[...]), update.json gibi olduğu gibi
+// dist/ köküne kopyalanır: https://umitm0d.github.io/Alakart/umittv_integrity.json
+// Uygulama (MainActivity.kt / checkRemoteKillSwitch) her açılışta bunu okur.
+// "enabled":false yapıp push edilirse tüm kurulumlar APK güncellemesi olmadan kilitlenir.
+{
+  const integritySrcPath = path.join(path.dirname(srcPath), 'umittv_integrity.json');
+  if (fs.existsSync(integritySrcPath)) {
+    fs.copyFileSync(integritySrcPath, path.join(outDir, 'umittv_integrity.json'));
+    console.log('✅ umittv_integrity.json dist/ köküne kopyalandı');
+  } else {
+    console.warn(`UYARI: ${integritySrcPath} bulunamadı, umittv_integrity.json kopyalanmadı.`);
+  }
+}
+
 
 console.log(`\n✅ Tamamlandı: ${outPath}`);
 console.log(`Orijinal boyut: ${(fs.statSync(srcPath).size / 1024).toFixed(1)} KB`);
