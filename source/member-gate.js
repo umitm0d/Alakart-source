@@ -17,7 +17,7 @@
   var MSG = 'Bu uygulama modlanmış olduğu için çalışmamaktadır.';
   var OK_KEY = 'umitGateOkUntil', MODE_KEY = 'umitGateMode', NOTE_KEY = 'umitGateMsg';
   var AUTH_KEY = 'umitTvAuth', MO_KEY = 'umitGateMO', DEV_KEY = 'umitGateDeviceId';
-  var GATE_VER = 'g3';   // giriş ekranında görünür: hangi sürümün çalıştığını ayırt etmek için
+  var GATE_VER = 'g4';   // giriş ekranında görünür: hangi sürümün çalıştığını ayırt etmek için
   var OK_TTL = 10 * 60 * 1000;
   var TIMEOUT = 6000;
 
@@ -252,7 +252,20 @@
     var note = sget(NOTE_KEY) || '';
     doc.innerHTML = '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ÜmitTV</title><style>' +
       '*{box-sizing:border-box}body{margin:0;min-height:100vh;background:#09090b;color:#fff;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px}' +
-      'h1{margin:0 0 6px;font-size:28px;letter-spacing:.5px}.s{margin:0 0 16px;color:#a1a1aa;font-size:14px;text-align:center}' +
+      '.hd{display:flex;flex-direction:column;align-items:center;margin-bottom:18px}' +
+      '.orb{position:relative;width:84px;height:84px;margin-bottom:12px;display:flex;align-items:center;justify-content:center}' +
+      '.orb:before{content:"";position:absolute;left:-18px;top:-18px;right:-18px;bottom:-18px;border-radius:50%;background:radial-gradient(circle,rgba(0,255,136,.50),rgba(0,179,255,.18) 45%,transparent 68%);animation:ugpulse 2.6s ease-in-out infinite}' +
+      '.rg{position:absolute;border-radius:50%;background:linear-gradient(135deg,#00ff88,#00b3ff);background:conic-gradient(from 0deg,#00ff88,#00b3ff,#a855f7,#ff3d9a,#00ff88);animation:ugspin 3.2s linear infinite}' +
+      '.rg.a{left:0;top:0;right:0;bottom:0}.rg.b{left:13px;top:13px;right:13px;bottom:13px;animation-duration:5.2s;animation-direction:reverse;opacity:.85}' +
+      '.cr{position:absolute;border-radius:50%;background:#09090b}.cr.a{left:4px;top:4px;right:4px;bottom:4px}.cr.b{left:17px;top:17px;right:17px;bottom:17px}' +
+      '.pl{position:relative;width:0;height:0;margin-left:5px;border-style:solid;border-width:11px 0 11px 18px;border-color:transparent transparent transparent #00ff88;filter:drop-shadow(0 0 6px rgba(0,255,136,.9));animation:ugbeat 1.6s ease-in-out infinite}' +
+      'h1{margin:0 0 8px;font-size:36px;font-weight:800;letter-spacing:1.5px;color:#fff;background:linear-gradient(90deg,#ffffff,#00ff88,#00b3ff,#ffffff);background-size:300% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:ugshine 4.5s linear infinite;filter:drop-shadow(0 0 12px rgba(0,255,136,.45))}' +
+      '.bar{width:140px;height:3px;border-radius:3px;margin-bottom:10px;background:linear-gradient(90deg,transparent,#00ff88,#00b3ff,transparent);background-size:200% 100%;animation:ugslide 2.2s ease-in-out infinite}' +
+      '.s{margin:0;color:#a1a1aa;font-size:14px;text-align:center;animation:ugfade .9s ease-out both}.v{position:fixed;right:8px;bottom:6px;opacity:.35;font-size:10px;color:#a1a1aa}' +
+      '@keyframes ugspin{to{transform:rotate(360deg)}}@keyframes ugpulse{0%,100%{opacity:.55;transform:scale(.92)}50%{opacity:1;transform:scale(1.08)}}' +
+      '@keyframes ugbeat{0%,100%{transform:scale(1)}50%{transform:scale(1.18)}}@keyframes ugshine{to{background-position:300% 0}}' +
+      '@keyframes ugslide{0%{background-position:200% 0}100%{background-position:-200% 0}}@keyframes ugfade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}' +
+      '@media (prefers-reduced-motion:reduce){.orb:before,.rg,.pl,h1,.bar,.s{animation:none}}' +
       '.c{display:flex;flex-wrap:wrap;gap:16px;justify-content:center;width:100%;max-width:760px}' +
       '.k{flex:1 1 300px;max-width:360px;background:#16161a;border:1px solid #2a2a31;border-radius:14px;padding:16px;display:flex;flex-direction:column;align-items:center;gap:10px}' +
       '.k h2{margin:0;font-size:16px;color:#00ff88}#ug-qr{background:#fff;padding:10px;border-radius:10px;min-width:170px;min-height:170px;display:flex;align-items:center;justify-content:center;color:#09090b;font-size:12px;text-align:center}' +
@@ -261,7 +274,8 @@
       'input:focus,button:focus{border-color:#00ff88;box-shadow:0 0 0 3px rgba(0,255,136,.35)}' +
       'button{width:100%;font-size:16px;padding:12px;border-radius:10px;border:2px solid #2a2a31;background:#1f1f25;color:#fff;cursor:pointer}' +
       '#ug-go{background:#00ff88;color:#04140c;font-weight:700;border-color:#00ff88}.e{min-height:18px;color:#ff6b6b;font-size:13px;text-align:center}.n{color:#ffb020;font-size:13px;margin-bottom:12px;text-align:center;max-width:560px}' +
-      '</style></head><body><h1>ÜmitTV</h1><p class="s">Devam etmek için ÜmitMod Store hesabınla giriş yap. <span style="opacity:.4;font-size:10px">' + GATE_VER + '</span></p>' +
+      '</style></head><body><div class="hd"><div class="orb"><i class="rg a"></i><i class="cr a"></i><i class="rg b"></i><i class="cr b"></i><span class="pl"></span></div>' +
+      '<h1>ÜmitTV</h1><div class="bar"></div><p class="s">Devam etmek için ÜmitMod Store hesabınla giriş yap.</p></div><div class="v">' + GATE_VER + '</div>' +
       (note ? '<div class="n" id="ug-note"></div>' : '') +
       '<div class="c"><div class="k"><h2>QR ile Giriş</h2><div id="ug-qr">Yükleniyor…</div><div class="h" id="ug-qs"></div>' +
       '<button id="ug-qref" type="button">Yenile</button><p class="h">Telefonunla QR\'ı okut ve girişi onayla.</p></div>' +
