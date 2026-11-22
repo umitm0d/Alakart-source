@@ -17,6 +17,7 @@
   var MSG = 'Bu uygulama modlanmış olduğu için çalışmamaktadır.';
   var OK_KEY = 'umitGateOkUntil', MODE_KEY = 'umitGateMode', NOTE_KEY = 'umitGateMsg';
   var AUTH_KEY = 'umitTvAuth', MO_KEY = 'umitGateMO', DEV_KEY = 'umitGateDeviceId';
+  var GATE_VER = 'g3';   // giriş ekranında görünür: hangi sürümün çalıştığını ayırt etmek için
   var OK_TTL = 10 * 60 * 1000;
   var TIMEOUT = 6000;
 
@@ -230,7 +231,14 @@
         if (!uid) throw new Error('Oturum açılamadı (kullanıcı kimliği okunamadı), tekrar dene.');
         lset(AUTH_KEY, JSON.stringify({ uid: uid, idToken: j.idToken, refreshToken: j.refreshToken,
           exp: Date.now() + (Number(j.expiresIn || 3600) * 1000) }));
-        if (!ownRecord()) throw new Error('Oturum cihaza kaydedilemedi (depolama dolu olabilir). Uygulama verilerini temizleyip tekrar dene.');
+        if (!ownRecord()) {
+          var lsOk = 'hata', ckOk = 'hata', raw = null;
+          try { localStorage.setItem('umitGateT', '1'); lsOk = localStorage.getItem('umitGateT') === '1' ? 'ok' : 'okunamadi'; localStorage.removeItem('umitGateT'); } catch (e) { lsOk = 'hata:' + (e && e.name); }
+          try { cset('umitGateT', '1'); ckOk = cget('umitGateT') === '1' ? 'ok' : 'okunamadi'; cdel('umitGateT'); } catch (e) { ckOk = 'hata'; }
+          try { raw = lget(AUTH_KEY); } catch (e) {}
+          throw new Error('Oturum cihaza kaydedilemedi [' + GATE_VER + ' ls=' + lsOk + ' ck=' + ckOk + ' uid=' + (uid ? 'var' : 'yok') +
+            ' rt=' + (j.refreshToken ? 'var' : 'yok') + ' kayit=' + (raw ? raw.length : 0) + ']. Uygulama verilerini temizleyip tekrar dene.');
+        }
         sset('umitGateJL', '1');
         sdel(MODE_KEY); sdel(NOTE_KEY); sdel(OK_KEY);   // önbellek yok: giriş sonrası üyelik kontrolü mutlaka çalışsın
         location.reload();
@@ -253,7 +261,7 @@
       'input:focus,button:focus{border-color:#00ff88;box-shadow:0 0 0 3px rgba(0,255,136,.35)}' +
       'button{width:100%;font-size:16px;padding:12px;border-radius:10px;border:2px solid #2a2a31;background:#1f1f25;color:#fff;cursor:pointer}' +
       '#ug-go{background:#00ff88;color:#04140c;font-weight:700;border-color:#00ff88}.e{min-height:18px;color:#ff6b6b;font-size:13px;text-align:center}.n{color:#ffb020;font-size:13px;margin-bottom:12px;text-align:center;max-width:560px}' +
-      '</style></head><body><h1>ÜmitTV</h1><p class="s">Devam etmek için ÜmitMod Store hesabınla giriş yap.</p>' +
+      '</style></head><body><h1>ÜmitTV</h1><p class="s">Devam etmek için ÜmitMod Store hesabınla giriş yap. <span style="opacity:.4;font-size:10px">' + GATE_VER + '</span></p>' +
       (note ? '<div class="n" id="ug-note"></div>' : '') +
       '<div class="c"><div class="k"><h2>QR ile Giriş</h2><div id="ug-qr">Yükleniyor…</div><div class="h" id="ug-qs"></div>' +
       '<button id="ug-qref" type="button">Yenile</button><p class="h">Telefonunla QR\'ı okut ve girişi onayla.</p></div>' +
