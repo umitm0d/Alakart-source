@@ -284,7 +284,24 @@ fs.writeFileSync(outPath, html, 'utf8');
 
 // ---- TV İzle bağımsız sayfa (artık obfuscate edilmiş çıktı) ----
 {
-  const tvStandalone = processHtmlDocument(withGuard(fs.readFileSync(tvSrcPath, 'utf8')), 'tv-izle-standalone');
+  // Üyelik kapısı (source/member-gate.js): sadece APK'nın yüklediği bağımsız sayfada. Store içindeki
+  // srcdoc kopyasına eklenmez (orada Store'un kendi üyelik kapısı var). Uzaktan aç/kapa:
+  // umittv_integrity.json -> "membersOnly": true/false
+  const gatePath = path.join(path.dirname(srcPath), 'member-gate.js');
+  let tvStandaloneSrc = withGuard(fs.readFileSync(tvSrcPath, 'utf8'));
+  if (fs.existsSync(gatePath)) {
+    // Non-ASCII karakterleri \uXXXX'e çevir: sayfanın charset algısından bağımsız doğru Türkçe karakter
+    const gateJs = fs.readFileSync(gatePath, 'utf8').replace(/[^\x00-\x7f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+    if (gateJs.includes('</script')) { console.error('HATA: member-gate.js içinde </script geçemez.'); process.exit(1); }
+    const gateTag = '<script>' + gateJs + '</script>';
+    tvStandaloneSrc = /<head[^>]*>/i.test(tvStandaloneSrc)
+      ? tvStandaloneSrc.replace(/<head[^>]*>/i, m => m + gateTag)
+      : gateTag + tvStandaloneSrc;
+    console.log('✅ member-gate.js Umitm0dTam1Ka.html içine gömüldü');
+  } else {
+    console.warn(`UYARI: ${gatePath} bulunamadı, üyelik kapısı gömülmedi.`);
+  }
+  const tvStandalone = processHtmlDocument(tvStandaloneSrc, 'tv-izle-standalone');
   fs.writeFileSync(path.join(outDir, 'Umitm0dTam1Ka.html'), tvStandalone, 'utf8');
   console.log('✅ Umitm0dTam1Ka.html obfuscate edilerek yazıldı');
 }
