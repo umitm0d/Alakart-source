@@ -34,9 +34,32 @@
   function sget(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
   function sset(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
   function sdel(k) { try { sessionStorage.removeItem(k); } catch (e) {} }
-  function lget(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
-  function lset(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
-  function ldel(k) { try { localStorage.removeItem(k); } catch (e) {} }
+  // [fix: "PIN girince giriş olmuyor, ekran aynen kalıyor"] localStorage yazımı sessizce başarısız olabiliyordu
+  // (IPTV listeleriyle dolan ~5MB kota, WebView kısıtı). Oturum kaydedilemeyince sayfa yenilenip tekrar giriş
+  // ekranı çıkıyordu ve hiçbir hata görünmüyordu. Artık yazım doğrulanır, olmazsa küçük bir çerez yedeği kullanılır.
+  function cget(k) {
+    try { var m = document.cookie.match(new RegExp('(?:^|; )' + k + '=([^;]*)')); return m ? decodeURIComponent(m[1]) : null; } catch (e) { return null; }
+  }
+  function cset(k, v) {
+    try { document.cookie = k + '=' + encodeURIComponent(v) + '; max-age=31536000; path=/; SameSite=Lax' + (location.protocol === 'https:' ? '; Secure' : ''); } catch (e) {}
+  }
+  function cdel(k) { try { document.cookie = k + '=; max-age=0; path=/'; } catch (e) {} }
+  function lget(k) {
+    var v = null;
+    try { v = localStorage.getItem(k); } catch (e) {}
+    return v != null ? v : cget(k);
+  }
+  function lset(k, v) {
+    var ok = false;
+    try { localStorage.setItem(k, v); ok = localStorage.getItem(k) === v; } catch (e) {}
+    if (ok) { cdel(k); return true; }
+    if (k === AUTH_KEY) {            // çerez ~4KB sınırlı: idToken'siz kompakt kayıt (açılışta refreshToken ile yenilenir)
+      try { var o = JSON.parse(v); v = JSON.stringify({ uid: o.uid, refreshToken: o.refreshToken }); } catch (e) {}
+    }
+    cset(k, v);
+    return cget(k) === v;
+  }
+  function ldel(k) { try { localStorage.removeItem(k); } catch (e) {} cdel(k); }
 
   function hide() {
     try {
@@ -75,9 +98,9 @@
     location.reload();
   }
 
-  function tfetch(url, opt) {
+  function tfetch(url, opt, ms) {
     return new Promise(function (res, rej) {
-      var t = setTimeout(function () { rej(new Error('timeout')); }, TIMEOUT);
+      var t = setTimeout(function () { rej(new Error('timeout')); }, ms || TIMEOUT);
       fetch(url, opt).then(function (r) { clearTimeout(t); res(r); }, function (e) { clearTimeout(t); rej(e); });
     });
   }
@@ -166,8 +189,8 @@
     var model = m && m[1] && m[1].trim().length > 1 && !/^(K|Mobile|Linux|wv)$/i.test(m[1].trim()) ? m[1].trim().slice(0, 24) : '';
     return (model ? model + ' · ' : '') + 'ÜmitTV APK';
   }
-  function post(body) {
-    return tfetch(WORKER, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  function post(body, ms) {
+    return tfetch(WORKER, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, ms);
   }
   function errText(code) {
     var t = {
@@ -176,6 +199,8 @@
       NOT_FOUND: 'Bu PIN ile eşleşen bir üyelik bulunamadı.',
       NOT_APPROVED: 'Bu hesap henüz onaylanmamış.',
       BANNED: 'Bu hesap engellenmiş.',
+      ACCESS_BLOCKED: 'Bu hesabın erişimi engellenmiş.',
+      MISSING_FIELDS: 'Eksik bilgi gönderildi, uygulamayı yeniden aç.',
       DEVICE_BLOCKED: 'Bu cihazdan erişim engellendi.',
       NO_PIN: 'Önce telefonundan profilinde "TV PIN Oluştur"a bas.',
       PIN_EXPIRED: 'PIN\'in süresi doldu, telefonundan yeni bir PIN oluştur.',
@@ -189,11 +214,13 @@
     return tfetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=' + API_KEY, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: customToken, returnSecureToken: true })
-    }).then(function (r) {
+    }, 15000).then(function (r) {
       return r.json().catch(function () { return null; }).then(function (j) {
         if (!r.ok || !j || !j.idToken || !j.refreshToken) throw new Error('Oturum açılamadı, tekrar dene.');
         lset(AUTH_KEY, JSON.stringify({ uid: j.localId, idToken: j.idToken, refreshToken: j.refreshToken,
           exp: Date.now() + (Number(j.expiresIn || 3600) * 1000) }));
+        if (!ownRecord()) throw new Error('Oturum cihaza kaydedilemedi (depolama dolu olabilir). Uygulama verilerini temizleyip tekrar dene.');
+        sset('umitGateJL', '1');
         sdel(MODE_KEY); sdel(NOTE_KEY); sdel(OK_KEY);   // önbellek yok: giriş sonrası üyelik kontrolü mutlaka çalışsın
         location.reload();
       });
@@ -237,14 +264,17 @@
       var pin = ($('ug-pin').value || '').trim(), err = $('ug-err');
       if (!pin) { err.textContent = 'Lütfen TV PIN\'ini gir.'; return; }
       busy = true; err.style.color = '#a1a1aa'; err.textContent = 'Giriş yapılıyor…';
-      post({ action: 'codeLogin', pin: pin, deviceId: deviceId(), deviceName: deviceName() }).then(function (r) {
+      post({ action: 'codeLogin', pin: pin, deviceId: deviceId(), deviceName: deviceName() }, 20000).then(function (r) {
         if (r.status === 429) {
           return r.json().catch(function () { return null; }).then(function (b) {
             throw new Error(b && b.error === 'TOO_MANY_ATTEMPTS' ? errText('TOO_MANY_ATTEMPTS') : 'Çok fazla istek, 10-15 sn bekleyip tekrar dene.');
           });
         }
-        if (!r.ok) throw new Error('Sunucu şu an yanıt vermiyor (HTTP ' + r.status + ').');
-        return r.json().catch(function () { return null; });
+        // Worker WRONG_PIN / PIN_EXPIRED / NO_PIN / BANNED gibi normal hataları 403 ile döner: gövdeyi oku.
+        return r.json().catch(function () { return null; }).then(function (b) {
+          if (!r.ok && !(b && b.error)) throw new Error('Sunucu şu an yanıt vermiyor (HTTP ' + r.status + ').');
+          return b;
+        });
       }).then(function (d) {
         if (!d || !d.ok || !d.token) throw new Error(errText(d && d.error));
         stopPoll();
@@ -339,7 +369,7 @@
       lset(MO_KEY, '1');
       if (H !== ALLOWED_HOST) return blockScreen();                                    // adres kilidi
       return readSession().then(function (user) {
-        if (!user) return goLogin();
+        if (!user) return goLogin(sget('umitGateJL') ? 'Giriş kaydedilemedi, tekrar dene. Sürekliyse uygulama verilerini temizle.' : undefined);
         return getToken(user).then(function (token) {
           if (!token) { if (user.own) ldel(AUTH_KEY); return goLogin('Oturum süresi doldu, tekrar giriş yap.'); }
           return checkMember(user, token).then(function (v) {
