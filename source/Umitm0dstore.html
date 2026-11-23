@@ -72680,48 +72680,26 @@ html.tv-device #downloadProgressModal .download-progress-cancel-btn{font-size:18
         // garanti hale geliyor; loadPls() içindeki aynı mantık bunu bir
         // daha bulur ve dokunmadan geçer (zaten var), tekrar silme riski
         // kalmıyor.
+        /* Otomatik ÜmitModTV marka listesi eklemesi KALDIRILDI. Varsa (yerel + bulut) temizlenir;
+           listeler yalnızca M3U Listeleri'nde "ÜmitTV'de göster" açık olanlardan gelir. */
         try {
           const PLKEY_STORE = 'umittv_pls';
           const __SRV = window.__UMIT_SRV || {};
           const BRAND_URL = __SRV.brandUrl || '';
-          const BRAND_EPG = __SRV.brandEpg || '';
-          if (!BRAND_URL) throw new Error('sunucu adresleri henüz yüklenmedi');
-          /* [fix: "otomatik linki değiştirdim hala eskisi gözüküyor"] KÖK NEDEN: marka listesi kaydı
-             (brand:true) localStorage + buluttaki umittv_pls içinde ESKİ url/epg ile saklanıyordu; kontrol
-             yalnızca "marka listesi var mı" diye baktığı için kayıt hiç güncellenmiyordu. Artık her açılışta
-             marka kaydının url/epg alanı buradaki güncel değerle eşitlenir; eski bilinen adresli (brand
-             bayrağı olmayan) kayıtlar da marka sayılıp taşınır, mükerrer marka kaydı tekilleştirilir. */
           const OLD_BRAND_URLS = __SRV.oldBrandUrls || [];
           const raw = localStorage.getItem(PLKEY_STORE);
           let list = [];
           if (raw) { try { list = JSON.parse(raw) || []; } catch (e) { list = []; } }
           if (!Array.isArray(list)) list = [];
-          let changed = false, seen = false;
-          const migrated = [];
-          list.forEach(p => {
-            const isBrand = p && (p.brand || p.url === BRAND_URL || OLD_BRAND_URLS.indexOf(p.url) >= 0);
-            if (!isBrand) { migrated.push(p); return; }
-            if (seen) { changed = true; return; }          // ikinci marka kaydını at
-            seen = true;
-            if (p.url !== BRAND_URL || p.epg !== BRAND_EPG || !p.brand) {
-              p = Object.assign({}, p, { url: BRAND_URL, epg: BRAND_EPG, brand: true });
-              changed = true;
-            }
-            migrated.push(p);
-          });
-          let newList = migrated;
-          if (!seen) {
-            newList = [{ name: 'ÜmitModTV', url: BRAND_URL, epg: BRAND_EPG, brand: true }].concat(migrated);
-            changed = true;
-          }
-          if (changed) {
-            localStorage.setItem(PLKEY_STORE, JSON.stringify(newList));
+          const kept = list.filter(p => !(p && (p.brand || (BRAND_URL && p.url === BRAND_URL) || OLD_BRAND_URLS.indexOf(p.url) >= 0)));
+          if (kept.length !== list.length) {
+            localStorage.setItem(PLKEY_STORE, JSON.stringify(kept));
             if (currentUser && currentUser.uid && firebaseDB) {
               firebaseDB.ref('users/' + currentUser.uid + '/tvStorage/' + PLKEY_STORE)
-                .set(JSON.stringify(newList)).catch(() => {});
+                .set(JSON.stringify(kept)).catch(() => {});
             }
           }
-        } catch (e) { /* bozuk veri vb. — TV İzle'nin kendi loadPls()'ı yine de kendi güvenlik ağını uygular */ }
+        } catch (e) { /* sessiz */ }
       }
       async function ensureTvLoaded() {
         return; /* TV İzle kaldırıldı */
@@ -77043,7 +77021,7 @@ html.umit-live-open #liveWatchOverlay *, html.umit-live-open .live-mini-player *
       var hiddenIds = window.__umitM3uHiddenIds || {};
       // [istek: "TV İzle gizli m3u listeleri gözükmesin otomatik"] Liste sonradan gizlenirse (tek tek ya da tümü) üyenin TV İzle havuzundan da otomatik kalkar; tekrar açılınca geri eklenir.
       var allHidden = (window.__umitM3uHidden === true) && !isAdm;
-      var visible = allHidden ? [] : cache.filter(function (m) { return okUrl(m.url) && (isAdm || hiddenIds[m.id] !== true); }).sort(order);
+      var visible = allHidden ? [] : cache.filter(function (m) { return m.tv === true && okUrl(m.url) && (isAdm || hiddenIds[m.id] !== true); }).sort(order);
       var byId = {}; cache.forEach(function (m) { byId[m.id] = m; });
       // Taban: bulut kaydı (başka cihazın eklediklerini ezmemek için); yoksa yerel.
       var base = null;
@@ -77065,6 +77043,7 @@ html.umit-live-open #liveWatchOverlay *, html.umit-live-open .live-mini-player *
         var idx = list.findIndex(function (p) { return p && (p.m3uId === id || norm(p.url) === norm(oldUrl)); });
         if (idx < 0) { st.off[id] = 1; delete st.ids[id]; return; }          // üye TV İzle'den sildi → bir daha ekleme
         if (!m) { list.splice(idx, 1); delete st.ids[id]; return; }           // Store'dan silinmiş → TV'den de kaldır
+        if (m.tv !== true) { if (list[idx] && list[idx].auto === true) list.splice(idx, 1); delete st.ids[id]; return; }   // "ÜmitTV'de göster" kapatıldı → TV'den kaldır
         if (!isAdm && (allHidden || hiddenIds[id] === true)) {                // Store'da üyelere gizlenmiş → TV'den de kaldır (otomatik eklenmişse)
           if (list[idx] && list[idx].auto === true) list.splice(idx, 1);
           delete st.ids[id]; return;                                          // 'off' işaretlenmez: tekrar açılırsa yeniden eklenir
@@ -77078,6 +77057,8 @@ html.umit-live-open #liveWatchOverlay *, html.umit-live-open .live-mini-player *
           if (urlChanged) st.ids[id] = norm(m.url);
         }
       });
+      // 1b) Takipte olmayan ama otomatik eklenmiş (auto) kayıtlar: forumda yoksa ya da göster kapalıysa kaldır
+      list = list.filter(function (p) { if (!p || p.auto !== true || !p.m3uId) return true; var mm = byId[p.m3uId]; return !!mm && mm.tv === true; });
       // 2) Yeni listeleri ekle
       visible.forEach(function (m) {
         if (st.off[m.id] || st.ids[m.id]) return;
