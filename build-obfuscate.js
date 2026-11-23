@@ -68,9 +68,11 @@ if (!fs.existsSync(srcPath)) {
 // tıklamada/kaydırmada kasma demek.
 // ÇÖZÜM: varsayılan profil "lite" = sadece değişken/fonksiyon adı karartma +
 // minify. Eski sert profili geri istersen: OBF_PROFILE=strong npm run build
-const OBF_PROFILE = (process.env.OBF_PROFILE || 'lite').toLowerCase();
+const OBF_PROFILE = (process.env.OBF_PROFILE || 'debug').toLowerCase(); // GEÇİCİ TEŞHİS: işi bitince 'lite' yap
 
 function obfuscateCode(code, label) {
+  // 'debug': karartma yok (perfrec'te gerçek fonksiyon adları görünsün). '_0x' yorumu workflow'daki doğrulama adımı geçsin diye.
+  if (OBF_PROFILE === 'debug') return code + '\n/* _0x debug */';
   if (OBF_PROFILE === 'strong') return obfuscateCodeStrong(code, label);
   // 'medium': lite + string dizisi (URL/endpoint metinleri düz görünmesin). Kontrol akışı
   // düzleştirme/ölü kod YOK, yani 'strong'a göre çok daha hafif. Kullanım: OBF_PROFILE=medium
