@@ -42,6 +42,13 @@ const studioSrcPath = path.join(path.dirname(srcPath), 'm3u-studio.html');
 // (source/tv-izle.html) olarak tutulur ve __TV_IZLE_B64__ placeholder'ının
 // yerine gömülür.
 const tvSrcPath = path.join(path.dirname(srcPath), 'tv-izle.html');
+
+// HTML sürüm damgası: bannerda "HTML v<N>" olarak görünür. GitHub Actions'ta run numarası, yoksa UTC tarih-saat.
+const HTML_VER = (process.env.GITHUB_RUN_NUMBER || '').trim() ||
+  new Date().toISOString().replace(/[-:T]/g, '').slice(2, 12).replace(/^(\d{6})(\d{4})$/, '$1.$2');
+function stampHtmlVer(h) { return h.split('__HTML_VER__').join(HTML_VER); }
+console.log('HTML sürümü:', HTML_VER);
+
 // Radyo da aynı yöntemle ayrı bir kaynak dosyası (source/radyo.html) olarak
 // tutulur ve __RADIO_B64__ placeholder'ının yerine gömülür. Radyo artık TV
 // İzle ile birebir aynı mimaride TAM EKRAN bir sekme (bkz. ana dosyadaki
@@ -249,7 +256,7 @@ if (html.includes('__TV_IZLE_B64__')) {
     console.error(`HATA: __TV_IZLE_B64__ placeholder'ı var ama ${tvSrcPath} bulunamadı.`);
     process.exit(1);
   }
-  let tvHtml = fs.readFileSync(tvSrcPath, 'utf8');
+  let tvHtml = stampHtmlVer(fs.readFileSync(tvSrcPath, 'utf8'));
   console.log(`\n--- TV İzle (${tvSrcPath}) işleniyor ---`);
   tvHtml = processHtmlDocument(withGuard(tvHtml), 'tv-izle');
   const tvB64 = Buffer.from(tvHtml, 'utf8').toString('base64');
@@ -290,7 +297,7 @@ fs.writeFileSync(outPath, html, 'utf8');
   // srcdoc kopyasına eklenmez (orada Store'un kendi üyelik kapısı var). Uzaktan aç/kapa:
   // umittv_integrity.json -> "membersOnly": true/false
   const gatePath = path.join(path.dirname(srcPath), 'member-gate.js');
-  let tvStandaloneSrc = withGuard(fs.readFileSync(tvSrcPath, 'utf8'));
+  let tvStandaloneSrc = withGuard(stampHtmlVer(fs.readFileSync(tvSrcPath, 'utf8')));
   if (fs.existsSync(gatePath)) {
     // Non-ASCII karakterleri \uXXXX'e çevir: sayfanın charset algısından bağımsız doğru Türkçe karakter
     const gateJs = fs.readFileSync(gatePath, 'utf8').replace(/[^\x00-\x7f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
