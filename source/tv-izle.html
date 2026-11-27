@@ -3625,8 +3625,77 @@ if(vid.paused&&!vid.ended){vid.play().catch(()=>{});}});const PLKEY='umittv_pls'
 function setLastChEnabled(on){try{localStorage.setItem(LASTCH_ENABLED_KEY,on?'1':'0');}catch(e){}}
 function updLastChBtn(){const btn=document.getElementById('lastChToggleBtn');if(!btn)return;const on=isLastChEnabled();btn.classList.toggle('lastch-on',on);btn.title=on?'Açık: kapatılınca kaldığın kanaldan devam eder (kapatmak için tıkla)':'Kapalı: her açılışta ilk kanaldan başlar (açmak için tıkla)';}
 function plKeyOf(pl){if(!pl)return '';if(pl.xtream)return 'x:'+xtNormHost(pl.xtream.host)+'|'+pl.xtream.user;if(pl.isLocal)return 'l:'+(pl.localId||'');return 'u:'+(pl.url||'');}
-function saveLastWatched(pl,ch){if(!pl||!ch)return;try{localStorage.setItem(LASTPL_KEY,plKeyOf(pl));if(isLastChEnabled())localStorage.setItem(LASTCH_KEY,chKeyBase(ch));}catch(e){}}
-function umitSaveLastNow(pl,ch){if(!pl||!ch)return;try{const sp=Storage.prototype.setItem;sp.call(localStorage,LASTPL_KEY,plKeyOf(pl));if(isLastChEnabled())sp.call(localStorage,LASTCH_KEY,chKeyBase(ch));sp.call(localStorage,'umittv_lastlive_at',String(Date.now()));}catch(e){try{saveLastWatched(pl,ch);}catch(_){}}
+/* ===== UMIT: anında başlangıç + arka plan üyelik kontrolü ===== */
+function umitStoreLastChObj(pl,ch){try{if(!pl||!ch||!ch.url)return;var o={};for(var k in ch){if(!Object.prototype.hasOwnProperty.call(ch,k))continue;if(k.indexOf('__')===0&&k!=='__origName'&&k!=='__cn')continue;var t=typeof ch[k];if(t==='string'||t==='number'||t==='boolean')o[k]=ch[k];}
+localStorage.setItem('umittv_lastch_obj',JSON.stringify({pk:plKeyOf(pl),ch:o}));}catch(e){}}
+function umitInstantStart(){try{
+if(window.__umitMemberBlocked)return false;
+if(!isLastChEnabled()||umitStartMode()!=='live'||umitPeekReloadFlag())return false;
+var pl=(actPl!==null&&pls[actPl])?pls[actPl]:null;if(!pl)return false;
+var rec=JSON.parse(localStorage.getItem('umittv_lastch_obj')||'null');
+if(!rec||!rec.ch||!rec.ch.url||rec.pk!==plKeyOf(pl)||!/^https?:/i.test(rec.ch.url))return false;
+var vr=null;try{vr=JSON.parse(localStorage.getItem('umittv_lastvod')||'null');}catch(e){}
+if(vr&&vr.pl===plKeyOf(pl)){var la=parseInt(localStorage.getItem('umittv_lastlive_at')||'0',10)||0;if(!la||(vr.at&&la<vr.at))return false;}
+var ch=rec.ch;if(isDiziCh(ch))return false;
+try{var raw=localStorage.getItem('umit_member_blocked');if(raw)return false;}catch(e){}
+var hasParent=false;try{hasParent=!!(window.parent&&window.parent!==window);}catch(e){hasParent=true;}
+if(!hasParent&&umitTvDetectStandaloneTvBox())document.documentElement.classList.add('tv-device');
+window.__umitInstant={ch:ch,at:Date.now(),done:false,idx:-1};
+channels=[ch];filtered=[];curIdx=-1;prevIdx=-1;
+document.getElementById('setup').style.display='none';
+showApp();playIdx(0);
+return true;}catch(e){window.__umitInstant=null;return false;}}
+function umitInstantRemap(){var I=window.__umitInstant;if(!I||I.done)return;var k=chKeyBase(I.ch);var i=channels.findIndex(function(c){return chKeyBase(c)===k;});I.idx=i;if(i>=0){curIdx=i;prevIdx=-1;}}
+function umitInstantFinish(){var I=window.__umitInstant;if(!I||I.done)return false;I.done=true;
+if(I.idx<0)return false;
+if(curIdx!==I.idx)return true;
+var c=channels[I.idx];if(!c)return false;
+if(c.url!==I.ch.url){playIdx(I.idx);return true;}
+try{document.querySelectorAll('#chlist .chi.on').forEach(function(x){x.classList.remove('on');x.__chSig=null;});var it=document.getElementById('ci'+I.idx);if(it)it.classList.add('on');}catch(e){}
+try{document.getElementById('chbadge').textContent=chNo(c);}catch(e){}
+try{updFavOverlay();}catch(e){}
+try{umitSaveLastNow(pls[actPl],c);}catch(e){}
+return true;}
+window.UMIT_MEMBER_CFG=window.UMIT_MEMBER_CFG||{enabled:true,db:'https://umitstore-4ed52-default-rtdb.europe-west1.firebasedatabase.app',key:'AIzaSyDoG6Y9hYmPs97jJEuhGpUU58q4eycTvZ0',authKey:'umitTvAuth',path:'users/{uid}',pollMs:600000};
+function umitMemberAuthRec(cfg){try{var v=null;try{v=localStorage.getItem(cfg.authKey);}catch(e){}
+if(v==null){try{var m=document.cookie.match(new RegExp('(?:^|; )'+cfg.authKey+'=([^;]*)'));v=m?decodeURIComponent(m[1]):null;}catch(e){}}
+var o=JSON.parse(v||'null');return o&&o.uid&&o.refreshToken?o:null;}catch(e){return null;}}
+function umitMemberVerdictOf(u){if(!u||typeof u!=='object')return 'ok';window.__umitMemberUser=u;
+if(u.banned===true)return 'banned';
+if(u.accessBlocked===true)return 'blocked';
+if(u.approved===false)return 'cancelled';
+return 'ok';}
+function umitMemberVerdict(){var cfg=window.UMIT_MEMBER_CFG;var r=umitMemberAuthRec(cfg);if(!r)return Promise.resolve('unknown');
+var getTok=(r.idToken&&(r.exp||0)>Date.now()+60000)?Promise.resolve({t:r.idToken}):fetch('https://securetoken.googleapis.com/v1/token?key='+cfg.key,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=refresh_token&refresh_token='+encodeURIComponent(r.refreshToken)}).then(function(x){return x.json().then(function(j){return{ok:x.ok,j:j};});}).then(function(o){if(o.ok&&o.j&&(o.j.id_token||o.j.access_token))return{t:o.j.id_token||o.j.access_token};var m=String(o.j&&o.j.error&&o.j.error.message||'');if(/USER_DISABLED/.test(m))return{v:'banned'};if(/USER_NOT_FOUND/.test(m))return{v:'cancelled'};return{v:'unknown'};});
+return getTok.then(function(x){if(x.v)return x.v;
+return fetch(cfg.db+'/'+cfg.path.replace('{uid}',r.uid)+'.json?auth='+encodeURIComponent(x.t),{cache:'no-store'}).then(function(res){if(!res.ok)return 'unknown';return res.json().then(function(u){return umitMemberVerdictOf(u);});});}).catch(function(){return 'unknown';});}
+function umitMemberBlock(reason){if(window.__umitMemberBlocked)return;window.__umitMemberBlocked=true;
+try{localStorage.setItem('umit_member_blocked',reason+'|'+Date.now());}catch(e){}
+try{if(typeof hls!=='undefined'&&hls){hls.destroy();hls=null;}}catch(e){}
+try{var v=document.getElementById('vid');if(v){v.pause();v.removeAttribute('src');v.load();}}catch(e){}
+try{if(window.UmitVideo){if(UmitVideo.stop)UmitVideo.stop();if(UmitVideo.gStopAll)UmitVideo.gStopAll();}}catch(e){}
+try{if(document.fullscreenElement&&document.exitFullscreen)document.exitFullscreen();}catch(e){}
+var tEl=null,mEl=null,u=window.__umitMemberUser||{};
+try{var d=document.createElement('div');d.id='umitMemberBlock';d.setAttribute('style','position:fixed;inset:0;z-index:2147483647;background:#0b0705;color:#f4efe9;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;font-family:system-ui,sans-serif');
+tEl=document.createElement('div');tEl.setAttribute('style','font-size:1.6rem;font-weight:700;color:#ff8a1f;margin-bottom:12px');tEl.textContent='Erişim engellendi';
+mEl=document.createElement('div');mEl.setAttribute('style','font-size:1.1rem;opacity:.9;max-width:640px;white-space:pre-line');
+var msg=reason==='banned'?'Hesabınız engellendi.':(reason==='blocked'?'Erişiminiz engellendi.':'Üyeliğiniz iptal edilmiş veya onaylanmamış.');
+if(reason==='banned'&&typeof u.banReason==='string'&&u.banReason)msg+='\nSebep: '+u.banReason;
+mEl.textContent=msg;
+var fEl=document.createElement('div');fEl.setAttribute('style','margin-top:18px;font-size:.9rem;opacity:.6');fEl.textContent='Uygulama kapatılıyor...';
+d.appendChild(tEl);d.appendChild(mEl);d.appendChild(fEl);(document.body||document.documentElement).appendChild(d);}catch(e){}
+try{var cfg=window.UMIT_MEMBER_CFG;fetch(cfg.db+'/system/accessBlock.json',{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).then(function(j){if(j&&typeof j==='object'&&tEl&&mEl){if(typeof j.title==='string'&&j.title)tEl.textContent=j.title.slice(0,200);if(typeof j.text==='string'&&j.text)mEl.textContent=j.text.slice(0,1500);}}).catch(function(){});}catch(e){}
+setTimeout(function(){try{location.href='http://action_exit';}catch(e){}try{window.close();}catch(e){}},4500);}
+function umitMemberInit(){if(window.__umitMemberInit)return;window.__umitMemberInit=true;var cfg=window.UMIT_MEMBER_CFG;if(!cfg||cfg.enabled===false)return;
+var last=0,busy=false;
+function run(){var n=Date.now();if(busy||window.__umitMemberBlocked||n-last<60000)return;last=n;busy=true;
+umitMemberVerdict().then(function(v){busy=false;if(v==='banned'||v==='blocked'||v==='cancelled')umitMemberBlock(v);else if(v==='ok'){try{localStorage.removeItem('umit_member_blocked');}catch(e){}}},function(){busy=false;});}
+setTimeout(run,1500);setInterval(run,cfg.pollMs||600000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)run();});}
+try{setTimeout(function(){try{umitMemberInit();}catch(e){}},0);}catch(e){}
+/* ===== /UMIT ===== */
+function saveLastWatched(pl,ch){if(!pl||!ch)return;try{umitStoreLastChObj(pl,ch);localStorage.setItem(LASTPL_KEY,plKeyOf(pl));if(isLastChEnabled())localStorage.setItem(LASTCH_KEY,chKeyBase(ch));}catch(e){}}
+function umitSaveLastNow(pl,ch){if(!pl||!ch)return;try{umitStoreLastChObj(pl,ch);const sp=Storage.prototype.setItem;sp.call(localStorage,LASTPL_KEY,plKeyOf(pl));if(isLastChEnabled())sp.call(localStorage,LASTCH_KEY,chKeyBase(ch));sp.call(localStorage,'umittv_lastlive_at',String(Date.now()));}catch(e){try{saveLastWatched(pl,ch);}catch(_){}}
 clearTimeout(window.__umitLastSyncTmr);(function waitIdle(n){window.__umitLastSyncTmr=setTimeout(function(){try{if(n<8&&window.__navBusy&&window.__navBusy(1500)){waitIdle(n+1);return;}
 umitTvSyncStorageToStore(true);}catch(e){}},n?1000:700);})(0);}
 function findLastPlIdx(){let saved=null;try{saved=localStorage.getItem(LASTPL_KEY);}catch(e){}
@@ -3934,10 +4003,10 @@ function plSnapRefresh(key,url,delay){setTimeout(()=>{try{fetchM3UNet(url).then(
 async function launch(_triedPlIdxs){if(actPl===null||!pls[actPl])return;const tried=_triedPlIdxs||new Set();tried.add(actPl);const pl=pls[actPl];showLoad(pl.name+' yükleniyor...');if(pl.demo){pl.channels=getDemoCh();pl.loaded=true;pl.vod=[];pl.series=[];}else if(pl.xtream){try{setLd(15);setLdMsg('Canlı kanallar yükleniyor...');const res=await xtLoadAllProgressive(pl.xtream);pl.channels=res.live;pl.vod=res.vod;pl.series=res.series;if(!pl.channels.length){const r2=await res.rest;pl.vod=r2.vod;pl.series=r2.series;res.rest=null;}
 if(!pl.channels.length&&!pl.vod.length&&!pl.series.length)throw new Error('İçerik bulunamadı');if(res.rest){pl.__restP=res.rest;}
 pl.loaded=true;setLd(70);setLdMsg('EPG yükleniyor...');epgLater(pl);}catch(x){return launchFallbackOrFail(pl,x,tried);}}else if(pl.isLocal){try{setLd(20);const txt=pl._localText;if(!txt)throw new Error('Yerel dosya bulunamadı (tarayıcı hafızasından silinmiş olabilir). Lütfen dosyayı tekrar ekleyin.');const lKey='l:'+(pl.localId||pl.name)+':'+txt.length;const lSnap=await plSnapGet(lKey);if(lSnap){pl.channels=lSnap.live;pl.vod=lSnap.vod;pl.series=lSnap.series;if(lSnap.rest)pl.__restP=lSnap.rest;setLd(72);setLdMsg('Kayıtlı liste açılıyor...');epgLater(pl);await umitLdYield();pl.loaded=true;}else{pl.channels=await parseM3UAsync(txt,20,70);if(!pl.channels.length)throw new Error('Kanal bulunamadı (boş/geçersiz M3U dosyası)');setLd(72);setLdMsg('Kanallar hazırlanıyor...');epgLater(pl);await umitLdYield();pl.loaded=true;const split=splitEmbedVodFromChannels(pl.channels);pl.channels=split.live;pl.vod=split.vod;pl.series=split.series;plSnapSet(lKey,split);}}catch(x){return launchFallbackOrFail(pl,x,tried);}}else{try{setLd(20);const snapKey='u:'+pl.url;const snap=await plSnapGet(snapKey);if(snap){pl.channels=snap.live;pl.vod=snap.vod;pl.series=snap.series;if(snap.rest)pl.__restP=snap.rest;setLd(72);setLdMsg('Kayıtlı liste açılıyor...');epgLater(pl);await umitLdYield();pl.loaded=true;const age=Date.now()-snap.at;if(age>15*60*1000)plSnapRefresh(snapKey,pl.url,window.__umitFastStart?15000:8000);}else{pl.channels=await fetchM3U(pl.url);if(!pl.channels.length)throw new Error('Kanal bulunamadı');setLd(72);setLdMsg('Kanallar hazırlanıyor...');epgLater(pl);await umitLdYield();pl.loaded=true;const split=splitEmbedVodFromChannels(pl.channels);pl.channels=split.live;pl.vod=split.vod;pl.series=split.series;plSnapSet(snapKey,split);}}catch(x){return launchFallbackOrFail(pl,x,tried);}}
-setLd(80);setLdMsg('Liste hazırlanıyor...');await umitLdYield();channels=pl.channels;epgData=pl.epgData||{};vodList=pl.vod||[];seriesList=pl.series||[];try{const __lt=document.documentElement.classList;if(__lt.contains('tv-device')||__lt.contains('umit-lite')||__lt.contains('perf-lite'))setTimeout(function(){try{if(pls[actPl]===pl)umitTagPl(pl);}catch(_){}},6000);else umitTagPl(pl);}catch(_){}
+setLd(80);setLdMsg('Liste hazırlanıyor...');await umitLdYield();channels=pl.channels;try{umitInstantRemap();}catch(_){}epgData=pl.epgData||{};vodList=pl.vod||[];seriesList=pl.series||[];try{const __lt=document.documentElement.classList;if(__lt.contains('tv-device')||__lt.contains('umit-lite')||__lt.contains('perf-lite'))setTimeout(function(){try{if(pls[actPl]===pl)umitTagPl(pl);}catch(_){}},6000);else umitTagPl(pl);}catch(_){}
 curXtream=pl.xtream||null;document.getElementById('srcnm').textContent=pl.name;updSrcConnBadge(pl);setMediaMode('live');setLd(86);setLdMsg('Kategoriler oluşturuluyor...');await umitLdYield();try{const __chg=(window.__umitLastLaunchPl!==pl);window.__umitLastLaunchPl=pl;const __sp=(curCat==='__ALL__'||curCat==='__FAV__'||curCat==='__REC__');const __valid=__sp||(typeof curCat==='string'&&curCat.indexOf('__U_')===0&&!__chg)||pl.channels.some(c=>c.group===curCat);if(__chg||!__valid){curCat='__ALL__';const __si=document.getElementById('srch');if(__si&&__si.value)__si.value='';}}catch(_){}
 buildCats();renderSidebar();setFiltered();updChViewBtn();setLd(93);setLdMsg('Kanal listesi çiziliyor...');await umitLdYield();renderCh();updPlSwitch();updContentTypeUI();setLd(100);setLdMsg('Hazır'+(window.__ldT0?' · '+((Date.now()-window.__ldT0)/1000).toFixed(1)+' sn':''));if(pl.__restP){const __rp=pl.__restP;pl.__restP=null;__rp.then(function(r){pl.vod=r.vod;pl.series=r.series;if(pls[actPl]===pl){vodList=pl.vod;seriesList=pl.series;try{updContentTypeUI();}catch(e){}}}).catch(function(){});}
-setTimeout(()=>{const __startNow=()=>{hideLoad();showApp();if(channels.length){const lastIdx=findLastChIdx(channels);let __vodDone=false;if(isLastChEnabled()||umitPeekReloadFlag()){try{__vodDone=!!umitRestoreLastVodNow(pl);}catch(_){}}
+setTimeout(()=>{const __startNow=()=>{hideLoad();showApp();const __instOk=umitInstantFinish();if(channels.length&&!__instOk){const lastIdx=findLastChIdx(channels);let __vodDone=false;if(isLastChEnabled()||umitPeekReloadFlag()){try{__vodDone=!!umitRestoreLastVodNow(pl);}catch(_){}}
 if(!__vodDone){let __si=lastIdx>=0?lastIdx:0;if(isDiziCh(channels[__si])){const __k=channels.findIndex(c=>!isDiziCh(c));if(__k>=0)__si=__k;}
 const __sm=umitStartMode();if(__sm!=='live'&&(!isLastChEnabled()||lastIdx<0))umitStartInTab(__sm,__si,pl);else playIdx(__si);}}
 window.__umitFastStart=false;};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',__startNow,{once:true});else __startNow();},window.__umitFastStart?0:350);}
@@ -4331,7 +4400,7 @@ for(let c=list.lastElementChild;c;){const pv=c.previousElementSibling;if(c!==__s
 for(let i=0;i<chVirtState.pool.length;i++){chVirtState.pool[i].__chSig=null;}
 chLastLogoUrl=new WeakMap();list.style.position='';list.scrollTop=0;chVirtState.cols=0;chVirtRenderNow(true);/* PERF: İlk çizim chVirtRenderNow(true) içinde zaten ölçülüyor. İkinci RAF'ta tekrar chMeasure() yapmak TV Box'ta gereksiz style/layout zorlaması oluşturuyordu. Boyut değişikliklerini ResizeObserver yakalar. */if(!chVirtState.ro){chVirtState.ro=new ResizeObserver(()=>scheduleChVirtRender());chVirtState.ro.observe(list);}
 return;}
-chVirtState.pool.forEach(d=>d.remove());chVirtState.pool=[];chLastLogoUrl=new WeakMap();if(!filtered.length){list.innerHTML='<div style="color:var(--text2);text-align:center;padding:28px;font-size:.82rem;grid-column:1/-1;">Kanal bulunamadı</div>';list.style.position='';return;}
+chVirtState.pool.forEach(d=>d.remove());chVirtState.pool=[];chLastLogoUrl=new WeakMap();if(!filtered.length){list.innerHTML='<div style="color:var(--text2);text-align:center;padding:28px;font-size:.82rem;grid-column:1/-1;">'+((window.__umitInstant&&!window.__umitInstant.done&&Date.now()-window.__umitInstant.at<30000)?'Kanal listesi hazırlanıyor...':'Kanal bulunamadı')+'</div>';list.style.position='';return;}
 list.style.position='';list.innerHTML=`<div id="chlist-spacer" style="position:relative;"></div>`;chVirtState.cols=0;chVirtRenderNow(true);/* PERF: İlk çizim chVirtRenderNow(true) içinde zaten ölçülüyor. İkinci RAF'ta tekrar chMeasure() yapmak TV Box'ta gereksiz style/layout zorlaması oluşturuyordu. Boyut değişikliklerini ResizeObserver yakalar. */if(!chVirtState.ro){chVirtState.ro=new ResizeObserver(()=>scheduleChVirtRender());chVirtState.ro.observe(list);}}
 function scheduleChVirtRender(){if(chVirtState.raf)return;chVirtState.raf=requestAnimationFrame(()=>{chVirtState.raf=null;if(window.__umitFsAnim){chRenderAfterFsAnim();return;}
 chVirtRenderNow();});}
@@ -6174,7 +6243,7 @@ try{vid.pause();vid.removeAttribute('src');vid.load();}catch(e){}
 try{const de=document.documentElement;const fsEl=document.fullscreenElement||document.webkitFullscreenElement;if(fsEl||de.classList.contains('fs-fallback')||de.classList.contains('umit-fs-on')){window.__umitFsUserExit=Date.now();try{if(typeof applyFsFallback==='function')applyFsFallback(false);else de.classList.remove('fs-fallback');}catch(e){de.classList.remove('fs-fallback');}
 de.classList.remove('umit-fs-on','umit-fs-list','vod-full');try{const ex=document.exitFullscreen||document.webkitExitFullscreen||document.mozCancelFullScreen;if(fsEl&&ex){const p=ex.call(document);if(p&&p.catch)p.catch(()=>{});}}catch(e){}}}catch(e){}
 document.getElementById('app').style.display='none';document.getElementById('setup').style.display='flex';}
-function showLoad(m){umitLeaveFsIfAppHidden();document.getElementById('setup').style.display='none';document.getElementById('loading').style.display='flex';setLd(10);setLdMsg(m);}
+function showLoad(m){umitLeaveFsIfAppHidden();document.getElementById('setup').style.display='none';var __I=window.__umitInstant;if(__I&&!__I.done&&Date.now()-__I.at<30000){setLdMsg(m);return;}document.getElementById('loading').style.display='flex';setLd(10);setLdMsg(m);}
 function hideLoad(){document.getElementById('loading').style.display='none';}
 function setLd(p){if(p<=20)window.__ldT0=Date.now();document.getElementById('ldfill').style.width=p+'%';}
 function setLdMsg(m){document.getElementById('ldmsg').textContent=m;}
@@ -6240,7 +6309,7 @@ if(!/^https?:\/\//i.test(url)){toast('Geçerli bir link giriniz (http/https)','w
 enterSinglePlayMode(url);}
 function umitTvDetectStandaloneTvBox(){try{const ua=(navigator.userAgent||'').toLowerCase();if(/\b(android tv|googletv|aftb|aftm|aftn|aft[a-z]|smarttv|smart-tv|tv box|tvbox|bravia|hbbtv|netcast|viera|tizen|web0s|webos)\b/.test(ua))return true;if(/android/.test(ua)&&(navigator.maxTouchPoints||0)===0&&!window.__umitTouchSeen&&Math.max(screen.width||0,screen.height||0)<=1920)return true;return false;}catch(e){return false;}}
 loadPls();initCastButton();setupMediaSession();(function initSinglePlayIfRequested(){const u=getSinglePlayUrl();if(u){enterSinglePlayMode(u);return;}
-const lastPlIdx=findLastPlIdx();if(lastPlIdx>=0){actPl=lastPlIdx;window.__umitFastStart=true;setTimeout(()=>{window.__umitFastStart=false;},30000);launch().then(()=>{const hasParent=(function(){try{return window.parent&&window.parent!==window;}catch(e){return true;}})();if(!hasParent&&umitTvDetectStandaloneTvBox()){document.documentElement.classList.add('tv-device');}
+const lastPlIdx=findLastPlIdx();if(lastPlIdx>=0){actPl=lastPlIdx;window.__umitFastStart=true;setTimeout(()=>{window.__umitFastStart=false;},30000);try{umitInstantStart();}catch(e){}launch().then(()=>{const hasParent=(function(){try{return window.parent&&window.parent!==window;}catch(e){return true;}})();if(!hasParent&&umitTvDetectStandaloneTvBox()){document.documentElement.classList.add('tv-device');}
 umitTvMaybeAutoFullscreen();});}})();(function trackTopbarHeight(){const tb=document.getElementById('topbar');if(!tb)return;let _lastTbH=-1;const set=()=>{const _de=document.documentElement;if(_de.classList.contains('fs-fallback')||document.fullscreenElement||document.webkitFullscreenElement)return;const h=tb.offsetHeight;if(h===_lastTbH)return;_lastTbH=h;_de.style.setProperty('--topbar-h',h+'px');};set();if(typeof ResizeObserver!=='undefined'){new ResizeObserver(set).observe(tb);}else{window.addEventListener('resize',set);}})();window.addEventListener('resize',()=>{if(typeof scheduleChVirtRender==='function')scheduleChVirtRender();});function umitTvApplyTheme(theme){if(window.__umitStorePalette)return;if(appSettings.theme&&appSettings.theme!==DEFAULT_THEME_ID)return;if(theme==='light')document.documentElement.setAttribute('data-theme','light');else document.documentElement.setAttribute('data-theme',DEFAULT_THEME_ID);}
 window.addEventListener('message',function(ev){if(!window.__umitMsgOk(ev))return;const d=ev.data;if(!d||d.source!=='umitmod-store'||d.type!=='theme')return;if(d.palette&&umitTvApplyStorePalette(d.palette))return;umitTvApplyTheme(d.theme==='light'?'light':'dark');});var UMITTV_PERSIST_PREFIX='umittv_';var _umitTvPersistDirty=false;(function hookPersistWrites(){try{const origSetItem=localStorage.setItem.bind(localStorage);localStorage.setItem=function(k,v){if(k&&k.indexOf(UMITTV_PERSIST_PREFIX)===0)_umitTvPersistDirty=true;return origSetItem(k,v);};}catch(e){}})();function umitTvCollectPersistKeys(){const out={};try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k&&k.indexOf(UMITTV_PERSIST_PREFIX)===0){out[k]=localStorage.getItem(k);}}}catch(e){}
 return out;}
