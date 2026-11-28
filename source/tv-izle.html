@@ -1,6 +1,92 @@
     <!DOCTYPE html>
 <html lang="tr">
-<head><script>/* Erken başlatma sürerken sayfa yayının üstünde görünmez/şeffaf kalır (yükleme ekranı hiç gözükmez); uygulama hazır olunca kaldırır. */try{if(window.UmitVideo&&UmitVideo.isEarly&&UmitVideo.isEarly()){var __s=document.createElement('style');__s.id='umit-early';__s.textContent='html,body{background:transparent!important}body>*{visibility:hidden!important}';document.documentElement.appendChild(__s);}}catch(e){}</script>
+<head><script id="umit-sr-shim">/* ÜmitTV – Android SpeechRecognizer köprüsü.
+ * WebView'de webkitSpeechRecognition çalışmaz; bu betik aynı arayüzü sağlayıp
+ * işi MainActivity'deki yerel SpeechRecognizer'a (window.UmitNative) devreder. */
+(function () {
+  'use strict';
+  if (!window.UmitNative || window.__umitSRShim) return;
+  window.__umitSRShim = 1;
+
+  var cur = null; // aktif SR örneği
+
+  function makeResult(alts, isFinal) {
+    var r = [];
+    for (var i = 0; i < alts.length; i++) r.push({ transcript: alts[i].t, confidence: alts[i].c });
+    r.isFinal = !!isFinal;
+    r.item = function (n) { return r[n]; };
+    return r;
+  }
+
+  function SR() {
+    this.lang = 'tr-TR';
+    this.continuous = false;
+    this.interimResults = false;
+    this.maxAlternatives = 1;
+    this.grammars = null;
+    this.onstart = this.onend = this.onerror = this.onresult = null;
+    this.onaudiostart = this.onaudioend = this.onspeechstart = this.onspeechend = this.onnomatch = null;
+    this._l = {};
+  }
+  SR.prototype.addEventListener = function (t, f) { (this._l[t] = this._l[t] || []).push(f); };
+  SR.prototype.removeEventListener = function (t, f) {
+    var a = this._l[t]; if (!a) return;
+    var i = a.indexOf(f); if (i >= 0) a.splice(i, 1);
+  };
+  SR.prototype._emit = function (t, ev) {
+    ev = ev || {}; ev.type = t; ev.target = this;
+    var h = this['on' + t];
+    if (typeof h === 'function') { try { h.call(this, ev); } catch (e) {} }
+    var a = (this._l[t] || []).slice();
+    for (var i = 0; i < a.length; i++) { try { a[i].call(this, ev); } catch (e) {} }
+  };
+  SR.prototype.start = function () {
+    if (cur && cur !== this) {
+      var old = cur; cur = null;
+      try { window.UmitNative.cancelListening(); } catch (e) {}
+      old._emit('error', { error: 'aborted' }); old._emit('end');
+    }
+    cur = this;
+    var lang = this.lang || 'tr-TR';
+    var n = parseInt(this.maxAlternatives, 10) || 1;
+    window.UmitNative.startListening(String(lang), !!this.interimResults, n);
+  };
+  SR.prototype.stop = function () {
+    if (cur === this) { try { window.UmitNative.stopListening(); } catch (e) { try { window.UmitNative.cancelListening(); } catch (_) {} } }
+  };
+  SR.prototype.abort = function () {
+    if (cur !== this) return;
+    cur = null;
+    try { window.UmitNative.cancelListening(); } catch (e) {}
+    this._emit('error', { error: 'aborted' });
+    this._emit('end');
+  };
+
+  /* Yerel taraftan gelen olaylar */
+  window.__umitSR = function (type, d) {
+    var r = cur; if (!r) return;
+    d = d || {};
+    switch (type) {
+      case 'start': r._emit('start'); break;
+      case 'audiostart': r._emit('audiostart'); break;
+      case 'speechstart': r._emit('speechstart'); break;
+      case 'speechend': r._emit('speechend'); break;
+      case 'result':
+        var res = makeResult(d.alts || [], d.final);
+        var results = [res]; results.item = function (n) { return results[n]; };
+        r._emit('result', { resultIndex: 0, results: results });
+        break;
+      case 'error': r._emit('error', { error: d.error || 'unknown' }); break;
+      case 'end': cur = null; r._emit('audioend'); r._emit('end'); break;
+    }
+  };
+
+  try { Object.defineProperty(window, 'SpeechRecognition', { value: SR, configurable: true, writable: true }); }
+  catch (e) { window.SpeechRecognition = SR; }
+  try { Object.defineProperty(window, 'webkitSpeechRecognition', { value: SR, configurable: true, writable: true }); }
+  catch (e) { window.webkitSpeechRecognition = SR; }
+})();
+</script><script>/* Erken başlatma sürerken sayfa yayının üstünde görünmez/şeffaf kalır (yükleme ekranı hiç gözükmez); uygulama hazır olunca kaldırır. */try{if(window.UmitVideo&&UmitVideo.isEarly&&UmitVideo.isEarly()){var __s=document.createElement('style');__s.id='umit-early';__s.textContent='html,body{background:transparent!important}body>*{visibility:hidden!important}';document.documentElement.appendChild(__s);}}catch(e){}</script>
 <script id="umit-litemax-core">/* LITE MAX v2 — Lite açıkken akıcılık + ANINDA güncelleme. Lite kapalıyken hiçbir şeye dokunmaz. Sayfanın EN BAŞINDA olmalı. */
 (function(){try{
 if(window.__umitLiteMaxCore)return;window.__umitLiteMaxCore=2;
@@ -10468,6 +10554,15 @@ function stopScan(){
 }
 function scan(){
  if(stream){stopScan();return;}
+ /* Uygulamada: WebView kamerası yerine yerel QR tarayıcı (siyah ekran sorununu atlar). Olmazsa eski kamera yoluna düşer. */
+ if(window.UmitNative&&typeof window.UmitNative.scanQr==='function'&&!scan.__noNative){
+  window.__umitQR=function(txt,err){window.__umitQR=null;var t=String(txt||'');
+   if(t){var c='';try{c=new URL(t).searchParams.get('kumanda')||'';}catch(e){}if(!c&&/^[A-Za-z0-9]{6}$/.test(t.trim()))c=t.trim();
+    if(c){connect(c.toUpperCase());}else{toast('Bu QR kodu kumanda kodu değil',3500,'err');}return;}
+   if(err==='cancel')return;
+   scan.__noNative=true;toast('Yerel tarayıcı açılamadı, kamera deneniyor…',2500,'err');scan();};
+  try{window.UmitNative.scanQr();return;}catch(e){window.__umitQR=null;scan.__noNative=true;}
+ }
  var wrap=$('scanWrap'),v=$('vid'),cv=$('cv');
  if(!wrap||!v||!cv){toast('QR tarama bileşeni bulunamadı. Paneli kapatıp yeniden aç.',3500,'err');return;}
  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){toast('Kamera kullanılamıyor. Sayfayı HTTPS üzerinden açıp kamera iznini kontrol et.',4000,'err');return;}
