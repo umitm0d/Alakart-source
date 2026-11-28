@@ -10445,14 +10445,77 @@ if(vOn){stopVoice();return;}
 var r=new SR();vrec=r;r.lang='tr-TR';r.interimResults=false;r.continuous=false;r.maxAlternatives=5;var got=false,noSp=false;r.onresult=function(e){var alts=[];try{var res=e.results[e.results.length-1];for(var k=0;k<res.length;k++)alts.push(res[k].transcript);}catch(x){}
 got=true;var said=alts[0]||'';var out=voiceRun(alts);toast(out?('"'+said+'" → '+out):('"'+said+'" anlaşılamadı'),3800,out?'':'err');};r.onerror=function(e){var c=e&&e.error;if(c==='no-speech'||c==='aborted'&&!vOn){noSp=true;return;}got=true;toast(c==='not-allowed'||c==='service-not-allowed'?'Mikrofon izni verilmedi':(c==='no-speech'?'Ses algılanmadı':'Sesli komut hatası'+(c?' ('+c+')':'')),3500,'err');};r.onend=function(){if(vrec===r){vrec=null;micUi(false);if(!got){if(!retried){toast('Duyamadım, tekrar dinliyorum…',2500);setTimeout(function(){if(!vOn)toggleVoice(true);},250);}else toast('Ses algılanmadı. Mikrofona yaklaşıp tekrar dene',3000,'err');}}};try{r.start();micUi(true);/* Dinleme durumu üst sesli komut panelinde gösteriliyor; ikinci küçük toast kaldırıldı. */}
 catch(e){vrec=null;micUi(false);toast('Mikrofon başlatılamadı',3000,'err');}}
-function stopScan(){cancelAnimationFrame(scanRAF);scanRAF=0;if(stream){stream.getTracks().forEach(function(t){t.stop();});stream=null;}
-$('scanWrap').style.display='none';}
-function scan(){if(stream){stopScan();return;}
-if(typeof jsQR==='undefined'){var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js';s.onload=function(){toast('QR okuyucu hazır. Tekrar QR Tara\'ya bas.',3000);};s.onerror=function(){toast('QR okuyucu yüklenemedi.',3000,'err');};document.head.appendChild(s);toast('QR okuyucu yükleniyor…',2500);return;}
-if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){toast('Bu tarayıcıda kamera kullanılamıyor.',3500,'err');return;}
-navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false}).then(function(s){stream=s;var v=$('vid');v.srcObject=s;v.setAttribute('playsinline','');v.play();$('scanWrap').style.display='block';var cv=$('cv'),ctx=cv.getContext('2d');var tick=function(){if(!stream)return;if(v.readyState===v.HAVE_ENOUGH_DATA){cv.width=v.videoWidth;cv.height=v.videoHeight;ctx.drawImage(v,0,0,cv.width,cv.height);var img=ctx.getImageData(0,0,cv.width,cv.height);var res=jsQR(img.data,img.width,img.height,{inversionAttempts:'dontInvert'});if(res&&res.data){var c='';try{c=new URL(res.data).searchParams.get('kumanda')||'';}catch(e){}
-if(!c&&/^[A-Za-z0-9]{6}$/.test(res.data.trim()))c=res.data.trim();if(c){stopScan();connect(c.toUpperCase());return;}}}
-scanRAF=requestAnimationFrame(tick);};scanRAF=requestAnimationFrame(tick);}).catch(function(){toast('Kamera izni verilmedi.',3500,'err');});}
+var jsQrLoadPromise=null;
+function loadJsQr(){
+ if(typeof jsQR==='function')return Promise.resolve(true);
+ if(jsQrLoadPromise)return jsQrLoadPromise;
+ jsQrLoadPromise=new Promise(function(resolve){
+  var old=document.querySelector('script[data-umk-jsqr="1"]');
+  if(old){old.addEventListener('load',function(){resolve(typeof jsQR==='function');},{once:true});old.addEventListener('error',function(){resolve(false);},{once:true});return;}
+  var s=document.createElement('script');s.async=true;s.dataset.umkJsqr='1';
+  s.src='https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js';
+  s.onload=function(){resolve(typeof jsQR==='function');};
+  s.onerror=function(){jsQrLoadPromise=null;resolve(false);};
+  document.head.appendChild(s);
+ });
+ return jsQrLoadPromise;
+}
+function scanStatus(t){var w=$('scanWrap');if(!w)return;var m=w.querySelector('.muted');if(m)m.textContent=t;}
+function stopScan(){
+ if(scanRAF){cancelAnimationFrame(scanRAF);scanRAF=0;}
+ if(stream){try{stream.getTracks().forEach(function(t){t.stop();});}catch(e){}stream=null;}
+ var v=$('vid');if(v){try{v.pause();}catch(e){}try{v.srcObject=null;}catch(e){}}
+ var w=$('scanWrap');if(w)w.style.display='none';
+}
+function scan(){
+ if(stream){stopScan();return;}
+ var wrap=$('scanWrap'),v=$('vid'),cv=$('cv');
+ if(!wrap||!v||!cv){toast('QR tarama bileşeni bulunamadı. Paneli kapatıp yeniden aç.',3500,'err');return;}
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){toast('Kamera kullanılamıyor. Sayfayı HTTPS üzerinden açıp kamera iznini kontrol et.',4000,'err');return;}
+ if(!window.isSecureContext&&location.hostname!=='localhost'){toast('Kamera için güvenli HTTPS bağlantısı gerekli.',4000,'err');return;}
+ wrap.style.display='block';scanStatus('Kamera izni bekleniyor…');
+ v.muted=true;v.autoplay=true;v.playsInline=true;v.setAttribute('muted','');v.setAttribute('autoplay','');v.setAttribute('playsinline','');
+ v.style.display='block';v.style.width='100%';v.style.minHeight='190px';v.style.maxHeight='42vh';v.style.objectFit='cover';
+ /* getUserMedia çağrısı kullanıcı dokunuşunun hemen içinde yapılır; kütüphane yüklemesini beklemek kamera iznini düşürmesin. */
+ var cameraPromise;
+ try{
+  cameraPromise=navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}},audio:false});
+ }catch(e){cameraPromise=Promise.reject(e);}
+ Promise.all([cameraPromise,loadJsQr()]).then(function(results){
+  var st=results[0],qrReady=results[1];
+  if(!qrReady){st.getTracks().forEach(function(t){t.stop();});throw new Error('QR okuyucu indirilemedi. İnternet bağlantısını kontrol et.');}
+  stream=st;v.srcObject=st;
+  var playPromise;try{playPromise=v.play();}catch(e){playPromise=Promise.reject(e);}
+  return Promise.resolve(playPromise).then(function(){return new Promise(function(resolve,reject){
+   if(v.videoWidth>0&&v.videoHeight>0){resolve();return;}
+   var done=false,timer=setTimeout(function(){if(done)return;done=true;reject(new Error('Kamera görüntüsü gelmedi. Kamera iznini ve başka uygulamanın kamerayı kullanmadığını kontrol et.'));},7000);
+   function ready(){if(done)return;if(v.videoWidth>0&&v.videoHeight>0){done=true;clearTimeout(timer);v.removeEventListener('loadedmetadata',ready);resolve();}}
+   v.addEventListener('loadedmetadata',ready);ready();
+  });});
+ }).then(function(){
+  if(!stream)return;
+  scanStatus('QR kodu kameraya göster…');
+  var ctx=cv.getContext('2d',{willReadFrequently:true});if(!ctx)throw new Error('Kamera görüntüsü işlenemedi.');
+  var last=0;
+  function tick(ts){
+   if(!stream)return;
+   if(ts-last>110&&v.readyState>=2&&v.videoWidth>0){last=ts;
+    try{
+     var scale=Math.min(1,640/v.videoWidth),w=Math.max(1,Math.round(v.videoWidth*scale)),h=Math.max(1,Math.round(v.videoHeight*scale));
+     if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
+     ctx.drawImage(v,0,0,w,h);
+     var im=ctx.getImageData(0,0,w,h),res=jsQR(im.data,w,h,{inversionAttempts:'dontInvert'});
+     if(res&&res.data){var c='';try{c=new URL(res.data).searchParams.get('kumanda')||'';}catch(e){}
+      if(!c&&/^[A-Za-z0-9]{6}$/.test(res.data.trim()))c=res.data.trim();
+      if(c){stopScan();connect(c.toUpperCase());return;}
+     }
+    }catch(e){scanStatus('Görüntü okunamadı: '+(e&&e.message?e.message:'kamera hatası'));}
+   }
+   scanRAF=requestAnimationFrame(tick);
+  }
+  scanRAF=requestAnimationFrame(tick);
+ }).catch(function(e){stopScan();var msg=(e&&e.message)||'';if(e&&e.name==='NotAllowedError')msg='Kamera izni verilmedi. Uygulama/tarayıcı ayarlarından Kamera iznini aç.';else if(e&&e.name==='NotFoundError')msg='Cihazda kullanılabilir kamera bulunamadı.';else if(e&&e.name==='NotReadableError')msg='Kamera başka bir uygulama tarafından kullanılıyor.';else if(e&&e.name==='OverconstrainedError')msg='İstenen kamera modu desteklenmiyor.';toast(msg||'Kamera başlatılamadı. HTTPS ve kamera iznini kontrol et.',5000,'err');});
+}
 $('bConn').onclick=function(){connect();};$('code').addEventListener('keydown',function(e){if(e.key==='Enter')connect();});$('bScan').onclick=scan;$('bDisc').onclick=function(){disconnect();};$('mic').onclick=toggleVoice;$('pad').onclick=function(e){var b=e.target.closest('button[data-a]');if(!b)return;send(b.dataset.a,b.dataset.v?{v:+b.dataset.v}:null);};$('tabs').onclick=function(e){var b=e.target.closest('button[data-t]');if(b&&b.dataset.t!==tab)setTab(b.dataset.t);};$('plDel').onclick=function(e){var b=e.target.closest('button[data-pd]');if(!b)return;var i=+b.dataset.pd,nm=plDelNames(),name=nm[i];if(!name)return;if(plDelArm!==i){plDelArm=i;clearTimeout(plDelT);plDelT=setTimeout(function(){plDelArm=-1;renderPlDel();},3500);renderPlDel();return;}
 clearTimeout(plDelT);plDelArm=-1;renderPlDel();send('pl-del',{i:i,n:String(name).slice(0,100)}).then(function(r){if(r&&r.ok)toast('Liste silindi: '+name,3000);});};$('pls').onclick=function(e){var b=e.target.closest('button[data-p]');if(b)changePl(+b.dataset.p);};$('lcats').onclick=function(e){var b=e.target.closest('button[data-c]');if(b)lSetCat(+b.dataset.c,true);};$('list').onclick=function(e){var ed=e.target.closest('button[data-ed]');if(ed){e.stopPropagation();rnOpen(+ed.dataset.ed);return;}var r=e.target.closest('div[data-i]');if(!r)return;var i=+r.dataset.i;send('play-idx',{i:i,n:listNames[i]});};var rnI=-1,rnBox=null;(function(){var ks=document.createElement('style');ks.textContent='#umkRoot #umk-list .ed{flex:0 0 auto;width:36px;height:36px;border-radius:12px;border:1px solid var(--bd);background:var(--s);display:grid;place-items:center;color:var(--t2);padding:0;margin-right:-4px}'+
 '#umkRoot #umk-list .ed svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}'+
