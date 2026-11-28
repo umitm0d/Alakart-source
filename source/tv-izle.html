@@ -10451,7 +10451,7 @@ function loadJsQr(){
  if(jsQrLoadPromise)return jsQrLoadPromise;
  jsQrLoadPromise=new Promise(function(resolve){
   var old=document.querySelector('script[data-umk-jsqr="1"]');
-  if(old){old.addEventListener('load',function(){resolve(typeof jsQR==='function');},{once:true});old.addEventListener('error',function(){resolve(false);},{once:true});return;}
+  if(old){old.addEventListener('load',function(){resolve(typeof jsQR==='function');},{once:true});old.addEventListener('error',function(){jsQrLoadPromise=null;resolve(false);},{once:true});return;}
   var s=document.createElement('script');s.async=true;s.dataset.umkJsqr='1';
   s.src='https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js';
   s.onload=function(){resolve(typeof jsQR==='function');};
@@ -10467,54 +10467,85 @@ function stopScan(){
  var v=$('vid');if(v){try{v.pause();}catch(e){}try{v.srcObject=null;}catch(e){}}
  var w=$('scanWrap');if(w)w.style.display='none';
 }
+function qrCodeFromText(raw){
+ var value=String(raw||'').trim(),c='';
+ try{c=new URL(value,location.href).searchParams.get('kumanda')||'';}catch(e){}
+ if(!c&&/^[A-Za-z0-9]{6}$/.test(value))c=value;
+ c=String(c||'').toUpperCase().replace(/[^A-Z0-9]/g,'');
+ return /^[A-Z0-9]{6}$/.test(c)?c:'';
+}
+function cameraStream(){
+ var attempts=[
+  {video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}},audio:false},
+  {video:{facingMode:'environment'},audio:false},
+  {video:true,audio:false}
+ ];
+ function next(i){if(i>=attempts.length)return Promise.reject(new Error('Kamera açılamadı. Telefon tarayıcısında kamera iznini kontrol et.'));
+  return navigator.mediaDevices.getUserMedia(attempts[i]).catch(function(e){
+   if(e&&(['OverconstrainedError','ConstraintNotSatisfiedError','NotFoundError'].indexOf(e.name)>=0))return next(i+1);
+   if(i<attempts.length-1&&e&&e.name==='NotReadableError')return next(i+1);
+   throw e;
+  });
+ }
+ return next(0);
+}
 function scan(){
  if(stream){stopScan();return;}
  var wrap=$('scanWrap'),v=$('vid'),cv=$('cv');
  if(!wrap||!v||!cv){toast('QR tarama bileşeni bulunamadı. Paneli kapatıp yeniden aç.',3500,'err');return;}
- if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){toast('Kamera kullanılamıyor. Sayfayı HTTPS üzerinden açıp kamera iznini kontrol et.',4000,'err');return;}
- if(!window.isSecureContext&&location.hostname!=='localhost'){toast('Kamera için güvenli HTTPS bağlantısı gerekli.',4000,'err');return;}
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){toast('Bu sayfada kamera açılamıyor. Telefon tarayıcısında HTTPS adresini aç ve kamera iznini ver.',5000,'err');return;}
+ if(!window.isSecureContext&&location.hostname!=='localhost'){toast('Kamera için HTTPS bağlantısı gerekli. Sayfayı güvenli adresinden aç.',5000,'err');return;}
  wrap.style.display='block';scanStatus('Kamera izni bekleniyor…');
  v.muted=true;v.autoplay=true;v.playsInline=true;v.setAttribute('muted','');v.setAttribute('autoplay','');v.setAttribute('playsinline','');
- v.style.display='block';v.style.width='100%';v.style.minHeight='190px';v.style.maxHeight='42vh';v.style.objectFit='cover';
- /* getUserMedia çağrısı kullanıcı dokunuşunun hemen içinde yapılır; kütüphane yüklemesini beklemek kamera iznini düşürmesin. */
- var cameraPromise;
- try{
-  cameraPromise=navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}},audio:false});
- }catch(e){cameraPromise=Promise.reject(e);}
- Promise.all([cameraPromise,loadJsQr()]).then(function(results){
-  var st=results[0],qrReady=results[1];
-  if(!qrReady){st.getTracks().forEach(function(t){t.stop();});throw new Error('QR okuyucu indirilemedi. İnternet bağlantısını kontrol et.');}
+ v.setAttribute('webkit-playsinline','');v.controls=false;v.disablePictureInPicture=true;
+ v.style.cssText+=';display:block;width:100%;height:auto;min-height:190px;max-height:42vh;object-fit:cover;background:#000';
+ /* Kamera izni doğrudan kullanıcı dokunuşunda istenir. QR kütüphanesi kamera açılışını bloke etmez. */
+ cameraStream().then(function(st){
+  if(!wrap.isConnected){st.getTracks().forEach(function(t){t.stop();});return;}
   stream=st;v.srcObject=st;
-  var playPromise;try{playPromise=v.play();}catch(e){playPromise=Promise.reject(e);}
-  return Promise.resolve(playPromise).then(function(){return new Promise(function(resolve,reject){
-   if(v.videoWidth>0&&v.videoHeight>0){resolve();return;}
-   var done=false,timer=setTimeout(function(){if(done)return;done=true;reject(new Error('Kamera görüntüsü gelmedi. Kamera iznini ve başka uygulamanın kamerayı kullanmadığını kontrol et.'));},7000);
-   function ready(){if(done)return;if(v.videoWidth>0&&v.videoHeight>0){done=true;clearTimeout(timer);v.removeEventListener('loadedmetadata',ready);resolve();}}
-   v.addEventListener('loadedmetadata',ready);ready();
+  var playResult;try{playResult=v.play();}catch(e){playResult=Promise.reject(e);}
+  return Promise.resolve(playResult).then(function(){return new Promise(function(resolve,reject){
+   var done=false,timer=setTimeout(function(){if(done)return;done=true;v.removeEventListener('loadedmetadata',ready);v.removeEventListener('loadeddata',ready);reject(new Error('Kamera açıldı ancak görüntü gelmedi. Tarayıcı kamera iznini kapatıp yeniden açmayı dene.'));},9000);
+   function ready(){if(done)return;if(v.videoWidth>0&&v.videoHeight>0&&v.readyState>=2){done=true;clearTimeout(timer);v.removeEventListener('loadedmetadata',ready);v.removeEventListener('loadeddata',ready);resolve();}}
+   v.addEventListener('loadedmetadata',ready);v.addEventListener('loadeddata',ready);ready();
   });});
  }).then(function(){
   if(!stream)return;
-  scanStatus('QR kodu kameraya göster…');
-  var ctx=cv.getContext('2d',{willReadFrequently:true});if(!ctx)throw new Error('Kamera görüntüsü işlenemedi.');
-  var last=0;
-  function tick(ts){
-   if(!stream)return;
-   if(ts-last>110&&v.readyState>=2&&v.videoWidth>0){last=ts;
-    try{
-     var scale=Math.min(1,640/v.videoWidth),w=Math.max(1,Math.round(v.videoWidth*scale)),h=Math.max(1,Math.round(v.videoHeight*scale));
-     if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}
-     ctx.drawImage(v,0,0,w,h);
-     var im=ctx.getImageData(0,0,w,h),res=jsQR(im.data,w,h,{inversionAttempts:'dontInvert'});
-     if(res&&res.data){var c='';try{c=new URL(res.data).searchParams.get('kumanda')||'';}catch(e){}
-      if(!c&&/^[A-Za-z0-9]{6}$/.test(res.data.trim()))c=res.data.trim();
-      if(c){stopScan();connect(c.toUpperCase());return;}
+  var detector=null,qrReady=false;
+  if('BarcodeDetector' in window){try{detector=new BarcodeDetector({formats:['qr_code']});}catch(e){detector=null;}}
+  var decoderPromise=detector?Promise.resolve(true):loadJsQr();
+  return decoderPromise.then(function(ok){
+   qrReady=!!ok;
+   if(!detector&&!qrReady)throw new Error('QR okuyucu yüklenemedi. İnternet bağlantısını kontrol et veya 6 haneli kodu elle gir.');
+   scanStatus('Kamera açık · TV ekranındaki QR kodu göster…');
+   var ctx=cv.getContext('2d',{willReadFrequently:true}),last=0,busyDetect=false;
+   if(!ctx)throw new Error('Kamera görüntüsü işlenemedi.');
+   function found(raw){var c=qrCodeFromText(raw);if(c){stopScan();connect(c);return true;}return false;}
+   function tick(ts){
+    if(!stream)return;
+    if(ts-last>180&&v.readyState>=2&&v.videoWidth>0){last=ts;
+     if(detector){
+      if(!busyDetect){busyDetect=true;detector.detect(v).then(function(items){busyDetect=false;if(!stream)return;for(var i=0;i<items.length;i++){if(found(items[i].rawValue))return;}}).catch(function(){busyDetect=false;if(!stream||!detector)return;detector=null;loadJsQr().then(function(ok){if(!stream)return;if(!ok){stopScan();toast('Bu tarayıcı QR kodunu çözemedi. Chrome’u güncelle veya 6 haneli kodu elle gir.',5000,'err');return;}scanStatus('Uyumlu QR okuyucu etkin · TV kodunu göster…');});});}
+     }else{
+      try{var scale=Math.min(1,720/v.videoWidth),w=Math.max(1,Math.round(v.videoWidth*scale)),h=Math.max(1,Math.round(v.videoHeight*scale));
+       if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}ctx.drawImage(v,0,0,w,h);
+       var im=ctx.getImageData(0,0,w,h),res=jsQR(im.data,w,h,{inversionAttempts:'dontInvert'});
+       if(res&&found(res.data))return;
+      }catch(e){scanStatus('QR görüntüsü okunamadı. Kamerayı yeniden başlatmayı dene.');}
      }
-    }catch(e){scanStatus('Görüntü okunamadı: '+(e&&e.message?e.message:'kamera hatası'));}
+    }
+    scanRAF=requestAnimationFrame(tick);
    }
    scanRAF=requestAnimationFrame(tick);
-  }
-  scanRAF=requestAnimationFrame(tick);
- }).catch(function(e){stopScan();var msg=(e&&e.message)||'';if(e&&e.name==='NotAllowedError')msg='Kamera izni verilmedi. Uygulama/tarayıcı ayarlarından Kamera iznini aç.';else if(e&&e.name==='NotFoundError')msg='Cihazda kullanılabilir kamera bulunamadı.';else if(e&&e.name==='NotReadableError')msg='Kamera başka bir uygulama tarafından kullanılıyor.';else if(e&&e.name==='OverconstrainedError')msg='İstenen kamera modu desteklenmiyor.';toast(msg||'Kamera başlatılamadı. HTTPS ve kamera iznini kontrol et.',5000,'err');});
+  });
+ }).catch(function(e){
+  stopScan();var msg=(e&&e.message)||'';
+  if(e&&e.name==='NotAllowedError')msg='Kamera izni reddedildi. Telefon ayarlarından kullandığın tarayıcıya Kamera izni ver.';
+  else if(e&&e.name==='NotFoundError')msg='Telefonda kullanılabilir kamera bulunamadı.';
+  else if(e&&e.name==='NotReadableError')msg='Kamera başka bir uygulama tarafından kullanılıyor. Diğer kamera uygulamalarını kapat.';
+  else if(e&&e.name==='SecurityError')msg='Tarayıcı güvenlik nedeniyle kamerayı engelledi. HTTPS adresini kullan.';
+  toast(msg||'Kamera başlatılamadı. Sayfayı Chrome’da açıp kamera iznini kontrol et.',5500,'err');
+ });
 }
 $('bConn').onclick=function(){connect();};$('code').addEventListener('keydown',function(e){if(e.key==='Enter')connect();});$('bScan').onclick=scan;$('bDisc').onclick=function(){disconnect();};$('mic').onclick=toggleVoice;$('pad').onclick=function(e){var b=e.target.closest('button[data-a]');if(!b)return;send(b.dataset.a,b.dataset.v?{v:+b.dataset.v}:null);};$('tabs').onclick=function(e){var b=e.target.closest('button[data-t]');if(b&&b.dataset.t!==tab)setTab(b.dataset.t);};$('plDel').onclick=function(e){var b=e.target.closest('button[data-pd]');if(!b)return;var i=+b.dataset.pd,nm=plDelNames(),name=nm[i];if(!name)return;if(plDelArm!==i){plDelArm=i;clearTimeout(plDelT);plDelT=setTimeout(function(){plDelArm=-1;renderPlDel();},3500);renderPlDel();return;}
 clearTimeout(plDelT);plDelArm=-1;renderPlDel();send('pl-del',{i:i,n:String(name).slice(0,100)}).then(function(r){if(r&&r.ok)toast('Liste silindi: '+name,3000);});};$('pls').onclick=function(e){var b=e.target.closest('button[data-p]');if(b)changePl(+b.dataset.p);};$('lcats').onclick=function(e){var b=e.target.closest('button[data-c]');if(b)lSetCat(+b.dataset.c,true);};$('list').onclick=function(e){var ed=e.target.closest('button[data-ed]');if(ed){e.stopPropagation();rnOpen(+ed.dataset.ed);return;}var r=e.target.closest('div[data-i]');if(!r)return;var i=+r.dataset.i;send('play-idx',{i:i,n:listNames[i]});};var rnI=-1,rnBox=null;(function(){var ks=document.createElement('style');ks.textContent='#umkRoot #umk-list .ed{flex:0 0 auto;width:36px;height:36px;border-radius:12px;border:1px solid var(--bd);background:var(--s);display:grid;place-items:center;color:var(--t2);padding:0;margin-right:-4px}'+
