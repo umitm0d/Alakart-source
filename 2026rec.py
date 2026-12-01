@@ -53,6 +53,11 @@ M3U_PATH = os.path.join(BASE_DIR, "rectv.m3u")
 DOMAINS = [
     "https://m.prectv72.lol",
     "https://m.prectv73.lol",
+    "https://m.prectv74.lol",
+    "https://m.prectv75.lol",
+    "https://m.prectv67.lol",
+    "https://m.prectv70.lol",
+    "https://m.prectv71.lol",
 ]
 SW_KEY = "4F5A9C3D9A86FA54EACEDDD635185/c3c5bd17-e37b-4b94-a944-8a3688a30452"
 
@@ -60,12 +65,12 @@ HMAC_KEY = "3508611138826751fdf77beaa6f93eb93fd27e6a5acb910e7aad22665513dd6e"
 AES_KEY_HEX = "666482389dc76bfa57068407418f7dac9f6c14b6868856b169165b9fac7d812e"
 # DEX analizinden çıkarılan ikinci HMAC anahtarı (attest/verify için kullanılıyor)
 ATTEST_HMAC_KEY = "7de78e4c4546435adeebf26ef4b0cc5c4f405847ffd476305b2b34259a231191"
-APP_VERSION = "157"
+APP_VERSION = "161"
 CLIENT_ID = "rectv-android"
 JWT_EXPIRY_BUFFER_SEC = 60  # JWT süresi dolmadan bu kadar saniye önce yenile
 
 # CS3 ana sayfa tanımlarındaki kategori kimlikleri
-CHANNEL_CAT_IDS = [0, 1]  # CS3 şablon sırası: channel/0 ve channel/1
+CHANNEL_CAT_IDS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]  # Genişletildi: BeIN Sports vb. tüm kategorileri kapsar
 MOVIE_CAT_IDS = [0, 14, 1, 13, 19, 4, 2, 10, 3, 8, 17, 5]
 SERIE_CAT_IDS = [0]
 
@@ -78,13 +83,10 @@ SEASON_WORKERS = int(os.getenv("RECTV_SEASON_WORKERS", "8"))  # Artırıldı: 3 
 DEAD_DOMAIN_THRESHOLD = 3  # Arka arkaya bu kadar hata → domain kara listeye
 
 # Yükleme ayarları: tokenları kaynak dosyaya gömmeyin.
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_TOKEN = os.getenv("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", "").strip()
 GITHUB_REPO = os.getenv("GITHUB_REPO", "KiNGTV2025/King-").strip()
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip()
-GITHUB_FILE_PATH = os.getenv("GITHUB_FILE_PATH", "RECTV/rectv.m3u").strip()
-GIST_TOKEN = os.getenv("GIST_TOKEN", "").strip()
-GIST_ID = os.getenv("GIST_ID", "").strip()
-GIST_FILENAME = os.getenv("GIST_FILENAME", "rectv.m3u").strip()
+GITHUB_FILE_PATH = os.getenv("GITHUB_FILE_PATH", "rectv.m3u").strip()
 
 DROPBOX_REFRESH_TOKEN = os.getenv("DROPBOX_REFRESH_TOKEN", "").strip()
 DROPBOX_APP_KEY = os.getenv("DROPBOX_APP_KEY", "").strip()
@@ -537,9 +539,12 @@ def source_url(source, client=None):
 
     locked = source_is_locked(source)
 
-    # Kilitli/reklam karşılığı kaynakları bu dışa aktarıcı çözmez.
-    # CS3'ün normal olarak verdiği açık kaynaklar aşağıda işlenir.
+    # Kilitli kaynaklar: client varsa unlock dene; yoksa atla.
     if locked:
+        if client is not None:
+            source_id = source.get("id")
+            if source_id:
+                return unlock_source(client, source_id)
         return None
 
     if not locked:
@@ -763,8 +768,16 @@ def write_outputs(channels, movies, series, episode_rows, client=None):
     for item in channels:
         sources = item_sources(item) or []
         locked_count = sum(1 for src in sources if isinstance(src, dict) and source_is_locked(src))
-        # Önce client olmadan dene (hızlı); kilitli varsa client ile unlock dene
+        # Kanallar için daima client ile dene — kilitli kaynaklar unlock edilsin
         usable = valid_sources(sources, client=client)
+        # Hâlâ boşsa: detay API'sinden taze kaynak çek ve tekrar dene
+        if not usable and item.get("id") is not None:
+            detail = client.fetch_detail("channel", item.get("id"))
+            if detail:
+                fresh_sources = detail.get("sources") or []
+                if isinstance(fresh_sources, dict):
+                    fresh_sources = [fresh_sources]
+                usable = valid_sources(fresh_sources, client=client)
         unlocked_here = sum(1 for src, _ in usable if source_is_locked(src))
         unlock_ok += unlocked_here
         locked_skips += max(0, locked_count - unlocked_here)
@@ -899,40 +912,6 @@ def github_upload(path):
         err(f"GitHub yükleme hatası: {exc}")
     return False
 
-
-def gist_upload(path):
-    """M3U dosyasını mevcut Gist'e aynı dosya adıyla günceller (raw URL sabit kalır)."""
-    if not GIST_TOKEN or not GIST_ID:
-        warn("Gist atlandı: GIST_TOKEN veya GIST_ID tanımlı değil.")
-        return False
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            content = f.read()
-        api = f"https://api.github.com/gists/{GIST_ID}"
-        headers = {
-            "Authorization": f"Bearer {GIST_TOKEN}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-        response = requests.patch(
-            api, headers=headers,
-            json={"files": {GIST_FILENAME: {"content": content}}},
-            timeout=60,
-        )
-        if response.status_code == 200:
-            raw_url = (
-                f"https://gist.githubusercontent.com/"
-                f"{response.json().get('owner', {}).get('login', '')}/"
-                f"{GIST_ID}/raw/{GIST_FILENAME}"
-            )
-            ok("Gist güncellendi.")
-            info(f"Sabit M3U adresi: {raw_url}")
-            return True
-        err(f"Gist HTTP {response.status_code}: {response.text[:300]}")
-    except Exception as exc:
-        err(f"Gist yükleme hatası: {exc}")
-    return False
-
 # -------------------- ANA --------------------
 
 def main():
@@ -1005,13 +984,12 @@ def main():
     total_written = STATS["written_channels"] + STATS["written_movies"] + STATS["written_episodes"]
     if client._dead_domains:
         warn(f"Erişilemeyen domain(ler): {', '.join(client._dead_domains)}")
-    print(f"Canlı kanal kartı (API): {STATS['channels']}")
+    print(f"Canlı kanal kartı: {STATS['channels']}")
     print(f"Film kartı:         {STATS['movies']}")
     print(f"Dizi kartı:         {STATS['series']}")
     print(f"Dizi bölüm kaydı:   {STATS['episodes']}")
     print("-" * 36)
-    print(f"M3U kanal kaydı:    {STATS['written_channels']}")
-    print(f"Kaynak bulunamayan canlı: {len(STATS.get('missing_channels', []))}")
+    print(f"M3U kanal:          {STATS['written_channels']}")
     print(f"M3U film:           {STATS['written_movies']}")
     print(f"M3U dizi bölümü:    {STATS['written_episodes']}")
     print(f"Unlock edilen kilitli: {STATS.get('locked_sources_unlocked', 0)}")
@@ -1024,8 +1002,6 @@ def main():
     dropbox_upload(M3U_PATH)
     section("🐙 GITHUB")
     github_upload(M3U_PATH)
-    section("🧷 GIST")
-    gist_upload(M3U_PATH)
     section("🎉 TAMAMLANDI")
 
 if __name__ == "__main__":
