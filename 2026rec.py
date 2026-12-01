@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-RecTV CS3 uyumlu toplayıcı
+RecTV CS3 uyumlu toplayıcı (GitHub sürümü)
 - CS3'ten çıkarılan gerçek URL şablonları, HMAC-SHA256 imzası ve sayfalama
 - Canlı / film / dizi + sezon/bölüm kaynakları
 - AES-GCM enc_url çözme (cryptography kuruluysa)
-- Dropbox / GitHub yüklemesi isteğe bağlı; kimlik bilgileri ortam değişkenlerinden okunur.
+- GitHub Repo + Gist yüklemesi (kimlik bilgileri ortam değişkenlerinden)
+- Dropbox desteği KALDIRILDI.
 """
 
 import os
@@ -20,7 +21,6 @@ import platform
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -63,35 +63,33 @@ SW_KEY = "4F5A9C3D9A86FA54EACEDDD635185/c3c5bd17-e37b-4b94-a944-8a3688a30452"
 
 HMAC_KEY = "3508611138826751fdf77beaa6f93eb93fd27e6a5acb910e7aad22665513dd6e"
 AES_KEY_HEX = "666482389dc76bfa57068407418f7dac9f6c14b6868856b169165b9fac7d812e"
-# DEX analizinden çıkarılan ikinci HMAC anahtarı (attest/verify için kullanılıyor)
 ATTEST_HMAC_KEY = "7de78e4c4546435adeebf26ef4b0cc5c4f405847ffd476305b2b34259a231191"
 APP_VERSION = "161"
 CLIENT_ID = "rectv-android"
-JWT_EXPIRY_BUFFER_SEC = 60  # JWT süresi dolmadan bu kadar saniye önce yenile
+JWT_EXPIRY_BUFFER_SEC = 60
 
-# CS3 ana sayfa tanımlarındaki kategori kimlikleri
-CHANNEL_CAT_IDS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]  # Genişletildi: BeIN Sports vb. tüm kategorileri kapsar
+CHANNEL_CAT_IDS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 MOVIE_CAT_IDS = [0, 14, 1, 13, 19, 4, 2, 10, 3, 8, 17, 5]
 SERIE_CAT_IDS = [0]
 
-PAGE_LIMIT = max(100, int(os.getenv("RECTV_PAGE_LIMIT", "500")))  # 500 sayfa; istenirse ortam değişkeniyle artırılabilir
-TIMEOUT = (8, 20)          # Düşürüldü: (15,30) → (8,20); ölü domain'den hızlı geç
+PAGE_LIMIT = max(100, int(os.getenv("RECTV_PAGE_LIMIT", "500")))
+TIMEOUT = (8, 20)
 REQUEST_DELAY = 0.0
-MAX_RETRIES = 1            # Düşürüldü: 3 → 1; ölü domain'de 3×retry yerine 1 dene, geç
-MAX_WORKERS = 8            # Kategori ve film/kanal detayları
-SEASON_WORKERS = int(os.getenv("RECTV_SEASON_WORKERS", "8"))  # Artırıldı: 3 → 8; ortam değişkeniyle ayarlanabilir
-DEAD_DOMAIN_THRESHOLD = 3  # Arka arkaya bu kadar hata → domain kara listeye
+MAX_RETRIES = 1
+MAX_WORKERS = 8
+SEASON_WORKERS = int(os.getenv("RECTV_SEASON_WORKERS", "8"))
+DEAD_DOMAIN_THRESHOLD = 3
 
-# Yükleme ayarları: tokenları kaynak dosyaya gömmeyin.
-GITHUB_TOKEN = os.getenv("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", "").strip()
+# ---- GitHub ayarları (tokenları kaynak dosyaya gömmeyin!) ----
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 GITHUB_REPO = os.getenv("GITHUB_REPO", "KiNGTV2025/King-").strip()
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip()
 GITHUB_FILE_PATH = os.getenv("GITHUB_FILE_PATH", "rectv.m3u").strip()
 
-DROPBOX_REFRESH_TOKEN = os.getenv("DROPBOX_REFRESH_TOKEN", "").strip()
-DROPBOX_APP_KEY = os.getenv("DROPBOX_APP_KEY", "").strip()
-DROPBOX_APP_SECRET = os.getenv("DROPBOX_APP_SECRET", "").strip()
-DROPBOX_PATH = os.getenv("DROPBOX_PATH", "/rec.m3u").strip()
+# ---- Gist ayarları (opsiyonel, sabit raw URL için) ----
+GIST_TOKEN = os.getenv("GIST_TOKEN", "").strip()
+GIST_ID = os.getenv("GIST_ID", "").strip()
+GIST_FILENAME = os.getenv("GIST_FILENAME", "rectv.m3u").strip()
 
 STATS = {
     "channels": 0, "movies": 0, "series": 0, "episodes": 0,
@@ -117,7 +115,6 @@ def safe_name(value):
     return str(value or "").replace("\r", " ").replace("\n", " ").strip()
 
 def _titles_from_field(values):
-    """CS3 categories/genres alanlarını güvenli biçimde metin listesine çevirir."""
     if values is None:
         return []
     if isinstance(values, (str, int, float)):
@@ -141,9 +138,7 @@ def _titles_from_field(values):
             titles.append(title)
     return titles
 
-
 def item_groups(item, default):
-    """Kategori adlarını koru; categories boşsa genres alanına geri dön."""
     categories = _titles_from_field(item.get("categories"))
     genres = _titles_from_field(item.get("genres"))
     merged = categories or genres
@@ -187,10 +182,8 @@ class RecTVClient:
         self.device_id = str(uuid.uuid4())
         self._local = threading.local()
         self._domain_lock = threading.Lock()
-        # Domain sağlık takibi: arka arkaya hata sayısı
         self._domain_errors = {d: 0 for d in DOMAINS}
-        self._dead_domains = set()  # Kara listedeki domain'ler
-        # JWT önbelleği (DEX: cachedJwt / jwtExpirationTimestamp / jwtMutex)
+        self._dead_domains = set()
         self._jwt_token = None
         self._jwt_expires_at = 0
         self._jwt_lock = threading.Lock()
@@ -212,13 +205,11 @@ class RecTVClient:
         return session
 
     def _mark_domain_error(self, domain):
-        """Domain hata sayacını artır; eşiği aşarsa kara listeye al."""
         with self._domain_lock:
             self._domain_errors[domain] = self._domain_errors.get(domain, 0) + 1
             if self._domain_errors[domain] >= DEAD_DOMAIN_THRESHOLD and domain not in self._dead_domains:
                 self._dead_domains.add(domain)
-                warn(f"Domain kara listeye alındı (arka arkaya {DEAD_DOMAIN_THRESHOLD} hata): {domain}")
-                # Aktif domain ölüyse canlı birine geç
+                warn(f"Domain kara listeye alındı ({DEAD_DOMAIN_THRESHOLD} hata): {domain}")
                 if self.active_domain == domain:
                     alive = [d for d in DOMAINS if d not in self._dead_domains]
                     if alive:
@@ -226,16 +217,13 @@ class RecTVClient:
                         ok(f"Aktif domain değiştirildi: {self.active_domain}")
 
     def _mark_domain_ok(self, domain):
-        """Başarılı istek sonrası hata sayacını sıfırla."""
         with self._domain_lock:
             self._domain_errors[domain] = 0
             self._dead_domains.discard(domain)
 
     def _live_candidates(self, preferred):
-        """Önce tercih edilen, sonra diğer canlı domain'ler."""
         alive = [d for d in DOMAINS if d not in self._dead_domains]
         if not alive:
-            # Hepsi ölü görünüyorsa kara listeyi temizle ve tekrar dene
             with self._domain_lock:
                 self._dead_domains.clear()
                 for d in DOMAINS:
@@ -250,11 +238,6 @@ class RecTVClient:
         return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
     def signed_headers(self, method, path, body="", include_auth=False, hmac_key=None):
-        """
-        DEX: getSignedHeaders(includeAuth: Boolean)
-        METHOD + newline + path + newline + ts + newline + nonce + newline + SHA256(body)
-        includeAuth=True → Authorization: Bearer <jwt> + X-Device-Id: <uuid>
-        """
         ts = str(int(time.time()))
         nonce = str(uuid.uuid4())
         body_hash = self._sha256(body)
@@ -270,7 +253,7 @@ class RecTVClient:
             "X-Signature": signature,
             "X-App-Version": APP_VERSION,
             "X-Client-Id": CLIENT_ID,
-            "X-Device-Id": self.device_id,  # DEX: her istekte gönderiliyor
+            "X-Device-Id": self.device_id,
         }
         if include_auth:
             jwt = self._jwt_token
@@ -279,20 +262,14 @@ class RecTVClient:
         return headers
 
     def get_jwt(self):
-        """
-        DEX: getJwt() — /api/attest/verify endpoint'inden JWT token alır.
-        Token önbelleğe alınır; süresi dolmadan JWT_EXPIRY_BUFFER_SEC önce yenilenir.
-        """
         now = time.time()
         with self._jwt_lock:
             if self._jwt_token and now < self._jwt_expires_at - JWT_EXPIRY_BUFFER_SEC:
-                return self._jwt_token  # önbellekten dön
-            # Yeni JWT al
+                return self._jwt_token
             path = "/api/attest/verify"
             body = json.dumps({"deviceId": self.device_id, "clientId": CLIENT_ID,
                                "appVersion": APP_VERSION})
             try:
-                # DEX: attest/verify ATTEST_HMAC_KEY ile imzalanıyor (ikinci anahtar)
                 headers = self.signed_headers("POST", path, body, hmac_key=ATTEST_HMAC_KEY)
                 headers["Content-Type"] = "application/json"
                 with self._domain_lock:
@@ -304,7 +281,6 @@ class RecTVClient:
                                          headers=headers, timeout=TIMEOUT)
                         if r.status_code == 200:
                             data = r.json()
-                            # DEX: RecVerifyResponse { jwt: String, exp: Long }
                             token = None
                             if isinstance(data, dict):
                                 token = data.get("jwt") or data.get("token") or data.get("authToken")
@@ -317,11 +293,9 @@ class RecTVClient:
                                 exp = None
                             if token:
                                 self._jwt_token = token
-                                # exp saniye cinsinden Unix timestamp ise doğrudan kullan
                                 if exp and isinstance(exp, (int, float)) and exp > now + 10:
                                     self._jwt_expires_at = float(exp)
                                 else:
-                                    # exp ms cinsindense dönüştür; yoksa 1 saatlik varsayılan
                                     if exp and isinstance(exp, (int, float)) and exp > now * 100:
                                         self._jwt_expires_at = float(exp) / 1000.0
                                     else:
@@ -332,7 +306,7 @@ class RecTVClient:
                                 warn(f"getJwt: JWT alanı bulunamadı: {str(data)[:200]}")
                         else:
                             warn(f"getJwt: HTTP {r.status_code} — {r.text[:200]}")
-                        break  # domain yanıt verdi ama başarısız; devam etme
+                        break
                     except requests.RequestException as exc:
                         self._mark_domain_error(domain)
                         warn(f"getJwt bağlantı hatası ({domain}): {str(exc)[:80]}")
@@ -359,10 +333,7 @@ class RecTVClient:
                         headers=headers, timeout=TIMEOUT
                     )
                 else:
-                    response = session.get(
-                        domain + path, headers=headers, timeout=TIMEOUT
-                    )
-                # Başarılı bağlantı: domain'i canlı olarak işaretle
+                    response = session.get(domain + path, headers=headers, timeout=TIMEOUT)
                 self._mark_domain_ok(domain)
                 with self._domain_lock:
                     self.active_domain = domain
@@ -372,7 +343,6 @@ class RecTVClient:
             except requests.RequestException as exc:
                 last_error = exc
                 self._mark_domain_error(domain)
-                # Sadece gerçekten başka domain varsa uyarı ver
                 if len(candidates) > 1:
                     warn(f"Bağlantı sorunu ({domain}); alternatif deneniyor: {str(exc)[:80]}")
         if last_error:
@@ -380,7 +350,6 @@ class RecTVClient:
         raise RuntimeError("Hiçbir RecTV sunucusuna ulaşılamadı")
 
     def probe(self, domain):
-        # Eklentideki mainPage URL şablonu: /SAYFA/ yerine ilk sayfa olan 0
         test_path = f"/api/channel/by/filtres/0/0/0/{SW_KEY}/"
         try:
             headers = self.signed_headers("GET", test_path, "")
@@ -406,7 +375,6 @@ class RecTVClient:
         return False
 
     def fetch_pages(self, ctype, cat_id, sort_value):
-        # CS3: /api/{type}/by/filtres/{cat}/{sort}/SAYFA/{SW_KEY}/
         collected, seen = [], set()
         duplicate_pages = 0
         for page_index in range(PAGE_LIMIT):
@@ -422,37 +390,29 @@ class RecTVClient:
             except Exception as exc:
                 warn(f"{ctype} cat={cat_id} sayfa={page_index}: {str(exc)[:160]}")
                 break
-
-            # Gerçek boş sayfa sayfalamanın bittiğini gösterir.
             if not items:
                 break
-
             added = 0
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 iid = item.get("id")
                 if iid is None:
-                    # id yoksa başlık + tip ile tekilleştir
                     iid = (item.get("title"), item.get("type"))
                 if iid not in seen:
                     seen.add(iid)
                     collected.append(item)
                     added += 1
-
             info(f"{ctype} cat={cat_id} sayfa={page_index}: +{added} (sayfada {len(items)})")
-            # Tek bir yinelenen sayfa yüzünden sonraki sayfaları kaçırma.
-            # Aynı kategori art arda iki kez tamamen yinelenirse API sayfa indeksini
-            # dikkate almıyor olabilir; gereksiz yüzlerce isteği önlemek için dur.
             if added == 0:
                 duplicate_pages += 1
                 if duplicate_pages >= 2:
-                    warn(f"{ctype} cat={cat_id}: art arda iki yinelenen sayfa; sayfalama durduruldu.")
+                    warn(f"{ctype} cat={cat_id}: art arda iki yinelenen sayfa; durduruldu.")
                     break
             else:
                 duplicate_pages = 0
         else:
-            warn(f"{ctype} cat={cat_id}: PAGE_LIMIT={PAGE_LIMIT} sınırına ulaşıldı; daha fazla sayfa olabilir.")
+            warn(f"{ctype} cat={cat_id}: PAGE_LIMIT={PAGE_LIMIT} sınırına ulaşıldı.")
         return collected
 
     def fetch_category_set(self, ctype, cat_ids, sort_value):
@@ -498,14 +458,11 @@ class RecTVClient:
             if r.status_code == 200:
                 data = r.json()
                 return data if isinstance(data, list) else []
-            # 404 → bu dizi için sezon yok; uyarı basma
             if r.status_code != 404:
                 warn(f"Sezon alınamadı ({serie_id}): HTTP {r.status_code}")
         except requests.exceptions.ConnectionError:
-            # Bağlantı hatası zaten _mark_domain_error ile işlendi; tekrar bastırma
             pass
         except Exception as exc:
-            # Sadece zaman aşımı değilse göster
             msg = str(exc)
             if "Max retries" not in msg and "timed out" not in msg.lower():
                 warn(f"Sezon hatası ({serie_id}): {msg[:120]}")
@@ -527,90 +484,52 @@ def decrypt_enc_url(enc_url):
         return None
 
 def source_url(source, client=None):
-    """
-    CS3 kaynak akışını çöz:
-      1. Kilitli değilse ve enc_url varsa → AES-GCM ile çöz
-      2. Kilitli değilse ve düz url varsa → doğrudan kullan
-      3. Kilitli ise → /api/source/unlock-ad/{id}/{swKey}/ POST → enc_url → AES-GCM
-    client parametresi geriye dönük uyumluluk için korunur; kilitli kaynaklar atlanır.
-    """
     if not isinstance(source, dict):
         return None
-
     locked = source_is_locked(source)
-
-    # Kilitli kaynaklar: client varsa unlock dene; yoksa atla.
     if locked:
         if client is not None:
             source_id = source.get("id")
             if source_id:
                 return unlock_source(client, source_id)
         return None
-
-    if not locked:
-        # Önce enc_url varsa çöz (CS3 loadLinks: enc_url boş değilse decrypt et)
-        enc = source.get("enc_url")
-        if enc:
-            decrypted = decrypt_enc_url(enc)
-            if decrypted:
-                return decrypted
-        # enc_url yoksa veya çözülemediyse düz URL'yi kullan
-        url = source.get("url")
-        if isinstance(url, str) and url.startswith(("http://", "https://")):
-            return url
-        return None
-
-    # Kilitli kaynak: unlock endpoint'ini çağır
-    if client is None:
-        return None  # client olmadan unlock yapılamaz
-
-    source_id = source.get("id")
-    if not source_id:
-        return None
-
-    return unlock_source(client, source_id)
-
+    enc = source.get("enc_url")
+    if enc:
+        decrypted = decrypt_enc_url(enc)
+        if decrypted:
+            return decrypted
+    url = source.get("url")
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        return url
+    return None
 
 def unlock_source(client, source_id):
-    """
-    DEX: unlockSource() — kilitli kaynakları çözer.
-      1. JWT al (getJwt → /api/attest/verify) — önbellek varsa atla
-      2. POST /api/source/unlock-ad/{id}/{swKey}/
-         Headers: Authorization: Bearer <jwt> + X-Device-Id + imzalı standart headers
-         Body: "{}"
-      3. Yanıt: { ok: Boolean, enc_url: String } → AES-GCM çöz → stream URL
-    """
     path = f"/api/source/unlock-ad/{source_id}/{SW_KEY}/"
     try:
-        # DEX: unlockSource önce JWT kontrol ediyor (recheckJwt / getJwt)
         jwt = client.get_jwt()
         if not jwt:
-            warn(f"unlock_source({source_id}): JWT alınamadı, unlock atlanıyor")
+            warn(f"unlock_source({source_id}): JWT alınamadı")
             return None
-
         r = client.request("POST", path, "{}", include_auth=True)
         if r.status_code == 200:
             data = r.json()
             enc = None
             ok_flag = True
             if isinstance(data, dict):
-                # DEX: RecUnlockResponse { ok: Boolean, enc_url: String }
                 ok_flag = data.get("ok", True)
                 enc = data.get("enc_url") or data.get("encUrl") or data.get("url")
             elif isinstance(data, str) and len(data) > 10:
                 enc = data
             if not ok_flag:
-                warn(f"unlock_source({source_id}): sunucu ok=false döndü")
+                warn(f"unlock_source({source_id}): sunucu ok=false")
                 return None
             if enc:
                 decrypted = decrypt_enc_url(enc)
                 if decrypted:
                     return decrypted
-                # Bazı yanıtlar düz URL de dönebilir
                 if enc.startswith(("http://", "https://")):
                     return enc
         elif r.status_code == 401:
-            # JWT süresi dolmuş olabilir — önbelleği temizle ve bir kez daha dene
             warn(f"unlock_source({source_id}): HTTP 401 — JWT yenileniyor...")
             with client._jwt_lock:
                 client._jwt_token = None
@@ -641,7 +560,6 @@ def unlock_source(client, source_id):
             warn(f"unlock_source({source_id}): {msg[:100]}")
     return None
 
-
 def item_sources(item):
     sources = item.get("sources") or []
     if isinstance(sources, dict):
@@ -649,10 +567,6 @@ def item_sources(item):
     return sources if isinstance(sources, list) else []
 
 def valid_sources(sources, client=None):
-    """
-    Kullanılabilir (URL çözülebilen) kaynak listesi döndür.
-    client verilirse kilitli kaynaklar unlock endpoint'i ile denenir.
-    """
     valid = []
     seen_urls = set()
     for src in sources or []:
@@ -662,7 +576,6 @@ def valid_sources(sources, client=None):
         if url and url not in seen_urls:
             seen_urls.add(url)
             valid.append((src, url))
-    # CS3: m3u8/hls tiplerini öne al
     valid.sort(key=lambda pair: 0 if (str(pair[0].get("type", "")).lower() in ("m3u8", "hls") or ".m3u8" in pair[1].lower()) else 1)
     return valid
 
@@ -685,7 +598,6 @@ def collect_all(client):
     series = client.fetch_category_set("serie", SERIE_CAT_IDS, "created")
     STATS["series"] = len(series)
 
-    # Dizi kartı kaynakları yerine sezon -> bölüm -> kaynak yapısı
     episode_rows = []
     valid_series = [serie for serie in series if serie.get("id") is not None]
     def get_serie_episodes(serie):
@@ -699,7 +611,6 @@ def collect_all(client):
                 if not isinstance(episode, dict):
                     continue
                 ep_title = safe_name(episode.get("title")) or "Bölüm"
-                # client geçirilerek kilitli kaynaklar unlock edilir
                 sources = valid_sources(episode.get("sources") or [], client=client)
                 for src, url in sources:
                     ep_id = episode.get("id", "")
@@ -717,9 +628,8 @@ def collect_all(client):
             except Exception as exc:
                 warn(f"Dizi sezon/bölüm hatası: {str(exc)[:140]}")
             if n % 50 == 0 or n == len(futures):
-                info(f"Dizi detayları: {n}/{len(futures)} (eşzamanlı istek: {SEASON_WORKERS})")
+                info(f"Dizi detayları: {n}/{len(futures)} (eşzamanlı: {SEASON_WORKERS})")
 
-    # Paralel görevlerin sonuçları birleştikten sonra deterministik tekilleştir.
     unique_rows = []
     episode_seen = set()
     for row in episode_rows:
@@ -768,9 +678,7 @@ def write_outputs(channels, movies, series, episode_rows, client=None):
     for item in channels:
         sources = item_sources(item) or []
         locked_count = sum(1 for src in sources if isinstance(src, dict) and source_is_locked(src))
-        # Kanallar için daima client ile dene — kilitli kaynaklar unlock edilsin
         usable = valid_sources(sources, client=client)
-        # Hâlâ boşsa: detay API'sinden taze kaynak çek ve tekrar dene
         if not usable and item.get("id") is not None:
             detail = client.fetch_detail("channel", item.get("id"))
             if detail:
@@ -844,79 +752,95 @@ def write_outputs(channels, movies, series, episode_rows, client=None):
     ok(f"M3U listesi oluşturuldu: {M3U_PATH}")
     return True
 
-# -------------------- YÜKLEME --------------------
-
-def dropbox_upload(path):
-    if not all([DROPBOX_REFRESH_TOKEN, DROPBOX_APP_KEY, DROPBOX_APP_SECRET]):
-        warn("Dropbox atlandı: DROPBOX_REFRESH_TOKEN / DROPBOX_APP_KEY / DROPBOX_APP_SECRET tanımlı değil.")
-        return False
-    try:
-        info("Dropbox erişim anahtarı alınıyor...")
-        r = requests.post("https://api.dropbox.com/oauth2/token", data={
-            "grant_type": "refresh_token",
-            "refresh_token": DROPBOX_REFRESH_TOKEN,
-            "client_id": DROPBOX_APP_KEY,
-            "client_secret": DROPBOX_APP_SECRET,
-        }, timeout=20)
-        r.raise_for_status()
-        token = r.json()["access_token"]
-        with open(path, "rb") as f:
-            data = f.read()
-        up = requests.post(
-            "https://content.dropboxapi.com/2/files/upload",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Dropbox-API-Arg": json.dumps({
-                    "path": DROPBOX_PATH, "mode": "overwrite", "mute": True
-                }),
-                "Content-Type": "application/octet-stream",
-            },
-            data=data, timeout=60,
-        )
-        if up.status_code == 200:
-            ok("Dropbox yüklemesi tamamlandı.")
-            return True
-        err(f"Dropbox HTTP {up.status_code}: {up.text[:250]}")
-    except Exception as exc:
-        err(f"Dropbox yükleme hatası: {exc}")
-    return False
+# -------------------- GITHUB YÜKLEME --------------------
 
 def github_upload(path):
+    """M3U dosyasını GitHub reposuna yükler. 409/422 çakışmasında 3 kez dener."""
     if not GITHUB_TOKEN:
         warn("GitHub atlandı: GITHUB_TOKEN ortam değişkeni tanımlı değil.")
         return False
+    if not GITHUB_REPO:
+        warn("GitHub atlandı: GITHUB_REPO tanımlı değil.")
+        return False
+
+    api = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_FILE_PATH}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    for attempt in range(1, 4):
+        try:
+            old = requests.get(api, headers=headers,
+                               params={"ref": GITHUB_BRANCH}, timeout=20)
+            if old.status_code not in (200, 404):
+                err(f"GitHub okuma hatası HTTP {old.status_code}: {old.text[:250]}")
+                return False
+
+            payload = {
+                "message": f"RecTV güncelleme {datetime.now().strftime('%d.%m.%Y %H:%M')}",
+                "content": base64.b64encode(open(path, "rb").read()).decode("ascii"),
+                "branch": GITHUB_BRANCH,
+            }
+            if old.status_code == 200:
+                sha = old.json().get("sha")
+                if sha:
+                    payload["sha"] = sha
+
+            result = requests.put(api, headers=headers, json=payload, timeout=60)
+            if result.status_code in (200, 201):
+                ok(f"GitHub yüklemesi tamamlandı → {GITHUB_REPO}/{GITHUB_FILE_PATH}")
+                info(f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{GITHUB_FILE_PATH}")
+                return True
+
+            if result.status_code in (409, 422) and attempt < 3:
+                warn(f"GitHub çakışma (HTTP {result.status_code}), tekrar deneniyor ({attempt}/3)...")
+                time.sleep(2)
+                continue
+
+            err(f"GitHub HTTP {result.status_code}: {result.text[:300]}")
+            return False
+        except Exception as exc:
+            err(f"GitHub yükleme hatası: {exc}")
+            return False
+    return False
+
+def gist_upload(path):
+    """M3U dosyasını mevcut Gist'e aynı dosya adıyla günceller (raw URL sabit kalır)."""
+    if not GIST_TOKEN or not GIST_ID:
+        warn("Gist atlandı: GIST_TOKEN veya GIST_ID tanımlı değil.")
+        return False
     try:
-        api = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{GITHUB_FILE_PATH}"
+        with open(path, "r", encoding="utf-8") as f:
+            content = f.read()
+        api = f"https://api.github.com/gists/{GIST_ID}"
         headers = {
-            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Authorization": f"Bearer {GIST_TOKEN}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         }
-        old = requests.get(api, headers=headers, params={"ref": GITHUB_BRANCH}, timeout=20)
-        if old.status_code not in (200, 404):
-            err(f"GitHub okuma hatası HTTP {old.status_code}: {old.text[:250]}")
-            return False
-        payload = {
-            "message": f"RecTV güncelleme {datetime.now().strftime('%d.%m.%Y %H:%M')}",
-            "content": base64.b64encode(open(path, "rb").read()).decode("ascii"),
-            "branch": GITHUB_BRANCH,
-        }
-        if old.status_code == 200:
-            payload["sha"] = old.json().get("sha")
-        result = requests.put(api, headers=headers, json=payload, timeout=60)
-        if result.status_code in (200, 201):
-            ok("GitHub yüklemesi tamamlandı.")
+        response = requests.patch(
+            api, headers=headers,
+            json={"files": {GIST_FILENAME: {"content": content}}},
+            timeout=60,
+        )
+        if response.status_code == 200:
+            owner = (response.json().get("owner") or {}).get("login", "")
+            raw_url = f"https://gist.githubusercontent.com/{owner}/{GIST_ID}/raw/{GIST_FILENAME}"
+            ok("Gist güncellendi.")
+            info(f"Sabit M3U adresi: {raw_url}")
             return True
-        err(f"GitHub HTTP {result.status_code}: {result.text[:300]}")
+        err(f"Gist HTTP {response.status_code}: {response.text[:300]}")
     except Exception as exc:
-        err(f"GitHub yükleme hatası: {exc}")
+        err(f"Gist yükleme hatası: {exc}")
     return False
 
 # -------------------- ANA --------------------
 
 def main():
     STATS["started"] = datetime.now()
-    section("🚀 RecTV CS3 TAM İÇERİK TOPLAYICI")
+    section("🚀 RecTV CS3 TAM İÇERİK TOPLAYICI (GitHub)")
     print(f"Domain: {', '.join(DOMAINS)}")
     print(f"Kanal kategorileri: {CHANNEL_CAT_IDS}")
     print(f"Film kategorileri: {MOVIE_CAT_IDS}")
@@ -932,11 +856,7 @@ def main():
 
     channels, movies, series, episodes = collect_all(client)
 
-    # Film/kanal kartlarında sources boşsa detay API'sinden gerçek kaynakları tamamla
-    # (client ile çağrılarak kilitli kaynaklar da unlock deneniyor)
     for kind, rows in (("channel", channels), ("movie", movies)):
-        # Burada client gönderme: kilitli kaynaklar bu kontrol sırasında unlock edilirse
-        # write_outputs aşamasında ikinci kez unlock isteği atılmış olur.
         missing = [item for item in rows if not valid_sources(item_sources(item), client=None) and item.get("id") is not None]
         if missing:
             info(f"{kind}: {len(missing)} eksik kaynak detayı paralel alınıyor ({MAX_WORKERS} işçi)...")
@@ -947,7 +867,6 @@ def main():
                     try:
                         detail = future.result()
                         if detail:
-                            # Detay yanıtı kart verisini ezmesin; kaynakları ID/URL bazında birleştir.
                             for key, value in detail.items():
                                 if key not in ("sources", "categories", "genres") and (item.get(key) in (None, "", [])):
                                     item[key] = value
@@ -978,7 +897,7 @@ def main():
     STATS["ended"] = datetime.now()
     write_outputs(channels, movies, series, episodes, client=client)
     if STATS["written_channels"] < len(channels):
-        warn(f"Canlı kartı {len(channels)} fakat M3U'ya yazılan kaynak {STATS['written_channels']}; URL'siz/kilitli kaynaklar olabilir.")
+        warn(f"Canlı kartı {len(channels)} fakat M3U'ya yazılan {STATS['written_channels']}; URL'siz/kilitli olabilir.")
 
     section("📊 İSTATİSTİKLER")
     total_written = STATS["written_channels"] + STATS["written_movies"] + STATS["written_episodes"]
@@ -998,10 +917,12 @@ def main():
     print(f"Geçen süre:         {(STATS['ended'] - STATS['started']).total_seconds():.1f} sn")
     print(f"Dosya:              {M3U_PATH}")
 
-    section("☁️ DROPBOX")
-    dropbox_upload(M3U_PATH)
     section("🐙 GITHUB")
     github_upload(M3U_PATH)
+
+    section("🧷 GIST (opsiyonel)")
+    gist_upload(M3U_PATH)
+
     section("🎉 TAMAMLANDI")
 
 if __name__ == "__main__":
