@@ -508,6 +508,7 @@ function buildBody(){
  h+='<button class="lpm-b" data-act="hide">Kanalı gizle<small>listeden kaldır</small></button>';
  var __hn=0;try{__hn=window.umitHidSet().size;}catch(e){}
  if(__hn)h+='<button class="lpm-b" data-act="hidlist">Gizli kanallar<small>'+__hn+' kanal · geri göster</small></button>';
+ h+='<button class="lpm-b" data-act="ho">Cihazlar arası devam<small>telefon ⇄ TV</small></button>';
  h+='<button class="lpm-b lpm-danger" data-act="exitapp">Uygulamayı kapat<small>çıkış</small></button>';
 var __np=null;try{__np=epgNow(ch.tvg_id,ch.name);}catch(e){}
  h+='<button class="lpm-b" data-act="epg">Program rehberi (EPG)<small>'+esc(__np&&__np.title?__np.title:'yayın akışı')+'</small></button>';
@@ -635,6 +636,7 @@ function move(d){if(!scrim)return;var bs=[].slice.call(scrim.querySelectorAll('.
  i=i<0?0:(i+d+bs.length)%bs.length;var b=bs[i];try{b.focus({preventScroll:true});b.scrollIntoView({block:'nearest'});}catch(e){}}
 function act(b){var a=b.getAttribute('data-act');
  if(a==='noop')return;
+ if(a==='ho'){close();setTimeout(function(){try{if(window.umitHandoffOpen)umitHandoffOpen();}catch(e){}},60);return;}
  if(a==='back'){showMain();return;}
  if(a==='epg'){showEpg();return;}
  if(a==='rem'){remToggle(parseInt(b.getAttribute('data-s'),10));return;}
@@ -3301,6 +3303,7 @@ html.perf-lite #voice-listen-modal .vlm-wave i,html.umit-lite #voice-listen-moda
       <button class="as-row" id="umit-kumanda-pin-btn" onclick="umitKumandaShow()"><span class="as-row-t">TV kodu ile telefonu kumanda yap</span><span class="as-chev">›</span></button>
       <button class="as-row" id="umit-upd-check-btn" onclick="if(window.umitCheckUpdate)umitCheckUpdate()"><span class="as-row-t">Güncellemeyi kontrol et</span><span class="as-chev">›</span></button>
       <button class="as-row" id="umit-remote-login-btn" onclick="umitRemoteLogin()"><span class="as-row-t">Telefon kumandası (TV girişi)</span><span class="as-chev">›</span></button>
+      <button class="as-row" id="umit-ho-btn" onclick="if(window.umitHandoffOpen)umitHandoffOpen()"><span class="as-row-t">Cihazlar arası devam et (telefon ⇄ TV)</span><span class="as-chev">›</span></button>
       
       <button class="as-row" id="perfrec-open-btn" onclick="perfRecOpen()"><span class="as-row-t">Performans Kaydı (geçici test)</span><span class="as-chev">›</span></button>
       
@@ -13011,6 +13014,187 @@ try{var mo=new MutationObserver(tick);mo.observe(root,{attributes:true,attribute
 var sb=$('sidebar');if(sb)new MutationObserver(arrange).observe(sb,{childList:true,subtree:true});}catch(x){}
 tick();
 })();</script>
+<script id="umit-handoff-v1">(function(){
+/* Cihazlar arası devam: telefonda izlenen dizi/film TV’de (ya da tersi) kaldığı dakikadan sürdürülür.
+   Eşleştirme: iki cihazda aynı 6 haneli kod. Sunucu: handoff-worker (Cloudflare Worker + KV). Kumanda (D-pad) destekli modal. */
+if(window.__umitHo)return;window.__umitHo=true;
+var HO_URL='https://umittv-handoff.umitm0d.workers.dev';
+var K_CODE='umit_ho_code',K_DEV='umit_ho_dev',K_SEEN='umit_ho_seen';
+var boot=Date.now(),localActive=0,sessKey='',sess=0,modal=null,openedAt=0,prevFocus=null,view='main',draft='',inv=null,status='',fastT=0,pubT=0,keyOn=false;
+function g(k){try{return localStorage.getItem(k);}catch(e){return null;}}
+function sv(k,v){try{if(v==null)localStorage.removeItem(k);else localStorage.setItem(k,v);}catch(e){}}
+var me=g(K_DEV);if(!me){me=(Math.random().toString(36).slice(2,10)+Date.now().toString(36)).slice(0,14);sv(K_DEV,me);}
+function code(){var c=g(K_CODE);return /^\d{6}$/.test(c||'')?c:'';}
+function lbl(){var c=document.documentElement.classList,ua=navigator.userAgent||'';if(c.contains('tv-device')||c.contains('umit-tvish'))return 'Televizyon';if(/Mobi|iPhone/i.test(ua))return 'Telefon';if(/Android|iPad|Tablet/i.test(ua))return 'Tablet';return 'Bilgisayar';}
+var LOC={'Televizyon':'Televizyonda','Telefon':'Telefonda','Tablet':'Tablette','Bilgisayar':'Bilgisayarda'};
+function esc(t){return String(t==null?'':t).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function fmt(t){t=Math.max(0,Math.floor(t||0));var h=Math.floor(t/3600),m=Math.floor(t%3600/60),s=t%60;return(h?h+':'+(m<10?'0':''):'')+m+':'+(s<10?'0':'')+s;}
+function say(m,t){try{toast(m,t||'ok');}catch(e){}}
+function hash(s){var h=5381;s=String(s);for(var i=0;i<s.length;i++)h=((h<<5)+h+s.charCodeAt(i))|0;return(h>>>0).toString(36);}
+function vidEl(){return document.getElementById('vid');}
+function nowItem(){try{var v=vidEl();
+ if(typeof mediaMode!=='undefined'&&mediaMode!=='live'&&typeof curPlayItem!=='undefined'&&curPlayItem&&curPlayItem.url)
+  return{k:curPlayItem.kind==='ep'?'ep':'vod',id:curPlayItem.id,n:curPlayItem.name,u:curPlayItem.url,p:curPlayItem.poster||'',t:Math.floor(v&&v.currentTime||0),d:Math.floor(v&&isFinite(v.duration)?v.duration:0)};
+ if(typeof curIdx!=='undefined'&&curIdx>=0&&typeof channels!=='undefined'&&channels[curIdx]){var c=channels[curIdx];return{k:'live',id:'',n:c.name,u:c.url,p:'',t:0,d:0};}
+}catch(e){}return null;}
+function playingNow(){var v=vidEl();return!!(v&&!v.paused&&!v.ended&&nowItem());}
+
+/* ---- sunucu ---- */
+function put(it,push,from){var c=code();if(!c||!it||!it.u)return Promise.resolve(false);
+ var key=it.k+'|'+it.u;if(key!==sessKey){sessKey=key;sess=Date.now();}
+ var body=JSON.stringify({dev:me,lbl:lbl(),k:it.k,id:it.id||'',n:it.n,u:it.u,p:it.p||'',t:it.t||0,d:it.d||0,s:sess,push:push?1:0,from:from||''});
+ return fetch(HO_URL+'/h/'+c,{method:'PUT',headers:{'Content-Type':'text/plain'},body:body,keepalive:true}).then(function(r){return r.ok;}).catch(function(){return false;});}
+function getRec(){var c=code();if(!c)return Promise.resolve(null);
+ return fetch(HO_URL+'/h/'+c,{cache:'no-store'}).then(function(r){if(r.status===404)return null;if(!r.ok)throw 0;return r.json();}).catch(function(){return undefined;});}
+function sig(r){return r.dev+'|'+r.u+'|'+r.s+(r.push?'|p'+r.at:'');}
+
+/* ---- otomatik yayın (yalnız dizi/film; canlı yayın sadece “gönder” ile) ---- */
+function autoPub(){var c=code();if(!c||Date.now()-boot<25000)return;var it=nowItem();if(!it||it.k==='live')return;if(it.t<10&&!playingNow())return;put(it,false,'');}
+function schedPub(ms){clearTimeout(pubT);pubT=setTimeout(autoPub,ms);}
+function hook(){var v=vidEl();if(!v||v.__umitHo)return;v.__umitHo=1;
+ v.addEventListener('playing',function(){localActive=Date.now();schedPub(3000);});
+ v.addEventListener('pause',function(){localActive=Date.now();schedPub(600);});}
+hook();setTimeout(hook,3000);
+setInterval(function(){if(!document.hidden&&playingNow())autoPub();},120000);
+document.addEventListener('visibilitychange',function(){if(document.hidden){autoPub();}else{setTimeout(poll,1200);}});
+window.addEventListener('focus',function(){setTimeout(poll,1200);});
+
+/* ---- gelen kayıt ---- */
+function seen(){return g(K_SEEN)||'';}
+function blocked(){return!!(document.getElementById('umit-upd')||document.getElementById('umitUpdBanner')||document.getElementById('phonelink-modal')||modal);}
+function consider(r){if(!r||!r.dev||r.dev===me)return;var s=sig(r);if(s===seen())return;
+ if(r.from===me){sv(K_SEEN,s);var v=vidEl(),it=nowItem();if(it&&it.u===r.u&&playingNow()){try{v.pause();}catch(e){}say((LOC[r.lbl]||'Diğer cihazda')+' devam ediyor, burada duraklatıldı');}return;}
+ var age=+r.age||0,fresh=age<(r.push?12:4)*3600e3;if(!fresh)return;
+ var inGrace=Date.now()-boot<120000,idle=!playingNow()&&(Date.now()-age>localActive);
+ if(!(r.push||inGrace||idle))return;
+ if(blocked())return;
+ sv(K_SEEN,s);inv=r;view='invite';open();}
+function poll(){if(!code()||document.hidden)return;getRec().then(function(r){if(r)consider(r);});}
+setTimeout(poll,4000);setInterval(poll,30000);
+
+/* ---- devam et ---- */
+function seekTo(t){if(!(t>5))return;var v=vidEl();if(!v)return;var n=0,iv=setInterval(function(){n++;
+ try{if(v.readyState>=1&&isFinite(v.duration)&&v.duration>0){var tg=Math.min(t,v.duration-3);if(Math.abs(v.currentTime-tg)>4)v.currentTime=tg;else if(n>=3&&v.readyState>=3){clearInterval(iv);}}}catch(e){}
+ if(n>45)clearInterval(iv);},700);}
+function apply(r){sv(K_SEEN,sig(r));
+ try{if(r.k==='live'){var i=-1;if(typeof channels!=='undefined'&&channels){i=channels.findIndex(function(c){return c.url===r.u;});if(i<0)i=channels.findIndex(function(c){return c.name===r.n;});}
+   if(i>=0&&typeof playIdx==='function')playIdx(i);else if(typeof streamLoad==='function')streamLoad(r.u);
+   say((LOC[r.lbl]||'Diğer cihazda')+' izlenen yayın açılıyor');setTimeout(function(){var it=nowItem();if(it)put(it,false,r.dev);},4000);return;}
+  var item={id:'ho:'+hash(r.u),name:r.n,url:r.u,poster:r.p||''};
+  if(typeof playVod==='function')playVod(item,true);else if(typeof streamLoad==='function')streamLoad(r.u);
+  seekTo(r.t);say(r.t>30?fmt(r.t)+' noktasından devam ediliyor':'Açılıyor');
+  setTimeout(function(){var it=nowItem();if(it)put(it,false,r.dev);},6000);
+ }catch(e){say('Açılamadı','err');}}
+
+/* ---- modal ---- */
+var IC={tv:'<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4.5" width="19" height="12.5" rx="2"/><path d="M8 20.5h8M12 17v3.5"/></svg>',
+ ph:'<svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.2"/><path d="M11 18.5h2"/></svg>'};
+function icoFor(l){return l==='Telefon'||l==='Tablet'?IC.ph:IC.tv;}
+function css(){if(document.getElementById('umit-ho-css'))return;var s=document.createElement('style');s.id='umit-ho-css';s.textContent=
+'#umit-ho{position:fixed;top:0;right:0;bottom:0;left:0;z-index:2147483100;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.74);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);font-family:inherit}'+
+'#umit-ho *{box-sizing:border-box}'+
+'#umit-ho .uh-card{width:100%;max-width:440px;max-height:94vh;overflow:auto;padding:24px 20px 18px;border-radius:24px;text-align:center;color:var(--text,#fff);background:linear-gradient(165deg,var(--bg3,#1a1200),var(--bg1,#0e0a00));border:1.5px solid var(--acc,#f97316);box-shadow:0 26px 70px rgba(0,0,0,.65)}'+
+'#umit-ho .uh-ico{width:58px;height:58px;margin:0 auto 10px;border-radius:18px;display:flex;align-items:center;justify-content:center;color:var(--on-acc,#fff);background:linear-gradient(135deg,var(--acc,#f97316),var(--acc2,#fbbf24))}'+
+'#umit-ho h3{margin:0 0 6px;font-size:1.2rem;font-weight:800}'+
+'#umit-ho .uh-n{font-size:1.02rem;font-weight:700;line-height:1.3;margin:4px 0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}'+
+'#umit-ho .uh-m,#umit-ho .uh-s{font-size:.88rem;line-height:1.4;color:var(--text2,#cdb9a6);margin:4px 0 14px}'+
+'#umit-ho .uh-p{width:84px;height:122px;object-fit:cover;border-radius:10px;margin:0 auto 10px;display:block}'+
+'#umit-ho .uh-btns{display:flex;flex-direction:column;gap:9px}'+
+'#umit-ho .uh-b{appearance:none;-webkit-appearance:none;margin:0;width:100%;padding:13px 12px;border-radius:14px;font:inherit;font-weight:800;font-size:1rem;color:var(--text,#fff);background:var(--bg4,rgba(255,255,255,.09));border:1.5px solid var(--bord,rgba(255,255,255,.2));cursor:pointer;outline:none}'+
+'#umit-ho .uh-b.pri{border-color:transparent;background:linear-gradient(135deg,var(--acc,#f97316),var(--acc2,#fbbf24));color:var(--on-acc,#fff)}'+
+'#umit-ho .uh-b:disabled{opacity:.4}'+
+'#umit-ho .uh-b:focus,#umit-ho .uh-b:focus-visible{outline:3px solid var(--acc,#f97316);outline-offset:2px;transform:scale(1.04)}'+
+'#umit-ho .uh-code{display:flex;gap:7px;justify-content:center;margin:2px 0 14px;direction:ltr}'+
+'#umit-ho .uh-code span{width:38px;height:48px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:1.5rem;font-weight:800;background:rgba(255,255,255,.09);border:1.5px solid var(--bord,rgba(255,255,255,.2))}'+
+'#umit-ho .uh-pad{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-bottom:10px}'+
+'#umit-ho .uh-pad .uh-b{padding:12px 0;font-size:1.25rem}'+
+'html.tv-device #umit-ho .uh-card{max-width:520px}html.tv-device #umit-ho .uh-b{padding:15px 12px;font-size:1.1rem}'+
+'html.tv-device #umit-ho .uh-code span{width:46px;height:58px;font-size:1.8rem}';
+document.head.appendChild(s);}
+function codeTiles(c,len){var h='<div class="uh-code">';for(var i=0;i<6;i++)h+='<span>'+esc((c||'')[i]||'')+'</span>';return h+'</div>';}
+function render(){if(!modal)return;var card=modal.firstChild,h='',c=code(),it=nowItem();
+ if(view==='invite'&&inv){var r=inv,who=LOC[r.lbl]||'Başka cihazda';
+  h+=(r.p?'<img class="uh-p" referrerpolicy="no-referrer" alt="" src="'+esc(r.p)+'" onerror="this.remove()">':'<div class="uh-ico">'+icoFor(r.lbl)+'</div>')+
+   '<h3>'+esc(who)+' izleniyor</h3><div class="uh-n">'+esc(r.n)+'</div>'+
+   '<div class="uh-m">'+(r.k==='live'?'Canlı yayın burada açılır':(r.t>30?fmt(r.t)+' noktasından devam edilir':'Baştan başlar'))+'</div>'+
+   '<div class="uh-btns"><button class="uh-b pri" data-a="go">Burada devam et</button><button class="uh-b" data-a="no">Kapat</button></div>';
+ }else if(view==='code'){
+  h+='<h3>Eşleştirme kodu</h3><div class="uh-s">Diğer cihazda görünen 6 haneli kodu gir (kumandanın rakam tuşları da çalışır).</div>'+codeTiles(draft)+'<div class="uh-pad">';
+  [1,2,3,4,5,6,7,8,9].forEach(function(d){h+='<button class="uh-b" data-a="dig" data-d="'+d+'">'+d+'</button>';});
+  h+='<button class="uh-b" data-a="del">Sil</button><button class="uh-b" data-a="dig" data-d="0">0</button><button class="uh-b pri" data-a="ok"'+(draft.length===6?'':' disabled')+'>Tamam</button></div>'+
+   '<div class="uh-btns"><button class="uh-b" data-a="back">Geri</button></div>';
+ }else{
+  h+='<div class="uh-ico">'+IC.tv+'</div><h3>Cihazlar arası devam</h3>';
+  if(c){h+='<div class="uh-s">Telefon ile TV’de aynı kodu kullan. İzlediğin dizi/film diğer cihazda kaldığı yerden sürer.</div>'+codeTiles(c);}
+  else h+='<div class="uh-s">Telefon ile TV’yi tek seferlik bir kodla eşleştir: birinde yeni kod oluştur, diğerinde o kodu gir.</div>';
+  if(status)h+='<div class="uh-m" style="margin-top:0">'+esc(status)+'</div>';
+  h+='<div class="uh-btns">';
+  if(c){h+='<button class="uh-b pri" data-a="send"'+(it?'':' disabled')+'>Bu yayını diğer cihazda devam ettir</button><button class="uh-b" data-a="pull">Diğer cihazdaki yayını getir</button>';}
+  h+='<button class="uh-b'+(c?'':' pri')+'" data-a="gen">Yeni kod oluştur</button><button class="uh-b" data-a="code">Kod gir</button><button class="uh-b" data-a="close">Kapat</button></div>';
+ }
+ card.innerHTML=h;
+ var f=card.querySelector('.uh-b.pri:not([disabled])')||card.querySelector('.uh-b:not([disabled])');if(f)try{f.focus({preventScroll:true});}catch(e){}}
+function fastPoll(on){clearInterval(fastT);fastT=0;if(on)fastT=setInterval(function(){if(modal&&view==='main'&&code())getRec().then(function(r){if(r&&r.dev!==me&&sig(r)!==seen()&&r.push){inv=r;sv(K_SEEN,sig(r));view='invite';render();}});},6000);}
+function open(){if(modal)return;css();prevFocus=document.activeElement;openedAt=Date.now();
+ modal=document.createElement('div');modal.id='umit-ho';modal.innerHTML='<div class="uh-card" role="dialog" aria-modal="true" aria-label="Cihazlar arası devam"></div>';
+ document.body.appendChild(modal);
+ modal.addEventListener('click',function(e){if(e.target===modal){close();return;}var b=e.target.closest&&e.target.closest('.uh-b');if(b&&!b.disabled)act(b);});
+ if(!keyOn){window.addEventListener('keydown',onKey,true);window.addEventListener('keyup',onKey,true);keyOn=true;}
+ render();fastPoll(true);try{if(window.__umitBackSync)setTimeout(window.__umitBackSync,30);}catch(e){}}
+function close(){if(!modal)return;fastPoll(false);modal.remove();modal=null;view='main';draft='';status='';inv=null;
+ if(keyOn){window.removeEventListener('keydown',onKey,true);window.removeEventListener('keyup',onKey,true);keyOn=false;}
+ var p=prevFocus;prevFocus=null;if(p&&document.contains(p)){try{p.focus({preventScroll:true});}catch(e){}}
+ try{if(window.__umitBackSync)setTimeout(window.__umitBackSync,30);}catch(e){}}
+function act(b){var a=b.getAttribute('data-a');
+ if(a==='close'||a==='no'){close();return;}
+ if(a==='go'){var r0=inv;close();getRec().then(function(f){apply(f&&f.dev!==me&&f.u===r0.u?f:r0);});return;}
+ if(a==='back'){view='main';draft='';render();return;}
+ if(a==='code'){view='code';draft='';render();return;}
+ if(a==='gen'){var n=0;try{var u=new Uint32Array(1);crypto.getRandomValues(u);n=u[0]%1000000;}catch(e){n=Math.floor(Math.random()*1000000);}
+  sv(K_CODE,('00000'+n).slice(-6));status='Yeni kod oluşturuldu. Diğer cihazda “Kod gir” ile bu kodu yaz.';render();return;}
+ if(a==='dig'){if(draft.length<6){draft+=b.getAttribute('data-d');setDraft();}return;}
+ if(a==='del'){draft=draft.slice(0,-1);setDraft();return;}
+ if(a==='ok'){if(draft.length===6)saveDraft();return;}
+ if(a==='send'){var it=nowItem();if(!it){status='Önce bir yayın oynat.';render();return;}status='Gönderiliyor…';render();
+  put(it,true,'').then(function(ok){status=ok?'Gönderildi. Diğer cihazda en geç yarım dakikada çıkar.':'Sunucuya ulaşılamadı.';render();});return;}
+ if(a==='pull'){status='Aranıyor…';render();getRec().then(function(r){
+  if(r===undefined){status='Sunucuya ulaşılamadı.';render();return;}
+  if(!r){status='Henüz kayıt yok.';render();return;}
+  if(r.dev===me){status='Son kayıt bu cihazdan; diğer cihazda önce bir şey oynat.';render();return;}
+  close();apply(r);});return;}}
+function setDraft(){if(draft.length===6){saveDraft();return;}render();var d=modal&&modal.querySelector('.uh-b[data-d="'+draft.slice(-1)+'"]');if(d)try{d.focus({preventScroll:true});}catch(e){}}
+function saveDraft(){sv(K_CODE,draft);draft='';view='main';status='Eşleşti. Artık diğer cihazla devam ettirebilirsin.';render();setTimeout(poll,500);}
+
+/* ---- kumanda ---- */
+var KC={19:'U',20:'D',21:'L',22:'R',23:'E',66:'E',160:'E',96:'E',13:'E',4:'B',27:'B',111:'B',8:'B'};
+function nk(e){var k=e.key,c=e.keyCode||e.which||0;
+ if(k==='ArrowUp'||k==='Up')return'U';if(k==='ArrowDown'||k==='Down')return'D';if(k==='ArrowLeft'||k==='Left')return'L';if(k==='ArrowRight'||k==='Right')return'R';
+ if(k==='Enter'||k==='Select'||k==='OK'||k==='DPadCenter'||k==='NumpadEnter')return'E';
+ if(k==='Escape'||k==='GoBack'||k==='BrowserBack'||k==='XF86Back'||k==='Back'||k==='Backspace')return'B';
+ if(!k||k==='Unidentified'||k==='Dead')return KC[c]||'';return'';}
+function move(d){var bs=[].slice.call(modal.querySelectorAll('.uh-b:not([disabled])')),a=document.activeElement,i=bs.indexOf(a);if(i<0){if(bs[0])bs[0].focus({preventScroll:true});return;}
+ var r=a.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2,best=null,bsc=1e9;
+ bs.forEach(function(b){if(b===a)return;var q=b.getBoundingClientRect(),dx=q.left+q.width/2-cx,dy=q.top+q.height/2-cy,p,s;
+  if(d==='L'){if(dx>=-2)return;p=-dx;s=Math.abs(dy);}else if(d==='R'){if(dx<=2)return;p=dx;s=Math.abs(dy);}else if(d==='U'){if(dy>=-2)return;p=-dy;s=Math.abs(dx);}else{if(dy<=2)return;p=dy;s=Math.abs(dx);}
+  var sc=p+s*2.5;if(sc<bsc){bsc=sc;best=b;}});
+ if(best)best.focus({preventScroll:true});}
+function onKey(e){if(!modal||e.ctrlKey||e.metaKey||e.altKey)return;var k=e.key,c=e.keyCode||0,dg=-1;
+ if(view==='code'){if(/^[0-9]$/.test(k||''))dg=+k;else if(c>=96&&c<=105)dg=c-96;else if(c>=48&&c<=57)dg=c-48;}
+ var n=nk(e);if(!n&&dg<0)return;
+ e.preventDefault();e.stopImmediatePropagation();if(e.type!=='keydown')return;
+ if(dg>=0){if(draft.length<6){draft+=dg;setDraft();}return;}
+ if(n==='B'){if(view==='code'&&k==='Backspace'&&draft.length){draft=draft.slice(0,-1);setDraft();return;}
+  if(view==='code'||view==='invite'&&false){view='main';draft='';render();return;}close();return;}
+ if(n==='E'){if(e.repeat||Date.now()-openedAt<350)return;var a=document.activeElement;if(a&&modal.contains(a)&&a.classList.contains('uh-b')&&!a.disabled)act(a);else{var f=modal.querySelector('.uh-b:not([disabled])');if(f)f.focus({preventScroll:true});}return;}
+ move(n);}
+
+/* Geri tuşu/sayfa katmanı bilgisi */
+(function(){var cur=window.__umitUiLayerOpen;if(!(cur&&cur.__ho)){var f=function(){if(modal)return true;try{return cur?!!cur():false;}catch(e){return false;}};f.__ho=true;window.__umitUiLayerOpen=f;}
+ var pc=window.__umitCloseTopLayer;window.__umitCloseTopLayer=function(){if(modal){close();return;}if(pc)return pc.apply(this,arguments);};})();
+
+window.umitHandoffOpen=function(){view='main';status='';open();};
+})();</script>
+
 </body>
 </html>
 
