@@ -6379,6 +6379,7 @@ window.umitExternalVoice=function(raw){try{
 function voiceHandleCommand(rawText,opts){const text=voiceNormalize(rawText);if(!text)return false;if(/^(kapan|kapat|kapa|çık|çıkış|çıkış yap|çıkış butonu|uygulamayı kapat|uygulamayı kapan|uygulama kapan|uygulamadan çık|uygulamadan çıkış|programı kapat|tv'?yi kapat|tvyi kapat)$/.test(text)){try{toast('Uygulamadan çıkılıyor…','ok');}catch(e){}
 try{if(typeof voiceStop==='function')voiceStop();}catch(e){}
 setTimeout(function(){try{if(typeof window.umitExitApp==='function')window.umitExitApp();}catch(e){}},150);return;}
+if(/kald[ıi]ğ[ıi]\S*\s*yer|izlemeye\s*devam|(en\s*)?son\s*izlediğ[ıi]\S*\s*(film|dizi|bölüm|içerik)|(dizi|film|bölüm)\S*\s*devam(\s*et)?$/.test(text)){voiceResumeLast();return;}
 const seekFwd=/(ileri|ileriye)\s*(sar|al|atla)|(sar|al|atla).*(ileri|ileriye)/.test(text);const seekBack=/(geri|geriye)\s*(sar|al|atla)|(sar|al|atla).*(geri|geriye)/.test(text);if(seekFwd||seekBack){const dur=voiceExtractDuration(text);if(dur==null){toast('Süre anlaşılamadı, tekrar dener misin? (ör. "10 saniye ileri sar")','warn');return;}
 voiceApplySeek(dur,seekFwd);return;}
 if(/normal(e|\s+e)?\s*d[öo]n|normale\s*(al|çevir|getir)|eski\s*hal(ine)?\s*d[öo]n|normal\s*(görüntü|boyut|mod)/.test(text)){try{voiceFitNormal();}catch(e){}return;}
@@ -6404,6 +6405,31 @@ const __catM=text.match(/^(.+?)\s*kategori(?:si|yi|ye|sini)?(?:\s*(?:aç|ac|geç
 else toast('Kanal '+__chNum+' bulunamadı','err');return;}
 const openMatch=text.match(/^(.+?)\s*(aç|ac|'?y[ae]\s*geç|geç)$/);const channelPhrase=openMatch?openMatch[1]:text;const idx=voiceFindChannelIdx(channelPhrase);if(idx>=0){playIdx(idx);toast(channels[idx].name+' açılıyor','ok');return;}
 if(opts&&opts.silent)return false;toast('Komut anlaşılamadı: "'+rawText+'"','warn');return false;}
+/* v17.9: "kaldığım yerden devam et" -> en son izlenen film / dizi bölümü kaldığı dakikadan açılır */
+function voiceResumeLast(){const say=(m,t)=>{try{toast(m,t||'ok');}catch(e){}};let rec=null;try{rec=computeRecentlyWatched()[0]||null;}catch(e){}
+if(!rec){let lv=null;try{lv=JSON.parse(localStorage.getItem('umittv_lastvod')||'null');}catch(e){}
+try{if(lv&&lv.pl===plKeyOf(pls[actPl])){if(lv.k==='vod'&&lv.item&&lv.item.url){say('Açılıyor: '+(lv.item.name||'film'));playVod(lv.item,true);return true;}
+if(lv.k==='ep'&&lv.ep&&lv.ep.url&&lv.series){say('Açılıyor: '+(lv.series.name||'dizi'));playEpisode(lv.ep,lv.series,true);return true;}}}catch(e){}
+say('Kaldığın yerden devam edilecek film veya dizi yok','warn');return false;}
+const isVod=rec.kind==='vod';const nm=rec.title||(isVod?'film':'dizi');
+try{if(curPlayItem&&mediaMode!=='live'&&curPlayItem.kind===rec.kind&&String(curPlayItem.id)===String(rec.id)){if(vid.paused)vid.play().catch(()=>{});say('Devam ediliyor: '+nm);return true;}}catch(e){}
+const findIn=(vods,sers)=>isVod?(vods||[]).find(v=>String(v.id)===String(rec.id)):(sers||[]).find(x=>String(x.id)===String(rec.seriesId));
+const seasonsOf=(sr)=>{if(sr.m3uSeasons)return Promise.resolve(sr.m3uSeasons);if(typeof curXtream!=='undefined'&&curXtream&&typeof xtFetchSeriesInfo==='function')return xtFetchSeriesInfo(curXtream,sr.id).then(r=>r&&r.seasons);return Promise.reject(new Error('no-seasons'));};
+const openPage=()=>{try{openRecentlyWatchedItem(rec,null);}catch(e){}};
+const start=(item)=>{say('Açılıyor: '+(item.name||nm));if(isVod){playVod(item,true);return;}
+seasonsOf(item).then(se=>{let ep=null;(se||[]).forEach(sn=>(sn.episodes||[]).forEach(x=>{if(String(x.id)===String(rec.id))ep=x;}));
+if(!ep){say('Bölüm bulunamadı, dizi sayfası açılıyor','warn');openPage();return;}
+window.__umitSeriesCtx={series:item,seasons:se};playEpisode(ep,item,true);}).catch(()=>{say('Bölüm bilgisi alınamadı, dizi sayfası açılıyor','warn');openPage();});};
+let ti=-1;if(rec.plName){const k=pls.findIndex(p=>p.name===rec.plName);if(k!==-1&&k!==actPl)ti=k;}
+if(ti===-1){const cur=findIn(vodList,seriesList);if(cur){start(cur);return true;}
+ti=pls.findIndex((p,i)=>i!==actPl&&findIn(p.vod,p.series));
+if(ti===-1){say(isVod?'Film kütüphanede bulunamadı':'Dizi kütüphanede bulunamadı','warn');return false;}}
+actPl=ti;savePls();if(hls){hls.destroy();hls=null;}
+try{vid.pause();vid.removeAttribute('src');vid.load();}catch(e){}
+curPlayItem=null;say('Liste değiştiriliyor: '+pls[ti].name);
+Promise.resolve().then(()=>launch()).then(()=>{try{setMediaMode(isVod?'vod':'series');}catch(e){}const it=findIn(vodList,seriesList);if(it)start(it);else say(isVod?'Film bu listede bulunamadı':'Dizi bu listede bulunamadı','warn');}).catch(()=>{});
+return true;}
+window.voiceResumeLast=voiceResumeLast;
 let voiceMutedByListen=false;
 /* v17.8: sesli komutla KESİN sessize al / sesi aç (toggle değil). Dinleme sırasındaki geçici sessizliği iptal eder ki komut ezilmesin. */
 function voiceSetMute(m){try{voiceMutedByListen=false;clearTimeout(window.__vmT);window.__umitUserMuted=!!m;vid.muted=!!m;if(!m&&!(vid.volume>0.01)){var sl=document.getElementById('volsl');var sv=sl?parseFloat(sl.value):1;vid.volume=sv>0.01?sv:1;if(sl)sl.value=vid.volume;}updVolIcon(m?0:vid.volume);toast(m?'Ses kapatıldı':'Ses açıldı','ok');}catch(e){}}
@@ -6447,7 +6473,7 @@ clearTimeout(window.__voiceTotalT);if(!st.got&&!st.stop&&recoverable){try{umitBe
 voiceRecognition=rec;try{rec.start();}
 catch(e){st.err=(e&&e.name)||'start-failed';try{rec.abort&&rec.abort();}catch(_){}if(voiceListening&&voiceSessRetry<4){voiceSessRetry++;voiceSetSub('Mikrofon yeniden deneniyor…');setTimeout(function(){if(voiceListening&&!voiceStartRec()){clearTimeout(window.__voiceTotalT);voiceSetListeningUI(false);toast('Sesli komut başlatılamadı. Mikrofon iznini kontrol et','err');}},500);return true;}return false;}
 setTimeout(voiceResumePlaybackIfNeeded,150);return true;}
-(function initVoiceButtonSupport(){applyVoiceEnabledUI();})();function voiceCommandList(){return[{cmd:'"sonraki" / "ileri"',desc:'Sonraki kanala geçer'},{cmd:'"önceki" / "geri"',desc:'Listede bir önceki kanala geçer'},{cmd:'"geri dön" / "bir önceki kanal"',desc:'En son izlediğin kanala döner; tekrar söylersen yine eskisine geçer'},{cmd:'"<kanal adı> aç"',desc:'Örn: "atv aç", "trt 1\'e geç"'},{cmd:'"ümit 1" ... "ümit 10"',desc:'Favorilerdeki 1., 2., ... kanalı açar (favorilerde sürükleyerek sırala)'},{cmd:'"46" / "46\'yı aç"',desc:'Listedeki 46 numaralı kanalı açar; numara kategoriye göre değişmez (kırk altı da olur)'},{cmd:'"spor kategorisi" / "sonraki kategori"',desc:'Kategori değiştirir; kanal numaraları aynı kalır (örn. haberde ilk kanal 38 ise 38)'},{cmd:'"duraklat"',desc:'Oynatmayı duraklatır'},{cmd:'"oynat" / "devam et"',desc:'Duraklatılan yayını sürdürür'},{cmd:'"ses kapat" / "ses aç"',desc:'Sesi tamamen kapatır / açar'},{cmd:'"ekrana sığdır"',desc:'Yayını ekrana sığdırır (siyah bantlar varsa kaldırır); sonraki bütün yayınlar da sığdırılmış açılır'},{cmd:'"normale dön"',desc:'Ekrana sığdırmayı kapatır; yayınlar yeniden normal görüntüyle açılır'},{cmd:'"10 saniye ileri sar"',desc:'VOD/dizide ileri sarar (saniye/dakika)'},{cmd:'"1 dakika geri sar"',desc:'VOD/dizide geri sarar (saniye/dakika)'},{cmd:'"liste değiş" / "liste değiştir"',desc:'Kayıtlı listeler arasında sıradakine geçer'},{cmd:'"birinci liste" / "2. liste"',desc:'Belirtilen sıradaki kayıtlı listeyi yenileyerek açar'},{cmd:'"ses günlüğü"',desc:'Mikrofon günlüğünü İndirilenler klasörüne kaydeder (sorun bildirirken gerekir)'},];}
+(function initVoiceButtonSupport(){applyVoiceEnabledUI();})();function voiceCommandList(){return[{cmd:'"sonraki" / "ileri"',desc:'Sonraki kanala geçer'},{cmd:'"önceki" / "geri"',desc:'Listede bir önceki kanala geçer'},{cmd:'"geri dön" / "bir önceki kanal"',desc:'En son izlediğin kanala döner; tekrar söylersen yine eskisine geçer'},{cmd:'"<kanal adı> aç"',desc:'Örn: "atv aç", "trt 1\'e geç"'},{cmd:'"ümit 1" ... "ümit 10"',desc:'Favorilerdeki 1., 2., ... kanalı açar (favorilerde sürükleyerek sırala)'},{cmd:'"46" / "46\'yı aç"',desc:'Listedeki 46 numaralı kanalı açar; numara kategoriye göre değişmez (kırk altı da olur)'},{cmd:'"spor kategorisi" / "sonraki kategori"',desc:'Kategori değiştirir; kanal numaraları aynı kalır (örn. haberde ilk kanal 38 ise 38)'},{cmd:'"duraklat"',desc:'Oynatmayı duraklatır'},{cmd:'"oynat" / "devam et"',desc:'Duraklatılan yayını sürdürür'},{cmd:'"kaldığım yerden devam et"',desc:'En son izlediğin film ya da dizi bölümünü kaldığın dakikadan açar ("son izlediğim dizi" de olur)'},{cmd:'"ses kapat" / "ses aç"',desc:'Sesi tamamen kapatır / açar'},{cmd:'"ekrana sığdır"',desc:'Yayını ekrana sığdırır (siyah bantlar varsa kaldırır); sonraki bütün yayınlar da sığdırılmış açılır'},{cmd:'"normale dön"',desc:'Ekrana sığdırmayı kapatır; yayınlar yeniden normal görüntüyle açılır'},{cmd:'"10 saniye ileri sar"',desc:'VOD/dizide ileri sarar (saniye/dakika)'},{cmd:'"1 dakika geri sar"',desc:'VOD/dizide geri sarar (saniye/dakika)'},{cmd:'"liste değiş" / "liste değiştir"',desc:'Kayıtlı listeler arasında sıradakine geçer'},{cmd:'"birinci liste" / "2. liste"',desc:'Belirtilen sıradaki kayıtlı listeyi yenileyerek açar'},{cmd:'"ses günlüğü"',desc:'Mikrofon günlüğünü İndirilenler klasörüne kaydeder (sorun bildirirken gerekir)'},];}
 (function fixVoiceInfoStacking(){const app=document.getElementById('app');const scrim=document.getElementById('voiceInfoScrim');const panel=document.getElementById('voiceInfoPanel');if(app&&scrim)app.appendChild(scrim);if(app&&panel)app.appendChild(panel);})();function renderVoiceInfoPanel(){const panel=document.getElementById('voiceInfoPanel');if(!panel)return;const items=voiceCommandList().map(it=>
 '<dt>'+e(it.cmd)+'</dt><dd>'+e(it.desc)+'</dd>').join('');const toggleRow=`
     <div class="vi-toggle-row">
@@ -9375,6 +9401,8 @@ if(c.a==='vq'){vQuery(c);return;}
 if(c.a==='sinfo'){serInfoByCmd(c);return;}
 if(c.a==='play-vod'){playVodByCmd(c);return;}
 if(c.a==='play-ep'){playEpByCmd(c);return;}
+if(c.a==='resume-last'){try{var okr=(typeof voiceResumeLast==='function')?voiceResumeLast():false;A(c.k,okr===false?0:1,okr===false?'kayit-yok':'');}catch(e){A(c.k,0,'hata');P('remote-err','resume-last: '+(e&&e.message||e));}
+sendState();return;}
 if(c.a==='pl-add'){plAddByCmd(c);return;}
 if(c.a==='pl-del'){plDelByCmd(c);return;}
 if(c.a==='key'){keyByCmd(c);return;}
@@ -10707,7 +10735,7 @@ function setDot(on){$('dot').className='dot'+(on?' live':'');}
 function showConnected(on){$('cConn').style.display=on?'none':'flex';$('main').style.display=on?'flex':'none';$('bDisc').style.display=on?'flex':'none';$('mic').style.display=on?'grid':'none';if(!on){setDot(false);$('sub').textContent='Bağlı değil';toast('');}
 try{renderDevs();}catch(e){}}
 var RXT={ok:'TV\'ye iletildi',fail:'İletilemedi',timeout:'TV zaman aşımı','liste-yok':'TV\'de kanal listesi yüklenmemiş','kanal-yok':'Kanal TV listesinde bulunamadı',hata:'TV komutu uygulayamadı','url-gecersiz':'Adres geçersiz','bolum-yok':'Bölüm yok','kategori-yok':'Kategori yok',korumali:'ÜmitModTV listesi silinemez'};function nowBox(nm,sb,ex){return '<div class="row">'+EQ+'<div style="min-width:0;flex:1"><div class="nm">'+nm+'</div>'+(sb?'<div class="sb">'+sb+'</div>':'')+'</div></div>'+(ex||'');}
-var errTxt='',errAt=0,lastPlayName='';var CMDL={'ch+':'Sonraki kanal','ch-':'Önceki kanal','play':'Oynat / Duraklat','mute':'Sessiz','vol+':'Ses +','vol-':'Ses −','seek':'Sar','play-no':'Kanal numarası','play-fav':'Favori kanal','pl-idx':'Liste değiştir','cat-idx':'Kategori','cat+':'Sonraki kategori','cat-':'Önceki kategori'};function cmdLabel(a){a=String(a||'');if(a==='play-idx')return lastPlayName||(lastState&&lastState.n)||'Kanal seçildi';return CMDL[a]||a;}
+var errTxt='',errAt=0,lastPlayName='';var CMDL={'ch+':'Sonraki kanal','ch-':'Önceki kanal','play':'Oynat / Duraklat','mute':'Sessiz','vol+':'Ses +','vol-':'Ses −','seek':'Sar','play-no':'Kanal numarası','play-fav':'Favori kanal','pl-idx':'Liste değiştir','cat-idx':'Kategori','cat+':'Sonraki kategori','cat-':'Önceki kategori','resume-last':'Kaldığın yerden devam'};function cmdLabel(a){a=String(a||'');if(a==='play-idx')return lastPlayName||(lastState&&lastState.n)||'Kanal seçildi';return CMDL[a]||a;}
 function errShow(e){e=String(e||'');return e&&!/is not a function|is not defined|Cannot read|undefined|_0x[0-9a-f]{4,}/i.test(e);}
 function renderNow(){var n=$('now'),s=lastState;if(!n)return;if(!s){root.classList.remove('pl');n.innerHTML=nowBox('Bağlandı','Durum bekleniyor…');return;}
 root.classList.toggle('pl',!!s.p);var v=(s.v|0),sb=(s.p?IC.sbPlay+'Oynuyor':IC.sbPause+'Durdu')+(s.no>0?' · Kanal '+s.no:'')+' · '+(s.m?'Sessiz':'Ses %'+v)+(s.vod&&s.d?' · '+Math.floor((s.t||0)/60)+'/'+Math.floor(s.d/60)+' dk':'');var ex='';if(s.vod&&s.d)ex+='<div class="pg"><i style="width:'+Math.min(100,Math.round((s.t||0)/s.d*100))+'%"></i></div>';else ex+='<div class="vb"><i style="width:'+(s.m?0:Math.min(100,v))+'%"></i></div>';if(s.rx)ex+='<div class="ex '+(s.rx.st==='ok'?'ok':'warn')+'">'+(s.rx.st==='ok'?IC.check:IC.warn)+'<span>Son komut: '+esc(cmdLabel(s.rx.a))+' — '+esc(RXT[s.rx.st]||s.rx.st)+'</span></div>';if(s.err){if(s.err!==errTxt){errTxt=s.err;errAt=Date.now();}}
@@ -10790,6 +10818,7 @@ function vChNo(q){var DROP={kanal:1,kanali:1,kanala:1,kanalina:1,numarali:1,numa
 function voiceCmd(q){var m;if(/^(sonraki|ileri|sonraki kanal|ileri kanal)$/.test(q)){send('ch+');return 'Sonraki kanal';}
 if(/^(onceki|geri|onceki kanal|geri kanal)$/.test(q)){send('ch-');return 'Önceki kanal';}
 if(/^(duraklat|durdur|dur|pause)( yayini)?$/.test(q)){if(!lastState||lastState.p)send('play');return 'Duraklat';}
+if(/kaldig\S*\s*yer|izlemeye\s*devam|(en\s*)?son\s*izledig\S*\s*(film|dizi|bolum|icerik)|(dizi|film|bolum)\S*\s*devam(\s*et)?$/.test(q)){send('resume-last');return 'Kaldığın yerden devam';}
 if(/^(oynat|devam et|devam|baslat|play)$/.test(q)){if(!lastState||!lastState.p)send('play');return 'Oynat';}
 if(/^(sesi kapat|sessiz|sustur|sessize al)$/.test(q)){if(!lastState||!lastState.m)send('mute');return 'Sessiz';}
 if(/^(sesi ac|sesi geri ac|sessizi kapat)$/.test(q)){if(lastState&&lastState.m)send('mute');else send('vol+');return 'Sesi aç';}
