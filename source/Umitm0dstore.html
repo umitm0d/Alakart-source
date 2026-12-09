@@ -50847,7 +50847,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     let futbolLoadedOnce = false;
     let futbolCurrentLeague = 'TSL';
-    let futbolCurrentSubTab = 'fikstur'; // fikstur | sezon | puan | sonuclar
+    let futbolCurrentSubTab = 'fikstur'; // fikstur | tv | sezon | puan | sonuclar
     const futbolDataCache = {}; // { TSL: {...}, UCL: {...}, ... } — sekmeler arası geçişte tekrar fetch yapmasın
 
     // ---- "Maçlar" sekmesi: FotMob tarzı günlük görünüm ----
@@ -50858,6 +50858,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // futbolCurrentLeague), "Maçlar" sekmesi kendi ayrı önbelleğini kullanır.
     const futbolDayCache = {}; // 'YYYYMMDD' -> proxy yanıtı
     let futbolCurrentDayOffset = 0; // 0=bugün, -1=dün, 1=yarın ...
+    let futbolTvMap = null;      // FotMob TV programı: { maçId: ['beIN CONNECT Turkey', ...] }
+    let futbolTvMapPromise = null;
     // FotMob görünümü: her lig grubu koyu paneller içinde, başlıkta bayrak/logo +
     // lig adı + açılır-kapanır ok. Kapatılan gruplar bu sette tutulur (kod bazında,
     // gün değişse de aynı lig için hatırlanır). Varsayılan: hepsi açık (sette yok).
@@ -51116,10 +51118,89 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           if (off === futbolCurrentDayOffset) return;
           futbolCurrentDayOffset = off;
           renderFutbolDayTabs();
+          if (futbolCurrentSubTab === 'tv') { futbolLoadTv(off); return; }
           futbolLoadDay(off);
           if (typeof futbolLiveRefreshCurrentDay === 'function') futbolLiveRefreshCurrentDay();
         });
       });
+    }
+
+    // ===== TV Programı (FotMob "Televizyon programları") =====
+    // Worker'ın ?tv=TUR ucu maç kimliği → yayıncı kanallar eşlemesini verir;
+    // günün maç listesi (?date=) ile birleştirilip yalnızca yayını olan maçlar listelenir.
+    function futbolFetchTvMap() {
+      if (futbolTvMap) return Promise.resolve(futbolTvMap);
+      if (futbolTvMapPromise) return futbolTvMapPromise;
+      futbolTvMapPromise = fetch(`${FUTBOL_DATA_PROXY_URL}/?tv=TUR`, { cache: 'no-cache' })
+        .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(j => {
+          const m = (j && j.matches) || {};
+          if (Object.keys(m).length) futbolTvMap = m; // boş yanıtı kalıcı tutma, tekrar denensin
+          futbolTvMapPromise = null;
+          return m;
+        })
+        .catch(e => { futbolTvMapPromise = null; throw e; });
+      return futbolTvMapPromise;
+    }
+    function futbolTvDayHTML(dayData, tvMap) {
+      const items = [];
+      for (const lg of (dayData.leagues || [])) {
+        const meta = futbolDayLeagueMeta(lg);
+        for (const m of (lg.matches || [])) {
+          const ch = m.id != null ? tvMap[String(m.id)] : null;
+          if (ch && ch.length) items.push({ m, ch, code: meta ? meta.code : '' });
+        }
+      }
+      if (!items.length) {
+        return `<div style="color:#9a9aa8; font-size:13px; text-align:center; padding:30px 0;">Bu tarihte TV yayını bilgisi bulunan maç yok.</div>`;
+      }
+      items.sort((a, b) => (a.m.kickoff || '').localeCompare(b.m.kickoff || ''));
+      return items.map(({ m, ch, code }) => {
+        const live = m.started && !m.finished && !m.cancelled;
+        const sub = m.cancelled ? `<span style="color:#ff6b6b;">İptal</span>`
+          : live ? `<span style="color:#00ff88; font-weight:700;">${esc2(m.liveMinute || 'Canlı')}</span>`
+          : m.finished ? `<span style="color:#9a9aa8;">MS</span>` : '';
+        const score = (side) => (m.started || m.finished) ? `<span style="color:var(--text); font-size:14px; font-weight:800;">${esc2(String(side ?? '-'))}</span>` : '';
+        const canOpen = !!(m.home?.id && m.away?.id && m.kickoff);
+        const attrs = canOpen
+          ? ` class="futbol-result-card" data-fm-home="${esc2(m.home.id)}" data-fm-away="${esc2(m.away.id)}" data-kickoff="${esc2(m.kickoff)}" data-home-name="${esc2(m.home?.name || '')}" data-away-name="${esc2(m.away?.name || '')}" data-league-code="${esc2(code)}" style="${FUTBOL_CARD_STYLE} cursor:pointer; padding:14px 12px;"`
+          : ` style="${FUTBOL_CARD_STYLE} padding:14px 12px;"`;
+        const teamRow = (t, sc) => `<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;"><span style="display:flex; align-items:center; gap:8px; min-width:0;">${futbolTeamCrestFm(t?.id)}<span style="color:var(--text); font-size:14.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${esc2(t?.name || '')}</span></span>${sc}</div>`;
+        return `<div${attrs}>
+          <div style="display:flex; align-items:stretch; gap:12px;">
+            <div style="min-width:54px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; border-right:1px solid rgba(255,255,255,0.1); padding-right:12px; font-size:12px;">
+              <span style="color:var(--text); font-size:15px; font-weight:800;">${esc2(futbolFmtTime(m.kickoff))}</span>${sub}
+            </div>
+            <div style="flex:1; min-width:0;">
+              ${teamRow(m.home, score(m.homeScore))}${teamRow(m.away, score(m.awayScore))}
+              <div style="color:#9a9aa8; font-size:12.5px; margin-top:6px;"><i class="fas fa-tv" style="font-size:11px; margin-right:5px;"></i>${esc2(ch.join(' / '))}</div>
+            </div>
+          </div>
+        </div>`;
+      }).join('');
+    }
+    async function futbolLoadTv(offset) {
+      const dayParam = futbolDayParamFor(offset);
+      const loadingEl = document.getElementById('futbolLoading');
+      const errorEl = document.getElementById('futbolError');
+      const contentEl = document.getElementById('futbolContent');
+      const stillHere = () => futbolCurrentSubTab === 'tv' && futbolDayParamFor(futbolCurrentDayOffset) === dayParam;
+      if (contentEl) contentEl.innerHTML = '';
+      if (errorEl) errorEl.style.display = 'none';
+      if (loadingEl) loadingEl.style.display = '';
+      try {
+        const [tv, day] = await Promise.all([
+          futbolFetchTvMap(),
+          futbolDayCache[dayParam] ? Promise.resolve(futbolDayCache[dayParam]) : fetch(`${FUTBOL_DATA_PROXY_URL}/?date=${encodeURIComponent(dayParam)}`, { cache: 'no-cache' }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        ]);
+        futbolDayCache[dayParam] = day;
+        if (loadingEl) loadingEl.style.display = 'none';
+        if (stillHere() && contentEl) contentEl.innerHTML = futbolTvDayHTML(day, tv || {});
+      } catch (e) {
+        if (!stillHere()) return;
+        if (loadingEl) loadingEl.style.display = 'none';
+        if (errorEl) errorEl.style.display = '';
+      }
     }
     async function futbolLoadDay(offset) {
       const dayParam = futbolDayParamFor(offset);
@@ -51293,7 +51374,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
       renderFutbolTopTabs();
       renderFutbolSubTabs();
-      if (futbolCurrentSubTab === 'fikstur') {
+      if (futbolCurrentSubTab === 'tv') {
+        renderFutbolDayTabs();
+        futbolLoadTv(futbolCurrentDayOffset);
+      } else if (futbolCurrentSubTab === 'fikstur') {
         renderFutbolDayTabs();
         futbolLoadDay(futbolCurrentDayOffset);
       } else if (!futbolLoadedOnce) {
@@ -51308,7 +51392,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function renderFutbolTopTabs() {
       const dayWrap = document.getElementById('futbolDayTabs');
       const lgWrap = document.getElementById('futbolLeagueTabs');
-      const isFixtures = futbolCurrentSubTab === 'fikstur';
+      const isFixtures = futbolCurrentSubTab === 'fikstur' || futbolCurrentSubTab === 'tv';
       if (dayWrap) dayWrap.style.display = isFixtures ? 'flex' : 'none';
       if (lgWrap) lgWrap.style.display = isFixtures ? 'none' : 'flex';
       if (!isFixtures) renderFutbolLeagueTabs();
@@ -51342,7 +51426,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       futbolCurrentSubTab = slug;
       renderFutbolSubTabs();
       renderFutbolTopTabs();
-      if (futbolCurrentSubTab === 'fikstur') {
+      if (futbolCurrentSubTab === 'tv') {
+        renderFutbolDayTabs();
+        futbolLoadTv(futbolCurrentDayOffset);
+      } else if (futbolCurrentSubTab === 'fikstur') {
         renderFutbolDayTabs();
         futbolLoadDay(futbolCurrentDayOffset);
         if (typeof futbolLiveRefreshCurrentDay === 'function') futbolLiveRefreshCurrentDay();
@@ -51353,7 +51440,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         futbolRenderCurrentTab();
       }
     }
-    const FUTBOL_SUBTAB_ORDER = ['fikstur', 'sezon', 'puan', 'sonuclar'];
+    const FUTBOL_SUBTAB_ORDER = ['fikstur', 'tv', 'sezon', 'puan', 'sonuclar'];
     // [fix: "futbolda sağ sol kaydırma yaparak sekmeler arası hızlı geçiş"]
     // #futbolContent üzerinde yatay swipe algılar; sola kaydırma bir sonraki
     // sekmeye, sağa kaydırma bir önceki sekmeye geçer (sekme sırası:
@@ -51402,7 +51489,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function renderFutbolSubTabs() {
       const wrap = document.getElementById('futbolSubTabs');
       if (!wrap) return;
-      const tabs = [['fikstur', 'Maçlar'], ['sezon', 'Fikstür'], ['puan', 'Puan Durumu'], ['sonuclar', 'Sonuçlar']];
+      const tabs = [['fikstur', 'Maçlar'], ['tv', 'TV'], ['sezon', 'Fikstür'], ['puan', 'Puan Durumu'], ['sonuclar', 'Sonuçlar']];
       wrap.innerHTML = tabs.map(([slug, label]) => `
         <button type="button" class="futbol-subtab-btn" data-subtab="${slug}"
           style="flex:1; padding:10px 6px; background:none; border:none; border-bottom:2px solid ${slug === futbolCurrentSubTab ? '#00ff88' : 'transparent'}; color:${slug === futbolCurrentSubTab ? 'var(--text)' : 'var(--text-secondary)'}; font-size:13px; font-weight:${slug === futbolCurrentSubTab ? '700' : '500'}; cursor:pointer;">
