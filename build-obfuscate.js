@@ -183,7 +183,11 @@ else console.log('Guard aktif. İzinli alan adları: ' + (ALLOWED_HOSTS.join(', 
 // src="..." ile dışarıdan yüklenen scriptlere (CDN'ler) dokunmuyoruz,
 // sadece inline (içeriği olan) scriptleri işliyoruz.
 function processHtmlDocument(html, label) {
-  html = html.replace(/(<style[^>]*>)([\s\S]*?)(<\/style>)/gi, (match, open, css, close) => {
+  // [fix] Tek geçişte: HTML yorumları ve inline <script> blokları olduğu gibi atlanır; böylece JS içinde
+  // (yorum/string) düz yazı olarak geçen "<style>" ifadesi gerçek bir <style> bloğu sanılıp
+  // arasındaki yüzlerce KB kod CSS diye minify edilip silinmez.
+  html = html.replace(/<!--[\s\S]*?-->|<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?<\/script>|(<style[^>]*>)([\s\S]*?)(<\/style>)/gi, (match, open, css, close) => {
+    if (!open) return match; // yorum veya script bloğu
     const result = new CleanCSS({ level: 2 }).minify(css);
     if (result.errors && result.errors.length) {
       console.warn(`[${label}] CSS minify uyarıları:`, result.errors);
