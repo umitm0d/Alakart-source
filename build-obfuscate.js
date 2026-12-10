@@ -183,7 +183,7 @@ else console.log('Guard aktif. İzinli alan adları: ' + (ALLOWED_HOSTS.join(', 
 // src="..." ile dışarıdan yüklenen scriptlere (CDN'ler) dokunmuyoruz,
 // sadece inline (içeriği olan) scriptleri işliyoruz.
 function processHtmlDocument(html, label) {
-  html = html.replace(/(<style[^>]*>)([\s\S]*?)(<\/style>)/i, (match, open, css, close) => {
+  html = html.replace(/(<style[^>]*>)([\s\S]*?)(<\/style>)/gi, (match, open, css, close) => {
     const result = new CleanCSS({ level: 2 }).minify(css);
     if (result.errors && result.errors.length) {
       console.warn(`[${label}] CSS minify uyarıları:`, result.errors);
