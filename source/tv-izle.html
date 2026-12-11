@@ -13751,12 +13751,15 @@ function getTok(){var r=arec();if(!r)return Promise.resolve(null);
  if(r.idToken&&(r.exp||0)>Date.now()+60000){tok=r.idToken;tokExp=r.exp;tokUid=r.uid;return Promise.resolve(tok);}
  return fetch('https://securetoken.googleapis.com/v1/token?key='+KEY,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=refresh_token&refresh_token='+encodeURIComponent(r.refreshToken)})
   .then(function(x){return x.ok?x.json():null;}).then(function(j){if(!j)return null;tok=j.id_token||j.access_token||null;tokExp=Date.now()+(Number(j.expires_in||3600)*1000);tokUid=r.uid;return tok;}).catch(function(){return null;});}
-function api(method,body){var u=code();return getTok().then(function(t){if(!t||!u)throw new Error('no-token');
- var opt={method:method,headers:{'Content-Type':'application/json'},cache:'no-store'};
+var apiErr='';
+function api(method,body){var u=code();return getTok().then(function(t){if(!t||!u)throw new Error('no-token: üyelik oturumu bulunamadı veya yenilenemedi');
+ var opt={method:method,headers:{'Content-Type':'application/json','Accept':'application/json'},cache:'no-store'};
+ /* Firebase tvStorage kuralı STRING bekler: body, JSON.stringify(rec) ile hazırlanmış JSON metnidir. */
  if(body!==undefined)opt.body=JSON.stringify(body);
  if(method==='PUT')opt.keepalive=true;
  return fetch(DB+'/users/'+encodeURIComponent(u)+'/'+HP+'.json?auth='+encodeURIComponent(t),opt);})
- .then(function(r){if(!r.ok)throw new Error('http '+r.status);return r.json();});}
+ .then(function(r){if(!r.ok)return r.text().then(function(t){throw new Error('Firebase HTTP '+r.status+(t?' '+t.slice(0,180):''));});return r.json();})
+ .catch(function(e){apiErr=String(e&&e.message||e||'unknown').slice(0,220);throw e;});}
 function lbl(){var c=document.documentElement.classList,ua=navigator.userAgent||'';if(c.contains('tv-device')||c.contains('umit-tvish'))return 'Televizyon';if(/Mobi|iPhone/i.test(ua))return 'Telefon';if(/Android|iPad|Tablet/i.test(ua))return 'Tablet';return 'Bilgisayar';}
 var LOC={'Televizyon':'Televizyonda','Telefon':'Telefonda','Tablet':'Tablette','Bilgisayar':'Bilgisayarda'};
 function esc(t){return String(t==null?'':t).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
@@ -13772,11 +13775,11 @@ function nowItem(){try{var v=vidEl();
 function playingNow(){var v=vidEl();return!!(v&&!v.paused&&!v.ended&&nowItem());}
 
 /* ---- sunucu ---- */
-function put(it,push,from){if(!code()||!it||!it.u)return Promise.resolve(false);
+function put(it,push,from){if(!code()){apiErr='Üyelik oturumu bulunamadı (umitTvAuth).';return Promise.resolve(false);}if(!it||!it.u)return Promise.resolve(false);
  var key=it.k+'|'+it.u;if(key!==sessKey){sessKey=key;sess=Date.now();}
  var rec={dev:me,lbl:lbl(),k:it.k,id:it.id||'',n:String(it.n||'').slice(0,200),u:String(it.u).slice(0,1500),p:/^https?:\/\//i.test(it.p||'')?String(it.p).slice(0,600):'',t:it.t||0,d:it.d||0,s:sess,push:push?1:0,from:from||'',at:Date.now()};
  return api('PUT',JSON.stringify(rec)).then(function(){return true;}).catch(function(e){try{console.warn('[Cihazlar arası devam] Gönderme hatası:',e&&e.message||e);}catch(_){}return false;});}
-function getRec(){if(!code())return Promise.resolve(null);
+function getRec(){if(!code()){apiErr='Üyelik oturumu bulunamadı (umitTvAuth).';return Promise.resolve(undefined);}
  return api('GET').then(function(v){if(typeof v==='string'){try{v=JSON.parse(v);}catch(e){v=null;}}
   if(!v||typeof v!=='object'||!v.dev||!v.u||!v.at)return null;v.age=Math.max(0,Date.now()-Number(v.at||0));if(v.age>12*3600e3)return null;return v;}).catch(function(e){try{console.warn('[Cihazlar arası devam] Okuma hatası:',e&&e.message||e);}catch(_){}return undefined;});}
 function sig(r){return r.dev+'|'+r.u+'|'+r.s+(r.push?'|p'+r.at:'');}
@@ -13876,9 +13879,9 @@ function act(b){var a=b.getAttribute('data-a');
  if(a==='close'||a==='no'){close();return;}
  if(a==='go'){var r0=inv;close();getRec().then(function(f){apply(f&&f.dev!==me&&f.u===r0.u?f:r0);});return;}
  if(a==='send'){var it=nowItem();if(!it){status='Önce bir yayın oynat.';render();return;}status='Gönderiliyor…';render();
-  put(it,true,'').then(function(ok){status=ok?'Gönderildi. Diğer cihazda en geç yarım dakikada çıkar.':'Sunucuya ulaşılamadı. Üyelik girişini kontrol et.';render();});return;}
+  put(it,true,'').then(function(ok){status=ok?'Gönderildi. Diğer cihazda en geç yarım dakikada çıkar.':'Gönderilemedi: '+(apiErr||'Firebase bağlantısı başarısız.');render();});return;}
  if(a==='pull'){status='Aranıyor…';render();getRec().then(function(r){
-  if(r===undefined){status='Sunucuya ulaşılamadı. Üyelik girişini kontrol et.';render();return;}
+  if(r===undefined){status='Sunucu hatası: '+(apiErr||'Firebase bağlantısı başarısız.');render();return;}
   if(!r){status='Henüz kayıt yok.';render();return;}
   if(r.dev===me){status='Son kayıt bu cihazdan; diğer cihazda önce bir şey oynat.';render();return;}
   close();apply(r);});return;}}
