@@ -2700,8 +2700,7 @@ html.umit-car #mbtn{display:none!important}
     raf=0;var m=getMode(),s=size();if(!s.w||!s.h)return;
     var ar=s.w/s.h;
     var auto=s.w>=900&&ar>=2.0&&s.h<=800;
-    var on=(m==='on')||(m==='auto'&&(auto||window.__umitCar===true));
-    window.__umitHz=on;R.classList.toggle('umit-hz',on);
+    var on=(m==='on')||(m==='auto'&&auto);
     R.classList.toggle('umit-car',on);
     R.classList.toggle('umit-car-xs',on&&s.h<=420);
     R.style.setProperty('--car-w',s.w+'px');
@@ -3294,7 +3293,6 @@ html.umit-tvbox-fast img{image-rendering:auto!important;}
   <div id="body">
 
     <div id="sidebar"></div>
-    <script>document.getElementById('sidebar').__umitRail=1;</script>
 
     <div id="chpanel">
       <div id="chpanel-search">
@@ -6567,7 +6565,7 @@ function umitInstantStart() {
         /* Üyelik sunucuda doğrulanmadan son kanal otomatik başlatılmaz. */
         if (window.__umitMemberVerified !== true || window.__umitMemberBlocked)
             return false;
-        if (!isLastChEnabled() || umitPeekReloadFlag())
+        if (!isLastChEnabled() || umitStartMode() !== 'live' || umitPeekReloadFlag())
             return false;
         var pl = (actPl !== null && pls[actPl]) ? pls[actPl] : null;
         if (!pl)
@@ -6575,6 +6573,16 @@ function umitInstantStart() {
         var rec = JSON.parse(localStorage.getItem('umittv_lastch_obj') || 'null');
         if (!rec || !rec.ch || !rec.ch.url || rec.pk !== plKeyOf(pl) || !/^https?:/i.test(rec.ch.url))
             return false;
+        var vr = null;
+        try {
+            vr = JSON.parse(localStorage.getItem('umittv_lastvod') || 'null');
+        }
+        catch (e) { }
+        if (vr && vr.pl === plKeyOf(pl)) {
+            var la = Math.max(parseInt(localStorage.getItem('umittv_lastlive_at') || '0', 10) || 0, rec.at || 0);
+            if (vr.at && la < vr.at)
+                return false;
+        }
         var ch = rec.ch;
         if (isDiziCh(ch))
             return false;
@@ -7234,7 +7242,7 @@ function findLastChIdx(list) {
 const CHINFO_KEY = 'umittv_chinfo_seen';
 const CHNAMES_KEY = 'umittv_ch_names', USERCATS_KEY = 'umittv_user_cats', USERCATMAP_KEY = 'umittv_user_catmap', CHVIEW_KEY = 'umittv_ch_view';
 let chNames = {}, userCats = [], userCatMap = {}, chView = 'grid';
-function chViewEff() { return window.__umitHz ? 'list' : chView; }
+function chViewEff() { return chView; }
 const CATORDER_KEY = 'umittv_cat_order', VCATORDER_KEY = 'umittv_vcat_order';
 let catOrder = {}, vcatOrder = {};
 let catSearchQ = '', vcatSearchQ = '';
@@ -9642,12 +9650,6 @@ function showFetchDebugPanel(title, failLog) {
     catch (e) { }
 }
 function launchFallbackOrFail(failedPl, err, tried) {
-    /* Yayın zaten oynuyorsa liste hatasında oynatıcıda kal. */
-    if (umitIsPlaying() && umitHasChannel() && !window.__umitMemberBlocked) {
-        umitBackToPlayer();
-        toast((failedPl.name || 'Liste') + ' yenilenemedi, yayın devam ediyor', 'warn');
-        return;
-    }
     const nextIdx = pls.findIndex((p, i) => !tried.has(i));
     if (nextIdx !== -1) {
         try {
@@ -10076,7 +10078,6 @@ async function launch(_triedPlIdxs) {
         const __startNow = () => {
             hideLoad();
             showApp();
-            document.getElementById('setup').style.display = 'none';
             const __instOk = umitInstantFinish();
             try {
                 setTimeout(function () {
@@ -10088,17 +10089,9 @@ async function launch(_triedPlIdxs) {
             }
             catch (_) { }
             if (channels.length && !__instOk) {
-                let lastIdx = findLastChIdx(channels);
-                if (lastIdx < 0 && isLastChEnabled()) {
-                    try {
-                        const rec = JSON.parse(localStorage.getItem('umittv_lastch_obj') || 'null');
-                        if (rec && rec.ch && rec.pk === plKeyOf(pl))
-                            lastIdx = channels.findIndex(c => c.url === rec.ch.url);
-                    }
-                    catch (_) { }
-                }
+                const lastIdx = findLastChIdx(channels);
                 let __vodDone = false;
-                if (umitPeekReloadFlag()) {
+                if (isLastChEnabled() || umitPeekReloadFlag()) {
                     try {
                         __vodDone = !!umitRestoreLastVodNow(pl);
                     }
@@ -29570,26 +29563,7 @@ function umitLeaveFsIfAppHidden() {
         catch (e) { }
     }, 700);
 })();
-function umitBackToPlayer() {
-    hideLoad();
-    document.getElementById('setup').style.display = 'none';
-    showApp();
-}
-function umitHasChannel() {
-    try {
-        return curIdx >= 0 && !!channels[curIdx];
-    }
-    catch (e) {
-        return false;
-    }
-}
 function goSetup() {
-    /* Kullanıcı dokunmadıysa/tuşlamadıysa ve bir kanal açıksa listelere atma. */
-    var ev = window.event;
-    if (!(ev && /^(click|keydown|keyup|pointerup|touchend|popstate|message)$/.test(ev.type)) && umitHasChannel() && !window.__umitMemberBlocked) {
-        umitBackToPlayer();
-        return;
-    }
     try {
         if (window.umitStopAllMedia)
             window.umitStopAllMedia();
@@ -29638,34 +29612,11 @@ function goSetup() {
     document.getElementById('app').style.display = 'none';
     document.getElementById('setup').style.display = 'flex';
 }
-function umitIsPlaying() {
-    try {
-        return !!(vid && !vid.paused && !vid.ended && !vid.error && vid.readyState >= 2);
-    }
-    catch (e) {
-        return false;
-    }
-}
-(function () {
-    function uncover() {
-        var l = document.getElementById('loading');
-        if (!l || window.__umitMemberBlocked || !umitIsPlaying() || getComputedStyle(l).display === 'none')
-            return;
-        hideLoad();
-        showApp();
-    }
-    ['playing', 'timeupdate'].forEach(function (n) { document.addEventListener(n, uncover, true); });
-    document.addEventListener('visibilitychange', function () { setTimeout(uncover, 300); });
-})();
 function showLoad(m) {
     umitLeaveFsIfAppHidden();
     document.getElementById('setup').style.display = 'none';
     var __I = window.__umitInstant;
     if (__I && !__I.done && Date.now() - __I.at < 30000) {
-        setLdMsg(m);
-        return;
-    }
-    if (umitIsPlaying()) {
         setLdMsg(m);
         return;
     }
@@ -41931,60 +41882,6 @@ document.addEventListener('keydown',function(ev){try{
  }catch(e){}},300);
 }catch(e){}},true);
 }catch(e){}})();</script>
-<style id="umit-hz-css">
-#hzRail{display:none}
-html.umit-car.umit-hz #body #hzRail{display:flex;flex:0 0 92px;flex-direction:column;align-items:center;gap:10px;padding:10px 6px;box-sizing:border-box;background:#0c0c12;border-right:1px solid #ffffff1a;overflow-y:auto}
-#hzRail button{width:78px;min-height:70px;flex:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;background:#ffffff0d;color:#eee;border:2px solid transparent;border-radius:14px;font:600 13px system-ui,sans-serif;cursor:pointer}
-#hzRail svg{width:28px;height:28px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-#hzRail button.on{background:var(--acc,#d6ad55);color:#111}
-#hzRail button:focus{border-color:#fff;outline:none}
-html.umit-car.umit-hz #body #sidebar,html.umit-car.umit-hz #topbar #mmtabs{display:none!important}
-html.umit-car.umit-hz:not(.mm-nonlive) #body #chpanel{flex:0 0 34%!important;width:34%!important;min-width:250px!important;max-width:440px!important}
-html.umit-car.umit-hz #body #chlist{display:block!important}
-html.umit-car.umit-hz #body #chlist .chi{min-height:54px}
-html.umit-car.umit-hz.mm-nonlive #body #chpanel,html.umit-car.umit-hz.mm-nonlive #body #main{display:none!important}
-html.umit-car.umit-hz.mm-nonlive #body #vodview{display:flex!important;flex-direction:column!important;flex:1 1 0!important;width:0!important;min-width:0!important;height:100%!important;overflow:hidden!important}
-html.umit-car.umit-hz.mm-nonlive #body #vodcats{display:flex!important;flex:0 0 auto!important;flex-direction:row!important;width:100%!important;max-height:62px!important;overflow-x:auto!important;overflow-y:hidden!important}
-html.umit-car.umit-hz.mm-nonlive #body #vodcats-catlist{display:flex!important;flex-direction:row!important;width:max-content!important;gap:6px!important;overflow:visible!important}
-html.umit-car.umit-hz.mm-nonlive #body #vodgrid-wrap{flex:1 1 0!important;width:100%!important;min-height:0!important;overflow-y:auto!important;touch-action:pan-y}
-html.umit-car.umit-hz.mm-nonlive #body #vodgrid{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))!important;align-content:start!important}
-/* Film/dizi oynarken oynatıcı görünsün */
-html.umit-car.umit-hz.vod-skin #body #main{display:flex!important;flex:1 1 0!important}
-html.umit-car.umit-hz.vod-skin #body #vodview,html.umit-car.umit-hz.vod-skin #body #chpanel{display:none!important}
-/* Tam ekran */
-html.umit-car.umit-hz.fs-fallback #body #hzRail,html.umit-car.umit-hz.fs-fallback #body #chpanel,html.umit-car.umit-hz #app:fullscreen #hzRail,html.umit-car.umit-hz #app:fullscreen #chpanel{display:none!important}
-</style>
-<script id="umit-hz-js">
-(function(){
-var body=document.getElementById('body');if(!body||document.getElementById('hzRail'))return;
-var rail=document.createElement('div');rail.id='hzRail';
-[['live','Canlı TV','M3 6h18v12H3z M8 21h8 M8 2l4 4 4-4'],['vod','Filmler','M4 4h16v16H4z M8 4v16 M16 4v16 M4 12h16'],['series','Diziler','M7 3h10 M5 6h14 M3 9h18v11H3z M10 12l5 2.5-5 2.5z']].forEach(function(it){
-  var b=document.createElement('button');b.type='button';b.dataset.hz=it[0];
-  b.innerHTML='<svg viewBox="0 0 24 24"><path d="'+it[2]+'"/></svg><span>'+it[1]+'</span>';
-  b.onclick=function(){
-    try{if(document.documentElement.classList.contains('vod-skin'))closeVodPlayer();}catch(e){}
-    try{setMediaMode(it[0]);}catch(e){}
-    sync();
-  };
-  rail.appendChild(b);
-});
-body.insertBefore(rail,body.firstChild);
-function sync(){var m='live';try{m=mediaMode;}catch(e){}[].forEach.call(rail.children,function(b){b.classList.toggle('on',b.dataset.hz===m);});}
-new MutationObserver(sync).observe(document.documentElement,{attributes:true,attributeFilter:['class']});sync();
-rail.addEventListener('keydown',function(e){
-  var a=[].slice.call(rail.children),i=a.indexOf(document.activeElement);
-  if(i<0||(e.key!=='ArrowUp'&&e.key!=='ArrowDown'))return;
-  e.preventDefault();e.stopPropagation();a[(i+(e.key==='ArrowDown'?1:2))%3].focus();
-});
-/* HizliTV davranışı: oynayan kanala tekrar dokununca tam ekran */
-document.addEventListener('click',function(e){
-  if(!window.__umitHz||!e.target.closest||e.target.closest('button'))return;
-  var c=e.target.closest('#chlist .chi.on');if(!c)return;
-  e.preventDefault();e.stopImmediatePropagation();
-  try{applyFsFallback(true);}catch(x){}
-},true);
-})();
-</script>
 </body>
 </html>
 
