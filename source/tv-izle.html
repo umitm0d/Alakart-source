@@ -9650,6 +9650,8 @@ function showFetchDebugPanel(title, failLog) {
     catch (e) { }
 }
 function launchFallbackOrFail(failedPl, err, tried) {
+    if (tried && tried.__tok && tried.__tok !== window.__umitLaunchTok)
+        return;
     const nextIdx = pls.findIndex((p, i) => !tried.has(i));
     if (nextIdx !== -1) {
         try {
@@ -9863,11 +9865,125 @@ function umitNeedsFreshList(pl) {
     catch (e) { }
     return false;
 }
-async function launch(_triedPlIdxs) {
+/* 31.3: Süreli/tokenli listeler (Reco): liste anında kayıttan açılır; yeni liste arkaplanda TEK sefer indirilip (Worker'da)
+   ayrıştırılır. Kanal adları/sırası aynıysa yalnızca yayın adresleri yerinde güncellenir (ekran yeniden çizilmez, çalan yayın kesilmez). */
+function umitChSig(c) { return ((c.tvg_id || c.__origName || c.name || '') + '|' + (c.group || '')); }
+function umitFreshBgRefresh(pl, snapKey, delay) {
+    if (!pl || pl.__bgFresh)
+        return;
+    pl.__bgFresh = true;
+    setTimeout(function () {
+        var pr, old = window.__xtNoCache;
+        try {
+            window.__xtNoCache = true;
+            pr = fetchM3UNet(pl.url);
+        }
+        catch (e) {
+            pl.__bgFresh = false;
+            return;
+        }
+        finally {
+            window.__xtNoCache = old;
+        }
+        pr.then(function (chs) {
+            pl.__bgFresh = false;
+            if (chs && chs.length)
+                umitApplyFreshList(pl, snapKey, chs);
+        }).catch(function () { pl.__bgFresh = false; });
+    }, delay || 1500);
+}
+function umitApplyFreshList(pl, snapKey, chs) {
+    var split = splitEmbedVodFromChannels(chs);
+    var oldLive = pl.channels || [], nl = split.live || [];
+    var same = oldLive.length === nl.length && nl.length > 0;
+    if (same) {
+        for (var i = 0; i < nl.length; i++) {
+            if (umitChSig(oldLive[i]) !== umitChSig(nl[i])) {
+                same = false;
+                break;
+            }
+        }
+    }
+    var active = (pls[actPl] === pl);
+    if (same) {
+        var cur = (active && curIdx >= 0) ? channels[curIdx] : null, curOld = cur ? cur.url : null;
+        for (var j = 0; j < nl.length; j++) {
+            var a = oldLive[j], b = nl[j];
+            a.url = b.url;
+            if (b.httpReferrer) a.httpReferrer = b.httpReferrer; else delete a.httpReferrer;
+            if (b.httpUserAgent) a.httpUserAgent = b.httpUserAgent; else delete a.httpUserAgent;
+            if (b.catchupSource) a.catchupSource = b.catchupSource;
+        }
+        pl.vod = split.vod;
+        pl.series = split.series;
+        if (active) {
+            vodList = pl.vod || [];
+            seriesList = pl.series || [];
+            try {
+                /* Çalan kanalın adresi değiştiyse ve yayın sağlıklı oynamıyorsa (eski token bitmiş) yeni adresle aç; kullanıcı duraklattıysa dokunma. */
+                if (cur && cur.url !== curOld && vid && !vid.paused && !(vid.readyState >= 2 && !vid.error))
+                    playIdx(curIdx);
+            }
+            catch (e) { }
+        }
+    }
+    else {
+        pl.channels = nl;
+        pl.vod = split.vod;
+        pl.series = split.series;
+        if (active) {
+            var curKey = (curIdx >= 0 && channels[curIdx]) ? umitChSig(channels[curIdx]) : null;
+            channels = pl.channels;
+            vodList = pl.vod || [];
+            seriesList = pl.series || [];
+            if (curKey) {
+                curIdx = channels.findIndex(function (c) { return umitChSig(c) === curKey; });
+                prevIdx = -1;
+            }
+            try {
+                if (!(curCat === '__ALL__' || curCat === '__FAV__' || curCat === '__REC__' || (typeof curCat === 'string' && curCat.indexOf('__U_') === 0) || channels.some(function (c) { return c.group === curCat; })))
+                    curCat = '__ALL__';
+                buildCats();
+                renderSidebar();
+                setFiltered();
+                renderCh();
+                updContentTypeUI();
+            }
+            catch (e) { }
+        }
+    }
+    try {
+        plSnapSet(snapKey, { live: pl.channels, vod: pl.vod || [], series: pl.series || [] });
+    }
+    catch (e) { }
+}
+window.__umitLaunchTok = window.__umitLaunchTok || 0;
+window.__umitLaunchBusy = null;
+/* 31.3: Aynı liste zaten açılıyorsa (art arda dokunma, otomatik açılış + dokunma) ikinci bir indirme/yükleme başlatma;
+   mevcut yüklemeye katıl. Farklı liste istenirse eskisi "bayat" sayılır ve ekrana hiçbir şey çizmeden bırakılır. */
+function launch(_t) {
+    if (actPl === null || !pls[actPl])
+        return Promise.resolve();
+    var tried = (_t instanceof Set) ? _t : null;
+    var b = window.__umitLaunchBusy;
+    if (!tried && b && b.pl === pls[actPl] && Date.now() - b.at < 90000)
+        return b.p;
+    var tok = ++window.__umitLaunchTok;
+    var rec = { pl: pls[actPl], at: Date.now(), p: null };
+    var p = launchImpl(tried, tok);
+    rec.p = p;
+    window.__umitLaunchBusy = rec;
+    var clr = function () { if (window.__umitLaunchBusy === rec) window.__umitLaunchBusy = null; };
+    p.then(clr, clr);
+    return p;
+}
+async function launchImpl(_triedPlIdxs, __tok) {
     if (actPl === null || !pls[actPl])
         return;
     const tried = _triedPlIdxs || new Set();
+    tried.__tok = __tok;
     tried.add(actPl);
+    const __stale = () => __tok !== window.__umitLaunchTok;
     const pl = pls[actPl];
     showLoad(pl.name + ' yükleniyor...');
     if (pl.demo) {
@@ -9949,7 +10065,7 @@ async function launch(_triedPlIdxs) {
             setLd(20);
             const snapKey = 'u:' + pl.url;
             const __freshList = umitNeedsFreshList(pl);
-            const snap = __freshList ? null : await plSnapGet(snapKey);
+            const snap = await plSnapGet(snapKey); /* 31.3: Reco dahil — kayıtlı snapshot varsa liste bekletmeden anında açılır */
             if (snap) {
                 pl.channels = snap.live;
                 pl.vod = snap.vod;
@@ -9962,7 +10078,9 @@ async function launch(_triedPlIdxs) {
                 await umitLdYield();
                 pl.loaded = true;
                 const age = Date.now() - snap.at;
-                if (age > 6 * 60 * 60 * 1000)
+                if (__freshList)
+                    umitFreshBgRefresh(pl, snapKey, (window.__umitLowEnd || document.documentElement.classList.contains('tv-device')) ? 4000 : 1500);
+                else if (age > 6 * 60 * 60 * 1000)
                     plSnapRefresh(snapKey, pl.url, window.__umitFastStart ? 15000 : 8000);
             }
             else {
@@ -9986,17 +10104,20 @@ async function launch(_triedPlIdxs) {
                 pl.channels = split.live;
                 pl.vod = split.vod;
                 pl.series = split.series;
-                if (!__freshList)
-                    plSnapSet(snapKey, split);
+                plSnapSet(snapKey, split); /* 31.3: Reco snapshot'ı da saklanır (bir sonraki açılış anında) */
             }
         }
         catch (x) {
             return launchFallbackOrFail(pl, x, tried);
         }
     }
+    if (__stale())
+        return;
     setLd(80);
     setLdMsg('Liste hazırlanıyor...');
     await umitLdYield();
+    if (__stale())
+        return;
     try {
         var __ic = window.__umitInstant;
         if (__ic && !__ic.done && curIdx >= 0 && channels[curIdx])
@@ -10032,6 +10153,8 @@ async function launch(_triedPlIdxs) {
     setLd(86);
     setLdMsg('Kategoriler oluşturuluyor...');
     await umitLdYield();
+    if (__stale())
+        return;
     try {
         const __chg = (window.__umitLastLaunchPl !== pl);
         window.__umitLastLaunchPl = pl;
@@ -10052,6 +10175,8 @@ async function launch(_triedPlIdxs) {
     setLd(93);
     setLdMsg('Kanal listesi çiziliyor...');
     await umitLdYield();
+    if (__stale())
+        return;
     if (!document.documentElement.classList.contains('tv-device') && !document.documentElement.classList.contains('umit-tvish'))
         renderCh();
     updPlSwitch();
@@ -10076,6 +10201,8 @@ async function launch(_triedPlIdxs) {
     }
     setTimeout(() => {
         const __startNow = () => {
+            if (__stale())
+                return;
             hideLoad();
             showApp();
             const __instOk = umitInstantFinish();
@@ -10669,7 +10796,20 @@ function umitNativeAttempts(url) {
     var mk = function (label, ua) { return { label: label, fn: function () { return umitNativeFetch(url, ua, '', 30000); } }; };
     return [mk('cihazdan doğrudan', ''), mk('cihazdan doğrudan (VLC kimliği)', 'VLC/3.0.20 LibVLC/3.0.20'), mk('cihazdan doğrudan (okhttp kimliği)', 'okhttp/4.12.0'), mk('cihazdan doğrudan (VAVOO kimliği)', 'VAVOO/2.6')];
 }
-async function fetchM3UNet(url) {
+/* 31.3: Aynı adres zaten indiriliyorsa ikinci indirme başlatma; sonuca katıl (kopya kanal nesneleriyle). */
+function fetchM3UNet(url) {
+    var fl = window.__umitM3uFly || (window.__umitM3uFly = {});
+    var e = fl[url];
+    if (e && Date.now() - e.at < 120000)
+        return e.p.then(function (arr) { return arr.map(function (c) { return Object.assign({}, c); }); });
+    var p = fetchM3UNetRaw(url);
+    var rec = { p: p, at: Date.now() };
+    fl[url] = rec;
+    var clr = function () { if (fl[url] === rec) delete fl[url]; };
+    p.then(clr, clr);
+    return p;
+}
+async function fetchM3UNetRaw(url) {
     const isDirect = DIRECT_DOMAINS.some(d => url.includes(d));
     const proxyUrl = STREAM_PROXY + encodeURIComponent(url);
     const proxyUrl2 = STREAM_PROXY2 + encodeURIComponent(url);
@@ -29565,6 +29705,11 @@ function umitLeaveFsIfAppHidden() {
 })();
 function goSetup() {
     try {
+        window.__umitLaunchTok = (window.__umitLaunchTok || 0) + 1;
+        window.__umitLaunchBusy = null;
+    }
+    catch (e) { }
+    try {
         if (window.umitStopAllMedia)
             window.umitStopAllMedia();
     }
@@ -29637,7 +29782,7 @@ function setLd(p) {
     document.getElementById('ldfill').style.width = p + '%';
 }
 function setLdMsg(m) { document.getElementById('ldmsg').textContent = m; }
-function showApp() { document.getElementById('app').style.display = 'flex'; startClock(); chVirtState.cols = 0; requestAnimationFrame(() => chVirtRenderNow(true)); }
+function showApp() { try { document.getElementById('setup').style.display = 'none'; } catch (e) { } document.getElementById('app').style.display = 'flex'; startClock(); chVirtState.cols = 0; requestAnimationFrame(() => chVirtRenderNow(true)); }
 var _spinOn = false, _bufOn = false;
 function updPwLoading() {
     var pw = document.getElementById('pw');
