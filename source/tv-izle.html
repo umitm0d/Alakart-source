@@ -17796,56 +17796,41 @@ function findMatchesInList(items, item, isVodList, pl) {
     }
     return out;
 }
+const libCache = new Map();
+function libLoad(pl, i) {
+    if (pl.demo)
+        return Promise.resolve(null);
+    if (i === actPl)
+        return Promise.resolve({ vod: vodList, series: seriesList });
+    const key = pl.xtream ? JSON.stringify(pl.xtream) : (pl.url || pl._localText);
+    const hit = libCache.get(key);
+    if (hit && Date.now() - hit.t < 600000)
+        return hit.p;
+    const split = chs => chs ? splitEmbedVodFromChannels(chs) : null;
+    const p = (async () => pl.xtream ? xtLoadAll(pl.xtream) : pl.isLocal ? split(pl._localText ? parseM3U(pl._localText) : null) : pl.url ? split(await fetchM3U(pl.url)) : null)()
+        .catch(() => null).then(r => { if (!r) libCache.delete(key); return r; });
+    libCache.set(key, { t: Date.now(), p: p });
+    return p;
+}
 async function searchAllListsFor(item, myToken) {
-    const allMatches = [];
-    const total = pls.length || 1;
-    for (let i = 0; i < pls.length; i++) {
+    const found = pls.map(() => []);
+    let done = 0;
+    const status = document.getElementById('lsStatus');
+    status.textContent = 'Listeleriniz taranıyor...';
+    await Promise.all(pls.map(async (pl, i) => {
+        const r = await libLoad(pl, i);
         if (myToken !== libSearchToken)
             return;
-        const pl = pls[i];
-        document.getElementById('lsStatus').textContent = `"${pl.name}" taranıyor... (${i + 1}/${total})`;
-        document.getElementById('lsProgFill').style.width = Math.round((i / total) * 100) + '%';
-        try {
-            if (pl.demo) {
-                continue;
-            }
-            else if (i === actPl) {
-                allMatches.push(...findMatchesInList(vodList, item, true, pl));
-                allMatches.push(...findMatchesInList(seriesList, item, false, pl));
-            }
-            else if (pl.xtream) {
-                const res = await xtLoadAll(pl.xtream).catch(() => null);
-                if (res) {
-                    allMatches.push(...findMatchesInList(res.vod || [], item, true, pl));
-                    allMatches.push(...findMatchesInList(res.series || [], item, false, pl));
-                }
-            }
-            else if (pl.isLocal) {
-                const txt = pl._localText;
-                const chs = txt ? parseM3U(txt) : null;
-                if (chs) {
-                    const split = splitEmbedVodFromChannels(chs);
-                    allMatches.push(...findMatchesInList(split.vod || [], item, true, pl));
-                    allMatches.push(...findMatchesInList(split.series || [], item, false, pl));
-                }
-            }
-            else if (pl.url) {
-                const chs = await fetchM3U(pl.url).catch(() => null);
-                if (chs) {
-                    const split = splitEmbedVodFromChannels(chs);
-                    allMatches.push(...findMatchesInList(split.vod || [], item, true, pl));
-                    allMatches.push(...findMatchesInList(split.series || [], item, false, pl));
-                }
-            }
-        }
-        catch (e) { }
-    }
+        if (r)
+            found[i] = findMatchesInList(r.vod || [], item, true, pl).concat(findMatchesInList(r.series || [], item, false, pl));
+        document.getElementById('lsProgFill').style.width = Math.round((++done / pls.length) * 100) + '%';
+    }));
     if (myToken !== libSearchToken)
         return;
     document.getElementById('lsProgFill').style.width = '100%';
-    renderLibSearchResults(allMatches, item);
+    renderLibSearchResults(found.flat(), item);
     if (window.umitCsSearchInto)
-        window.umitCsSearchInto(item, document.getElementById('lsResults'), document.getElementById('lsStatus'), () => myToken === libSearchToken && document.getElementById('libSearchModal').classList.contains('show'));
+        window.umitCsSearchInto(item, document.getElementById('lsResults'), status, () => myToken === libSearchToken && document.getElementById('libSearchModal').classList.contains('show'));
 }
 function renderLibSearchResults(matches, item) {
     const statusEl = document.getElementById('lsStatus');
@@ -27013,38 +26998,59 @@ async function voiceActorSearch(name) {
         return (seen[k] = true);
     }).sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0)).slice(0, 60);
     const m = document.getElementById('libSearchModal'), box = document.getElementById('lsResults'), ps = document.getElementById('lsPoster');
+    const status = document.getElementById('lsStatus'), fill = document.getElementById('lsProgFill');
     m.classList.remove('umit-smart-channel-search');
     m.classList.add('show');
     ps.style.display = person.profile_path ? '' : 'none';
     ps.querySelector('img').src = discoverPosterUrl(person.profile_path) || '';
     document.getElementById('lsTitle').textContent = person.name;
-    document.getElementById('lsStatus').textContent = items.length ? items.length + ' dizi ve film bulundu' : 'Dizi veya film bulunamadı';
-    document.getElementById('lsProgFill').style.width = '100%';
-    box.style.display = items.length ? 'flex' : 'none';
+    status.textContent = items.length ? 'Listeleriniz taranıyor...' : 'Dizi veya film bulunamadı';
+    fill.style.width = '0%';
     box.innerHTML = '';
-    items.forEach(c => {
-        const title = c.title || c.name || '', year = +String(c.release_date || c.first_air_date || '').slice(0, 4) || 0;
-        const el = document.createElement('div');
-        el.className = 'ls-result-item umit-actor-item';
-        el.tabIndex = 0;
-        el.innerHTML = (c.poster_path ? `<img loading="lazy" src="${discoverPosterUrl(c.poster_path)}">` : '') +
-            `<div><div class="ls-result-name">${e(title)}</div><div class="ls-result-src">${c.media_type === 'movie' ? 'Film' : 'Dizi'}${year ? ' · ' + year : ''}</div></div>`;
-        el.onclick = () => openDiscoverItem({ title: title, original: c.original_title || c.original_name, year: year, media_type: c.media_type, poster: discoverPosterUrl(c.poster_path) || '' });
-        box.appendChild(el);
-    });
-    if (items.length)
-        setTimeout(() => box.firstChild && box.firstChild.focus(), 100);
+    box.style.display = 'none';
+    const alive = () => token === libSearchToken && m.classList.contains('show');
+    /* başlık -> yapım dizini: her liste öğesine tek bakış */
+    const index = new Map();
+    const targets = items.map(c => ({ title: c.title || c.name || '', original: c.original_title || c.original_name, year: +String(c.release_date || c.first_air_date || '').slice(0, 4) || 0, media_type: c.media_type, poster: discoverPosterUrl(c.poster_path) || '' }));
+    targets.forEach(t => [t.title, t.original].forEach(n => n && cleanTitleParts(n).parts.forEach(k => { if (!index.has(k)) index.set(k, t); })));
+    let done = 0, found = 0;
+    await Promise.all(pls.map(async (pl, i) => {
+        const r = await libLoad(pl, i);
+        if (!alive())
+            return;
+        [[r && r.vod, true], [r && r.series, false]].forEach(([list, isVod]) => (list || []).forEach(it => {
+            const t = cleanTitleParts(it.name).parts.map(k => index.get(k)).find(Boolean);
+            if (!t || found >= 100 || !itemTitleMatches(it.name, t))
+                return;
+            found++;
+            const el = document.createElement('div');
+            el.className = 'ls-result-item umit-actor-item';
+            el.tabIndex = 0;
+            el.innerHTML = (it.poster || t.poster ? `<img loading="lazy" src="${e(it.poster || t.poster)}">` : '') +
+                `<div><div class="ls-result-name">${e(it.name)}</div><div class="ls-result-src">${isVod ? 'Film' : 'Dizi'} · ${e(pl.name)}</div></div>`;
+            el.onclick = () => openLibSearchResult({ item: it, isVod: isVod, plName: pl.name });
+            box.appendChild(el);
+            box.style.display = 'flex';
+            if (found === 1)
+                el.focus();
+        }));
+        fill.style.width = Math.round((++done / pls.length) * 100) + '%';
+        status.textContent = 'Listelerinizde ' + found + ' sonuç';
+    }));
+    if (alive() && window.umitCsSearchInto)
+        window.umitCsSearchInto(targets, box, status, alive);
 }
 window.addEventListener('keydown', function (ev) {
     const a = document.activeElement;
     if (!a || !a.classList || !a.classList.contains('umit-actor-item') || !document.getElementById('libSearchModal').classList.contains('show'))
         return;
     const k = ev.key, c = ev.keyCode;
+    const all = Array.from(document.querySelectorAll('#lsResults .ls-result-item'));
     let next = null;
     if (k === 'ArrowDown' || c === 20)
-        next = a.nextElementSibling || a;
+        next = all[all.indexOf(a) + 1] || a;
     else if (k === 'ArrowUp' || c === 19)
-        next = a.previousElementSibling || a;
+        next = all[all.indexOf(a) - 1] || a;
     else if (k !== 'Enter' && c !== 13 && c !== 23)
         return;
     ev.preventDefault();
@@ -42313,24 +42319,29 @@ function loadRepos(force){
 function providerList(){return hasNative()?native('providers').catch(function(){return [];}):Promise.resolve([]);}
 /* Kütüphane arama penceresine ÜmitStream sonuçlarını ekler */
 window.umitCsSearchInto=function(target,box,status,alive){
-  var q=target.title;
+  var targets=[].concat(target).slice(0,10);
   providerList().then(function(list){
-    if(!alive())return;
+    if(!alive()||!list.length||!targets.length)return;
+    var good={};try{good=JSON.parse(localStorage.getItem('umitCsHits')||'{}');}catch(e){}
+    list=list.slice().sort(function(a,b){return (good[b.name]||0)-(good[a.name]||0);});
+    var jobs=[];targets.forEach(function(t){list.forEach(function(p){jobs.push({a:p.name,t:t});});});
     var wrap=document.createElement('div');wrap.style.cssText='display:flex;flex-direction:column;gap:6px';
-    box.appendChild(wrap);
-    if(!list.length)return;
-    var note=document.createElement('div');note.className='ls-result-src';wrap.appendChild(note);box.style.display='flex';
+    var note=document.createElement('div');note.className='ls-result-src';wrap.appendChild(note);box.appendChild(wrap);box.style.display='flex';
     var i=0,run=0,done=0,found=0,seen={};
-    function upd(){note.textContent=done<list.length?'ÜmitStream aranıyor… ('+done+'/'+list.length+')':'ÜmitStream: '+found+' sonuç';}
-    function next(){while(alive()&&run<3&&i<list.length){(function(a){run++;native('search',{api:a,q:q}).then(function(r){
-      if(!alive())return;
-      (r||[]).forEach(function(it){var k=a+'|'+it.url;if(seen[k]||found>=60||!itemTitleMatches(it.name,target))return;seen[k]=1;found++;
-        var d=document.createElement('div');d.className='ls-result-item';d.tabIndex=0;
-        d.innerHTML=(it.poster?'<img loading="lazy" src="'+esc(it.poster)+'">':'')+'<div><div class="ls-result-name">'+esc(it.name)+'</div><div class="ls-result-src">ÜmitStream · '+esc(a)+'</div></div>';
-        d.onclick=function(){closeLibSearchModal();root.classList.add('on');stack=[];push(viewProviders());push(viewDetail(it));};
-        d.onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();d.click();}};
-        wrap.appendChild(d);});
-    }).catch(function(){}).then(function(){run--;done++;upd();next();});})(list[i++].name);}}
+    function upd(){note.textContent=done<jobs.length?'ÜmitStream aranıyor… %'+Math.floor(done*100/jobs.length)+' · '+found+' sonuç':'ÜmitStream: '+found+' sonuç';}
+    function add(a,it){
+      var k=a+'|'+it.url;if(seen[k]||found>=60)return;seen[k]=1;found++;
+      good[a]=(good[a]||0)+1;try{localStorage.setItem('umitCsHits',JSON.stringify(good));}catch(e){}
+      var d=document.createElement('div');d.className='ls-result-item umit-actor-item';d.tabIndex=0;
+      d.innerHTML=(it.poster?'<img loading="lazy" src="'+esc(it.poster)+'">':'')+'<div><div class="ls-result-name">'+esc(it.name)+'</div><div class="ls-result-src">ÜmitStream · '+esc(a)+'</div></div>';
+      d.onclick=function(){closeLibSearchModal();root.classList.add('on');stack=[];push(viewProviders());push(viewDetail(it));};
+      wrap.appendChild(d);
+    }
+    function next(){while(alive()&&found<60&&run<8&&i<jobs.length){(function(j){run++;
+      var slot=true;function free(){if(!slot)return;slot=false;run--;done++;upd();next();}
+      var to=setTimeout(free,12000); /* yavaş sağlayıcı sırayı tıkamasın; sonucu gelirse yine eklenir */
+      native('search',{api:j.a,q:j.t.title}).then(function(r){if(alive())(r||[]).forEach(function(it){if(itemTitleMatches(it.name,j.t))add(j.a,it);});}).catch(function(){}).then(function(){clearTimeout(to);free();});
+    })(jobs[i++]);}}
     upd();next();
   });
 };
