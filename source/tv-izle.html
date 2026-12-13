@@ -15615,11 +15615,13 @@ function renderVodContinueRow() {
     }
     wrap.style.display = 'block';
     const open = vodContinueRowOpen();
+    const rcF = recent.filter(r => r.kind !== 'ep').length, rcS = recent.length - rcF;
+    const rcSub = [rcF ? rcF + ' film' : '', rcS ? rcS + ' dizi' : '', 'Basılı tut: listeden kaldır'].filter(Boolean).join(' · ');
     const rowHtml = discoverRowHtml('Kaldığın Yerde', recent, discoverRecentCardHtml, 'disc-row-resume');
     const bodyHtml = rowHtml.replace(/<div class="disc-section-h"><h3>[^<]*<\/h3><\/div>/, '');
     wrap.innerHTML = `
     <button type="button" class="continue-row-hd" id="continueRowHd" aria-expanded="${open ? 'true' : 'false'}">
-      <span class="continue-row-hd-t">Kaldığın Yerde <span class="continue-row-count">${recent.length}</span></span>
+      <span class="continue-row-hd-main"><span class="continue-row-hd-t">Kaldığın Yerde <span class="continue-row-count">${recent.length}</span></span><span class="continue-row-sub">${rcSub}</span></span>
       <svg class="continue-row-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
     </button>
     <div class="continue-row-body" id="continueRowBody" style="display:${open ? 'block' : 'none'};">${bodyHtml}</div>`;
@@ -17058,19 +17060,127 @@ function discoverCardHtml(item, idx) {
       <div class="vcard-title">${e(title)}</div>
     </div>`;
 }
+const RC_ICO_LIST = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h10v2H4z"/></svg>';
+const RC_ICO_STREAM = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M5 3h14a2 2 0 012 2v14a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2zm5 5v8l6.5-4z"/></svg>';
+function rcClock(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+    const p = n => String(n).padStart(2, '0');
+    return h ? h + ':' + p(m) + ':' + p(s) : m + ':' + p(s);
+}
+function rcSpan(sec) {
+    const tot = Math.max(1, Math.ceil((sec || 0) / 60));
+    const h = Math.floor(tot / 60), m = tot % 60;
+    if (h && m) return h + ' sa ' + m + ' dk';
+    if (h) return h + ' sa';
+    return m + ' dk';
+}
+function rcAgo(at) {
+    if (!at) return '';
+    const d = Date.now() - at;
+    const m = Math.floor(d / 60000);
+    if (m < 1) return 'az önce';
+    if (m < 60) return m + ' dk önce';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + ' sa önce';
+    const g = Math.floor(h / 24);
+    if (g === 1) return 'Dün';
+    if (g < 7) return g + ' gün önce';
+    if (g < 30) return Math.floor(g / 7) + ' hf önce';
+    try {
+        return new Date(at).toLocaleDateString('tr-TR', { day: 'numeric', month: 'short' });
+    }
+    catch (_) {
+        return g + ' gün önce';
+    }
+}
+function rcSource(rec) {
+    const ids = [String(rec.id || ''), String(rec.seriesId || '')];
+    for (let i = 0; i < ids.length; i++) {
+        if (ids[i].indexOf('cs:') === 0) {
+            const parts = ids[i].split(':');
+            return { cs: true, name: 'ÜmitStream', prov: (parts[1] || '').trim() };
+        }
+    }
+    const name = String(rec.plName || '').trim();
+    let active = false;
+    try {
+        active = !!name && typeof pls !== 'undefined' && typeof actPl === 'number' && !!pls[actPl] && pls[actPl].name === name;
+    }
+    catch (_) { }
+    return { cs: false, name: name, active: active };
+}
+function rcEpParts(rec) {
+    const sn = String(rec.title || '');
+    let nm = String(rec.epName || '');
+    if (sn && nm.indexOf(sn + ' — ') === 0) nm = nm.slice(sn.length + 3);
+    let num = rec.episode ? String(rec.episode) : '';
+    let t = nm;
+    const m = t.match(/^(\d+)\.\s*(.*)$/);
+    if (m) {
+        if (!num) num = m[1];
+        t = m[2];
+    }
+    t = t.trim();
+    const bases = [sn, sn.split(' · ')[0]].filter(Boolean);
+    for (let i = 0; i < bases.length; i++) {
+        if (t.indexOf(bases[i]) === 0) {
+            t = t.slice(bases[i].length).trim();
+            break;
+        }
+    }
+    const m2 = t.match(/^(\d+)\.?\s*(?:Bölüm|Bolum|Ep(?:isode)?)\.?\s*(.*)$/i);
+    if (m2) {
+        if (!num) num = m2[1];
+        t = m2[2].replace(/^[-–—:·\s]+/, '');
+    }
+    if (t === sn) t = '';
+    return { season: rec.season ? String(rec.season) : '', ep: num, title: t };
+}
 function discoverRecentCardHtml(rec, idx) {
-    const pct = rec.duration ? Math.min(100, Math.round(rec.time / rec.duration * 100)) : 0;
     const isSeries = rec.kind === 'ep';
+    const dur = rec.duration || 0;
+    const pct = dur ? Math.max(1, Math.min(99, Math.round(rec.time / dur * 100))) : 0;
+    const left = dur ? Math.max(0, dur - rec.time) : 0;
+    const src = rcSource(rec);
+    let pill = '', sub = '';
+    if (isSeries) {
+        const p = rcEpParts(rec);
+        pill = p.season && p.ep ? 'S' + p.season + ' · B' + p.ep : p.ep ? 'Bölüm ' + p.ep : p.season ? 'Sezon ' + p.season : 'Dizi';
+        sub = p.title;
+    }
+    else {
+        pill = dur ? rcSpan(dur) : 'Film';
+    }
+    const srcLabel = src.cs ? 'ÜmitStream' + (src.prov ? ' · ' + src.prov : '') : (src.name || 'Liste bilinmiyor');
+    const srcHtml = src.cs
+        ? `<span class="rc-chip cs">${RC_ICO_STREAM}<b>ÜmitStream</b>${src.prov ? `<em class="rc-prov">${e(src.prov)}</em>` : ''}</span>`
+        : `<span class="rc-chip pl">${RC_ICO_LIST}${src.active ? '<span class="rc-dot"></span>' : ''}<b>${e(src.name || 'Liste bilinmiyor')}</b></span>`;
+    const nums = pct > 0
+        ? `<b>%${pct}</b><span>${rcSpan(left)} kaldı</span>`
+        : `<b>Başladı</b><span>${rcClock(rec.time)} izlendi</span>`;
+    const ago = rcAgo(rec.at);
+    const aria = [rec.title || '', isSeries ? pill : 'Film', srcLabel, pct ? '%' + pct + ' izlendi' : '', 'devam etmek için seç'].filter(Boolean).join(', ');
     return `
-    <div class="vcard" tabindex="0" role="button" data-recent-idx="${idx}">
-      <div class="vcard-poster">
-        <div class="vcard-poster-inner">${rec.poster ? `<img src="${e(rec.poster)}" loading="lazy" decoding="async" draggable="false">` : `<div class="vcard-noposter">${isSeries ? SVG_TV : SVG_FILM}</div>`}</div>
-        <div class="vcard-play-badge"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></div>
-        <div class="vcard-typebadge ${isSeries ? 'tb-series' : 'tb-vod'}" style="display:flex;">${isSeries ? 'Dizi' : 'Film'}</div>
-        ${pct > 0 ? `<div class="vcard-resume"><div class="vcard-resume-fill" style="width:${pct}%"></div></div>
-        <div class="vcard-resume-tag">${SVG_PLAY_SM}%${pct}</div>` : ''}
+    <div class="rc ${isSeries ? 'is-series' : 'is-film'}${src.cs ? ' is-cs' : ''}" tabindex="0" role="link" data-recent-idx="${idx}" aria-label="${e(aria)}">
+      <div class="rc-poster">
+        ${rec.poster ? `<img src="${e(rec.poster)}" loading="lazy" decoding="async" draggable="false" alt="">` : `<div class="rc-noposter">${isSeries ? SVG_TV : SVG_FILM}</div>`}
+        <span class="rc-type">${isSeries ? 'Dizi' : 'Film'}</span>
+        <span class="rc-play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
       </div>
-      <div class="vcard-title">${e(rec.title)}</div>
+      <div class="rc-info">
+        <div class="rc-title">${e(rec.title || '')}</div>
+        <div class="rc-meta"><span class="rc-n">${e(pill)}</span>${sub ? `<span class="rc-t">${e(sub)}</span>` : ''}</div>
+        <div class="rc-src">${srcHtml}</div>
+        <div class="rc-prog">
+          <div class="rc-track"><i style="width:${pct || 6}%"></i></div>
+          <div class="rc-nums">${nums}</div>
+        </div>
+        <div class="rc-foot">
+          <span class="rc-cta">${SVG_PLAY_SM}<span>Devam et · ${rcClock(rec.time)}</span></span>
+          ${ago ? `<span class="rc-ago">${e(ago)}</span>` : ''}
+        </div>
+      </div>
     </div>`;
 }
 function discoverRowHtml(sectionTitle, items, cardFn, rowClass) {
@@ -17191,7 +17301,7 @@ document.addEventListener('focusin', (ev) => {
     const t = ev.target;
     if (!t || !t.closest)
         return;
-    const card = t.closest('.disc-row .vcard');
+    const card = t.closest('.disc-row .vcard, .disc-row .rc');
     document.querySelectorAll('.disc-section.has-focus').forEach(s => {
         if (!card || !s.contains(card))
             s.classList.remove('has-focus');
@@ -17210,7 +17320,7 @@ document.addEventListener('focusin', (ev) => {
         pos.className = 'disc-pos';
         h.appendChild(pos);
     }
-    const cards = row.querySelectorAll('.vcard');
+    const cards = row.querySelectorAll('.vcard, .rc');
     pos.textContent = (Array.prototype.indexOf.call(cards, card) + 1) + ' / ' + cards.length;
     sec.classList.add('has-focus');
 }, true);
@@ -18891,7 +19001,7 @@ function _dmFlipFly(fromEl, fromRect, toRect, srcUrl, hideEl, onDone, hideEl2) {
 function flyPosterIntoModal(originCardEl) {
     if (!originCardEl)
         return;
-    const originPoster = originCardEl.querySelector('.vcard-poster');
+    const originPoster = originCardEl.querySelector('.vcard-poster, .rc-poster');
     const dmPosterBox = document.querySelector('#detailModal .dm-poster');
     const dm = document.getElementById('detailModal');
     const fail = () => {
@@ -18924,7 +19034,7 @@ function flyPosterBackToOrigin(originCardEl, onDone) {
     const fromRect = dmPosterBox.getBoundingClientRect();
     if (fromRect.width < 2 || fromRect.height < 2)
         return false;
-    const originPoster = originCardEl.querySelector('.vcard-poster');
+    const originPoster = originCardEl.querySelector('.vcard-poster, .rc-poster');
     if (!originPoster)
         return false;
     const toRect = originPoster.getBoundingClientRect();
@@ -38147,7 +38257,7 @@ if(Date.now()-lastPtr<700)return;show(b);},true);document.addEventListener('focu
 
 <style id="umit-focus-fix-v1">#vodview .disc-row,#vodview .disc-row.disc-row-resume,#vodContinueRow .disc-row.disc-row-resume{padding-top:38px!important;padding-bottom:54px!important}#vodview .disc-row .vcard-title{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.25}#vodview .disc-row .vcard,#vodview .disc-row.disc-row-resume .vcard{scroll-margin:44px 32px 60px!important}#discoverview .disc-section{position:relative;z-index:7} #vodview #vodgrid{padding-top:30px}#vodview #vodgrid .vcard{overflow:visible;transition:transform .16s ease,opacity .16s ease}#vodview #vodgrid .vcard-title{transition:color .12s}#vodview #vodgrid .vcard:focus,#vodview #vodgrid .vcard:focus-visible,html.tv-device.tvx-focusfx #vodview #vodgrid .vcard:focus{outline:none!important;box-shadow:none!important;animation:none!important;transform:scale(1.12) translateY(-5px);z-index:5;will-change:transform;transition:transform .16s ease,opacity .16s ease!important}#vodview #vodgrid .vcard:focus .vcard-poster,#vodview #vodgrid .vcard:focus-visible .vcard-poster{border-color:var(--acc);box-shadow:0 0 0 4px var(--acc),0 22px 46px rgba(0,0,0,.7),0 0 32px var(--bord2)}#vodview #vodgrid .vcard:focus .vcard-title,#vodview #vodgrid .vcard:focus-visible .vcard-title{color:#fff}@media (prefers-reduced-motion:reduce){#vodview #vodgrid .vcard,#vodview #vodgrid .vcard:focus{transition:none!important}}</style>
 <script id="umit-focus-fix-v1-js">(function(){if(window.__umitFocusFixV1)return;window.__umitFocusFixV1=true;function fit(card){try{var wrap=document.getElementById('vodgrid-wrap');if(!wrap||!wrap.contains(card))return;var sec=card.closest('.disc-section');if(!sec)return;var wr=wrap.getBoundingClientRect(),sr=sec.getBoundingClientRect(),cr=card.getBoundingClientRect();var padB=18,padT=10,d=0;if(sr.height+padT+padB>wr.height){if(cr.top<wr.top+padT)d=cr.top-(wr.top+padT);else if(cr.bottom>wr.bottom-padB)d=cr.bottom-(wr.bottom-padB);}else if(sr.top<wr.top+padT)d=sr.top-(wr.top+padT);else if(sr.bottom>wr.bottom-padB)d=sr.bottom-(wr.bottom-padB);if(d)wrap.scrollTop+=d;}catch(_){}}
-document.addEventListener('focusin',function(ev){var t=ev.target,card=t&&t.closest?t.closest('#discoverview .disc-row .vcard'):null;if(!card)return;fit(card);requestAnimationFrame(function(){if(document.activeElement===card)fit(card);});},true);})();</script>
+document.addEventListener('focusin',function(ev){var t=ev.target,card=t&&t.closest?t.closest('#discoverview .disc-row .vcard, #discoverview .disc-row .rc'):null;if(!card)return;fit(card);requestAnimationFrame(function(){if(document.activeElement===card)fit(card);});},true);})();</script>
 
 <style id="umit-mobile-topbar-fix-v1">@media (max-width:600px) and (min-height:601px){html:not(.tv-device) #topbar .tb-src{flex-wrap:nowrap;white-space:nowrap;min-width:0;flex:0 1 auto;max-width:36vw}html:not(.tv-device) #topbar .tb-src #srcnm{min-width:0;flex:1 1 auto}html:not(.tv-device) #topbar #srcconn{white-space:nowrap;flex:0 0 auto;font-size:.8em;line-height:1.2;padding:.15em .4em}html:not(.tv-device) #topbar .pl-switch,html:not(.tv-device) #topbar #plsRefresh{flex:0 0 auto}html:not(.tv-device) #topbar #tb-settingsbtn{flex:0 0 auto;margin-left:auto}html:not(.tv-device) #topbar #tb-settingsbtn span{display:none!important}html:not(.tv-device) #topbar #tb-settingsbtn svg{width:1.5em;height:1.5em}html:not(.tv-device) #topbar #mmtabs #whatBtn span{display:none!important}html:not(.tv-device) #topbar #mmtabs #whatBtn svg{width:1.45em;height:1.45em}}</style>
 
@@ -44212,3 +44322,89 @@ html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#
 html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-nav:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-cast-item:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-abtn:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-sim:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-pill:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-ib:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-card:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-markall:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-more:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .dm-close:focus,html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sd-back:focus{outline:0!important;transform:none!important;border-color:var(--acc3)!important;box-shadow:0 0 0 3px var(--acc3),0 0 0 6px rgba(0,0,0,.65)!important;position:relative!important;z-index:4!important}
 html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) .sv-nav:focus{background:var(--acc)!important;color:var(--on-acc,#111)!important}
 </style>
+<style id="umit-continue-v2">
+/* ÜmitTV — "Kaldığın Yerde" v2: kaynak etiketli, detaylı, kırpılmayan net kumanda odağı. Renkler seçili temadan (--acc, --bg*, --text*) gelir. */
+html #vodview .continue-row-hd-main{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0;text-align:left}
+html #vodview .continue-row-sub{font-size:.7rem;font-weight:600;line-height:1.25;color:var(--text2)}
+html #vodview #vodContinueRow .continue-row-hd{align-items:center;gap:12px}
+
+/* satır: odak halkası ve parıltı için her yönde pay bırak (kırpma yok) */
+html #vodview .disc-row.disc-row-resume{--rc-w:min(300px,82vw);--rc-pw:88px;--rc-pad:26px;gap:14px!important;padding:30px var(--rc-pad) 32px!important;scroll-padding-left:var(--rc-pad)!important;scroll-padding-right:var(--rc-pad)!important;align-items:stretch}
+html #vodview #vodContinueRow .continue-row-body{padding-bottom:2px}
+
+/* kart */
+html #vodview .disc-row.disc-row-resume .rc{position:relative;flex:0 0 var(--rc-w);width:var(--rc-w);box-sizing:border-box;display:flex;align-items:stretch;gap:12px;padding:10px;margin:0;border-radius:20px;color:var(--text);cursor:pointer;outline:none!important;overflow:visible;
+ background:linear-gradient(150deg,color-mix(in srgb,var(--acc) 12%,var(--bg3)) 0%,var(--bg2) 78%);
+ border:1px solid color-mix(in srgb,var(--acc) 24%,transparent);box-shadow:var(--sh);
+ scroll-margin-left:var(--rc-pad);scroll-margin-right:var(--rc-pad);
+ transition:transform .16s ease,box-shadow .16s ease,border-color .16s ease,opacity .16s ease;
+ -webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+html #vodview .disc-row.disc-row-resume .rc *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+
+/* afiş */
+html #vodview .rc-poster{position:relative;flex:0 0 var(--rc-pw);width:var(--rc-pw);align-self:stretch;min-height:128px;border-radius:14px;overflow:hidden;background:var(--bg4);isolation:isolate;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--text) 10%,transparent)}
+html #vodview .rc-poster img{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:cover;display:block;pointer-events:none;-webkit-user-drag:none}
+html #vodview .rc-poster::after{content:'';position:absolute;top:0;right:0;bottom:0;left:0;z-index:1;pointer-events:none;background:linear-gradient(180deg,rgba(0,0,0,.4),transparent 36%,transparent 62%,rgba(0,0,0,.5))}
+html #vodview .rc-noposter{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:center;color:var(--text3)}
+html #vodview .rc-noposter svg{width:34px;height:34px}
+html #vodview .rc-type{position:absolute;top:7px;left:7px;z-index:3;padding:3px 8px;border-radius:999px;font-size:.6rem;font-weight:800;letter-spacing:.2px;line-height:1.2;background:var(--acc);color:var(--fc-on,var(--on-acc,#111))}
+html #vodview .rc.is-series .rc-type{background:rgba(10,8,0,.74);color:#fff;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--acc) 65%,transparent)}
+html #vodview .rc-play{position:absolute;left:50%;top:50%;z-index:3;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--acc);color:var(--fc-on,var(--on-acc,#111));box-shadow:0 6px 16px rgba(0,0,0,.45);opacity:0;transform:scale(.7);transition:opacity .14s ease,transform .14s ease}
+html #vodview .rc-play svg{width:18px;height:18px;margin-left:2px}
+
+/* bilgi sütunu */
+html #vodview .rc-info{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;justify-content:space-between;gap:6px;padding:2px 2px 0 0}
+html #vodview .rc-title{font-size:.92rem;font-weight:800;line-height:1.2;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+html #vodview .rc-meta{display:flex;align-items:center;gap:6px;min-width:0;font-size:.7rem;font-weight:700;color:var(--text2)}
+html #vodview .rc-n{flex:none;padding:2px 7px;border-radius:7px;white-space:nowrap;font-weight:800;background:color-mix(in srgb,var(--acc) 18%,transparent);color:var(--acc2)}
+html #vodview .rc-t{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+html #vodview .rc-src{display:flex;min-width:0}
+html #vodview .rc-chip{display:inline-flex;align-items:center;gap:5px;max-width:100%;min-width:0;box-sizing:border-box;padding:3px 9px 3px 7px;border-radius:999px;font-size:.66rem;font-weight:800;line-height:1.2;white-space:nowrap}
+html #vodview .rc-chip svg{width:12px;height:12px;flex:none}
+html #vodview .rc-chip b{font-weight:800;min-width:0;overflow:hidden;text-overflow:ellipsis}
+html #vodview .rc-chip.pl{background:color-mix(in srgb,var(--text) 8%,transparent);color:var(--text);border:1px solid color-mix(in srgb,var(--text) 16%,transparent)}
+html #vodview .rc-chip.cs{background:linear-gradient(135deg,var(--acc),var(--acc2));color:var(--fc-on,var(--on-acc,#111))}
+html #vodview .rc-chip.cs b{flex:none;overflow:visible}
+html #vodview .rc-prov{font-style:normal;font-weight:700;min-width:0;overflow:hidden;text-overflow:ellipsis;opacity:.88}
+html #vodview .rc-prov::before{content:'· ';opacity:.7}
+html #vodview .rc-dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--green);box-shadow:0 0 6px var(--green)}
+
+/* ilerleme */
+html #vodview .rc-prog{display:flex;flex-direction:column;gap:4px}
+html #vodview .rc-track{height:6px;border-radius:6px;overflow:hidden;background:color-mix(in srgb,var(--text) 16%,transparent)}
+html #vodview .rc-track i{display:block;height:100%;border-radius:6px;background:linear-gradient(90deg,var(--acc),var(--acc2))}
+html #vodview .rc-nums{display:flex;justify-content:space-between;gap:8px;font-size:.68rem;font-weight:700;color:var(--text2)}
+html #vodview .rc-nums b{font-weight:800;color:var(--acc2)}
+html #vodview .rc-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+html #vodview .rc-cta{display:inline-flex;align-items:center;gap:5px;min-width:0;padding:4px 10px 4px 8px;border-radius:999px;font-size:.7rem;font-weight:800;white-space:nowrap;overflow:hidden;color:var(--acc2);background:color-mix(in srgb,var(--acc) 14%,transparent);border:1px solid color-mix(in srgb,var(--acc) 35%,transparent)}
+html #vodview .rc-cta svg{width:11px;height:11px;flex:none}
+html #vodview .rc-cta span{overflow:hidden;text-overflow:ellipsis}
+html #vodview .rc-ago{flex:none;font-size:.66rem;font-weight:700;color:var(--text2);white-space:nowrap}
+
+/* kumanda odağı: dolgu halkası + yumuşak parıltı (kavisli, eski WebView'da da doğru) */
+html #vodview .disc-row.disc-row-resume .rc:focus,html #vodview .disc-row.disc-row-resume .rc:focus-visible,html #vodview .disc-row.disc-row-resume .rc.kbd-hi{
+ z-index:6;opacity:1!important;transform:translateY(-3px) scale(1.03)!important;border-color:var(--acc);
+ background:linear-gradient(150deg,color-mix(in srgb,var(--acc) 30%,var(--bg3)) 0%,color-mix(in srgb,var(--acc) 9%,var(--bg2)) 82%);
+ box-shadow:0 0 0 3px var(--bg1),0 0 0 6px var(--acc),0 0 16px 4px color-mix(in srgb,var(--acc) 45%,transparent),0 14px 26px rgba(0,0,0,.45)!important}
+html #vodview .disc-row.disc-row-resume .rc:focus .rc-play,html #vodview .disc-row.disc-row-resume .rc:hover .rc-play{opacity:1;transform:scale(1)}
+html #vodview .disc-row.disc-row-resume .rc:focus .rc-cta,html #vodview .disc-row.disc-row-resume .rc.kbd-hi .rc-cta{background:var(--acc);border-color:var(--acc);color:var(--fc-on,var(--on-acc,#111))}
+html #vodview .disc-row.disc-row-resume:focus-within .rc:not(:focus){opacity:.72}
+html #vodview .disc-row.disc-row-resume .rc:active{transform:scale(.98)}
+
+/* TV / büyük ekran */
+@media(min-width:900px){html #vodview .disc-row.disc-row-resume{--rc-w:370px;--rc-pw:112px}
+ html #vodview .rc-title{font-size:1.04rem}html #vodview .rc-meta,html #vodview .rc-nums{font-size:.78rem}html #vodview .rc-chip{font-size:.74rem}html #vodview .rc-chip svg{width:14px;height:14px}html #vodview .rc-cta{font-size:.8rem}html #vodview .rc-ago{font-size:.74rem}html #vodview .rc-type{font-size:.68rem}}
+html.tv-device #vodview .disc-row.disc-row-resume{--rc-w:370px;--rc-pw:112px}
+
+/* hafif mod / TV: geçişleri ve geniş parıltıyı kapat */
+html.tv-device #vodview .disc-row.disc-row-resume .rc,html.perf-lite #vodview .disc-row.disc-row-resume .rc,html.umit-lite #vodview .disc-row.disc-row-resume .rc,html.umit-lowend-tv #vodview .disc-row.disc-row-resume .rc{transition:none}
+html.perf-lite #vodview .disc-row.disc-row-resume .rc:focus,html.umit-lite #vodview .disc-row.disc-row-resume .rc:focus,html.umit-lowend-tv #vodview .disc-row.disc-row-resume .rc:focus{box-shadow:0 0 0 3px var(--bg1),0 0 0 6px var(--acc)!important}
+@media (prefers-reduced-motion:reduce){html #vodview .disc-row.disc-row-resume .rc,html #vodview .rc-play{transition:none}}
+
+</style>
+<script id="umit-continue-v2-js">(function(){if(window.__umitRcFit)return;window.__umitRcFit=true;
+document.addEventListener('focusin',function(ev){var t=ev.target;if(!t||!t.closest)return;var c=t.closest('.disc-row-resume .rc');if(!c)return;var row=c.parentElement;if(!row)return;
+requestAnimationFrame(function(){try{if(document.activeElement!==c)return;var rr=row.getBoundingClientRect(),cr=c.getBoundingClientRect(),pad=26,d=0;
+if(cr.left<rr.left+pad)d=cr.left-(rr.left+pad);else if(cr.right>rr.right-pad)d=cr.right-(rr.right-pad);
+if(d)row.scrollLeft+=d;}catch(_){}});},true);})();
+</script>
