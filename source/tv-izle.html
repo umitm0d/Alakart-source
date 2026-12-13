@@ -26403,6 +26403,13 @@ function voiceHandleCommand(rawText, opts) {
     if (window.__umitVoiceCapture && window.__umitVoiceCapture(rawText))
         return;
     {
+        const o = text.match(/^(?:oyuncu|aktör|aktris)\s+(.+?)(?:\s+(?:ara|bul))?$/) || text.match(/^(.+?)\s+(?:(?:dizi\s*(?:ve\s*)?)?film(?:leri)?(?:ni)?|dizileri(?:ni)?|oynadığı\s+(?:dizi|film)\S*(?:\s+ve\s+(?:dizi|film)\S*)?)(?:\s+(?:ara|bul|göster|aç))?$/);
+        if (o && /(leri|oynadığı|^oyuncu|^aktör|^aktris)/.test(text)) {
+            voiceActorSearch(o[1].replace(/['’]?(n?[ıiuü]n)$/, m => m.indexOf("'") >= 0 || m.indexOf('’') >= 0 ? '' : m).trim());
+            return;
+        }
+    }
+    {
         const s = text.match(/^(.+?)\s+(?:dizisi(?:ni)?|filmi(?:ni)?)(?:\s+(?:ara|bul|aç|ac|izle))?$/) || text.match(/^(?:dizi|film)\s+(?:ara|bul)\s+(.+)$/) || text.match(/^(.+?)\s+(?:dizi\s+ara|film\s+ara|ara|bul)$/);
         if (s) {
             openDiscoverItem({ title: s[1].trim(), poster: '' });
@@ -26968,12 +26975,96 @@ function voiceSetSub(t) {
     }
     catch (_) { }
 }
+/* Sesli oyuncu araması (TMDB) */
+function actorKey(s) { return normTitleForMatch(s).replace(/ı/g, 'i').replace(/(.)\1+/g, '$1').replace(/ /g, ''); }
+async function findActor(name) {
+    const q = String(name || '').trim(), tries = [q];
+    if (q.indexOf(' ') < 0)
+        for (let i = 3; i <= q.length - 3; i++)
+            tries.push(q.slice(0, i) + ' ' + q.slice(i));
+    const want = actorKey(q);
+    if (want.length < 5)
+        return null;
+    for (const t of tries) {
+        const list = await tmdbGetJSON('search/person?include_adult=false&query=' + encodeURIComponent(t)).catch(() => []);
+        const hit = list.filter(p => !p.adult && (actorKey(p.name) === want || (want.length > 6 && actorKey(p.name).startsWith(want))))
+            .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))[0];
+        if (hit)
+            return hit;
+    }
+    return null;
+}
+async function voiceActorSearch(name) {
+    const person = await findActor(name).catch(() => null);
+    if (!person) {
+        toast('Oyuncu bulunamadı: "' + name + '"', 'warn');
+        return;
+    }
+    const token = ++libSearchToken;
+    const d = await tmdbFetch(`https://api.themoviedb.org/3/person/${person.id}/combined_credits?api_key=${TMDB_API_KEY}&language=tr-TR`).catch(() => null);
+    if (token !== libSearchToken)
+        return;
+    const seen = {};
+    const items = ((d && d.cast) || []).filter(c => {
+        const k = c.media_type + c.id;
+        /* sohbet/haber/yarışma programlarını ve "kendisi" rollerini ele */
+        if (seen[k] || c.adult || (c.genre_ids || []).some(g => g === 10767 || g === 10763 || g === 10764 || g === 99) || /^(self|himself|herself|kendisi)/i.test(c.character || ''))
+            return false;
+        return (seen[k] = true);
+    }).sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0)).slice(0, 60);
+    const m = document.getElementById('libSearchModal'), box = document.getElementById('lsResults'), ps = document.getElementById('lsPoster');
+    m.classList.remove('umit-smart-channel-search');
+    m.classList.add('show');
+    ps.style.display = person.profile_path ? '' : 'none';
+    ps.querySelector('img').src = discoverPosterUrl(person.profile_path) || '';
+    document.getElementById('lsTitle').textContent = person.name;
+    document.getElementById('lsStatus').textContent = items.length ? items.length + ' dizi ve film bulundu' : 'Dizi veya film bulunamadı';
+    document.getElementById('lsProgFill').style.width = '100%';
+    box.style.display = items.length ? 'flex' : 'none';
+    box.innerHTML = '';
+    items.forEach(c => {
+        const title = c.title || c.name || '', year = +String(c.release_date || c.first_air_date || '').slice(0, 4) || 0;
+        const el = document.createElement('div');
+        el.className = 'ls-result-item umit-actor-item';
+        el.tabIndex = 0;
+        el.innerHTML = (c.poster_path ? `<img loading="lazy" src="${discoverPosterUrl(c.poster_path)}">` : '') +
+            `<div><div class="ls-result-name">${e(title)}</div><div class="ls-result-src">${c.media_type === 'movie' ? 'Film' : 'Dizi'}${year ? ' · ' + year : ''}</div></div>`;
+        el.onclick = () => openDiscoverItem({ title: title, original: c.original_title || c.original_name, year: year, media_type: c.media_type, poster: discoverPosterUrl(c.poster_path) || '' });
+        box.appendChild(el);
+    });
+    if (items.length)
+        setTimeout(() => box.firstChild && box.firstChild.focus(), 100);
+}
+window.addEventListener('keydown', function (ev) {
+    const a = document.activeElement;
+    if (!a || !a.classList || !a.classList.contains('umit-actor-item') || !document.getElementById('libSearchModal').classList.contains('show'))
+        return;
+    const k = ev.key, c = ev.keyCode;
+    let next = null;
+    if (k === 'ArrowDown' || c === 20)
+        next = a.nextElementSibling || a;
+    else if (k === 'ArrowUp' || c === 19)
+        next = a.previousElementSibling || a;
+    else if (k !== 'Enter' && c !== 13 && c !== 23)
+        return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (next) {
+        next.focus();
+        next.scrollIntoView({ block: 'nearest' });
+    }
+    else if (!ev.repeat)
+        a.click();
+}, true);
 function voiceRunAlts(alts) {
     for (let i = 0; i < alts.length; i++) {
         if (voiceHandleCommand(alts[i], { silent: true }) !== false)
             return true;
     }
-    toast('Komut anlaşılamadı: "' + (alts[0] || '') + '"', 'warn');
+    if (alts[0]) {
+        voiceActorSearch(alts[0]);
+        return true;
+    }
     return false;
 }
 function voiceStartRec() {
@@ -42307,7 +42398,7 @@ function bulkInstall(list,btnText,done){
 function voiceSearchCs(input,go){
   if(typeof toggleVoiceCommand!=='function'){T('Sesli komut desteklenmiyor','err');return;}
   var until=Date.now()+30000;
-  window.__umitVoiceCapture=function(t){window.__umitVoiceCapture=null;if(Date.now()>until||!input.isConnected||!root.classList.contains('on'))return false;
+  window.__umitVoiceCapture=function(t){window.__umitVoiceCapture=null;if(Date.now()>until||!input.isConnected||!root.classList.contains('on')||/(filmleri|dizileri|oynadığı|^oyuncu )/i.test(t))return false;
     input.value=String(t).replace(/\s*(dizisini|filmini|dizisi|filmi)?\s*(ara|bul)$/i,'').trim();go();return true;};
   toggleVoiceCommand();
 }
