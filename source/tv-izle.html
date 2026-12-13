@@ -16477,7 +16477,7 @@ function acRenderGrid() {
             return;
         closeActorModal();
         closeDetailModal();
-        setTimeout(() => openDiscoverItem({ title: r.title, media_type: r.type, poster: r.poster }), 360);
+        setTimeout(() => openDiscoverItem({ title: r.title, original: r.original, year: r.year, media_type: r.type, poster: r.poster }), 360);
     };
     grid.querySelectorAll('.sv-sim').forEach(el => {
         el.onclick = () => go(el);
@@ -16513,7 +16513,7 @@ function svRenderSimilar() {
         if (!r)
             return;
         closeDetailModal();
-        setTimeout(() => openDiscoverItem({ title: r.title, media_type: r.media_type, poster: r.poster }), 340);
+        setTimeout(() => openDiscoverItem({ title: r.title, original: r.original, year: r.year, media_type: r.media_type, poster: r.poster }), 340);
     };
     box.querySelectorAll('.sv-sim').forEach(el => {
         el.onclick = () => open(el);
@@ -17465,7 +17465,7 @@ document.getElementById('discoverview').addEventListener('click', (ev) => {
         if (!item)
             return;
         const poster = discoverPosterUrl(item.poster_path);
-        openDiscoverItem({ title: item.title || item.name || '', media_type: type, poster: poster || '' }, heroSlide);
+        openDiscoverItem({ title: item.title || item.name || '', original: item.original || item.originalTitle, year: item.year, media_type: type, poster: poster || '' }, heroSlide);
         return;
     }
     const recentCard = ev.target.closest('[data-recent-idx]');
@@ -17487,7 +17487,7 @@ document.getElementById('discoverview').addEventListener('click', (ev) => {
     if (!item)
         return;
     const poster = discoverPosterUrl(item.poster_path);
-    openDiscoverItem({ title: item.title || item.name || '', media_type: type, poster: poster || '' }, card);
+    openDiscoverItem({ title: item.title || item.name || '', original: item.original || item.originalTitle, year: item.year, media_type: type, poster: poster || '' }, card);
 }); /* v18.1: Kaldığın Yerde eşleştirme — liste sırası/ID cihazlar arasında farklı olabilir (m3u_embed_<index>). Sıra: id → url → isim. */
 function umitNormTitle(t) {
     try {
@@ -17760,16 +17760,37 @@ function normTitleForMatch(s) {
         .replace(/[^a-z0-9ığşçöü ]/gi, ' ')
         .replace(/\s+/g, ' ').trim();
 }
-function titlesMatch(a, b) {
-    const na = normTitleForMatch(a), nb = normTitleForMatch(b);
-    if (!na || !nb)
-        return false;
-    return na === nb || na.includes(nb) || nb.includes(na);
+function cleanTitleParts(s) {
+    const raw = String(s || '');
+    const ym = raw.match(/\b(19|20)\d\d\b(?=\s*[)\]]?\s*$)|[(\[]\s*((19|20)\d\d)\s*[)\]]/);
+    const year = ym ? +(ym[2] || ym[0]) : 0;
+    const base = raw.replace(/[\[(][^\])]*[\])]/g, ' ').replace(/^\s*(TR|EN|DE|4K|FHD|HD)\s*[|:\-]\s*/i, '');
+    const parts = [base].concat(base.split(/\s[\-–|\/]\s|\|/)).map(p => {
+        let t = ' ' + normTitleForMatch(p) + ' ';
+        t = t.replace(/ (türkçe|turkce|dublaj|dublajlı|altyazılı|altyazili|altyazı|full|izle|4k|uhd|fhd|hd|sd|1080p|720p|hevc|x265)(?= )/g, '')
+            .replace(/ (s\d{1,2}( ?e\d{1,3})?|\d{1,2} ?sezon( \d{1,3} ?bölüm)?)(?= )/g, '').trim();
+        if (year && t !== String(year))
+            t = t.replace(new RegExp(' ' + year + '$'), '');
+        return t.replace(/ /g, ' ').trim();
+    }).filter(Boolean);
+    return { year: year, parts: parts };
 }
-function findMatchesInList(items, title, isVodList, pl) {
+/* Tam eşleşme. loose=true (sesli arama): söylenen kelimeler adın başında tam kelime olarak geçsin */
+function titlesMatch(a, b, loose, year) {
+    const x = cleanTitleParts(a), y = cleanTitleParts(b);
+    const wanted = +year || y.year;
+    if (x.year && wanted && Math.abs(x.year - wanted) > 1)
+        return false;
+    return x.parts.some(p => y.parts.some(q => p === q || (loose && q.length > 2 && p.startsWith(q + ' '))));
+}
+function itemTitleMatches(name, item) {
+    const loose = !item.media_type && !item.poster;
+    return [item.title, item.originalTitle || item.original].some(t => t && titlesMatch(name, t, loose, item.year));
+}
+function findMatchesInList(items, item, isVodList, pl) {
     const out = [];
     for (const it of items) {
-        if (titlesMatch(it.name, title)) {
+        if (itemTitleMatches(it.name, item)) {
             out.push({ item: it, isVod: isVodList, plName: pl.name });
         }
     }
@@ -17789,14 +17810,14 @@ async function searchAllListsFor(item, myToken) {
                 continue;
             }
             else if (i === actPl) {
-                allMatches.push(...findMatchesInList(vodList, item.title, true, pl));
-                allMatches.push(...findMatchesInList(seriesList, item.title, false, pl));
+                allMatches.push(...findMatchesInList(vodList, item, true, pl));
+                allMatches.push(...findMatchesInList(seriesList, item, false, pl));
             }
             else if (pl.xtream) {
                 const res = await xtLoadAll(pl.xtream).catch(() => null);
                 if (res) {
-                    allMatches.push(...findMatchesInList(res.vod || [], item.title, true, pl));
-                    allMatches.push(...findMatchesInList(res.series || [], item.title, false, pl));
+                    allMatches.push(...findMatchesInList(res.vod || [], item, true, pl));
+                    allMatches.push(...findMatchesInList(res.series || [], item, false, pl));
                 }
             }
             else if (pl.isLocal) {
@@ -17804,16 +17825,16 @@ async function searchAllListsFor(item, myToken) {
                 const chs = txt ? parseM3U(txt) : null;
                 if (chs) {
                     const split = splitEmbedVodFromChannels(chs);
-                    allMatches.push(...findMatchesInList(split.vod || [], item.title, true, pl));
-                    allMatches.push(...findMatchesInList(split.series || [], item.title, false, pl));
+                    allMatches.push(...findMatchesInList(split.vod || [], item, true, pl));
+                    allMatches.push(...findMatchesInList(split.series || [], item, false, pl));
                 }
             }
             else if (pl.url) {
                 const chs = await fetchM3U(pl.url).catch(() => null);
                 if (chs) {
                     const split = splitEmbedVodFromChannels(chs);
-                    allMatches.push(...findMatchesInList(split.vod || [], item.title, true, pl));
-                    allMatches.push(...findMatchesInList(split.series || [], item.title, false, pl));
+                    allMatches.push(...findMatchesInList(split.vod || [], item, true, pl));
+                    allMatches.push(...findMatchesInList(split.series || [], item, false, pl));
                 }
             }
         }
@@ -17824,7 +17845,7 @@ async function searchAllListsFor(item, myToken) {
     document.getElementById('lsProgFill').style.width = '100%';
     renderLibSearchResults(allMatches, item);
     if (window.umitCsSearchInto)
-        window.umitCsSearchInto(item.title, document.getElementById('lsResults'), document.getElementById('lsStatus'), () => myToken === libSearchToken && document.getElementById('libSearchModal').classList.contains('show'));
+        window.umitCsSearchInto(item, document.getElementById('lsResults'), document.getElementById('lsStatus'), () => myToken === libSearchToken && document.getElementById('libSearchModal').classList.contains('show'));
 }
 function renderLibSearchResults(matches, item) {
     const statusEl = document.getElementById('lsStatus');
@@ -42129,6 +42150,8 @@ document.addEventListener('keydown',function(ev){try{
 #umitCs svg.ic .sp{transform-origin:12px 12px;animation:csSpin .8s linear infinite}
 @keyframes csSpin{to{transform:rotate(360deg)}}
 #umitCs .cs-msg svg.ic{width:1.4em;height:1.4em;margin-right:6px}
+#umitCs .cs-tik{width:40px;height:40px;padding:0;justify-content:center;flex-shrink:0;font-size:1.2rem;border-width:2px}
+#umitCs .cs-tik[aria-checked="true"]{background:var(--acc,#7c3aed);border-color:var(--acc,#7c3aed);color:var(--on-acc,#fff)}
 #voice-listen-modal{z-index:100000!important}
 </style>
 <div id="umitCs" role="dialog" aria-label="ÜmitStream">
@@ -42198,7 +42221,8 @@ function loadRepos(force){
 /* ===== 34.1: birleşik arama, sesli arama, toplu kur, basılı tutup silme ===== */
 function providerList(){return hasNative()?native('providers').catch(function(){return [];}):Promise.resolve([]);}
 /* Kütüphane arama penceresine ÜmitStream sonuçlarını ekler */
-window.umitCsSearchInto=function(q,box,status,alive){
+window.umitCsSearchInto=function(target,box,status,alive){
+  var q=target.title;
   providerList().then(function(list){
     if(!alive())return;
     var wrap=document.createElement('div');wrap.style.cssText='display:flex;flex-direction:column;gap:6px';
@@ -42209,7 +42233,7 @@ window.umitCsSearchInto=function(q,box,status,alive){
     function upd(){note.textContent=done<list.length?'ÜmitStream aranıyor… ('+done+'/'+list.length+')':'ÜmitStream: '+found+' sonuç';}
     function next(){while(alive()&&run<3&&i<list.length){(function(a){run++;native('search',{api:a,q:q}).then(function(r){
       if(!alive())return;
-      (r||[]).forEach(function(it){var k=a+'|'+it.url;if(seen[k]||found>=60||!titlesMatch(it.name,q))return;seen[k]=1;found++;
+      (r||[]).forEach(function(it){var k=a+'|'+it.url;if(seen[k]||found>=60||!itemTitleMatches(it.name,target))return;seen[k]=1;found++;
         var d=document.createElement('div');d.className='ls-result-item';d.tabIndex=0;
         d.innerHTML=(it.poster?'<img loading="lazy" src="'+esc(it.poster)+'">':'')+'<div><div class="ls-result-name">'+esc(it.name)+'</div><div class="ls-result-src">ÜmitStream · '+esc(a)+'</div></div>';
         d.onclick=function(){closeLibSearchModal();root.classList.add('on');stack=[];push(viewProviders());push(viewDetail(it));};
@@ -42309,16 +42333,26 @@ function viewRepos(){return {title:'ÜmitStream · Repolar',draw:function(el){
 }};}
 
 /* ---------- ekran: bir repodaki eklentiler ---------- */
-function viewPlugins(repo){var data=null;var self;return {title:repo.name,draw:self=function(el){
+function viewPlugins(repo){var data=null;var self,sel={};return {title:repo.name,draw:self=function(el){
   function paint(){
     var langs={};data.plugins.forEach(function(p){var l=(p.language||'?').toLowerCase();langs[l]=(langs[l]||0)+1;});
     var chips='<button class="cs-chip'+(langFilter==='*'?' on':'')+'" data-l="*" type="button">Hepsi ('+data.plugins.length+')</button>'+Object.keys(langs).sort(function(a,b){return a==='tr'?-1:b==='tr'?1:a<b?-1:1;}).map(function(l){return '<button class="cs-chip'+(langFilter===l?' on':'')+'" data-l="'+esc(l)+'" type="button">'+esc(l.toUpperCase())+' ('+langs[l]+')</button>';}).join('');
     var list=data.plugins.filter(function(p){return langFilter==='*'||(p.language||'?').toLowerCase()===langFilter;});
-    el.innerHTML='<div class="cs-row" style="gap:6px">'+chips+'<button class="cs-b pri" id="csAll" type="button">'+(bulk?'Durdur':'Tümünü kur ('+list.length+')')+'</button></div><div class="cs-list">'+(list.map(function(p){
+    el.innerHTML='<div class="cs-row" style="gap:6px">'+chips+'<button class="cs-b pri" id="csAll" type="button">'+(bulk?'Durdur':'Tümünü kur ('+list.length+')')+'</button><button class="cs-b" id="csSelAll" type="button">Tümünü seç</button><button class="cs-b pri" id="csSel" type="button">Seçilenleri kur (0)</button></div><div class="cs-list">'+(list.map(function(p){
       var ins=installed[p.internalName],upd=ins&&(+p.version||0)>(+ins.version||0);
-      return '<div class="cs-item">'+(p.iconUrl?'<img loading="lazy" src="'+esc(p.iconUrl)+'" onerror="this.style.display=\'none\'" alt="">':'')+'<div class="cs-t"><div class="cs-n">'+esc(p.name)+' <span style="color:var(--text2,#9a9ab0);font-weight:400">v'+esc(p.version)+'</span></div><div class="cs-s">'+esc((p.tvTypes||[]).join(', '))+(p.description?' · '+esc(p.description):'')+'</div></div>'+
+      return '<div class="cs-item"><button class="cs-b cs-tik" type="button" role="checkbox" data-t="'+esc(p.internalName)+'" aria-checked="'+(!!sel[p.internalName])+'" aria-label="Seç">'+(sel[p.internalName]?'✓':'')+'</button>'+(p.iconUrl?'<img loading="lazy" src="'+esc(p.iconUrl)+'" onerror="this.style.display=\'none\'" alt="">':'')+'<div class="cs-t"><div class="cs-n">'+esc(p.name)+' <span style="color:var(--text2,#9a9ab0);font-weight:400">v'+esc(p.version)+'</span></div><div class="cs-s">'+esc((p.tvTypes||[]).join(', '))+(p.description?' · '+esc(p.description):'')+'</div></div>'+
        (ins?'<button class="cs-b dng" data-u="'+esc(p.internalName)+'" type="button">Kaldır</button>':'')+
        '<button class="cs-b pri" data-p="'+esc(p.internalName)+'" type="button">'+(ins?(upd?'Güncelle':'Yeniden'):'Kur')+'</button></div>';}).join('')||'<div class="cs-msg">Bu dilde eklenti yok</div>')+'</div>';
+    var sb=el.querySelector('#csSel'),sa=el.querySelector('#csSelAll'),ticks=el.querySelectorAll('[data-t]');
+    function chosen(){return data.plugins.filter(function(p){return sel[p.internalName];});}
+    function mark(){ticks.forEach(function(b){var on=!!sel[b.dataset.t];b.textContent=on?'✓':'';b.setAttribute('aria-checked',on);});
+      if(!bulk)sb.textContent='Seçilenleri kur ('+chosen().length+')';
+      sa.textContent=list.length&&list.every(function(p){return sel[p.internalName];})?'Seçimi temizle':'Tümünü seç';}
+    ticks.forEach(function(b){b.onclick=function(){var k=b.dataset.t;if(sel[k])delete sel[k];else sel[k]=1;mark();};});
+    sa.onclick=function(){var every=list.every(function(p){return sel[p.internalName];});if(every)sel={};else list.forEach(function(p){sel[p.internalName]=1;});mark();};
+    sb.onclick=function(){var c=chosen();if(!bulk&&!c.length){T('Önce kurulacakları işaretle','err');return;}
+      bulkInstall(c,function(t){var x=body.querySelector('#csSel');if(x)x.textContent=t;},function(){sel={};if(stack[stack.length-1].draw===self)paint();});};
+    mark();
     var all=el.querySelector('#csAll');all.onclick=function(){bulkInstall(list,function(t){var x=body.querySelector('#csAll');if(x)x.textContent=t;},function(){if(stack[stack.length-1].draw===self)paint();});};
     el.querySelectorAll('[data-l]').forEach(function(b){b.onclick=function(){langFilter=b.dataset.l;paint();};});
     el.querySelectorAll('[data-p]').forEach(function(b){b.onclick=function(){var p=data.plugins.filter(function(x){return x.internalName===b.dataset.p;})[0];b.disabled=true;b.innerHTML=IC.spin;
