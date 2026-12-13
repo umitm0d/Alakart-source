@@ -3772,6 +3772,9 @@ html.perf-lite #voice-listen-modal .vlm-wave i,html.umit-lite #voice-listen-moda
               <button class="vs-top-btn" onclick="vsTogglePip()" title="PiP Modu">
                 <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19 7h-8v6h8V7zm2-4H3c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16.01H3V4.98h18v14.03z"/></svg>
               </button>
+              <button class="vs-top-btn" id="vs-fit-btn" type="button" onclick="cycleFit()" title="Ekran ölçeği: Uzat" aria-label="Ekran ölçeği: Uzat">
+                <svg id="vs-fit-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V6h16v12z"/></svg>
+              </button>
               
               <button class="vs-top-btn" id="episodes-vs-btn" onclick="openEpisodesQuickPanel()" title="Bölümler" style="display:none;">
                 <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h10v2H4zm12-1l4 3-4 3v-6z"/></svg>
@@ -27656,6 +27659,7 @@ document.addEventListener('touchend', (ev) => {
     const pw = document.getElementById('pw');
     let tx = 0, ty = 0, sx = 0, sy = 0, touching = false, moved = false, gestAxis = null, startedInCorner = false, startedInCornerR = false, startedInCenter = false;
     let gestureStartVol = 1;
+    let gestStartAt = 0, gestVolDirty = false, gestBrDirty = false, gestSeekCommitted = false;
     const W = () => pw.offsetWidth, H = () => pw.offsetHeight;
     const CORNER = 90;
     const CORNER_R = 90;
@@ -27669,6 +27673,7 @@ document.addEventListener('touchend', (ev) => {
         const half = W() / 2;
         if (startX < half) {
             const br = Math.max(0.1, Math.min(2, 1 - dy / H() * 2));
+            gestBrDirty = true;
             umitBrFx(br);
             hideAll();
             showHint('gh-left', true);
@@ -27678,6 +27683,7 @@ document.addEventListener('touchend', (ev) => {
             const newVol = Math.max(0, Math.min(1, gestureStartVol - dy / H() * 2));
             if (newVol > 0 && vid.muted)
                 vid.muted = false;
+            gestVolDirty = true;
             vid.volume = newVol;
             const sl = document.getElementById('volsl');
             sl.value = newVol;
@@ -27834,9 +27840,55 @@ document.addEventListener('touchend', (ev) => {
     const GESTURE_BLOCK_SEL = '.ov-bot,.ov-acts-row,.ctrl-row,.icbtn,.vol-wrap,.vol-sl,.prog-wrap,.ch-badge,#epg-panel,.ov-btn,button,input,#chpanel,#vodSettingsPanel,#vodSettingsScrim,#vs-lock-overlay,.vs-topbar,#voice-listen-modal,#voice-listen-scrim';
     function isOnControl(target) { return !!(target && target.closest && target.closest(GESTURE_BLOCK_SEL)); }
     let gestureBlocked = false;
+    /* 2 parmak (ekran ölçeği) başlayınca tek parmakla başlamış sarma / ses / parlaklık hareketini iptal eder ve geri alır. */
+    function cancelTouchGesture() {
+        const wasSeeking = seeking, wasTouching = touching;
+        touching = false;
+        moved = false;
+        gestAxis = null;
+        seeking = false;
+        clearTimeout(seekDebounceTmr);
+        hideAll();
+        hideSeekToast();
+        try {
+            document.getElementById('progbar').classList.remove('dragging');
+        }
+        catch (e) { }
+        if (wasSeeking) {
+            try {
+                const d = vodDuration();
+                const fill = document.getElementById('progfill');
+                if (fill && d > 0)
+                    fill.style.width = Math.min(100, (vid.currentTime / d) * 100) + '%';
+                if (gestSeekCommitted)
+                    vodCommitSeek(seekBaseTime);   /* parmak değmeden önceki konuma dön */
+            }
+            catch (e) { }
+        }
+        if (wasTouching && gestVolDirty) {
+            try {
+                vid.volume = gestureStartVol;
+                const sl = document.getElementById('volsl');
+                if (sl)
+                    sl.value = gestureStartVol;
+                updVolIcon(gestureStartVol);
+            }
+            catch (e) { }
+        }
+        if (wasTouching && gestBrDirty) {
+            try {
+                umitBrFx((typeof vsBrightness === 'number' ? vsBrightness : 100) / 100);
+            }
+            catch (e) { }
+        }
+        gestVolDirty = gestBrDirty = gestSeekCommitted = false;
+    }
+    window.__umitCancelTouchGesture = cancelTouchGesture;
     pw.addEventListener('touchstart', ev => {
-        if (ev.touches.length !== 1)
+        if (ev.touches.length !== 1) {
+            cancelTouchGesture();
             return;
+        }
         if (isOnControl(ev.target)) {
             gestureBlocked = true;
             touching = false;
@@ -27846,6 +27898,8 @@ document.addEventListener('touchend', (ev) => {
         tx = sx = ev.touches[0].clientX;
         ty = sy = ev.touches[0].clientY;
         touching = true;
+        gestStartAt = Date.now();
+        gestVolDirty = gestBrDirty = gestSeekCommitted = false;
         moved = false;
         gestAxis = null;
         gestureStartVol = vid.volume;
@@ -27862,7 +27916,14 @@ document.addEventListener('touchend', (ev) => {
     pw.addEventListener('touchmove', ev => {
         if (gestureBlocked)
             return;
+        if (ev.touches.length > 1) {
+            cancelTouchGesture();
+            return;
+        }
         if (!touching || ev.touches.length !== 1)
+            return;
+        /* 2. parmak birkaç ms gecikmeyle inebilir: ilk ~90 ms'de hareket başlatma */
+        if (Date.now() - gestStartAt < 90)
             return;
         const cx = ev.touches[0].clientX, cy = ev.touches[0].clientY;
         const dx = cx - sx, dy = cy - sy;
@@ -27895,8 +27956,10 @@ document.addEventListener('touchend', (ev) => {
             fill.style.width = Math.min(100, (newTime / dur) * 100) + '%';
             clearTimeout(seekDebounceTmr);
             seekDebounceTmr = setTimeout(() => {
-                if (seeking)
+                if (seeking) {
+                    gestSeekCommitted = true;
                     vodCommitSeek(seekPreviewTime);
+                }
             }, SEEK_IDLE_DEBOUNCE_MS);
             ev.preventDefault();
             return;
@@ -30007,7 +30070,7 @@ function updFavOverlay() {
         lbl.textContent = isFav ? 'Favoride' : 'Favori';
     }
 }
-const FIT_CYCLE = ['none', 'contain', 'cover'];
+const FIT_CYCLE = ['contain', 'none', 'cover'];   /* Orijinal -> Uzat -> Sığdır */
 const FIT_LABELS = { 'contain': 'Orijinal', 'cover': 'Sığdır', 'none': 'Uzat' };
 const FIT_ICONS = { 'contain': '<path d="M21 3H3v18h18V3zm-2 16H5V5h14v14z"/>', 'cover': '<path d="M3 3h18v18H3V3zm2 2v14h14V5H5z"/>', 'none': '<path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V6h16v12z"/>' };
 function setFit(mode, quiet) {
@@ -30026,6 +30089,17 @@ function setFit(mode, quiet) {
     const _ti = document.getElementById('umit-fit-top-ico');
     if (_ti && FIT_ICONS[mode])
         _ti.innerHTML = FIT_ICONS[mode];
+    const _vfb = document.getElementById('vs-fit-btn');
+    if (_vfb) {
+        const _vt = 'Ekran ölçeği: ' + lbl;
+        _vfb.setAttribute('aria-label', _vt);
+        _vfb.setAttribute('data-tip', _vt);
+        if (_vfb.hasAttribute('title'))
+            _vfb.title = _vt;
+    }
+    const _vfi = document.getElementById('vs-fit-ico');
+    if (_vfi && FIT_ICONS[mode])
+        _vfi.innerHTML = FIT_ICONS[mode];
     const _tb = document.getElementById('umitFitBtn');
     if (_tb) {
         _tb.title = 'Görüntü: ' + lbl + ' (Z)';
