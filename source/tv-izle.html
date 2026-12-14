@@ -42740,7 +42740,7 @@ document.addEventListener('keydown',function(ev){try{
 #umitCs .cs-tik[aria-checked="true"]{background:var(--acc,#7c3aed);border-color:var(--acc,#7c3aed);color:var(--on-acc,#fff)}
 #voice-listen-modal{z-index:100000!important}
 /* ÜmitStream açıkken arkadaki sayfa çizilmez, odak/tıklama almaz (kumanda yalnız ÜmitStream'de gezer, arayüz kasmaz) */
-html.umit-cs-on body>*:not(#umitCs):not(#toast):not(#voice-listen-modal):not(#umitVk):not(#umitVkPop):not(script):not(style):not(link):not(meta){visibility:hidden!important;pointer-events:none!important}
+html.umit-cs-on body>*:not(#umitCs):not(#toast):not(#voice-listen-modal):not(#umitVk):not(#umitVkPop):not(#umitInstHud):not(#umitInstDone):not(script):not(style):not(link):not(meta){visibility:hidden!important;pointer-events:none!important}
 </style>
 <div id="umitCs" role="dialog" aria-label="ÜmitStream">
   <div class="cs-top">
@@ -42887,7 +42887,7 @@ function removeProvider(name){
     native('uninstall',{internalName:p.internalName}).then(refreshInstalled).then(function(){T('Silindi');render();}).catch(function(e){T('Silinemedi: '+e.message,'err');});
   });
 }
-var bulk=null;
+var bulk=null,bulkPaused=false;
 var removing=false;
 /* Native CsEngine ile aynı kimlik kuralı: internalName boşsa eklenti adından güvenli ad üret. */
 function pluginId(p){var raw=String(p&&p.internalName||'');if(raw.trim())return raw;return String(p&&p.name||'').replace(/[^A-Za-z0-9._-]/g,'_');}
@@ -42906,24 +42906,69 @@ function bulkRemove(list,btnText,done){
     native('uninstall',{internalName:id}).then(function(){ok++;delete installed[id];},function(){fail++;}).then(step);
   })();
 }
+function needsInstall(p){var id=pluginId(p),i=installed[id];return !!id&&(!i||(+p.version||0)>(+i.version||0));}
+function pendCount(l){var seen=Object.create(null),n=0;(l||[]).forEach(function(p){var id=pluginId(p);if(id&&!seen[id]&&needsInstall(p)){seen[id]=1;n++;}});return n;}
+/* ---- Sağ alt kurulum bilgisi + animasyonlu toast (ÜmitStream kapalıyken de görünür) ---- */
+var instHud=null,instDone=null,instDoneT=0;
+function instCss(){if(document.getElementById('umitInstCss'))return;var st=document.createElement('style');st.id='umitInstCss';st.textContent=
+'#umitInstHud{position:fixed;right:18px;bottom:18px;z-index:2147483001;display:flex;gap:10px;align-items:center;min-width:210px;max-width:min(320px,70vw);box-sizing:border-box;padding:10px 14px;border-radius:14px;background:rgba(14,12,10,.94);border:1px solid rgba(255,176,32,.55);color:#fff;font:600 .8rem/1.25 Outfit,system-ui,sans-serif;pointer-events:none;opacity:0;transform:translateY(14px);visibility:hidden;transition:opacity .2s,transform .2s,visibility 0s .2s}'+
+'#umitInstHud.on{opacity:1;transform:none;visibility:visible;transition:opacity .2s,transform .2s}'+
+'#umitInstHud .ih-sp{flex:none;width:18px;height:18px;border-radius:50%;border:3px solid rgba(255,176,32,.28);border-top-color:#ffb020;animation:ihSpin .8s linear infinite}'+
+'#umitInstHud .ih-t{flex:1;min-width:0}#umitInstHud b{display:block;font-weight:800}#umitInstHud small{opacity:.8}'+
+'#umitInstHud .ih-bar{height:4px;margin-top:6px;border-radius:3px;background:rgba(255,255,255,.14);overflow:hidden}'+
+'#umitInstHud .ih-bar i{display:block;height:100%;width:100%;transform-origin:left;transform:scaleX(0);background:linear-gradient(90deg,#f97316,#ffb020);transition:transform .25s linear}'+
+'@keyframes ihSpin{to{transform:rotate(360deg)}}'+
+'#umitInstDone{position:fixed;right:18px;bottom:18px;z-index:2147483002;display:none;align-items:center;gap:12px;max-width:min(380px,80vw);box-sizing:border-box;padding:14px 18px;border-radius:18px;background:linear-gradient(135deg,#1c1206,#2a1706);border:1px solid #ffb020;box-shadow:0 10px 30px rgba(0,0,0,.55),0 0 0 3px rgba(255,176,32,.18);color:#fff;font-family:Outfit,system-ui,sans-serif;pointer-events:none;overflow:hidden}'+
+'#umitInstDone.show{display:flex;animation:idIn .55s cubic-bezier(.2,.9,.3,1.2) both,idOut .45s ease-in var(--d,5s) forwards}'+
+'#umitInstDone .id-ic{flex:none;font-size:1.9rem;line-height:1;animation:idPop .9s ease-in-out .35s 3}'+
+'#umitInstDone b{display:block;font-weight:800;font-size:.98rem}#umitInstDone small{display:block;margin-top:2px;opacity:.9;font-size:.82rem;color:#ffd27a}'+
+'#umitInstDone:after{content:"";position:absolute;top:0;left:0;width:40%;height:100%;background:linear-gradient(100deg,transparent,rgba(255,255,255,.22),transparent);transform:translateX(-120%);animation:idShine 1.3s ease-out .5s 1}'+
+'@keyframes idIn{0%{opacity:0;transform:translateY(60px) scale(.85)}65%{opacity:1;transform:translateY(-8px) scale(1.04)}100%{opacity:1;transform:none}}'+
+'@keyframes idOut{to{opacity:0;transform:translateY(30px) scale(.95)}}'+
+'@keyframes idPop{0%,100%{transform:scale(1) rotate(0)}50%{transform:scale(1.28) rotate(-8deg)}}'+
+'@keyframes idShine{to{transform:translateX(380%)}}';
+document.head.appendChild(st);}
+function instHost(){return document.fullscreenElement||document.body;}
+function hudShow(tx,done,total){
+  instCss();
+  if(!instHud||!instHud.isConnected){instHud=document.createElement('div');instHud.id='umitInstHud';instHud.setAttribute('aria-live','polite');instHud.innerHTML='<span class="ih-sp"></span><div class="ih-t"><b class="ih-tx"></b><small class="ih-ct"></small><div class="ih-bar"><i></i></div></div>';}
+  var h=instHost();if(instHud.parentNode!==h)h.appendChild(instHud);
+  instHud.querySelector('.ih-tx').textContent=tx;instHud.querySelector('.ih-ct').textContent=done+' / '+total;
+  instHud.querySelector('.ih-bar i').style.transform='scaleX('+(total?Math.min(1,done/total):0)+')';
+  instHud.classList.add('on');}
+function hudHide(){if(instHud)instHud.classList.remove('on');}
+function instToast(title,sub,ms,icon){
+  instCss();ms=ms||5500;
+  if(!instDone||!instDone.isConnected){instDone=document.createElement('div');instDone.id='umitInstDone';instDone.setAttribute('role','status');}
+  var h=instHost();if(instDone.parentNode!==h)h.appendChild(instDone);
+  instDone.innerHTML='<div class="id-ic"></div><div><b></b><small></small></div>';
+  instDone.querySelector('.id-ic').textContent=icon||'🎬';instDone.querySelector('b').textContent=title;instDone.querySelector('small').textContent=sub||'';
+  instDone.classList.remove('show');void instDone.offsetWidth;instDone.style.setProperty('--d',Math.max(1000,ms-450)+'ms');instDone.classList.add('show');
+  clearTimeout(instDoneT);instDoneT=setTimeout(function(){if(instDone)instDone.classList.remove('show');},ms+100);}
 function bulkInstall(list,btnText,done){
   if(removing){T('Kaldırma sürüyor');return;}
-  if(bulk){bulk.stop=true;return;}
-  var q=(list||[]).filter(function(p){var id=pluginId(p),i=installed[id];return id&&(!i||(+p.version||0)>(+i.version||0));});
-  if(!q.length){T('Hepsi zaten kurulu');return;}
-  /* 3 paralel indirme; arayüz güncellemesi en fazla ~4/sn (kasmayı önler) */
-  var job=bulk={stop:false},next=0,fin=0,fail=0,run=0,LIM=3,lastUi=0,ended=false;
-  function ui(force){var n=Date.now();if(!force&&n-lastUi<250)return;lastUi=n;btnText('Durdur ('+Math.min(fin+1,q.length)+'/'+q.length+')');}
+  if(bulk){if(!bulk.stop){bulk.stop=true;hudShow('Durduruluyor…',bulk.fin,bulk.total);if(typeof btnText==='function')try{btnText('Durduruluyor…');}catch(_){}}return;}
+  var seenQ=Object.create(null),q=(list||[]).filter(function(p){var id=pluginId(p);if(!id||seenQ[id]||!needsInstall(p))return false;seenQ[id]=1;return true;});
+  if(!q.length){bulkPaused=false;T('Hepsi zaten kurulu');return;}
+  /* Arka planda sürer: ÜmitStream kapatılsa da (yayın izlenirken) kurulum devam eder. İzlerken 2, arayüz açıkken 3 paralel. */
+  bulkPaused=false;
+  var job=bulk={stop:false,total:q.length,fin:0,fail:0},next=0,run=0,lastUi=0,ended=false;
+  function lim(){return root.classList.contains('on')?3:2;}
+  function ui(force){var n=Date.now();if(!force&&n-lastUi<250)return;lastUi=n;
+    if(typeof btnText==='function'&&!job.stop)try{btnText('Durdur ('+Math.min(job.fin+1,job.total)+'/'+job.total+')');}catch(_){}
+    hudShow(job.stop?'Durduruluyor…':'Eklentiler kuruluyor',job.fin,job.total);}
   function end(){
-    if(ended)return;ended=true;bulk=null;
-    T((fin-fail)+' eklenti kuruldu'+(fail?', '+fail+' hatalı':''),fail?'err':'ok');
-    refreshInstalled().then(done);
+    if(ended)return;ended=true;bulk=null;hudHide();
+    var okN=job.fin-job.fail,complete=!job.stop&&next>=q.length,bad=job.fail?' · '+job.fail+' hatalı':'';
+    if(complete){bulkPaused=false;instToast('Eklentiler kurulmuştur','Ümit iyi seyirler diler 🍿'+bad,6500,'🎬');}
+    else{bulkPaused=true;instToast(okN+' eklenti kurulmuştur','Kalanlar için "Devam et"e bas'+bad,4200,'⏸️');}
+    refreshInstalled().then(function(){if(typeof done==='function')done();});
   }
   function pump(){
-    while(!job.stop&&run<LIM&&next<q.length){
+    while(!job.stop&&run<lim()&&next<q.length){
       (function(p){
         run++;
-        native('install',{plugin:pluginPayload(p)}).catch(function(){fail++;}).then(function(){run--;fin++;ui(false);pump();});
+        native('install',{plugin:pluginPayload(p)}).catch(function(){job.fail++;}).then(function(){run--;job.fin++;ui(false);pump();});
       })(q[next++]);
     }
     if(run===0&&(job.stop||next>=q.length))end();
@@ -42975,12 +43020,12 @@ function viewPlugins(repo){var data=null;var self,sel=Object.create(null);return
       return '<div class="cs-item" data-id="'+esc(id)+'"><button class="cs-b cs-tik" type="button" role="checkbox" data-t="'+esc(id)+'" aria-checked="'+(!!sel[id])+'" aria-label="Seç">'+(sel[id]?'✓':'')+'</button>'+(p.iconUrl?'<img loading="lazy" decoding="async" src="'+esc(p.iconUrl)+'" onerror="this.style.display=\'none\'" alt="">':'')+'<div class="cs-t"><div class="cs-n">'+esc(p.name)+' <span style="color:var(--text2,#9a9ab0);font-weight:400">v'+esc(p.version)+'</span></div><div class="cs-s">'+esc((p.tvTypes||[]).join(', '))+(p.description?' · '+esc(p.description):'')+'</div></div>'+
        (ins?'<button class="cs-b dng" data-u="'+esc(id)+'" type="button">Kaldır</button>':'')+
        '<button class="cs-b pri" data-p="'+esc(id)+'" type="button">'+(ins?(upd?'Güncelle':'Yeniden'):'Kur')+'</button></div>';}
-    el.innerHTML='<div class="cs-row" style="gap:6px">'+chips+'<button class="cs-b pri" id="csAll" type="button">'+(bulk?'Durdur':'Tümünü kur ('+list.length+')')+'</button><button class="cs-b" id="csSelAll" type="button">Tümünü seç</button><button class="cs-b pri" id="csSel" type="button">Seçilenleri kur (0)</button><button class="cs-b dng" id="csSelDel" type="button">Seçilenleri kaldır (0)</button></div><div class="cs-list" id="csPList">'+(list.slice(0,shown).map(rowHtml).join('')||'<div class="cs-msg">Bu dilde eklenti yok</div>')+'</div>'+(list.length>shown?'<div id="csPMoreW" style="text-align:center;margin:12px"><button class="cs-b pri" id="csPMore" type="button">Daha fazla göster ('+(list.length-shown)+')</button></div>':'');
+    el.innerHTML='<div class="cs-row" style="gap:6px">'+chips+'<button class="cs-b pri" id="csAll" type="button">'+(bulk?'Durdur':(bulkPaused&&pendCount(list)>0?'Devam et ('+pendCount(list)+')':'Tümünü kur ('+list.length+')'))+'</button><button class="cs-b" id="csSelAll" type="button">Tümünü seç</button><button class="cs-b pri" id="csSel" type="button">Seçilenleri kur (0)</button><button class="cs-b dng" id="csSelDel" type="button">Seçilenleri kaldır (0)</button></div><div class="cs-list" id="csPList">'+(list.slice(0,shown).map(rowHtml).join('')||'<div class="cs-msg">Bu dilde eklenti yok</div>')+'</div>'+(list.length>shown?'<div id="csPMoreW" style="text-align:center;margin:12px"><button class="cs-b pri" id="csPMore" type="button">Daha fazla göster ('+(list.length-shown)+')</button></div>':'');
     var L=el.querySelector('#csPList'),sb=el.querySelector('#csSel'),sd=el.querySelector('#csSelDel'),sa=el.querySelector('#csSelAll');
     function chosen(){var seen=Object.create(null);return data.plugins.filter(function(p){var id=pluginId(p);if(!id||!sel[id]||seen[id])return false;seen[id]=1;return true;});}
     function chosenInstalled(){return chosen().filter(function(p){return !!installed[pluginId(p)];});}
     function mark(){L.querySelectorAll('[data-t]').forEach(function(b){var on=!!sel[b.dataset.t];var t=on?'✓':'';if(b.textContent!==t)b.textContent=t;b.setAttribute('aria-checked',on);});
-      if(!bulk)sb.textContent='Seçilenleri kur ('+chosen().length+')';
+      if(!bulk){var cc=chosen();sb.textContent=(bulkPaused&&pendCount(cc)>0)?'Devam et ('+pendCount(cc)+')':'Seçilenleri kur ('+cc.length+')';}
       if(!removing)sd.textContent='Seçilenleri kaldır ('+chosenInstalled().length+')';
       sa.textContent=list.length&&list.every(function(p){return !!sel[pluginId(p)];})?'Seçimi temizle':'Tümünü seç';}
     function byId(id){return data.plugins.filter(function(x){return pluginId(x)===id;})[0];}
@@ -43006,7 +43051,7 @@ function viewPlugins(repo){var data=null;var self,sel=Object.create(null);return
     });
     sa.onclick=function(){var every=list.length&&list.every(function(p){return !!sel[pluginId(p)];});if(every)sel=Object.create(null);else list.forEach(function(p){var id=pluginId(p);if(id)sel[id]=1;});mark();};
     sb.onclick=function(){var c=chosen();if(!bulk&&!c.length){T('Önce kurulacakları işaretle','err');return;}
-      bulkInstall(c,function(t){var x=body.querySelector('#csSel');if(x)x.textContent=t;},function(){sel=Object.create(null);if(stack[stack.length-1].draw===self)paint();});};
+      bulkInstall(c,function(t){var x=body.querySelector('#csSel');if(x)x.textContent=t;},function(){if(!bulkPaused)sel=Object.create(null);if(stack[stack.length-1].draw===self)paint();});};
     sd.onclick=function(){
       if(removing){T('Kaldırma sürüyor');return;}
       if(bulk){T('Önce kurulumu durdur','err');return;}
