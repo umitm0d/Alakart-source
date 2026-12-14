@@ -586,8 +586,11 @@ window.setInterval=function(fn,ms){
   if(KEEP.test(src))return _si.apply(window,arguments);
   var a=Array.prototype.slice.call(arguments),n=0;
   a[0]=function(){
-    if(!lite())return fn.apply(this,arguments);
     if(document.hidden)return;
+    // Satellite-style zap priority: keep explicitly protected playback/remote timers.
+    // D-pad/OK event handlers are untouched; nonessential short-interval UI polling is paused.
+    if(window.__umitPlaybackQuiet || window.__umitZapBrowse)return;
+    if(!lite())return fn.apply(this,arguments);
     if(R.classList.contains('umit-cs-on')&&!/umitCs|csVk|\bcs[A-Z]|__umitVk|umitVk/.test(src))return;
     var k=playing()?3:2;
     if((n++%k)!==0)return;
@@ -14229,7 +14232,7 @@ function chEpgSnapInfo(s) {
         }
     }
     function run() {
-        if (busy || document.hidden)
+        if (busy || document.hidden || window.__umitPlaybackQuiet || window.__umitZapBrowse)
             return;
         let k;
         try {
@@ -14245,6 +14248,10 @@ function chEpgSnapInfo(s) {
         const list = channels;
         (function step(deadline) {
             try {
+                if (window.__umitPlaybackQuiet || window.__umitZapBrowse) {
+                    busy = false;
+                    return;
+                }
                 if (document.hidden) {
                     schedule(step, 1000);
                     return;
@@ -14276,6 +14283,7 @@ function chEpgSnapInfo(s) {
             }
         })();
     }
+    window.__umitChEpgKick = run;
     setInterval(run, 5000);
     setTimeout(run, 1800);
     document.addEventListener('visibilitychange', function () {
@@ -14287,9 +14295,13 @@ function chFillPoolRow(d, ch, posIdx) {
     const ri = ch.__ri;
     const els = d._els;
     const __view = chViewEff();
-    const __sig = ri + '|' + __view + '|' + (__view === 'grid' ? chVirtState.cardW : '') + '|' + (ri === curIdx ? 1 : 0) + '|' +
-        (favs.has(getChKey(ch)) ? 1 : 0) + '|' + (curCat === '__REC__' ? 1 : 0) + '|' + chNo(ch) + '|' + ch.name + '|' + (ch.logo || '') + '|' +
-        Math.floor(Date.now() / 60000) + '|' + ((__chEpgSnap.get(ch) || {}).t || 0) + '|' + chEpgId(epgData) + '|' + (chVirtState.compact ? 1 : 0) + '|' + (window.__chKbRi === ri ? 1 : 0) + '|' + (window.__chUltra ? 1 : 0) + '|' + (ri === curIdx ? (window.__chRes ? window.__chRes.tier + window.__chRes.h : '-') : '');
+    const __zapBrowse = !!window.__umitZapBrowse;
+    const __sig = __zapBrowse
+        ? 'zap|' + ri + '|' + (__view) + '|' + (ri === curIdx ? 1 : 0) + '|' + (favs.has(getChKey(ch)) ? 1 : 0) + '|' +
+            chNo(ch) + '|' + ch.name + '|' + (ch.logo || '') + '|' + (chVirtState.compact ? 1 : 0) + '|' + (window.__chKbRi === ri ? 1 : 0)
+        : ri + '|' + __view + '|' + (__view === 'grid' ? chVirtState.cardW : '') + '|' + (ri === curIdx ? 1 : 0) + '|' +
+            (favs.has(getChKey(ch)) ? 1 : 0) + '|' + (curCat === '__REC__' ? 1 : 0) + '|' + chNo(ch) + '|' + ch.name + '|' + (ch.logo || '') + '|' +
+            Math.floor(Date.now() / 60000) + '|' + ((__chEpgSnap.get(ch) || {}).t || 0) + '|' + chEpgId(epgData) + '|' + (chVirtState.compact ? 1 : 0) + '|' + (window.__chKbRi === ri ? 1 : 0) + '|' + (window.__chUltra ? 1 : 0) + '|' + (ri === curIdx ? (window.__chRes ? window.__chRes.tier + window.__chRes.h : '-') : '');
     if (d.__chSig === __sig)
         return;
     d.__chSig = __sig;
@@ -14328,41 +14340,52 @@ function chFillPoolRow(d, ch, posIdx) {
     els.nm.textContent = ch.name;
     if (els.recdel)
         els.recdel.style.display = (curCat === '__REC__') ? '' : 'none';
-    const __ept = (window.performance && performance.now) ? performance.now() : Date.now();
-    const __nav = !!window.__chNavT && (__ept - window.__chNavT) < 160;
     const __dz = isDiziCh(ch);
-    __chEpgNeed = false;
-    const __budOk = ((window.performance && performance.now) ? performance.now() : Date.now()) - (window.__chRT0 || 0) < 12;
-    if (!__nav && !__budOk)
-        window.__chBudDef = true;
-    const __snap = __dz ? null : chEpgSnap(ch, !__nav && __budOk);
-    if (__chEpgNeed) {
-        d.__chSig = null;
-        clearTimeout(window.__chEpgT);
-        {
-            const __dl = window.__chBudDef ? 70 : 220;
-            window.__chBudDef = false;
-            window.__chEpgT = setTimeout(function () {
-                try {
-                    chVirtRenderNow();
-                }
-                catch (e) { }
-            }, __dl);
+    let __snap = null;
+    if (!__zapBrowse) {
+        const __ept = (window.performance && performance.now) ? performance.now() : Date.now();
+        const __nav = !!window.__chNavT && (__ept - window.__chNavT) < 160;
+        __chEpgNeed = false;
+        const __budOk = ((window.performance && performance.now) ? performance.now() : Date.now()) - (window.__chRT0 || 0) < 12;
+        if (!__nav && !__budOk)
+            window.__chBudDef = true;
+        __snap = __dz ? null : chEpgSnap(ch, !__nav && __budOk);
+        if (__chEpgNeed) {
+            d.__chSig = null;
+            clearTimeout(window.__chEpgT);
+            {
+                const __dl = window.__chBudDef ? 70 : 220;
+                window.__chBudDef = false;
+                window.__chEpgT = setTimeout(function () {
+                    try {
+                        chVirtRenderNow();
+                    }
+                    catch (e) { }
+                }, __dl);
+            }
         }
-    }
-    if (__snap && __snap.title) {
-        els.ep.style.display = '';
-        if (els.ep.textContent !== __snap.title)
-            els.ep.textContent = __snap.title;
+        if (__snap && __snap.title) {
+            els.ep.style.display = '';
+            if (els.ep.textContent !== __snap.title)
+                els.ep.textContent = __snap.title;
+        }
+        else {
+            els.ep.style.display = 'none';
+            els.ep.textContent = '';
+        }
+        try {
+            chFillEpgRich(d, els, (__dz || !__snap) ? null : chEpgSnapInfo(__snap));
+        }
+        catch (_e) { }
     }
     else {
+        // Satellite-style zap list: channel identity only; no EPG parsing, progress bars or next-show text.
         els.ep.style.display = 'none';
-        els.ep.textContent = '';
+        if (els.ep.textContent) els.ep.textContent = '';
+        if (els.prog) els.prog.style.display = 'none';
+        if (els.next) els.next.style.display = 'none';
+        if (els.chip) els.chip.style.display = 'none';
     }
-    try {
-        chFillEpgRich(d, els, (__dz || !__snap) ? null : chEpgSnapInfo(__snap));
-    }
-    catch (_e) { }
     const isFav = favs.has(getChKey(ch));
     els.fav.classList.toggle('on', isFav);
     els.fav.dataset.favRi = ri;
@@ -14372,7 +14395,14 @@ function chFillPoolRow(d, ch, posIdx) {
         els.ltag.textContent = isEmbedUrl(ch.url) ? 'FİLM' : (__isVodCh ? 'DİZİ' : 'CANLI');
         els.ltag.style.background = (__isVodCh && !isEmbedUrl(ch.url)) ? 'rgba(139,92,246,.88)' : '';
     }
-    if (chLastLogoUrl.get(d) === ch.logo) {
+    if (__zapBrowse && ch.logo && !__chLogoMemo.has(ch.logo) && !__logoDone.has(ch.logo)) {
+        if (chLastLogoUrl.get(d) !== ch.logo) {
+            chLastLogoUrl.set(d, ch.logo);
+            chLogoPh(d);
+        }
+        d.__logoHid = false;
+    }
+    else if (chLastLogoUrl.get(d) === ch.logo) {
         if (d.__logoHid) {
             d.__logoHid = false;
             clearTimeout(d.__logoTmr);
@@ -14717,6 +14747,9 @@ function chLogoResolve(url) {
 }
 let __chLogoWaitN = 0;
 function chLogoPump(lim) {
+    // Keep image downloads/decodes off the critical path while browsing the live zap list.
+    if (window.__umitPlaybackQuiet || window.__umitZapBrowse)
+        return;
     if (__chLq.length && chLogoNetBusy() && __chLogoWaitN < 15) {
         __chLogoWaitN++;
         clearTimeout(window.__chLogoWaitT);
@@ -40395,10 +40428,12 @@ html.umit-native-4k #vid,html.umit-native-4k video{filter:none!important;transfo
   };
   window.setPPIcon=function(paused){paint(!!paused);};
   function sync(){var n=nativeIsPlaying();if(n!==null&&typeof mediaMode!=='undefined'&&mediaMode==='live')paint(!n);else{var v=document.getElementById('vid');if(v)paint(!!v.paused);}}
+  window.__umitPPSync=sync;
   document.addEventListener('play',sync,true);document.addEventListener('playing',sync,true);document.addEventListener('pause',sync,true);
-  if(ppTimer)clearInterval(ppTimer);ppTimer=setInterval(function(){try{if(document.hidden)return;sync();}catch(e){}},900);
+  if(ppTimer)clearInterval(ppTimer);ppTimer=setInterval(function(){try{if(document.hidden||window.__umitPlaybackQuiet||window.__umitZapBrowse)return;sync();}catch(e){}},900);
   // Native ExoPlayer doesn't emit HTMLVideoElement 'playing'; close channel OSD from native state.
   if(osdTimer)clearInterval(osdTimer);osdTimer=setInterval(function(){try{
+    if(window.__umitPlaybackQuiet||window.__umitZapBrowse)return;
     var U=nativeBridge(),o=document.getElementById('ch-transition');if(!U||!o||!o.classList.contains('show')){osdSince=0;return;}
     if(nativeIsPlaying()){if(!osdSince)osdSince=Date.now();if(Date.now()-osdSince>950){if(typeof ctClose==='function')ctClose(0);else{o.classList.remove('show','hide');}osdSince=0;}}
     else osdSince=0;
@@ -45020,3 +45055,135 @@ document.addEventListener('play',function(e){if(e.target&&e.target.id==='vid')en
 document.addEventListener('playing',function(e){if(e.target&&e.target.id==='vid')enforce();},true);
 onChange();
 }catch(e){}})();</script>
+
+<style id="umit-satellite-zap-css">
+/* Native live + channel drawer: prioritize D-pad channel stepping over decorative/repeated UI work. */
+html.umit-zap-browse #chpanel,
+html.umit-zap-browse #chpanel * {
+  animation:none!important;transition:none!important;scroll-behavior:auto!important;
+  filter:none!important;-webkit-filter:none!important;backdrop-filter:none!important;
+  -webkit-backdrop-filter:none!important;box-shadow:none!important;text-shadow:none!important;
+}
+html.umit-zap-browse #chlist .chi-ep,
+html.umit-zap-browse #chlist .chi-prog,
+html.umit-zap-browse #chlist .chi-next {display:none!important}
+html.umit-zap-browse #chlist {overflow-anchor:none!important;scroll-behavior:auto!important;contain:layout style!important}
+html.umit-zap-browse #chlist .chi {contain:layout paint!important}
+</style>
+<script id="umit-satellite-zap-controller">
+(function(){
+  'use strict';
+  try {
+    if (window.__umitZapPerfInstalled) return;
+    window.__umitZapPerfInstalled = true;
+    var root = document.documentElement;
+    var panel = document.getElementById('chpanel');
+    var playerBox = document.getElementById('pw');
+    var zapActive = false, quietActive = false, syncT = 0;
+
+    function isNativeLive() {
+      try {
+        return root.classList.contains('umit-nv') &&
+          typeof mediaMode !== 'undefined' && mediaMode === 'live' &&
+          !!(window.UmitVideo && typeof window.UmitVideo.setUiQuietMode === 'function');
+      } catch (_) { return false; }
+    }
+    function panelOpen() {
+      try {
+        if (!panel) panel = document.getElementById('chpanel');
+        if (panel && (panel.classList.contains('open') || panel.classList.contains('fs-open'))) return true;
+        // Fallback for layouts that expose the drawer without an explicit open class.
+        return typeof window.chPanelShown === 'function' ? !!window.chPanelShown() : false;
+      } catch (_) { return false; }
+    }
+    function controlsVisible() {
+      try {
+        if (!playerBox) playerBox = document.getElementById('pw');
+        if (!playerBox) return true;
+        if (playerBox.classList.contains('shov')) return true;
+        var ov = document.getElementById('ov');
+        if (!ov) return false;
+        var cs = window.getComputedStyle(ov);
+        return cs.visibility !== 'hidden' && parseFloat(cs.opacity || '0') > 0.05;
+      } catch (_) { return true; }
+    }
+    function setZapMode(next) {
+      next = !!next;
+      if (next === zapActive) return;
+      zapActive = next;
+      window.__umitZapBrowse = next;
+      root.classList.toggle('umit-zap-browse', next);
+      if (next) {
+        // Drop stale artwork work; new row logos will be deferred by chFillPoolRow.
+        try { if (typeof __chLq !== 'undefined') __chLq.length = 0; } catch (_) {}
+        try { clearTimeout(window.__chLogoWaitT); } catch (_) {}
+      } else {
+        // Invalidate only the small visible pool. Full EPG/logo restoration waits until quiet mode ends.
+        try {
+          if (typeof chVirtState !== 'undefined' && chVirtState && chVirtState.pool) {
+            chVirtState.pool.forEach(function(row) {
+              try { row.__chSig = null; if (typeof chLastLogoUrl !== 'undefined') chLastLogoUrl.delete(row); } catch (_) {}
+            });
+          }
+          if (panelOpen() && typeof chVirtRenderNow === 'function') chVirtRenderNow(false);
+        } catch (_) {}
+      }
+    }
+    function setQuietMode(next) {
+      next = !!next;
+      if (next === quietActive) return;
+      quietActive = next;
+      window.__umitPlaybackQuiet = next;
+      root.classList.toggle('umit-live-quiet', next);
+      try { window.UmitVideo.setUiQuietMode(next); } catch (_) {}
+      if (!next) {
+        // Event-driven playback is current again; the low-priority EPG warmer resumes on its next scheduled pass.
+        try { if (typeof chLogoPump === 'function') chLogoPump(chLogoLimit()); } catch (_) {}
+        try { if (window.__umitPPSync) window.__umitPPSync(); } catch (_) {}
+      }
+    }
+    function sync() {
+      var live = isNativeLive();
+      var list = live && panelOpen();
+      // While the native stream is visible without its OSD, suspend background UI polling too.
+      var quiet = live && (list || !controlsVisible());
+      setZapMode(list);
+      setQuietMode(quiet);
+    }
+    window.__umitZapPerfSync = sync;
+
+    function attach() {
+      if (!panel) panel = document.getElementById('chpanel');
+      if (!playerBox) playerBox = document.getElementById('pw');
+      if (panel && window.MutationObserver && !panel.__umitZapObserver) {
+        panel.__umitZapObserver = true;
+        try { new MutationObserver(sync).observe(panel, {attributes:true, attributeFilter:['class','style','hidden']}); } catch (_) {}
+      }
+      if (playerBox && window.MutationObserver && !playerBox.__umitQuietObserver) {
+        playerBox.__umitQuietObserver = true;
+        try {
+          new MutationObserver(function() {
+            sync();
+            clearTimeout(syncT);
+            // Recheck after the OSD fade completes; opacity may still be nonzero on the first mutation.
+            syncT = setTimeout(sync, 260);
+          }).observe(playerBox, {attributes:true, attributeFilter:['class','hidden']});
+        } catch (_) {}
+      }
+      sync();
+    }
+    attach();
+    try { new MutationObserver(sync).observe(root, {attributes:true, attributeFilter:['class']}); } catch (_) {}
+    ['fullscreenchange','webkitfullscreenchange','visibilitychange'].forEach(function(name) {
+      document.addEventListener(name, sync, true);
+    });
+    ['play','playing','pause','loadedmetadata','emptied'].forEach(function(name) {
+      document.addEventListener(name, function(ev) { if (!ev.target || ev.target.id === 'vid') sync(); }, true);
+    });
+    document.addEventListener('focusin', sync, true);
+    window.addEventListener('resize', sync, {passive:true});
+    if (!panel || !playerBox) document.addEventListener('DOMContentLoaded', attach, {once:true});
+  } catch (_) {}
+})();
+</script>
+
