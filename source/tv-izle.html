@@ -12492,7 +12492,20 @@ function cicoNorm(c) {
         return String(c || '').toUpperCase();
     }
 }
+var __cicoCache = new Map();
 function cico(c) {
+    if (typeof c !== 'string')
+        return __cicoRaw(c);
+    let v = __cicoCache.get(c);
+    if (v === undefined) {
+        v = __cicoRaw(c);
+        if (__cicoCache.size > 4000)
+            __cicoCache.clear();
+        __cicoCache.set(c, v);
+    }
+    return v;
+}
+function __cicoRaw(c) {
     if (typeof c === 'string' && c.startsWith('__U_'))
         return SVG_FOLDER;
     if (typeof c === 'string' && !c.startsWith('__')) {
@@ -12696,16 +12709,24 @@ function buildCats() {
     assignChannelIndexes();
     applyChCustomization();
     const s = new Set();
-    channels.forEach(c => {
-        const g = c.group || 'DİĞER';
-        if (getHideAdult() && isAdultGroup(g))
-            return;
-        if (isCatHidden(g))
-            return;
-        if (isChildModeOn() && !(appSettings.childAllowedCats || []).includes(g))
-            return;
-        s.add(g);
-    });
+    /* Her kanal için değil, her GRUP için bir kez karar ver (binlerce kanalda açılışı hızlandırır) */
+    const __dec = new Map();
+    for (let i = 0, n = channels.length; i < n; i++) {
+        const g = channels[i].group || 'DİĞER';
+        let ok = __dec.get(g);
+        if (ok === undefined) {
+            ok = true;
+            if (getHideAdult() && isAdultGroup(g))
+                ok = false;
+            else if (isCatHidden(g))
+                ok = false;
+            else if (isChildModeOn() && !(appSettings.childAllowedCats || []).includes(g))
+                ok = false;
+            __dec.set(g, ok);
+            if (ok)
+                s.add(g);
+        }
+    }
     const userCatIds = userCats.map(uc => '__U_' + uc.id);
     const orderedGroups = applyCatOrder(Array.from(s), catOrder);
     const favEntry = getShowRecentFavHistory() ? ['__FAV__', '__REC__'] : [];
@@ -13197,6 +13218,7 @@ function renderSidebarCatList() {
     if (!el)
         return;
     el.innerHTML = '';
+    const __frag = document.createDocumentFragment();
     const q = catSearchQ.trim().toLowerCase();
     const fixedCount = fixedCatsCount();
     const fixedCats = cats.slice(0, fixedCount);
@@ -13207,27 +13229,28 @@ function renderSidebarCatList() {
         if (i === 2) {
             const d = document.createElement('div');
             d.className = 'catdiv';
-            el.appendChild(d);
+            __frag.appendChild(d);
         }
-        el.appendChild(makeCatBtn(c));
+        __frag.appendChild(makeCatBtn(c));
     });
     if (visFixed.length && visGroups.length) {
         const d = document.createElement('div');
         d.className = 'catdiv';
-        el.appendChild(d);
+        __frag.appendChild(d);
     }
     visGroups.forEach(c => {
         const b = makeCatBtn(c);
         if (!q)
             makeCatDraggable(b, c, 'side');
-        el.appendChild(b);
+        __frag.appendChild(b);
     });
     if (q && !visFixed.length && !visGroups.length) {
         const empty = document.createElement('div');
         empty.className = 'cat-search-empty';
         empty.textContent = 'Sonuç yok';
-        el.appendChild(empty);
+        __frag.appendChild(empty);
     }
+    el.appendChild(__frag);
 }
 function makeCatBtn(c) {
     const b = document.createElement('div');
@@ -13429,6 +13452,24 @@ function buildCatSearchBox(ctx) {
     return wrap;
 }
 function makeCatDraggable(el, groupName, ctx) {
+    /* Yüzlerce kategori düğmesine açılışta onlarca dinleyici bağlamak yerine, ilk dokunuşta bağla */
+    el.draggable = true;
+    el.dataset.catGroup = groupName;
+    el.dataset.catCtx = ctx;
+    el.__lzd = 1;
+}
+(function () {
+    ['touchstart', 'mousedown', 'pointerdown', 'dragstart', 'dragover', 'contextmenu'].forEach(function (t) {
+        document.addEventListener(t, function (ev) {
+            const el = ev.target && ev.target.closest && ev.target.closest('[data-cat-group]');
+            if (!el || !el.__lzd)
+                return;
+            el.__lzd = 0;
+            __makeCatDraggableFull(el, el.dataset.catGroup, el.dataset.catCtx);
+        }, true);
+    });
+})();
+function __makeCatDraggableFull(el, groupName, ctx) {
     el.draggable = true;
     el.dataset.catGroup = groupName;
     el.addEventListener('dragstart', ev => { el.classList.add('cat-dragging'); ev.dataTransfer.setData('text/plain', groupName); ev.dataTransfer.effectAllowed = 'move'; });
@@ -44793,3 +44834,77 @@ html:not(#umx) #umitCs .cs-provider-list .cs-chip:focus,html:not(#umx) #umitCs .
 html:not(#umx) #umitCs .cs-provider-list .cs-chip:focus .pv-ic{background:rgba(0,0,0,.32)!important;border-color:rgba(255,255,255,.6)!important;color:#fff!important}
 html:not(#umx) #umitCs .cs-provider-list .cs-chip.on:focus:after{background:#16a34a!important;color:#fff!important;box-shadow:0 0 0 2px #fff!important}
 </style>
+<style id="umit-spinner-fix">
+/* ÜmitTV · Yükleniyor ikonları Lite'ta da döner.
+   Lite CSS (2 id'li seçici + !important) animasyon süresini .001s / 1 tekrara çekiyordu; aşağıdaki seçiciler 3 id ile bunun üstüne çıkar.
+   Yalnızca transform/opacity animasyonu kullanılır ve katman açılıştan itibaren ayrılır (will-change): ana iş parçacığı sidebar'ı
+   kurarken meşgul olsa bile ikonlar GPU/compositor üzerinde dönmeye devam eder. */
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitInstHud .ih-sp,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-ring,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-ring,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-buf::after,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #recPlayer .rp-spin,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #plsRefresh.spinning svg,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) .pls-refresh-standalone.spinning svg,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) .wtw-roll svg.rolling,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) .x15-ref.spin svg,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs svg.ic .sp,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #spin,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge::before{
+  animation-duration:.85s!important;animation-iteration-count:infinite!important;animation-timing-function:linear!important;
+  animation-delay:0s!important;animation-play-state:running!important}
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitInstHud .ih-sp,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-ring,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-ring,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-buf::after,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #recPlayer .rp-spin,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #spin,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge::before{will-change:transform!important}
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge::before{animation-duration:1.4s!important}
+/* Açılış ekranı: nabız / halka / tarama animasyonları */
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge::after{animation-duration:1.6s!important;animation-iteration-count:infinite!important;animation-timing-function:ease-in-out!important;animation-delay:0s!important;animation-play-state:running!important}
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-sweep{animation-duration:1.2s!important;animation-iteration-count:infinite!important;animation-timing-function:linear!important;animation-delay:0s!important;animation-play-state:running!important}
+/* ÜmitStream yükleme çubuğu / iskelet (yalnızca transform + opacity: ucuz) */
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-load-bar:after{animation-duration:1.15s!important;animation-iteration-count:infinite!important;animation-delay:0s!important;animation-play-state:running!important}
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-sk-row{animation-duration:1.5s!important;animation-iteration-count:infinite!important;animation-delay:0s!important;animation-play-state:running!important}
+/* Lite açıkken yükleniyor ikonlarının çevresine ağır gölge/filtre eklenmesin */
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitInstHud .ih-sp,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-ring,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-ring,
+html:root:root:not(#_u1):not(#_u2):not(#_u3) #spin{box-shadow:none!important;filter:none!important}
+</style>
+<script id="umit-boot-sidebar-fast">(function(){
+/* Açılışta sidebar'ı (kategori listesi) gereksiz yere tekrar tekrar kurma.
+   Kanal listesi önbellekten, sonra ağdan, sonra "ölü kanal" denetiminden geldikçe buildCats()+renderSidebar() 3-5 kez çağrılıyor;
+   kategoriler/seçim/kilit/arama değişmediyse çıktı birebir aynı olduğundan ilk 25 sn içinde tekrar çizimi atla.
+   Kullanıcı ilk tuş/dokunuşu yaptıktan sonra hiçbir şeye karışmaz: her çağrı normal çalışır. */
+if(window.__umitBootSb)return;window.__umitBootSb=1;
+var T0=Date.now(),acted=false,lastSig='',lastAt=0;
+['keydown','touchstart','mousedown','pointerdown','wheel'].forEach(function(t){window.addEventListener(t,function(){acted=true;},{capture:true,passive:true,once:true});});
+function sig(){
+  var h=document.documentElement.classList;
+  return [
+    (typeof cats!=='undefined'&&cats)?cats.length+':'+cats.join('\u0001'):'',
+    typeof curCat!=='undefined'?curCat:'',
+    typeof catSearchQ!=='undefined'?catSearchQ:'',
+    (typeof appSettings!=='undefined'&&appSettings&&appSettings.lockedCats||[]).join(','),
+    typeof unlockedCatsSession!=='undefined'&&unlockedCatsSession?unlockedCatsSession.size:0,
+    (typeof userCats!=='undefined'&&userCats||[]).map(function(u){return u.id+':'+u.name;}).join(','),
+    h.contains('umit-lite')?1:0,h.contains('tv-device')?1:0,h.contains('umit-tri')?1:0
+  ].join('|');
+}
+var o=window.renderSidebar;
+if(typeof o!=='function'||o.__bsf)return;
+var w=function(){
+  try{
+    if(!acted&&Date.now()-T0<25000){
+      var s=sig(),sb=document.getElementById('sidebar');
+      if(s===lastSig&&sb&&sb.querySelector('#sidebar-catlist .catbtn')&&Date.now()-lastAt<25000)return;
+      lastSig=s;lastAt=Date.now();
+    }
+  }catch(e){}
+  return o.apply(this,arguments);
+};
+w.__bsf=1;window.renderSidebar=w;
+})();</script>
