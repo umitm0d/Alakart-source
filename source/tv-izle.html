@@ -7261,6 +7261,17 @@ function umitMemberInit() {
                 }
                 catch (e) { }
                 umitMemberGateOff();
+                /* İlk deneme doğrulama ile yarıştıysa, onay gelir gelmez güvenli biçimde yeniden dene. */
+                try {
+                    setTimeout(function () {
+                        try {
+                            if (typeof window.__umitResumeStartupAfterMember === 'function')
+                                window.__umitResumeStartupAfterMember();
+                        }
+                        catch (_) { }
+                    }, 0);
+                }
+                catch (_) { }
             }
             else if (v === 'no_login')
                 umitMemberBlock(v);
@@ -7366,6 +7377,9 @@ function umitFlagVodForReload() {
 }
 window.umitFlagVodForReload = umitFlagVodForReload;
 function umitRestoreLastVodNow(pl) {
+    /* Üyelik kapısı kapanmadan devam kaydını tüketme veya başarısız oynatmayı başarılı sayma. */
+    if (window.__umitMemberVerified !== true || window.__umitMemberBlocked)
+        return false;
     const _forced = umitPeekReloadFlag();
     try {
         localStorage.removeItem('umittv_resume_after_update');
@@ -7467,6 +7481,82 @@ function umitStartMode() {
         return 'live';
     }
 }
+/* Tek açılış karar noktası: doğrulamadan önce oynatmayı denemez, hazır olmayan listeyi seçmez,
+   doğrulama/listenin tamamlanma sırası ne olursa olsun son izleneni yalnızca bir kez başlatır. */
+function umitResumeStartupAfterMember(plHint) {
+    try {
+        if (window.__umitStartupResumeDone)
+            return true;
+        if (window.__umitMemberVerified !== true || window.__umitMemberBlocked)
+            return false;
+        var pl = plHint || ((actPl !== null && pls[actPl]) ? pls[actPl] : null);
+        if (!pl) {
+            var lp = findLastPlIdx();
+            if (lp >= 0) {
+                actPl = lp;
+                pl = pls[lp];
+            }
+        }
+        if (!pl || pls[actPl] !== pl)
+            return false;
+
+        var ready = window.__umitLastLaunchPl === pl && channels === pl.channels;
+        var inst = window.__umitInstant;
+        if (inst && !inst.done) {
+            if (!ready)
+                return false; /* Native/erken yayın zaten başlıyor; liste gelince eşleştir. */
+            try { umitInstantRemap(); } catch (_) { }
+            if (umitInstantFinish()) {
+                window.__umitStartupResumeDone = true;
+                return true;
+            }
+        }
+
+        if (!ready) {
+            /* Liste beklenirken yalnızca kayıtlı son canlı yayın (tek kanal kaydından) erkenden açılabilir. */
+            if (!inst && isLastChEnabled() && umitStartMode() === 'live' && !umitPeekReloadFlag()) {
+                if (umitInstantStart())
+                    return true;
+            }
+            return false;
+        }
+
+        /* Kullanıcı/önceki açılış zaten bir VOD başlattıysa üzerine ikinci yayın bindirme. */
+        if (window.__umitResumedVod || (mediaMode !== 'live' && curPlayItem && curPlayItem.url)) {
+            window.__umitStartupResumeDone = true;
+            return true;
+        }
+
+        /* Film/bölüm geri yüklemesi yalnızca yetki ve aktif liste hazır olduktan sonra çalışır. */
+        if ((isLastChEnabled() || umitPeekReloadFlag()) && umitRestoreLastVodNow(pl)) {
+            window.__umitStartupResumeDone = true;
+            return true;
+        }
+
+        if (channels && channels.length) {
+            var lastIdx = findLastChIdx(channels);
+            var si = lastIdx >= 0 ? lastIdx : 0;
+            if (isDiziCh(channels[si])) {
+                var firstLive = channels.findIndex(function (c) { return !isDiziCh(c); });
+                if (firstLive >= 0)
+                    si = firstLive;
+            }
+            var sm = umitStartMode();
+            if (sm !== 'live' && (!isLastChEnabled() || lastIdx < 0))
+                umitStartInTab(sm, si, pl);
+            else
+                playIdx(si);
+            window.__umitStartupResumeDone = true;
+            return true;
+        }
+        return false;
+    }
+    catch (e) {
+        try { console.warn('Açılışta son izlenen geri yüklenemedi', e); } catch (_) { }
+        return false;
+    }
+}
+window.__umitResumeStartupAfterMember = umitResumeStartupAfterMember;
 function umitStartInTab(mode, si, pl) {
     let n = 0;
     const has = () => ((mode === 'series' ? seriesList : vodList) || []).length > 0;
@@ -10486,28 +10576,12 @@ async function launchImpl(_triedPlIdxs, __tok) {
                 }, 6000);
             }
             catch (_) { }
-            if (channels.length && !__instOk) {
-                const lastIdx = findLastChIdx(channels);
-                let __vodDone = false;
-                if (isLastChEnabled() || umitPeekReloadFlag()) {
-                    try {
-                        __vodDone = !!umitRestoreLastVodNow(pl);
-                    }
-                    catch (_) { }
-                }
-                if (!__vodDone) {
-                    let __si = lastIdx >= 0 ? lastIdx : 0;
-                    if (isDiziCh(channels[__si])) {
-                        const __k = channels.findIndex(c => !isDiziCh(c));
-                        if (__k >= 0)
-                            __si = __k;
-                    }
-                    const __sm = umitStartMode();
-                    if (__sm !== 'live' && (!isLastChEnabled() || lastIdx < 0))
-                        umitStartInTab(__sm, __si, pl);
-                    else
-                        playIdx(__si);
-                }
+            if (__instOk) {
+                window.__umitStartupResumeDone = true;
+            }
+            else {
+                /* Üyelik doğrulaması henüz bitmediyse burada bekler; onay callback'i tekrar çağırır. */
+                try { umitResumeStartupAfterMember(pl); } catch (_) { }
             }
             /* TV: önce son kanalı başlat; ağır kanal kartlarını yayın başladıktan sonra çiz. */
             if (document.documentElement.classList.contains('tv-device') || document.documentElement.classList.contains('umit-tvish')) {
@@ -43370,7 +43444,66 @@ init();document.addEventListener('DOMContentLoaded',init);window.addEventListene
 
 <style id="umit-recording-redesign-v9">
 #rec-btn{border-radius:12px!important;padding:9px 15px!important;font-weight:800!important;letter-spacing:.01em!important;background:rgba(15,20,30,.94)!important;border:1px solid rgba(255,255,255,.18)!important;box-shadow:none!important}
-#rec-btn.recording{background:#9f1239!important;border:1px solid #fb7185!important;color:#fff!important}
+#rec-btn.recording{background:#9f1239!important;border:1px soli
+<!-- ÜmitTV: tema renkli, yüksek kontrastlı kumanda odağı (önceki siyah-beyaz odak kurallarını ezer) -->
+<style id="umit-theme-focus-final-v2">
+/* Odak dolgusu seçili temanın ana rengi; çerçeve aynı temanın daha açık vurgu rengi.
+   Koyu dış ayırıcı yalnızca zeminden ayrılmak içindir; odak siyah/beyaz renge dönüştürülmez. */
+html body #app button:focus,html body #app button:focus-visible,
+html body #app [role="button"]:focus,html body #app [role="button"]:focus-visible,
+html body #app a[href]:focus,html body #app a[href]:focus-visible,
+html body #app [tabindex]:focus,html body #app [tabindex]:focus-visible,
+html body #ov button:focus,html body #ov button:focus-visible,
+html body #ov [tabindex]:focus,html body #ov [tabindex]:focus-visible,
+html body #umitCs button:focus,html body #umitCs button:focus-visible,
+html body #umitCs [tabindex]:focus,html body #umitCs [tabindex]:focus-visible,
+html body #vodview .vcard:focus,html body #vodview .vcard:focus-visible,
+html body #vodgrid .vcard:focus,html body #vodgrid .vcard:focus-visible,
+html body #chlist .chi:focus,html body #chlist .chi:focus-visible,
+html body .cs-card:focus,html body .cs-chip:focus,
+html body .sv-card:focus {
+  background-color:var(--acc)!important;
+  color:var(--on-acc,#fff)!important;
+  -webkit-text-fill-color:var(--on-acc,#fff)!important;
+  border-color:var(--acc3,var(--acc2))!important;
+  outline:3px solid var(--acc3,var(--acc2))!important;
+  outline-offset:3px!important;
+  box-shadow:0 0 0 6px var(--bg0),0 0 0 9px var(--acc2,var(--acc3)),0 0 18px var(--glow,rgba(0,0,0,.25))!important;
+  opacity:1!important;transform:none!important;transition:none!important;
+  position:relative!important;z-index:40!important;
+}
+html body #app button:focus svg,html body #app button:focus-visible svg,
+html body #app [role="button"]:focus svg,html body #ov button:focus svg,
+html body #ov button:focus-visible svg,html body #ov button:focus svg path,
+html body #umitCs button:focus svg,html body #umitCs button:focus-visible svg {
+  color:var(--on-acc,#fff)!important;fill:var(--on-acc,#fff)!important;
+  stroke:var(--on-acc,#fff)!important;opacity:1!important;
+}
+/* Poster/kartların kendi görselini koru; yalnızca tema vurgulu çerçeve uygula. */
+html body #vodview .vcard:focus,html body #vodview .vcard:focus-visible,
+html body #vodgrid .vcard:focus,html body #vodgrid .vcard:focus-visible,
+html body #chlist .chi:focus {background:transparent!important;color:var(--text)!important;-webkit-text-fill-color:var(--text)!important;}
+html body #vodview .vcard:focus .vcard-poster,
+html body #vodview .vcard:focus-visible .vcard-poster,
+html body #vodgrid .vcard:focus .vcard-poster,
+html body #vodgrid .vcard:focus-visible .vcard-poster,
+html body #chlist .chi:focus {border:3px solid var(--acc2)!important;box-shadow:0 0 0 3px var(--bg0),0 0 0 6px var(--acc3),0 0 22px var(--glow)!important;}
+/* Oynat/duraklat ve ipucu da seçili temanın paletinde kalır. */
+html body #ov #ppbtn:focus,html body #ov #ppbtn:focus-visible,html body #ov #ppbtn.um-tipped,
+html body #ov #ctrlsExpandBtn:focus,html body #ov #ctrlsExpandBtn:focus-visible {
+  background:var(--acc)!important;background-image:none!important;
+  color:var(--on-acc,#fff)!important;-webkit-text-fill-color:var(--on-acc,#fff)!important;
+  border:2px solid var(--acc3)!important;outline:3px solid var(--acc3)!important;outline-offset:3px!important;
+  box-shadow:0 0 0 6px var(--bg0),0 0 0 9px var(--acc2),0 0 20px var(--glow)!important;
+}
+html body #ov #ppbtn:focus svg,html body #ov #ppbtn:focus-visible svg,
+html body #ov #ppbtn.um-tipped svg,html body #ov #ppbtn:focus svg path,
+html body #ov #ppbtn:focus-visible svg path {color:var(--on-acc,#fff)!important;fill:var(--on-acc,#fff)!important;stroke:var(--on-acc,#fff)!important;}
+html body #umTip {background:var(--bg3)!important;color:var(--text)!important;border:2px solid var(--acc2)!important;box-shadow:0 8px 22px rgba(0,0,0,.45),0 0 0 2px var(--bg0)!important;text-shadow:none!important;}
+html body #umTip::before{display:none!important}
+</style>
+
+d #fb7185!important;color:#fff!important}
 #rec-status-bar{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:0 5px 22px rgba(0,0,0,.45)!important;border:1px solid rgba(255,255,255,.2)!important}
 #recLibOv{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;background:rgba(0,0,0,.82)!important}
 #recLibOv .rl-sheet{border:1px solid rgba(255,255,255,.13)!important;border-radius:22px!important;box-shadow:0 18px 60px rgba(0,0,0,.55)!important;animation:none!important}
@@ -44700,4 +44833,72 @@ html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#
   text-shadow:none!important;
 }
 html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) #umTip::before{display:none!important}
+</style>
+
+
+<!-- ÜmitTV TV kumanda odağı: tema renginden bağımsız son kontrast katmanı -->
+<style id="umit-tv-focus-final-contrast-v1">
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app button:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app input:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app select:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app textarea:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov input:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov select:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov textarea:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umitCs input:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umitCs select:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umitCs textarea:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app a[href]:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app [role="button"]:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app [role="checkbox"]:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app [tabindex]:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov button:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov [tabindex]:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umitCs button:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umitCs [tabindex]:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #vodview .vcard:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #vodview .rc:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #vodgrid .vcard:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #chlist .chi:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body .cs-card:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body .cs-chip:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body .sv-card:focus {
+  outline:3px solid #fff!important;
+  outline-offset:3px!important;
+  box-shadow:0 0 0 2px #080808,0 0 0 6px #fff,0 0 14px 2px rgba(255,255,255,.38)!important;
+  transition:none!important;
+  transform:none!important;
+  opacity:1!important;
+  position:relative!important;
+  z-index:20!important;
+}
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app button:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app [role="button"]:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov button:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umitCs button:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umitCs [role="button"]:focus {
+  background:#fff!important;
+  background-image:none!important;
+  color:#111!important;
+  -webkit-text-fill-color:#111!important;
+  border-color:#111!important;
+}
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app button:focus svg,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #app [role="button"]:focus svg,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov button:focus svg,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umitCs button:focus svg {color:#111!important;fill:#111!important;stroke:#111!important;opacity:1!important}
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov #ppbtn:focus,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov #ppbtn.um-tipped {
+  background:#fff!important;background-image:none!important;
+  color:#111!important;-webkit-text-fill-color:#111!important;
+  border:3px solid #000!important;
+  outline:3px solid #fff!important;outline-offset:3px!important;
+  box-shadow:0 0 0 2px #000,0 0 0 6px #fff!important;
+}
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov #ppbtn:focus svg,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov #ppbtn.um-tipped svg,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov #ppbtn:focus svg path,
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #ov #ppbtn.um-tipped svg path {color:#111!important;fill:#111!important;stroke:#111!important;opacity:1!important}
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umTip {background:#111!important;background-image:none!important;color:#fff!important;border:2px solid #fff!important;text-shadow:none!important;box-shadow:0 8px 22px rgba(0,0,0,.65)!important}
+html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) body #umTip::before {display:none!important}
 </style>
