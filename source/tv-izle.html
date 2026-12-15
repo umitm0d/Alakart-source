@@ -1,107 +1,23 @@
-   <!DOCTYPE html>
+  <!DOCTYPE html>
 <html lang="tr">
-<head><script id="umit-zap-core">(function(){try{
-/* ÜMİTTV ZAP-ODAK v1
-   Kök neden: sayfada 130+ setInterval ve üst üste 8 sarmalayıcı (lowend-gov, hiremco, focus-mode, play-quiet, timer-gov,
-   tvbox-throttle, litemax, timer-prof) vardı. Hepsi yalnızca BOŞTAYKEN susuyordu (kumanda sonrası 45 sn "grace" ile hiç),
-   yani kumandayla liste gezerken - asıl kasma anında - tam hızda çalışıyor, üstüne her tikte 8 iç içe kapanış + regex koşuyordu.
-   Çözüm: ilk script olarak window.setInterval'i kilitleyip TEK yönetici koyar; sonradan gelen sarmalayıcı atamalarını yok sayar.
-   Davranış (yalnızca native ExoPlayer CANLI yayını oynarken ve odak yayın/liste bölgesindeyken):
-     - tuşa basılırken ve 1,2 sn sonrasına kadar: gerekli olmayan periyodik işler HİÇ çalışmaz
-     - boştayken: 5'te 1 (>=1 sn'lik olanlar 3'te 1) seyrek çalışır
-   Gerekli olanlar (geri tuşu koruması, kayıt, kumanda bağlantısı, kanal-geçiş katmanı, odak izleyiciler, kendini durduran
-   döngüler...) dokunulmadan çalışır.
-   Kapatmak: localStorage.umit_zap='0'  ya da adres sonuna ?zap=0   |   Teşhis: umitZapInfo() */
-var W=window,D=document,R=D.documentElement;
-if(W.__umitZapCore)return;
-W.__umitZapCore=1;
-function ls(k){try{return W.localStorage.getItem(k);}catch(e){return null;}}
-var qs='';try{qs=String(W.location.search||'')+String(W.location.hash||'');}catch(e){}
-var ON=ls('umit_zap')!=='0'&&!/[?&#]zap=0/i.test(qs);
-if(!ON){W.umitZapInfo=function(){return {enabled:false};};return;}   /* kapalıyken hiçbir şeye dokunma: eski davranış aynen */
-var T0=Date.now(),_si=W.setInterval;
-var lastKey=0,lastV=0,zc=0,zv=false,lastReadyAt=0;
-var st={reg:0,pass:0,kept:0,gated:0,ran:0,skipBusy:0,skipIdle:0,ign:0},tags={};
-function now(){return Date.now();}
-
-/* --- tuş izleme: ilk dinleyici (window/capture), maliyeti ihmal edilebilir --- */
-function onKey(e){
-  var t=now(),k=e&&e.key;
-  lastKey=t;W.__umitZapKeyAt=t;
-  if(k==='ArrowUp'||k==='ArrowDown'||k==='ChannelUp'||k==='ChannelDown')lastV=t;
-}
-try{W.addEventListener('keydown',onKey,{capture:true,passive:true});}catch(e){W.addEventListener('keydown',onKey,true);}
-
-/* --- zap durumu: native ExoPlayer canlı yayın OYNUYOR + odak yayın/liste bölgesinde --- */
-var ZONE='#body';   /* #main (oynatıcı), #chpanel (liste), #sidebar; modallar (#appSettingsModal, #umitVk...) bunun DIŞINDA */
-function inZone(){
-  try{var a=D.activeElement;if(!a||a===D.body||a===R)return true;return !!(a.closest&&a.closest(ZONE));}
-  catch(e){return true;}
-}
-function natState(){try{var S=W.__umitNV_state&&W.__umitNV_state();return(S&&S.native)?S:null;}catch(e){return null;}}
-function isLive(){try{return typeof mediaMode==='undefined'||mediaMode==='live';}catch(e){return true;}}
-function zapOn(){
-  var t=now();
-  if(t-zc<150)return zv;
-  zc=t;
-  var v=false;
-  try{
-    if(ON&&t-T0>8000&&!D.hidden){   /* ilk 8 sn: açılış enjeksiyon döngülerine dokunma */
-      var S=natState();
-      if(S&&!S.err&&!S.paused){
-        var ready=(S.st===2);
-        /* kanal değişiminde kısa tamponlama (st=1) boyunca da açık kal: zaplarken gezinme devam eder */
-        if((ready||(S.st===1&&t-lastReadyAt<6000))&&isLive()&&inZone()&&!D.getElementById('umit-upd')){
-          v=true;if(ready)lastReadyAt=t;
-        }
-      }
-    }
-  }catch(e){v=false;}
-  if(v!==zv){zv=v;W.__umitZap=v;try{R.classList.toggle('umit-zap',v);}catch(e){}}
-  return zv;
-}
-W.__umitZapOn=zapOn;
-W.__umitZapBusy=function(){return zapOn()&&now()-lastKey<900;};      /* tuşla gezinirken */
-W.__umitZapVNav=function(){return zapOn()&&now()-lastV<700;};       /* yukarı/aşağı gezinirken */
-
-/* --- TEK merkezi periyodik iş yöneticisi --- */
-var ESS=/press\(|dpSend|updRecStatus|regPipHandler|sendState|umitTvSyncStorageToStore|\/api\/tv|\/api\/phone|__tvSynth|__umitKumandaMode|__umitUpdCheck|umitUpdBanner|umit-upd|apkUpd|[Gg]uard|history\.|popstate|\bensure\(|\bfsOn\(|schedTick|startStream|\bpoll\(|nvSync|__umitNV|altUrls|tryNextAlt|__altTried|streamLoad|setStatus|heartbeat|ch-transition|activeElement|umitCatBar|umitCloudInit|add\('hold'\)|__umitMemberBlocked|__dvrHooked/;
-var CLR=/clearInterval\(/;
-function gov(fn,ms){
-  var a=Array.prototype.slice.call(arguments);
-  if(!ON||typeof fn!=='function')return _si.apply(W,a);
-  var d=+ms;st.reg++;
-  if(!(d>=60)||d>=20000){st.pass++;return _si.apply(W,a);}   /* çok sık (basılı tutma/animasyon) ya da çok seyrek olanlara dokunma */
-  var src='';try{src=Function.prototype.toString.call(fn);}catch(e){}
-  if(src.length>16000)src=src.slice(0,16000);
-  if(/\[native code\]/.test(src)){st.kept++;return _si.apply(W,a);}
-  if(d>=300&&d<2000&&/drawImage|getImageData/.test(src))d=2000;  /* tuval örnekleyen döngüler zaten ağır: seyrekleştir */
-  if(ESS.test(src)||CLR.test(src)){st.kept++;return _si.call(W,fn,d);}
-  var ex=a.slice(2),self=this,n=0,every=d<1000?5:3;
-  var tag=src.replace(/\s+/g,' ').slice(0,70)+' @'+d;
-  tags[tag]=(tags[tag]||0)+1;st.gated++;
-  return _si.call(W,function(){
-    if(zapOn()){
-      if(now()-lastKey<1200){st.skipBusy++;return;}
-      if(++n%every){st.skipIdle++;return;}
-    }else n=0;
-    st.ran++;
-    return fn.apply(self,ex);
-  },d);
-}
-/* window.setInterval'i erişimci özellik yap: okuyan herkes gov'u alır; eski sarmalayıcıların atamaları YOK SAYILIR */
+<head><!-- ÜmitTV 2026-12-15: Mi Box 4 kayit.txt derin UI performans düzeltmesi; playback engine unchanged. -->
+<script id="umit-zap-core">(function(){
+/* 15.12.2026 Mi Box 4 derin performans düzeltmesi.
+   Önceki sürümde 8 ayrı global setInterval sarmalayıcısı birbiri üzerine kuruluyordu.
+   Bu katmanlar kullanıcı gezinirken görevleri atlıyor/erteliyor, ayrıca her timer çağrısına
+   ek kontrol maliyeti ekliyordu. Native timer ve MutationObserver korunur; gerçek işler
+   kendi doğal zamanlamasında çalışır. ExoPlayer/video katmanına dokunulmaz. */
 try{
-  Object.defineProperty(W,'setInterval',{configurable:true,enumerable:true,get:function(){return gov;},set:function(f){st.ign++;}});
-}catch(e){W.setInterval=gov;}
-
-/* html.umit-zap sınıfı ve zapOn önbelleği: yönetilen döngüler çalışmasa da güncel kalsın (yerel setInterval, yönetilmez) */
-_si.call(W,zapOn,300);
-
-W.umitZapInfo=function(){
-  var top=Object.keys(tags).sort(function(x,y){return tags[y]-tags[x];}).slice(0,40);
-  return {enabled:ON,active:zv,stats:st,yokSayilanSarmalayici:st.ign,sonTusMsOnce:now()-lastKey,kapilananDongular:top};
-};
-}catch(e){try{console.error('umit-zap-core',e);}catch(_){}}})();</script><style id="umit-zap-css">/* ZAP-ODAK CSS: yalnızca native canlı yayın oynarken (html.umit-zap). transition/animation tamamen KAPATILMAZ
+ if(window.__umitPerfTimerGuard)return;window.__umitPerfTimerGuard=true;
+ var nativeSI=window.setInterval, nativeMO=window.MutationObserver;
+ window.__umitNativeSetInterval=nativeSI;
+ window.__umitZapCore=1;window.__umitZapOn=function(){return false;};
+ window.__umitZapBusy=function(){return false;};window.__umitZapVNav=function(){return false;};
+ window.umitZapInfo=function(){return {enabled:false,reason:'Global timer throttling disabled; native timers preserved.'};};
+ try{Object.defineProperty(window,'setInterval',{configurable:false,enumerable:true,get:function(){return nativeSI;},set:function(_){/* global timer wrappers intentionally disabled */}});}catch(_){window.setInterval=nativeSI;}
+ try{Object.defineProperty(window,'MutationObserver',{configurable:false,enumerable:true,get:function(){return nativeMO;},set:function(_){/* native observer retained */}});}catch(_){window.MutationObserver=nativeMO;}
+}catch(e){try{console.warn('ÜmitTV perf timer guard',e);}catch(_){}}
+})();</script><style id="umit-zap-css">/* ZAP-ODAK CSS: yalnızca native canlı yayın oynarken (html.umit-zap). transition/animation tamamen KAPATILMAZ
    (transitionend/animationend bekleyen kod bozulmasın); süre ~0'a çekilir. Dönen yükleme göstergeleri muaf. */
 html.umit-zap *:not(video):not([class*="spin"]):not([id*="spin"]):not(.fa-spin):not([class*="load"]):not([id*="load"]),
 html.umit-zap *:not(video)::before,html.umit-zap *:not(video)::after{transition-duration:.01s!important;transition-delay:0s!important;animation-duration:.01s!important;animation-delay:0s!important;animation-iteration-count:1!important;scroll-behavior:auto!important}
@@ -177,6 +93,8 @@ function onKey(e){try{
  var k=kn(e);if(!k)return;
  var a=document.activeElement;if(!a||a===document.body||!a.closest)return;
  var z=zoneOf(a);if(!z)return;
+ /* ÜmitStream kendi indeksli D-pad katmanını kullanır; genel odak taraması burada çift layout ölçümü yapmasın. */
+ if(z.k==='C')return;
  var horiz=(k==='ArrowLeft'||k==='ArrowRight');
  if(z.k!=='A'&&!horiz)return;
  if(typing(a)&&!(horiz&&atEdge(a,k)))return;
@@ -1392,7 +1310,7 @@ else if((k==='ArrowUp'||k==='ArrowDown')&&ae.closest&&ae.closest('#sidebar')){va
 if(!ok)return;ev.preventDefault();ev.stopImmediatePropagation();var n=Date.now();if(k===lastK&&n-lastT<80)return;lastK=k;lastT=n;if(k==='Enter'){if(!ev.repeat)ae.click();return;}
 if(tgt)tgt.focus({preventScroll:true});},true);})();</script>
 <script id="umit-imgcache">(function(){if(window.umitImgCache)return;try{if(localStorage.getItem('umitImgCache')==='0')return;}catch(e){}
-if(typeof indexedDB==='undefined'||typeof fetch!=='function')return;var DB='umitImgCacheDB',ST='imgs',RF='refs',MAX_ITEMS=8000,MAX_ONE=3*1024*1024,MEM_MAX=1500;var REFRESH_BUDGET=500,refreshed=0,lastRefreshAt=0,lastChangedN=0,lastUnchangedN=0,failN=0;function ls(k,d){try{var v=localStorage.getItem(k);return v==null?d:v;}catch(e){return d;}}
+if(typeof indexedDB==='undefined'||typeof fetch!=='function')return;var DB='umitImgCacheDB',ST='imgs',RF='refs',MAX_ITEMS=window.__umitLowEnd?2000:8000,MAX_ONE=3*1024*1024,MEM_MAX=window.__umitLowEnd?240:1500;var REFRESH_BUDGET=500,refreshed=0,lastRefreshAt=0,lastChangedN=0,lastUnchangedN=0,failN=0;function ls(k,d){try{var v=localStorage.getItem(k);return v==null?d:v;}catch(e){return d;}}
 function maxBytes(){var m=parseInt(ls('umitImgMaxMB','300'),10);if(!(m>=20))m=300;return m*1024*1024;}
 function refreshMs(){var h=parseFloat(ls('umitImgRefreshH','12'));if(!(h>0))h=12;return h*3600*1000;}
 function cellular(){try{var c=navigator.connection;return!!(c&&c.type==='cellular');}catch(e){return false;}}
@@ -1423,7 +1341,7 @@ function grab(u){return fetchBlob(u,false).then(function(b){return hashBlob(b).t
 var pumpT=0;function pump(){if(q.length&&window.__navBusy&&window.__navBusy(700)){if(!pumpT)pumpT=setTimeout(function(){pumpT=0;pump();},750);return;}
 while(busy<(window.__umitLowEnd||document.documentElement.classList.contains('tv-device')?1:3)&&q.length){(function(u){busy++;grab(u).then(function(){},function(){}).then(function(){busy--;inflight.delete(key(u));pump();});})(q.shift());}}
 function lazyFlush(){lazyT=null;if(!curOwner||!lazy.size)return;var id=curOwner,add=Array.from(lazy);lazy.clear();open().then(function(db){if(!db)return;try{var tx=db.transaction(RF,'readwrite'),st=tx.objectStore(RF),g=st.get(id);g.onsuccess=function(){var cur=g.result?g.result.keys:[],s=new Set(cur);add.forEach(function(k){s.add(k);});st.put({id:id,keys:Array.from(s)});};}catch(e){}});}
-function enqueue(u){if(!remote(u))return;var k=key(u);if(curOwner){lazy.add(k);if(!lazyT)lazyT=setTimeout(lazyFlush,3000);}
+function enqueue(u){if(window.__umitLowEnd||document.documentElement.classList.contains('tv-device'))return;if(!remote(u))return;var k=key(u);if(curOwner){lazy.add(k);if(!lazyT)lazyT=setTimeout(lazyFlush,3000);}
 if(known.has(k)||inflight.has(k))return;var b=bad.get(k);if(b&&Date.now()-b<600000)return;if(!online())return;inflight.add(k);q.push(u);pump();}
 function queueRefresh(u){var k=key(u);if(rqSet.has(k)||refreshed>=REFRESH_BUDGET||!bgAllowed())return;rqSet.add(k);rq.push(u);refreshed++;setTimeout(rpump,3000);}
 function rpump(){while(rbusy<2&&rq.length){(function(u){rbusy++;refreshOne(u).then(function(){},function(){}).then(function(){rbusy--;rqSet.delete(key(u));setTimeout(rpump,150);});})(rq.shift());}}
@@ -1464,9 +1382,9 @@ function tag(id,urls){id=String(id||'');if(!id)return Promise.resolve();var s=ne
 orphans(db,removed,id).then(function(o){return deleteKeys(db,o);}).then(function(){res();});};};g.onerror=function(){res();};}catch(e){res();}});});}
 function dropOwner(id){id=String(id||'');if(!id)return Promise.resolve(0);return open().then(function(db){if(!db)return 0;return new Promise(function(res){try{var tx=db.transaction(RF,'readwrite'),st=tx.objectStore(RF),g=st.get(id);g.onsuccess=function(){var old=(g.result&&g.result.keys)||[];st.delete(id);tx.oncomplete=function(){orphans(db,old,id).then(function(o){return deleteKeys(db,o);}).then(function(n){try{prune(db);}catch(e){}
 res(n);});};};g.onerror=function(){res(0);};}catch(e){res(0);}});});}
-window.umitImgCache={url:function(u){if(!remote(u))return Promise.resolve(u);enqueue(u);return getRec(u).then(function(r){return r?r.url:u;});},owner:function(id){curOwner=id?String(id):null;},tag:tag,dropOwner:dropOwner,prefetch:function(urls,max){try{if(localStorage.getItem('umitImgPrefetch')==='0')return;var list=[],seen={};(urls||[]).forEach(function(u){if(list.length<(max||3000)&&remote(u)&&!seen[u]){seen[u]=1;list.push(u);}});var i=0;var step=function(){if(i>=list.length)return;if(!bgAllowed()){setTimeout(step,15000);return;}
+window.umitImgCache={url:function(u){if(!remote(u))return Promise.resolve(u);if(window.__umitLowEnd||document.documentElement.classList.contains('tv-device'))return Promise.resolve(u);enqueue(u);return getRec(u).then(function(r){return r?r.url:u;});},owner:function(id){curOwner=id?String(id):null;},tag:tag,dropOwner:dropOwner,prefetch:function(urls,max){try{if(window.__umitLowEnd||document.documentElement.classList.contains('tv-device')||localStorage.getItem('umitImgPrefetch')==='0')return;var list=[],seen={};(urls||[]).forEach(function(u){if(list.length<(max||3000)&&remote(u)&&!seen[u]){seen[u]=1;list.push(u);}});var i=0;var step=function(){if(i>=list.length)return;if(!bgAllowed()){setTimeout(step,15000);return;}
 if(q.length<6){for(var n=0;n<12&&i<list.length;n++)enqueue(list[i++]);}
-setTimeout(step,1500);};(window.requestIdleCallback||function(f){setTimeout(f,4000);})(function(){loadKeys().then(step);});}catch(e){}},diag:function(){var s=this.stats(),c=navigator.connection||{};return{n:s.n||known.size,bytes:s.bytes||0,metaAt:s.t||0,known:known.size,mem:mem.size,queue:q.length+busy,refreshQ:rq.length+rbusy,refreshed:refreshed,lastRefreshAt:lastRefreshAt,changed:lastChangedN,unchanged:lastUnchangedN,fail:failN,bg:bgAllowed(),owner:curOwner,maxMB:Math.round(maxBytes()/1048576),refreshH:Math.round(refreshMs()/3600000),wifiOnly:ls('umitImgWifiOnly','0')==='1',conn:(c.type||'?')+'/'+(c.effectiveType||'?')+(c.saveData?'/saveData':''),online:online()};},stats:function(){try{return JSON.parse(localStorage.getItem('umitImgCacheMeta')||'null')||{n:known.size,bytes:0};}catch(e){return{n:known.size,bytes:0};}},clear:function(){return open().then(function(db){if(!db)return;return new Promise(function(res){try{var tx=db.transaction([ST,RF],'readwrite');tx.objectStore(ST).clear();tx.objectStore(RF).clear();tx.oncomplete=function(){known.clear();mem.clear();memN.clear();meta(0,0);res();};tx.onerror=function(){res();};}catch(e){res();}});});}};loadKeys();try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(function(){});}catch(e){}})();window.umitImgCacheClear=function(btn){try{window.umitImgCache.clear().then(function(){try{if(typeof toast==='function')toast('Görsel önbelleği temizlendi','ok');}catch(e){}umitImgCacheLabel();});}catch(e){}};window.umitImgCacheLabel=function(){try{var el=document.getElementById('as-imgcache-val');if(!el||!window.umitImgCache)return;var s=window.umitImgCache.stats();el.textContent=(s.n||0)+' görsel · '+((s.bytes||0)/1048576).toFixed(1)+' MB';}catch(e){}};window.umitDiagLog=function(msg){try{var q=window.__umitDiagQ||(window.__umitDiagQ=[]);q.push(new Date().toLocaleTimeString('tr-TR')+'  '+String(msg).slice(0,220));if(window.__umitDiagT)return;window.__umitDiagT=setTimeout(function(){window.__umitDiagT=0;try{var a=JSON.parse(localStorage.getItem('umitDiagLog')||'[]');a=a.concat(window.__umitDiagQ.splice(0));if(a.length>40)a=a.slice(-40);localStorage.setItem('umitDiagLog',JSON.stringify(a));}catch(e){}},3000);}catch(e){}};</script>
+setTimeout(step,1500);};(window.requestIdleCallback||function(f){setTimeout(f,4000);})(function(){loadKeys().then(step);});}catch(e){}},diag:function(){var s=this.stats(),c=navigator.connection||{};return{n:s.n||known.size,bytes:s.bytes||0,metaAt:s.t||0,known:known.size,mem:mem.size,queue:q.length+busy,refreshQ:rq.length+rbusy,refreshed:refreshed,lastRefreshAt:lastRefreshAt,changed:lastChangedN,unchanged:lastUnchangedN,fail:failN,bg:bgAllowed(),owner:curOwner,maxMB:Math.round(maxBytes()/1048576),refreshH:Math.round(refreshMs()/3600000),wifiOnly:ls('umitImgWifiOnly','0')==='1',conn:(c.type||'?')+'/'+(c.effectiveType||'?')+(c.saveData?'/saveData':''),online:online()};},stats:function(){try{return JSON.parse(localStorage.getItem('umitImgCacheMeta')||'null')||{n:known.size,bytes:0};}catch(e){return{n:known.size,bytes:0};}},clear:function(){return open().then(function(db){if(!db)return;return new Promise(function(res){try{var tx=db.transaction([ST,RF],'readwrite');tx.objectStore(ST).clear();tx.objectStore(RF).clear();tx.oncomplete=function(){known.clear();mem.clear();memN.clear();meta(0,0);res();};tx.onerror=function(){res();};}catch(e){res();}});});}};if(!window.__umitLowEnd&&!document.documentElement.classList.contains('tv-device'))loadKeys();else keysLoaded=true;try{if(!window.__umitLowEnd&&navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(function(){});}catch(e){}})();window.umitImgCacheClear=function(btn){try{window.umitImgCache.clear().then(function(){try{if(typeof toast==='function')toast('Görsel önbelleği temizlendi','ok');}catch(e){}umitImgCacheLabel();});}catch(e){}};window.umitImgCacheLabel=function(){try{var el=document.getElementById('as-imgcache-val');if(!el||!window.umitImgCache)return;var s=window.umitImgCache.stats();el.textContent=(s.n||0)+' görsel · '+((s.bytes||0)/1048576).toFixed(1)+' MB';}catch(e){}};window.umitDiagLog=function(msg){try{var q=window.__umitDiagQ||(window.__umitDiagQ=[]);q.push(new Date().toLocaleTimeString('tr-TR')+'  '+String(msg).slice(0,220));if(window.__umitDiagT)return;window.__umitDiagT=setTimeout(function(){window.__umitDiagT=0;try{var a=JSON.parse(localStorage.getItem('umitDiagLog')||'[]');a=a.concat(window.__umitDiagQ.splice(0));if(a.length>40)a=a.slice(-40);localStorage.setItem('umitDiagLog',JSON.stringify(a));}catch(e){}},3000);}catch(e){}};</script>
 <script id="umit-classlist-noop">(function(){try{var P=DOMTokenList.prototype,A=P.add,R=P.remove,T=P.toggle;function ok(t){return typeof t==='string'&&t.length>0&&!/\s/.test(t);}
 P.add=function(){var n=arguments.length;if(!n)return A.apply(this,arguments);for(var i=0;i<n;i++){var t=arguments[i];if(!ok(t)||!this.contains(t))return A.apply(this,arguments);}};P.remove=function(){var n=arguments.length;if(!n)return R.apply(this,arguments);for(var i=0;i<n;i++){var t=arguments[i];if(!ok(t))return R.apply(this,arguments);}
 for(var j=0;j<n;j++){if(this.contains(arguments[j]))return R.apply(this,arguments);}};P.toggle=function(t,f){if(ok(t)){var has=this.contains(t);if(f===undefined||f===null)return T.call(this,t);if(!!f===has)return has;}
@@ -3225,6 +3143,12 @@ html body .sv-actions>*{flex:1 1 220px!important}
 }
 </style>
 </head>
+
+<style id="umitstream-tvbox-lite-v1">
+html.tv-device #umitCs .cs-provider-list .cs-chip,html.perf-lite #umitCs .cs-provider-list .cs-chip,html.umit-lowend #umitCs .cs-provider-list .cs-chip{transition:none!important;transform:none!important;box-shadow:none!important}
+html.tv-device #umitCs .cs-provider-drawer,html.perf-lite #umitCs .cs-provider-drawer,html.umit-lowend #umitCs .cs-provider-drawer{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:none!important;transition:none!important}
+html.tv-device #umitCs .cs-kbd-focus,html.perf-lite #umitCs .cs-kbd-focus,html.umit-lowend #umitCs .cs-kbd-focus{outline:3px solid var(--acc,#ffc247)!important;outline-offset:2px!important;box-shadow:none!important}
+</style>
 
 <!-- ÜmitTV TV BOX FAST START: profile is activated before body images and large DOM are parsed. -->
 <style id="umit-tvbox-fast-css">
@@ -16023,20 +15947,29 @@ function renderVodGrid(searchTerm) {
     grid.style.position = 'relative';
     grid.innerHTML = `<div id="vodgrid-spacer" style="position:relative;"></div>`;
     vodVirtRenderNow(true);
-    [120, 450, 1100].forEach(function (t) {
+    (window.__umitLowEnd ? [500] : [120, 450, 1100]).forEach(function (t) {
         setTimeout(function () {
             try {
-                if (typeof mediaMode !== 'undefined' && mediaMode === 'live')
-                    return;
-                vodVirtState._chk = 0;
+                if (typeof mediaMode !== 'undefined' && mediaMode === 'live') return;
+                vodVirtState._chk = Date.now();
                 vodVirtRenderNow();
-            }
-            catch (_) { }
+            } catch (_) { }
         }, t);
     });
     if (!vodVirtState.ro) {
-        vodVirtState.ro = new ResizeObserver(() => { vodVirtState._chk = 0; scheduleVodVirtRender(); });
-        vodVirtState.ro.observe(document.getElementById('vodgrid-wrap'));
+        var __vodWrap = document.getElementById('vodgrid-wrap');
+        var __vodW = __vodWrap.clientWidth, __vodH = __vodWrap.clientHeight;
+        vodVirtState.ro = new ResizeObserver(() => {
+            var nw = __vodWrap.clientWidth, nh = __vodWrap.clientHeight;
+            var widthChanged = Math.abs(nw - __vodW) > 2;
+            var heightChanged = Math.abs(nh - __vodH) > 8;
+            if (!widthChanged && !heightChanged) return;
+            __vodW = nw; __vodH = nh;
+            if (widthChanged) vodVirtState.cols = 0;
+            vodVirtState._chk = Date.now();
+            scheduleVodVirtRender();
+        });
+        vodVirtState.ro.observe(__vodWrap);
     }
 }
 function renderNewGrid(searchTerm) {
@@ -16087,8 +16020,19 @@ function renderNewGrid(searchTerm) {
         }, t);
     });
     if (!vodVirtState.ro) {
-        vodVirtState.ro = new ResizeObserver(() => { vodVirtState._chk = 0; scheduleVodVirtRender(); });
-        vodVirtState.ro.observe(document.getElementById('vodgrid-wrap'));
+        var __vodWrap = document.getElementById('vodgrid-wrap');
+        var __vodW = __vodWrap.clientWidth, __vodH = __vodWrap.clientHeight;
+        vodVirtState.ro = new ResizeObserver(() => {
+            var nw = __vodWrap.clientWidth, nh = __vodWrap.clientHeight;
+            var widthChanged = Math.abs(nw - __vodW) > 2;
+            var heightChanged = Math.abs(nh - __vodH) > 8;
+            if (!widthChanged && !heightChanged) return;
+            __vodW = nw; __vodH = nh;
+            if (widthChanged) vodVirtState.cols = 0;
+            vodVirtState._chk = Date.now();
+            scheduleVodVirtRender();
+        });
+        vodVirtState.ro.observe(__vodWrap);
     }
 }
 function scheduleVodVirtRender() {
@@ -16144,8 +16088,9 @@ function vcPrePump() {
 }
 function vcPrefetchRows(list, cols, fromRow, toRow) {
     vcPreQ = [];
-    if ((window.__umitSafeUi && window.__umitSafeUi()))
-        return;
+    /* Mi Box 4 / 2GB: arka planda görünmeyen posterleri indirme; gezinme sırasında ağ,
+       decode ve bellek baskısını azalt. Görünür kart görselleri normal yüklenir. */
+    if (vcIsWeak() || (window.__umitSafeUi && window.__umitSafeUi())) return;
     clearTimeout(vcPreTimer);
     vcPreTimer = setTimeout(function () {
         const a = Math.max(0, fromRow * cols), b = Math.min(list.length, toRow * cols);
@@ -16185,7 +16130,7 @@ function vodVirtRenderNow(forceMeasure) {
         return;
     if (!forceMeasure && vodVirtState.cols) {
         const __n = Date.now();
-        if (__n - (vodVirtState._chk || 0) > 200) {
+        if (__n - (vodVirtState._chk || 0) > (window.__umitLowEnd ? 1200 : 400)) {
             vodVirtState._chk = __n;
             try {
                 const m0 = vcMeasure(grid);
@@ -16212,7 +16157,7 @@ function vodVirtRenderNow(forceMeasure) {
     const scrollTop = wrap.scrollTop;
     const goingUp = scrollTop < vcLastScrollTopVod;
     vcLastScrollTopVod = scrollTop;
-    const bufferRows = window.__umitVodTight ? 1 : (vcIsWeak() ? 2 : 4);
+    const bufferRows = window.__umitVodTight ? 1 : (vcIsWeak() ? 1 : 4);
     const startRow = Math.max(0, Math.floor(scrollTop / rowH) - bufferRows);
     const endRow = Math.min(totalRows, Math.ceil((scrollTop + viewH) / rowH) + bufferRows);
     const startIdx = startRow * cols;
@@ -29283,29 +29228,27 @@ try {
 }
 catch (e) { }
 function startClock() { const f = () => { document.getElementById('sbclk').textContent = new Date().toLocaleTimeString('tr-TR'); updProg(); }; f(); umitBgInterval(f, 1000, 30); }
+let __chPanelVisAt = 0, __chPanelVisValue = false;
 function chPanelShown() {
     try {
         const c = document.getElementById('chpanel');
-        if (!c)
-            return false;
-        if (c.classList.contains('open') || c.classList.contains('fs-open'))
-            return true;
+        if (!c) return false;
+        if (c.classList.contains('open') || c.classList.contains('fs-open')) return true;
         const isFs = !!document.fullscreenElement || !!document.webkitFullscreenElement || document.documentElement.classList.contains('fs-fallback');
-        if (isFs)
-            return false;
+        if (isFs) return false;
+        /* DPAD olayında aynı panel görünürlüğü birkaç kez soruluyor. 80 ms geometri önbelleği
+           aynı tuş olayı/seri gezinmede zorunlu layout okumalarını önler. */
+        const now = performance.now ? performance.now() : Date.now();
+        if (now - __chPanelVisAt < 80) return __chPanelVisValue;
         const cs = getComputedStyle(c);
-        if (cs.display === 'none' || cs.visibility === 'hidden')
-            return false;
-        const r = c.getBoundingClientRect();
-        if (r.width < 60 || r.height < 60)
-            return false;
-        if (r.right <= 4 || r.left >= window.innerWidth - 4 || r.bottom <= 4 || r.top >= window.innerHeight - 4)
-            return false;
-        return true;
-    }
-    catch (e) {
-        return false;
-    }
+        let visible = cs.display !== 'none' && cs.visibility !== 'hidden';
+        if (visible) {
+            const r = c.getBoundingClientRect();
+            visible = r.width >= 60 && r.height >= 60 && r.right > 4 && r.left < window.innerWidth - 4 && r.bottom > 4 && r.top < window.innerHeight - 4;
+        }
+        __chPanelVisAt = now; __chPanelVisValue = visible;
+        return visible;
+    } catch (e) { return false; }
 }
 window.chPanelShown = chPanelShown;
 document.addEventListener('keydown', ev => {
@@ -29329,14 +29272,12 @@ document.addEventListener('keydown', ev => {
     if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName))
         return;
     const dpadFocusCheckEl = document.activeElement;
-    const ovVisibleForDp = (() => {
-        const o = document.getElementById('ov');
-        if (!o)
-            return false;
-        const cs = getComputedStyle(o);
+    const ovElForDp = document.getElementById('ov');
+    const ovVisibleForDp = !!(ovElForDp && dpadFocusCheckEl && ovElForDp.contains(dpadFocusCheckEl) && (() => {
+        const cs = getComputedStyle(ovElForDp);
         return cs.pointerEvents !== 'none' && cs.opacity !== '0';
-    })();
-    const cpVisibleForDp = chPanelShown();
+    })());
+    const cpVisibleForDp = mediaMode === 'live' ? chPanelShown() : false;
     const dpadFocusInPanel = dpadFocusCheckEl && dpadFocusCheckEl !== document.body &&
         dpadFocusCheckEl !== document.getElementById('app') &&
         ((ovVisibleForDp && ((_a = document.getElementById('ov')) === null || _a === void 0 ? void 0 : _a.contains(dpadFocusCheckEl))) ||
@@ -29417,13 +29358,8 @@ document.addEventListener('keydown', ev => {
     }
     const ovElForFocus = document.getElementById('ov');
     const cpElForFocus = document.getElementById('chpanel');
-    const ovVisibleForFocus = (() => {
-        if (!ovElForFocus)
-            return false;
-        const cs = getComputedStyle(ovElForFocus);
-        return cs.pointerEvents !== 'none' && cs.opacity !== '0';
-    })();
-    const cpVisibleForFocus = chPanelShown();
+    const ovVisibleForFocus = ovVisibleForDp;
+    const cpVisibleForFocus = cpVisibleForDp;
     const focusInPanel = document.activeElement && document.activeElement !== document.body &&
         document.activeElement !== document.getElementById('app') &&
         ((ovVisibleForFocus && (ovElForFocus === null || ovElForFocus === void 0 ? void 0 : ovElForFocus.contains(document.activeElement))) ||
@@ -29501,7 +29437,7 @@ document.addEventListener('keydown', ev => {
         return;
     }
     const chpanelForListNav = document.getElementById('chpanel');
-    const chpanelOpenForListNav = mediaMode === 'live' && chPanelShown();
+    const chpanelOpenForListNav = mediaMode === 'live' && cpVisibleForDp;
     const __noFocusEl = !document.activeElement || document.activeElement === document.body || document.activeElement === document.getElementById('app');
     if (chpanelOpenForListNav && (['ArrowUp', 'ArrowDown'].includes(ev.key) || (ev.key === 'Enter' && __noFocusEl))) {
         ev.preventDefault();
@@ -42977,7 +42913,7 @@ var IC={play:'<svg class="ic fill" viewBox="0 0 24 24" aria-hidden="true"><path 
 var STORE_DB='https://umitstore-4ed52-default-rtdb.europe-west1.firebasedatabase.app/csRepos.json?orderBy=%22ts%22&limitToLast=500';
 var DEFAULT_REPOS=[["cs-karma", "https://raw.githubusercontent.com/Kraptor123/cs-Karma/refs/heads/master/repo.json"], ["NeO Eklenti Deposu", "https://raw.githubusercontent.com/neoser1984/cloudstream-extensions/main/repo.json"], ["SafakStream Repository", "https://raw.githubusercontent.com/SafakStream/SafakStream/builds/repo.json"], ["Manitux Cloudstream Plugins", "https://raw.githubusercontent.com/manitux-app/cs-plugins/refs/heads/main/repo.json"], ["TurkSinema", "https://raw.githubusercontent.com/Wiojelt/TurkSinema/main/repo.json"], ["cstest", "https://raw.githubusercontent.com/ctnkyaumt/cstest/master/repo.json"], ["AllForU", "https://raw.githubusercontent.com/RVRBEAST76/allforu-repo/builds/repo.json"], ["BronzeCloud", "https://raw.githubusercontent.com/Dr-Octagon/cloudstream-turkish/refs/heads/builds/repo_stable.json"], ["Turkish Providers Repository | @feroxxcs3", "https://raw.githubusercontent.com/liberta09/Kekik-cloudstream/builds/repo.json"], ["Phisher Repo", "https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/refs/heads/builds/repo.json"], ["Mega repository", "https://raw.githubusercontent.com/self-similarity/MegaRepo/builds/repo.json"], ["mudti", "https://raw.githubusercontent.com/pltmustafa/plt-stream/refs/heads/master/repo.json"], ["megaturk", "https://raw.githubusercontent.com/Kraptor123/TurkMegaRepo/refs/heads/master/repo.json"], ["Latte - Sinetech.TR", "https://raw.githubusercontent.com/GitLatte/Sinetech/refs/heads/main/repo.json"], ["Makoto'nun Cloudstream Reposu", "https://raw.githubusercontent.com/Sertel392/Makotogecici/refs/heads/main/repo.json"]];
 var root=document.getElementById('umitCs'),body=document.getElementById('csBodyEl'),ttl=document.getElementById('csTitle');
-var stack=[],cb={},cbn=0,installed={},repoCache=null,langFilter='tr',busy=false;
+var stack=[],cb={},cbn=0,installed={},repoCache=null,langFilter='tr',busy=false,homeCache=Object.create(null);
 
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function T(m,t){window.__umitCsT=1;try{toast(m,t||'ok');}catch(e){}window.__umitCsT=0;}
@@ -43302,7 +43238,7 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
     if(cur<0){cur=list.findIndex(function(p){return p.hasMainPage;});if(cur<0)cur=0;}
     el.innerHTML='<div class="cs-row"><input class="cs-in" id="csQ" placeholder="Tüm sağlayıcılarda ara…"><button class="cs-b pri" id="csGo" type="button">Ara</button><button class="cs-b" id="csMic" type="button">🎤 Sesli ara</button></div>'+
       '<div class="cs-providerbar"><button class="cs-b pri" id="csProviderToggle" type="button">☰ Sağlayıcılar ('+list.length+')</button><span class="cs-provider-current" id="csProviderCurrent"></span></div>'+
-      '<div class="cs-drawer-shade" id="csProviderShade"></div><aside class="cs-provider-drawer" id="csProviderDrawer" aria-hidden="true"><div class="cs-provider-drawer-head"><span>Sağlayıcı seç<em class="pv-cnt">'+list.length+'</em></span><button class="cs-b" id="csProviderClose" type="button">Kapat</button></div><input class="pv-q" id="csProvQ" type="text" placeholder="Sağlayıcı ara…" autocomplete="off" aria-label="Sağlayıcı ara"><div class="pv-hint">Kaldırmak için sağlayıcıya basılı tut</div><div class="cs-provider-list" id="csProvs">'+list.map(function(p,i){return '<button class="cs-chip'+(i===cur?' on':'')+'" data-i="'+i+'" type="button" style="--h:'+pvHue(p.name)+'"><span class="pv-ic" aria-hidden="true">'+esc(pvLetter(p.name))+'</span><span class="pv-nm">'+esc(p.name)+'</span></button>';}).join('')+'<div class="pv-empty" id="csProvEmpty">Sonuç yok</div></div></aside>'+
+      '<div class="cs-drawer-shade" id="csProviderShade"></div><aside class="cs-provider-drawer" id="csProviderDrawer" aria-hidden="true"><div class="cs-provider-drawer-head"><span>Sağlayıcı seç<em class="pv-cnt">'+list.length+'</em></span><button class="cs-b" id="csProviderClose" type="button">Kapat</button></div><input class="pv-q" id="csProvQ" type="text" placeholder="Sağlayıcı ara…" autocomplete="off" aria-label="Sağlayıcı ara"><div class="pv-hint">Kaldırmak için sağlayıcıya basılı tut</div><div class="cs-provider-list" id="csProvs">'+list.map(function(p,i){return '<button class="cs-chip'+(i===cur?' on':'')+'" data-i="'+i+'" type="button"><span class="pv-ic" aria-hidden="true">'+esc(pvLetter(p.name))+'</span><span class="pv-nm">'+esc(p.name)+'</span></button>';}).join('')+'<div class="pv-empty" id="csProvEmpty">Sonuç yok</div></div></aside>'+
       '<div id="csCats" class="cs-prov"></div><div id="csHome"></div>';
     function go(names){var q=el.querySelector('#csQ').value.trim();if(!q){T('Aranacak kelimeyi yaz','err');return;}var here=stack[stack.length-1];
       (q.indexOf(' ')>0?findActor(q).catch(function(){return null;}):Promise.resolve(null)).then(function(a){
@@ -43312,27 +43248,37 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
     el.querySelector('#csGo').onclick=function(){go(list.map(function(p){return p.name;}));};
     el.querySelector('#csQ').addEventListener('keydown',function(e){if(e.key==='Enter')go(list.map(function(p){return p.name;}));});
     var home=el.querySelector('#csHome'),cats=el.querySelector('#csCats'),tok=0,drawer=el.querySelector('#csProviderDrawer'),shade=el.querySelector('#csProviderShade'),toggle=el.querySelector('#csProviderToggle'),pq=el.querySelector('#csProvQ');
-    pq.oninput=function(){var q=pq.value.trim().toLocaleLowerCase('tr'),n=0;el.querySelectorAll('#csProvs .cs-chip').forEach(function(b){var ok=!q||b.textContent.toLocaleLowerCase('tr').indexOf(q)>-1;b.hidden=!ok;if(ok)n++;});el.querySelector('#csProvEmpty').style.display=n?'none':'block';};
+    pq.oninput=function(){var q=pq.value.trim().toLocaleLowerCase('tr'),n=0,L=el.querySelector('#csProvs');if(L)L.__umitNavCache=null;el.querySelectorAll('#csProvs .cs-chip').forEach(function(b){var ok=!q||b.textContent.toLocaleLowerCase('tr').indexOf(q)>-1;b.hidden=!ok;if(ok)n++;});el.querySelector('#csProvEmpty').style.display=n?'none':'block';};
     function closeDrawer(){if(pq&&pq.value){pq.value='';pq.oninput();}drawer.classList.remove('on');shade.classList.remove('on');drawer.setAttribute('aria-hidden','true');toggle.setAttribute('aria-expanded','false');}
-    function openDrawer(){drawer.classList.add('on');shade.classList.add('on');drawer.setAttribute('aria-hidden','false');toggle.setAttribute('aria-expanded','true');var f=drawer.querySelector('.cs-chip.on')||drawer.querySelector('.cs-chip'),L=drawer.querySelector('#csProvs');if(f){f.focus();try{if(L)L.scrollTop=Math.max(0,f.offsetTop-(L.clientHeight-f.offsetHeight)/2);}catch(e){}}}
+    function openDrawer(){drawer.classList.add('on');shade.classList.add('on');drawer.setAttribute('aria-hidden','false');toggle.setAttribute('aria-expanded','true');var f=drawer.querySelector('.cs-chip.on')||drawer.querySelector('.cs-chip'),L=drawer.querySelector('#csProvs');if(f){try{f.focus({preventScroll:true});}catch(_){}try{L.scrollTop=Math.max(0,f.offsetTop-(L.clientHeight-f.offsetHeight)/2);}catch(e){}}}
     toggle.setAttribute('aria-expanded','false');toggle.onclick=openDrawer;shade.onclick=closeDrawer;el.querySelector('#csProviderClose').onclick=function(){closeDrawer();toggle.focus();};
+    function paintHome(p,d,my){
+      if(my!==tok)return;
+      var pages=d.pages||[],secs=d.sections||[];
+      cats.innerHTML=pages.map(function(n,k){return '<button class="cs-chip cs-cat" data-k="'+k+'" type="button">'+esc(n)+'</button>';}).join('');
+      cats.querySelectorAll('.cs-cat').forEach(function(b){b.onclick=function(){push(viewCategory(p,+b.dataset.k,pages[+b.dataset.k]));};});
+      if(!secs.length){var er=(d.errors||[]).join(' · ');home.innerHTML='<div class="cs-msg">İçerik alınamadı'+(er?'<br><small style="opacity:.8">'+esc(er)+'</small>':' (site yanıt vermedi olabilir).')+'</div><div style="text-align:center"><button class="cs-b pri" id="csRetry" type="button">Yeniden dene</button></div>';var rb=home.querySelector('#csRetry');if(rb)rb.onclick=function(){delete homeCache[p.name];loadHome(cur);};return;}
+      home.innerHTML='';var at=0;
+      function appendBatch(){
+        if(my!==tok||!root.classList.contains('on'))return;
+        var from=at,stop=Math.min(at+2,secs.length),frag=document.createDocumentFragment();
+        for(;at<stop;at++){var sd=secs[at],node=document.createElement('div');node.className='cs-sec';node.dataset.si=String(at);node.innerHTML='<div class="cs-sh"><span>'+esc(sd.name)+'</span>'+(pages.length?'<button class="cs-b cs-more" data-si="'+at+'" type="button" aria-label="Tümü">'+IC.next+'</button>':'')+'</div><div class="cs-hs">'+sd.items.map(function(r,k){return csCardHtml(r,k);}).join('')+'</div>';frag.appendChild(node);}
+        home.appendChild(frag);
+        for(var bi=from;bi<stop;bi++){var sec=home.children[bi],data=secs[bi];if(!sec)continue;csBindCards(sec,data.items);var mb=sec.querySelector('.cs-more');if(mb)mb.onclick=function(){var ix=+this.dataset.si;push(viewCategory(p,ix,pages[ix]));};}
+        if(at<secs.length){if(window.requestIdleCallback)requestIdleCallback(appendBatch,{timeout:120});else setTimeout(appendBatch,24);}
+        else{var ac=document.activeElement;if(ac===toggle||ac===document.body||!root.contains(ac)||(ac.closest&&ac.closest('.cs-provider-drawer'))){var fc=cats.querySelector('.cs-cat')||home.querySelector('.cs-card');if(fc){try{fc.focus({preventScroll:true});}catch(_){}}}}
+      }
+      appendBatch();
+    }
     function loadHome(i){
       var p=list[i],my=++tok;if(!p)return;cur=i;try{localStorage.setItem('umitCsProv',p.name);}catch(e){}
-      el.querySelectorAll('#csProvs .cs-chip').forEach(function(b){b.classList.toggle('on',+b.dataset.i===i);});
-      el.querySelector('#csProviderCurrent').textContent='Seçili: '+p.name;toggle.textContent='☰ Sağlayıcılar ('+list.length+')';closeDrawer();
-      cats.innerHTML='';
+      var prev=el.querySelector('#csProvs .cs-chip.on'),next=el.querySelector('#csProvs .cs-chip[data-i="'+i+'"]');if(prev&&prev!==next)prev.classList.remove('on');if(next)next.classList.add('on');
+      el.querySelector('#csProviderCurrent').textContent='Seçili: '+p.name;closeDrawer();cats.innerHTML='';
       if(!p.hasMainPage){home.innerHTML='<div class="cs-msg">'+esc(p.name)+' ana sayfa sunmuyor.<br>Yukarıdan arama yapabilirsin.</div>';return;}
-      home.innerHTML=csLoad(p.name,'İçerik yükleniyor…');
-      native('mainPage',{api:p.name,idx:-1,page:1}).then(function(d){
-        if(my!==tok)return;
-        var pages=d.pages||[],secs=d.sections||[];
-        cats.innerHTML=pages.map(function(n,k){return '<button class="cs-chip cs-cat" data-k="'+k+'" type="button">'+esc(n)+'</button>';}).join('');
-        cats.querySelectorAll('.cs-cat').forEach(function(b){b.onclick=function(){push(viewCategory(p,+b.dataset.k,pages[+b.dataset.k]));};});
-        if(!secs.length){var er=(d.errors||[]).join(' · ');home.innerHTML='<div class="cs-msg">İçerik alınamadı'+(er?'<br><small style="opacity:.8">'+esc(er)+'</small>':' (site yanıt vermedi olabilir).')+'</div><div style="text-align:center"><button class="cs-b pri" id="csRetry" type="button">Yeniden dene</button></div>';var rb=home.querySelector('#csRetry');if(rb)rb.onclick=function(){loadHome(cur);};return;}
-        home.innerHTML=secs.map(function(s,si){return '<div class="cs-sec" data-si="'+si+'"><div class="cs-sh"><span>'+esc(s.name)+'</span>'+(pages.length?'<button class="cs-b cs-more" data-si="'+si+'" type="button" aria-label="Tümü">'+IC.next+'</button>':'')+'</div><div class="cs-hs">'+s.items.map(function(r,k){return csCardHtml(r,k);}).join('')+'</div></div>';}).join('');
-        home.querySelectorAll('.cs-sec').forEach(function(sec){var s=secs[+sec.dataset.si];csBindCards(sec,s.items);var mb=sec.querySelector('.cs-more');if(mb)mb.onclick=function(){push(viewCategory(p,s.idx,s.name));};});
-        (function(){var ac=document.activeElement;if(ac===toggle||ac===document.body||!root.contains(ac)||(ac.closest&&ac.closest('.cs-provider-drawer'))){var fc=cats.querySelector('.cs-cat')||home.querySelector('.cs-card');if(fc){try{fc.focus({preventScroll:true});}catch(_){}}}})();
-      }).catch(function(e){if(my===tok)home.innerHTML='<div class="cs-msg">Ana sayfa yüklenemedi: '+esc(e.message)+'</div>';});
+      var cached=homeCache[p.name],fresh=!!(cached&&Date.now()-cached.at<120000);
+      if(cached)paintHome(p,cached.data,my);else home.innerHTML=csLoad(p.name,'İçerik yükleniyor…');
+      if(fresh)return;
+      native('mainPage',{api:p.name,idx:-1,page:1}).then(function(d){homeCache[p.name]={data:d,at:Date.now()};var keys=Object.keys(homeCache);if(keys.length>5)delete homeCache[keys[0]];paintHome(p,d,my);}).catch(function(e){if(my===tok&&!cached)home.innerHTML='<div class="cs-msg">Ana sayfa yüklenemedi: '+esc(e.message)+'</div>';});
     }
     el.querySelectorAll('#csProvs .cs-chip').forEach(function(b){b.onclick=function(){loadHome(+b.dataset.i);try{toggle.focus({preventScroll:true});}catch(_){}};bindHold(b,function(){closeDrawer();removeProvider(list[+b.dataset.i].name);});});
     loadHome(cur);
@@ -43484,10 +43430,10 @@ function csFind(a,k,list){
   return best||fb;}
 function csChipNav(a,k){
   var L=document.getElementById('csProvs');if(!L||!L.contains(a))return false;
-  var chips=L.querySelectorAll('.cs-chip:not([hidden])'),n=chips.length,i=-1,j;
-  for(j=0;j<n;j++){if(chips[j]===a){i=j;break;}}
+  var cache=L.__umitNavCache;
+  if(!cache){var arr=Array.prototype.slice.call(L.querySelectorAll('.cs-chip:not([hidden])')),n0=arr.length,cols0=0,t0=n0?arr[0].offsetTop:0;while(cols0<n0&&arr[cols0].offsetTop===t0)cols0++;cache=L.__umitNavCache={chips:arr,cols:Math.max(1,cols0)};}
+  var chips=cache.chips,n=chips.length,i=chips.indexOf(a),j,cols=cache.cols;
   if(i<0)return false;
-  var t0=chips[0].offsetTop,cols=0;while(cols<n&&chips[cols].offsetTop===t0)cols++;if(cols<1)cols=1;
   var t=-1;
   if(k==='ArrowRight'){if(i%cols<cols-1&&i+1<n)t=i+1;}
   else if(k==='ArrowLeft'){if(i%cols>0)t=i-1;}
@@ -43572,7 +43518,7 @@ function focus(el){if(!el)return;try{el.focus({preventScroll:true});}catch(_){tr
 function nearest(a,dir,list){var ar=a.getBoundingClientRect(),ax=ar.left+ar.width/2,ay=ar.top+ar.height/2,best=null,score=Infinity;
  list.forEach(function(x){if(x===a)return;var r=x.getBoundingClientRect(),dx=r.left+r.width/2-ax,dy=r.top+r.height/2-ay;var primary=dir==='ArrowUp'?-dy:dir==='ArrowDown'?dy:dir==='ArrowLeft'?-dx:dx;var cross=(dir==='ArrowUp'||dir==='ArrowDown')?Math.abs(dx):Math.abs(dy);if(primary<=3)return;var v=primary+cross*2.4;if(v<score){score=v;best=x;}});
  if(!best&&list.length){var sorted=list.filter(function(x){return x!==a;}).sort(function(x,y){var rx=x.getBoundingClientRect(),ry=y.getBoundingClientRect();return dir==='ArrowDown'?rx.top-ry.top:dir==='ArrowUp'?ry.bottom-rx.bottom:dir==='ArrowRight'?rx.left-ry.left:ry.right-rx.right;});best=sorted[0]||null;}return best;}
-function onKey(e){if(!root.classList.contains('on'))return;if(window.__umitVkOpen&&window.__umitVkOpen())return;var k=key(e),a=document.activeElement,inside=root.contains(a);if(k==='Backspace'&&a&&a.tagName==='INPUT')return;
+function onKey(e){if(typeof window.__umitCsGate==='function')return;if(!root.classList.contains('on'))return;if(window.__umitVkOpen&&window.__umitVkOpen())return;var k=key(e),a=document.activeElement,inside=root.contains(a);if(k==='Backspace'&&a&&a.tagName==='INPUT')return;
  if(k==='Escape'||k==='Backspace'||k==='GoBack'||k==='BrowserBack'){
   if(e.type!=='keydown')return;e.preventDefault();e.stopPropagation();if(e.stopImmediatePropagation)e.stopImmediatePropagation();
   if(typeof window.__umitCloseTopLayer==='function')window.__umitCloseTopLayer();else{var b=document.getElementById('csBack');if(b)b.click();}return;
@@ -43588,13 +43534,13 @@ function onKey(e){if(!root.classList.contains('on'))return;if(window.__umitVkOpe
  var list=items();if(!list.length)return;if(!inside||list.indexOf(a)<0){focus(list[0]);return;}var n=nearest(a,k,list);if(n)focus(n);
  }
 /* Butonlar dinamik çizildiği için her ekranda otomatik odak sırasına dahil edilir. */
-function prepare(){if(!root.classList.contains('on'))return;root.querySelectorAll('button,[role="button"],[role="checkbox"],.cs-card,.cs-chip,a[href],input,select,textarea').forEach(function(el){if(el.tabIndex<0&&!el.disabled)el.tabIndex=0;if(el.tagName==='BUTTON'&&!el.getAttribute('aria-label')&&!el.textContent.trim())el.setAttribute('aria-label','Seç');});
- var a=document.activeElement;if(!visible(a)||!root.contains(a)){var list=items();if(list.length)focus(list[0]);}}
+function prepare(){if(!root.classList.contains('on'))return;var a=document.activeElement;if(!visible(a)||!root.contains(a)){var list=items();if(list.length)focus(list[0]);}}
+ var mo;var prepPend=false;try{mo=new MutationObserver(function(){if(prepPend||!root.classList.contains('on'))return;prepPend=true;requestAnimationFrame(function(){prepPend=false;prepare();});});mo.observe(root,{subtree:true,childList:true});}catch(_){}
  window.addEventListener('keydown',onKey,true);
  var mo;var prepPend=false;try{mo=new MutationObserver(function(){if(prepPend||!root.classList.contains('on'))return;prepPend=true;requestAnimationFrame(function(){prepPend=false;prepare();});});mo.observe(root,{subtree:true,childList:true,attributes:true,attributeFilter:['disabled','aria-hidden']});}catch(_){}
  var oldOpen=window.umitCsOpen;window.umitCsOpen=function(){if(typeof oldOpen==='function')oldOpen.apply(this,arguments);setTimeout(prepare,100);setTimeout(prepare,350);};
- root.addEventListener('focusin',function(e){if(!root.contains(e.target))return;root.querySelectorAll('.cs-kbd-focus').forEach(function(x){x.classList.remove('cs-kbd-focus');});if(e.target.classList)e.target.classList.add('cs-kbd-focus');},true);
- var st=document.createElement('style');st.id='umitstream-remote-focus-style';st.textContent='#umitCs button:focus-visible,#umitCs input:focus-visible,#umitCs select:focus-visible,#umitCs textarea:focus-visible,#umitCs a:focus-visible,#umitCs .cs-card:focus-visible,#umitCs [role="button"]:focus-visible,#umitCs [role="checkbox"]:focus-visible,#umitCs .cs-kbd-focus{outline:3px solid var(--acc,#ffc247)!important;outline-offset:3px!important;box-shadow:0 0 0 5px rgba(255,190,55,.22)!important;position:relative;z-index:3}#umitCs button:focus-visible,#umitCs .cs-card:focus-visible{transform:scale(1.025)}#umitCs .cs-provider-drawer.on{overscroll-behavior:contain}';document.head.appendChild(st);
+ var lastFocus=null;root.addEventListener('focusin',function(e){if(!root.contains(e.target))return;if(lastFocus&&lastFocus!==e.target&&lastFocus.classList)lastFocus.classList.remove('cs-kbd-focus');lastFocus=e.target;if(e.target.classList)e.target.classList.add('cs-kbd-focus');},true);
+ var st=document.createElement('style');st.id='umitstream-remote-focus-style';st.textContent='#umitCs button:focus-visible,#umitCs input:focus-visible,#umitCs select:focus-visible,#umitCs textarea:focus-visible,#umitCs a:focus-visible,#umitCs .cs-card:focus-visible,#umitCs [role="button"]:focus-visible,#umitCs [role="checkbox"]:focus-visible,#umitCs .cs-kbd-focus{outline:3px solid var(--acc,#ffc247)!important;outline-offset:3px!important;box-shadow:0 0 0 5px rgba(255,190,55,.22)!important;position:relative;z-index:3}#umitCs button:focus-visible,#umitCs .cs-card:focus-visible{transform:none;box-shadow:none!important}#umitCs .cs-provider-drawer.on{overscroll-behavior:contain}';document.head.appendChild(st);
 })();</script>
 
 <style id="umit-tvbox-performance-v4">
