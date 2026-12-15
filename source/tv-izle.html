@@ -1,113 +1,76 @@
    <!DOCTYPE html>
 <html lang="tr">
-<head><script id="umit-zap-core">(function(){try{
-/* ÜMİTTV ZAP-ODAK v1
-   Kök neden: sayfada 130+ setInterval ve üst üste 8 sarmalayıcı (lowend-gov, hiremco, focus-mode, play-quiet, timer-gov,
-   tvbox-throttle, litemax, timer-prof) vardı. Hepsi yalnızca BOŞTAYKEN susuyordu (kumanda sonrası 45 sn "grace" ile hiç),
-   yani kumandayla liste gezerken - asıl kasma anında - tam hızda çalışıyor, üstüne her tikte 8 iç içe kapanış + regex koşuyordu.
-   Çözüm: ilk script olarak window.setInterval'i kilitleyip TEK yönetici koyar; sonradan gelen sarmalayıcı atamalarını yok sayar.
-   Davranış (yalnızca native ExoPlayer CANLI yayını oynarken ve odak yayın/liste bölgesindeyken):
-     - tuşa basılırken ve 1,2 sn sonrasına kadar: gerekli olmayan periyodik işler HİÇ çalışmaz
-     - boştayken: 5'te 1 (>=1 sn'lik olanlar 3'te 1) seyrek çalışır
-   Gerekli olanlar (geri tuşu koruması, kayıt, kumanda bağlantısı, kanal-geçiş katmanı, odak izleyiciler, kendini durduran
-   döngüler...) dokunulmadan çalışır.
-   Kapatmak: localStorage.umit_zap='0'  ya da adres sonuna ?zap=0   |   Teşhis: umitZapInfo() */
+<head><script id="umit-wm-core">(function(){try{
+/* ÜmitTV İZLEME MODU ÇEKİRDEĞİ (v11 "yağ gibi")
+   Sorun: tam ekran canlı yayında her tuş ~60-120 ayrı pencere dinleyicisinden geçiyordu (modal/odak/VK/gezinme yamaları);
+   her biri querySelectorAll / getComputedStyle / zorunlu yerleşim yapıp ana iş parçacığını dolduruyor, arkadaki ExoPlayer
+   yüzeyi üstündeki şeffaf WebView her tuşta yeniden birleştiriliyordu. Burada iki "hızlı şerit" var:
+   1) İzleme (liste kapalı, kontrol odaksız): Yukarı/Aşağı/Kanal+/- doğrudan nextCh()/prevCh() — arada hiçbir şey çalışmaz.
+   2) Kanal listesinde hızlı gezinti: kaydırma-motoru (hold engine) tuşu ilk dinleyici olarak işler.
+   Koşullar tutmazsa olay eskisi gibi tüm zincirden geçer (davranış değişmez). */
+if(window.__umitWM)return;
 var W=window,D=document,R=D.documentElement;
-if(W.__umitZapCore)return;
-W.__umitZapCore=1;
-function ls(k){try{return W.localStorage.getItem(k);}catch(e){return null;}}
-var qs='';try{qs=String(W.location.search||'')+String(W.location.hash||'');}catch(e){}
-var ON=ls('umit_zap')!=='0'&&!/[?&#]zap=0/i.test(qs);
-if(!ON){W.umitZapInfo=function(){return {enabled:false};};return;}   /* kapalıyken hiçbir şeye dokunma: eski davranış aynen */
-var T0=Date.now(),_si=W.setInterval;
-var lastKey=0,lastV=0,zc=0,zv=false,lastReadyAt=0;
-var st={reg:0,pass:0,kept:0,gated:0,ran:0,skipBusy:0,skipIdle:0,ign:0},tags={};
-function now(){return Date.now();}
-
-/* --- tuş izleme: ilk dinleyici (window/capture), maliyeti ihmal edilebilir --- */
-function onKey(e){
-  var t=now(),k=e&&e.key;
-  lastKey=t;W.__umitZapKeyAt=t;
-  if(k==='ArrowUp'||k==='ArrowDown'||k==='ChannelUp'||k==='ChannelDown')lastV=t;
-}
-try{W.addEventListener('keydown',onKey,{capture:true,passive:true});}catch(e){W.addEventListener('keydown',onKey,true);}
-
-/* --- zap durumu: native ExoPlayer canlı yayın OYNUYOR + odak yayın/liste bölgesinde --- */
-var ZONE='#body';   /* #main (oynatıcı), #chpanel (liste), #sidebar; modallar (#appSettingsModal, #umitVk...) bunun DIŞINDA */
-function inZone(){
-  try{var a=D.activeElement;if(!a||a===D.body||a===R)return true;return !!(a.closest&&a.closest(ZONE));}
-  catch(e){return true;}
-}
-function natState(){try{var S=W.__umitNV_state&&W.__umitNV_state();return(S&&S.native)?S:null;}catch(e){return null;}}
-function isLive(){try{return typeof mediaMode==='undefined'||mediaMode==='live';}catch(e){return true;}}
-function zapOn(){
-  var t=now();
-  if(t-zc<150)return zv;
-  zc=t;
-  var v=false;
+var st=W.__umitWM={zap:0,hold:0,pass:0};
+var ZD={ArrowUp:1,ArrowDown:-1,ChannelUp:1,ChannelDown:-1,PageUp:1,PageDown:-1};
+var MODAL='.x12-modal,.x13-modal,.v6-modal,#mertPlus,#appSettingsModal,#umitVk,#voice-listen-modal,#voiceInfoPanel,#tvxQM,#perfrec-modal,#catManageModal,#childModeModal,#progReminderModal,#detailModal,#libSearchModal,#fmt-modal,#umitCfm,[role="dialog"]';
+var down={};
+function kn(ev){var k=ev.key;if(!k||k==='Unidentified'||k==='Dead'){var c=ev.keyCode;
+  if(c===166||c===427)k='ChannelUp';else if(c===167||c===428)k='ChannelDown';else if(c===19)k='ArrowUp';else if(c===20)k='ArrowDown';}
+  return k;}
+function neutral(){var a=D.activeElement;return !a||a===D.body||a===R||a.id==='app'||a.id==='vid'||a.id==='pw';}
+var mc=[],mcN=-1;
+function modalList(){var a=D.getElementById('app'),b=D.body,p=D.getElementById('pw');
+  var n=(b?b.childElementCount:0)*10000+(a?a.childElementCount:0)*100+(p?p.childElementCount:0);
+  if(n!==mcN){mcN=n;mc=Array.prototype.slice.call(D.querySelectorAll(MODAL));}   /* modallar nadiren eklenir: ağaç taraması yalnız yapı değişince */
+  return mc;}
+function modalShown(){
+  var l=modalList(),i,e;
+  for(i=0;i<l.length;i++){e=l[i];if(e.classList.contains('show')||e.style.display==='flex')return true;}
+  e=D.getElementById('umitRmtLogin');if(e&&e.style.display==='flex')return true;
+  return false;}
+function watchOk(){
+  if(!R.classList.contains('umk-watch'))return false;           /* tam ekran + canlı + oynuyor + üst katman yok */
+  if(typeof mediaMode==='undefined'||mediaMode!=='live')return false;
+  if(typeof nextCh!=='function'||typeof prevCh!=='function'||typeof W.__zapKeyOk!=='function')return false;
+  if(!neutral())return false;
+  if(typeof W.chPanelShown==='function'&&W.chPanelShown())return false;
+  if(W.__umitVkOpen&&W.__umitVkOpen())return false;
+  return !modalShown();}
+function touch(ev){
+  try{if(W.__umitMarkInput)W.__umitMarkInput();}catch(e){}
+  try{if(!W.__umitRemoteSeen&&(ev.__tvSynth||ev.key==='Unidentified'||ev.keyCode===23||ev.keyCode===4||(ev.keyCode>=19&&ev.keyCode<=22)))W.__umitRemoteSeen=true;}catch(e){}}
+W.addEventListener('keydown',function(ev){
   try{
-    if(ON&&t-T0>8000&&!D.hidden){   /* ilk 8 sn: açılış enjeksiyon döngülerine dokunma */
-      var S=natState();
-      if(S&&!S.err&&!S.paused){
-        var ready=(S.st===2);
-        /* kanal değişiminde kısa tamponlama (st=1) boyunca da açık kal: zaplarken gezinme devam eder */
-        if((ready||(S.st===1&&t-lastReadyAt<6000))&&isLive()&&inZone()&&!D.getElementById('umit-upd')){
-          v=true;if(ready)lastReadyAt=t;
+    if(ev.ctrlKey||ev.altKey||ev.metaKey||ev.shiftKey||ev.isComposing)return;
+    var k=kn(ev),dir=ZD[k];
+    /* 2) kanal listesi: hızlı basış / basılı tutma → kaydırma motoru ilk dinleyici */
+    var H=W.__chHold,hk=W.__chHoldKey;
+    if(H&&hk&&!ev.__wmHold){
+      if(H.active){st.hold++;hk(ev);return;}
+      if(k==='ArrowUp'||k==='ArrowDown'){
+        var c=R.classList,now=(W.performance&&performance.now)?performance.now():Date.now(),win=(c.contains('tv-device')||c.contains('umit-lite'))?900:250;
+        if(ev.repeat||(H.lastK===k&&now-H.lastT<win)){
+          if(!c.contains('umk-watch')){st.hold++;hk(ev);return;}
         }
       }
     }
-  }catch(e){v=false;}
-  if(v!==zv){zv=v;W.__umitZap=v;try{R.classList.toggle('umit-zap',v);}catch(e){}}
-  return zv;
-}
-W.__umitZapOn=zapOn;
-W.__umitZapBusy=function(){return zapOn()&&now()-lastKey<900;};      /* tuşla gezinirken */
-W.__umitZapVNav=function(){return zapOn()&&now()-lastV<700;};       /* yukarı/aşağı gezinirken */
-
-/* --- TEK merkezi periyodik iş yöneticisi --- */
-var ESS=/press\(|dpSend|updRecStatus|regPipHandler|sendState|umitTvSyncStorageToStore|\/api\/tv|\/api\/phone|__tvSynth|__umitKumandaMode|__umitUpdCheck|umitUpdBanner|umit-upd|apkUpd|[Gg]uard|history\.|popstate|\bensure\(|\bfsOn\(|schedTick|startStream|\bpoll\(|nvSync|__umitNV|altUrls|tryNextAlt|__altTried|streamLoad|setStatus|heartbeat|ch-transition|activeElement|umitCatBar|umitCloudInit|add\('hold'\)|__umitMemberBlocked|__dvrHooked/;
-var CLR=/clearInterval\(/;
-function gov(fn,ms){
-  var a=Array.prototype.slice.call(arguments);
-  if(!ON||typeof fn!=='function')return _si.apply(W,a);
-  var d=+ms;st.reg++;
-  if(!(d>=60)||d>=20000){st.pass++;return _si.apply(W,a);}   /* çok sık (basılı tutma/animasyon) ya da çok seyrek olanlara dokunma */
-  var src='';try{src=Function.prototype.toString.call(fn);}catch(e){}
-  if(src.length>16000)src=src.slice(0,16000);
-  if(/\[native code\]/.test(src)){st.kept++;return _si.apply(W,a);}
-  if(d>=300&&d<2000&&/drawImage|getImageData/.test(src))d=2000;  /* tuval örnekleyen döngüler zaten ağır: seyrekleştir */
-  if(ESS.test(src)||CLR.test(src)){st.kept++;return _si.call(W,fn,d);}
-  var ex=a.slice(2),self=this,n=0,every=d<1000?5:3;
-  var tag=src.replace(/\s+/g,' ').slice(0,70)+' @'+d;
-  tags[tag]=(tags[tag]||0)+1;st.gated++;
-  return _si.call(W,function(){
-    if(zapOn()){
-      if(now()-lastKey<1200){st.skipBusy++;return;}
-      if(++n%every){st.skipIdle++;return;}
-    }else n=0;
-    st.ran++;
-    return fn.apply(self,ex);
-  },d);
-}
-/* window.setInterval'i erişimci özellik yap: okuyan herkes gov'u alır; eski sarmalayıcıların atamaları YOK SAYILIR */
-try{
-  Object.defineProperty(W,'setInterval',{configurable:true,enumerable:true,get:function(){return gov;},set:function(f){st.ign++;}});
-}catch(e){W.setInterval=gov;}
-
-/* html.umit-zap sınıfı ve zapOn önbelleği: yönetilen döngüler çalışmasa da güncel kalsın (yerel setInterval, yönetilmez) */
-_si.call(W,zapOn,300);
-
-W.umitZapInfo=function(){
-  var top=Object.keys(tags).sort(function(x,y){return tags[y]-tags[x];}).slice(0,40);
-  return {enabled:ON,active:zv,stats:st,yokSayilanSarmalayici:st.ign,sonTusMsOnce:now()-lastKey,kapilananDongular:top};
-};
-}catch(e){try{console.error('umit-zap-core',e);}catch(_){}}})();</script><style id="umit-zap-css">/* ZAP-ODAK CSS: yalnızca native canlı yayın oynarken (html.umit-zap). transition/animation tamamen KAPATILMAZ
-   (transitionend/animationend bekleyen kod bozulmasın); süre ~0'a çekilir. Dönen yükleme göstergeleri muaf. */
-html.umit-zap *:not(video):not([class*="spin"]):not([id*="spin"]):not(.fa-spin):not([class*="load"]):not([id*="load"]),
-html.umit-zap *:not(video)::before,html.umit-zap *:not(video)::after{transition-duration:.01s!important;transition-delay:0s!important;animation-duration:.01s!important;animation-delay:0s!important;animation-iteration-count:1!important;scroll-behavior:auto!important}
-html.umit-zap *:not(video){-webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important;will-change:auto!important}
-html.umit-zap #chpanel *:not(video){filter:none!important}
-</style><script id="umit-vk-guard">(function(){try{
+    /* 1) izleme modu: zap */
+    if(dir&&watchOk()){
+      touch(ev);
+      ev.preventDefault();ev.stopImmediatePropagation();
+      down[k]=1;st.zap++;
+      if(k==='ChannelUp'||k==='ChannelDown'||k==='PageUp'||k==='PageDown')W.__tvxChT=Date.now();
+      if(W.__zapKeyOk(ev)){try{if(dir>0)nextCh();else prevCh();}catch(e){}}
+      return;}
+    st.pass++;
+  }catch(e){}
+},true);
+W.addEventListener('keyup',function(ev){
+  try{var k=kn(ev);if(down[k]){down[k]=0;ev.preventDefault();ev.stopImmediatePropagation();}}catch(e){}
+},true);
+W.addEventListener('blur',function(){down={};},true);
+}catch(e){}})();</script>
+<script id="umit-vk-guard">(function(){try{
 if(window.__umitVkGuard)return;window.__umitVkGuard=1;
 var D=document,R=D.documentElement;
 function ls(k){try{return localStorage.getItem(k);}catch(e){return null;}}
@@ -2181,7 +2144,16 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
     if (isFinite(mx) && mx > 0 && p > mx) p = mx;
     return p;
   }
-  function ev(n) { if (!vid) return; try { vid.dispatchEvent(new Event(n)); } catch (e) {} }
+  var __evPrev = '', __rszW = -1, __rszH = -1, __rszT = 0;
+  function ev(n) {
+    if (!vid) return;
+    /* v11: her zap'ta emptied x3, resize x3, canplay x2 gidiyordu; 12+ dinleyici her birinde aynı değerleri DOM'a yeniden yazıp yerleşim tetikliyordu.
+       Arka arkaya aynı olay (emptied) ve boyut değişmeden 400 ms içindeki tekrar resize bilgi taşımaz → tek sefer. */
+    if (n === 'emptied') { if (__evPrev === 'emptied') return; }
+    else if (n === 'resize') { var __t = now(); if (S.w === __rszW && S.h === __rszH && __t - __rszT < 400) return; __rszW = S.w; __rszH = S.h; __rszT = __t; }
+    __evPrev = n;
+    try { vid.dispatchEvent(new Event(n)); } catch (e) {}
+  }
   function nat() { return S.native; }
 
   /* 4K yayın varsayılan olarak engellenmez. Yalnızca kullanıcının açıkça seçtiği 360–1080p sınırı uygulanır.
@@ -2263,7 +2235,8 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
     ev('emptied'); ev('loadstart');
     if (auto && vid && !vid.autoplay) { S.paused = true; S.pwr = false; B.pause(); }   // sayfa loadstart'ta autoplay'i kapattıysa (ön tampon vb.) beklet
     else if (auto) ev('play');
-    pushRect(true);
+    /* v11: zap sırasında DOM yazımlarının ortasında getBoundingClientRect zorunlu yerleşim yapıyordu; dikdörtgen biliniyorsa kareye ertele (aynı iş, fazladan flush yok) */
+    if (lastRect && window.requestAnimationFrame) requestAnimationFrame(function () { pushRect(true); }); else pushRect(true);
   }
   function stopNative() {
     if (!S.native) return;
@@ -2308,11 +2281,15 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
   };
 
   /* ───────── şeffaf WebView: görüntü arkadaki SurfaceView'den görünsün ───────── */
-  var styleEl = null, cleared = [], bgCache = '', nvOffT = 0;
+  var styleEl = null, cleared = [], bgCache = '', nvOffT = 0, nvFullAt = 0, nvSig = '';
+  function nvSignature() { try { var c = document.documentElement.classList; return (typeof mediaMode !== 'undefined' ? mediaMode : '') + (c.contains('umk-watch') ? 'w' : '') + (c.contains('tv-device') ? 't' : ''); } catch (e) { return ''; } }
   function markActive(on) {
     var de = document.documentElement;
     if (on) {
       if (nvOffT) { clearTimeout(nvOffT); nvOffT = 0; }   // kanal değişimi: kapat→aç çifti tek sınıf değişimine insin (2 tam sayfa stil hesabı yerine 0)
+      /* v11: zap'ta her kanalda getComputedStyle(body)+B.bg()+tüm ata zinciri taraması (zorunlu stil/yerleşim) yapılıyordu.
+         Şeffaflık zaten kuruluysa ve imza değişmediyse atla (periyodik clearAncestors rectLoop'ta sürüyor). */
+      if (styleEl && de.classList.contains('umit-nv') && (Date.now() - nvFullAt) < 8000 && nvSig === nvSignature()) return;
       if (!styleEl) {
         styleEl = document.createElement('style'); styleEl.id = 'umit-nv-css';
         styleEl.textContent = 'html.umit-nv [data-umit-nvc],html.umit-nv #vid{background:transparent!important;background-color:transparent!important;background-image:none!important;transition:none!important}' +
@@ -2338,6 +2315,7 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
       } catch (e) {}
       de.classList.add('umit-nv');
       clearAncestors();
+      nvFullAt = Date.now(); nvSig = nvSignature();
     } else {
       if (nvOffT) clearTimeout(nvOffT);
       nvOffT = setTimeout(function () {
@@ -2384,7 +2362,7 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
         var before = lastRect;
         var _fsQuiet = false;
         try { _fsQuiet = document.documentElement.classList.contains('umit-fs-on') && window.__umitNavBusy && window.__umitNavBusy(); } catch (e) {}
-        if (!_fsQuiet && !(window.__umitZapVNav && window.__umitZapVNav())) pushRect(false);
+        if (!_fsQuiet) pushRect(false);
         if (lastRect === before) rectStable++; else rectStable = 0;
         if (++rectT % 10 === 0) clearAncestors();
       }
@@ -2396,7 +2374,7 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
   window.__umitRectWake = rectWake;
   /* tam ekranda video dikdörtgeni tuşla değişmez: her tuşta yoklamayı sık moda alıp zorunlu yerleşim hesaplatma */
   ['keydown', 'click', 'touchstart'].forEach(function (n) {
-    try { window.addEventListener(n, function (ev) { if (document.documentElement.classList.contains('umit-fs-on')) return; if (window.__umitZap === true && ev && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) return; rectWake(); }, { capture: true, passive: true }); } catch (e) {}
+    try { window.addEventListener(n, function () { if (!document.documentElement.classList.contains('umit-fs-on')) rectWake(); }, { capture: true, passive: true }); } catch (e) {}
   });
   ['transitionend', 'animationend', 'webkitfullscreenchange', 'fullscreenchange'].forEach(function (n) {
     try { window.addEventListener(n, rectWake, { capture: true, passive: true }); } catch (e) {}
@@ -2551,7 +2529,7 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
       : { live: false, totalduration: isFinite(S.dur) ? S.dur : 0, fragments: [] };
   }
   function onState(j) {
-    var oldSt = S.st, oldDur = S.dur, oldW = S.w, oldH = S.h, oldBuf = S.buf;
+    var oldSt = S.st, oldDur = S.dur, oldW = S.w, oldH = S.h, oldBuf = S.buf, __metaNow = false;
     S.st = j.s; if (!(S.seeking && now() - seekWait < 250)) { S.pos = j.p / 1000; S.posAt = now(); } S.buf = Math.max(0, j.b / 1000);
     S.live = !!j.lv; S.win = (j.lv && j.d > 0) ? j.d / 1000 : 0; S.dp = (j.dp != null && j.dp >= 0) ? j.dp / 1000 : NaN;
     S.dropped = j.df | 0; S.w = j.w | 0; S.h = j.h | 0;
@@ -2563,7 +2541,7 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
 
     /* meta / hazır */
     if (j.s >= 2 && !S.meta) {
-      S.meta = true;
+      S.meta = true; __metaNow = true;
       ev('durationchange'); ev('loadedmetadata'); ev('loadeddata'); ev('canplay'); ev('canplaythrough'); ev('resize');
       if (hlsActive && !S.ready1 && !S.levels.length) { S.ready1 = true; hlsActive.emit(HE.MANIFEST_PARSED, { levels: levelsFor(), firstLevel: 0 }); hlsActive.emit(HE.LEVEL_LOADED, { level: 0, details: levelDetails() }); }
     } else if (oldDur !== nd && !(isNaN(oldDur) && isNaN(nd))) { ev('durationchange'); if (hlsActive) hlsActive.emit(HE.LEVEL_UPDATED, { level: Math.max(0, S.level), details: levelDetails() }); }
@@ -2576,13 +2554,16 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
       else if (!S.pwr && !S.paused && j.s !== 3) { S.paused = true; ev('pause'); }
     }
     if (j.s === 1 && oldSt === 2 && S.meta) { ev('waiting'); }
-    if (j.s === 2 && (oldSt !== 2) && S.meta && !S.paused) { ev('canplay'); ev('playing'); }
-    if (j.s === 2 && oldSt !== 2 && S.paused) ev('canplay');
+    if (j.s === 2 && (oldSt !== 2) && S.meta && !S.paused) { if (!__metaNow) ev('canplay'); ev('playing'); }
+    if (j.s === 2 && oldSt !== 2 && S.paused && !__metaNow) ev('canplay');
     if (j.s === 3 && oldSt !== 3) { S.ended = true; if (!S.paused) { S.paused = true; S.pwr = false; ev('pause'); } ev('timeupdate'); ev('ended'); }
     if (j.s !== 3) S.ended = false;
 
     if (S.seeking && j.s === 2 && now() - seekWait > 200) { clearTimeout(seekT); doneSeek(); }
-    if (!(window.__umitZapBusy && window.__umitZapBusy())) { /* zap-odak: tuşla gezinirken 13 timeupdate dinleyicisini çalıştırma */
+    /* v11: canlı yayında konum/ara bellek olayları ~2/sn yeter (12 timeupdate dinleyicisi her native tikte çalışıyordu) */
+    var __tn = now();
+    if (!S.live || j.s !== oldSt || __tn - (S.__tuAt || 0) >= 500) {
+      S.__tuAt = __tn;
       if (S.buf !== oldBuf) ev('progress');
       ev('timeupdate');
     }
@@ -22120,7 +22101,7 @@ function closeFmtModal() {
             return false;
         }
     }
-    window.addEventListener('keydown', function (ev) {
+    const __holdKey = function (ev) {
         try {
             const k = ev.key;
             const isUD = (k === 'ArrowUp' || k === 'ArrowDown');
@@ -22142,7 +22123,7 @@ function closeFmtModal() {
                 HOLD.iv = 0;
                 HOLD.streak = 1;
             }
-            const rapid = HOLD.active || ev.repeat || __same || (window.__umitZap === true && holdTv()); /* zap-odak: canlı yayın oynarken her basış sanal imleç */
+            const rapid = HOLD.active || ev.repeat || __same;
             HOLD.lastK = k;
             HOLD.lastT = now;
             if (!rapid)
@@ -22248,7 +22229,11 @@ function closeFmtModal() {
             }
             catch (_) { }
         }
-    }, true);
+    };
+    /* v11: umit-wm-core bu işleyiciyi pencerenin ilk dinleyicisi olarak çağırır (aradaki ~60 dinleyiciyi atlar);
+       çağrıldıysa kayıtlı kopya aynı olayı ikinci kez işlemez (HOLD.iv / lastT bozulmasın). */
+    window.__chHoldKey = function (ev) { ev.__wmHold = 1; return __holdKey(ev); };
+    window.addEventListener('keydown', function (ev) { if (ev.__wmHold) return; return __holdKey(ev); }, true);
     window.addEventListener('keyup', function (ev) {
         if (HOLD.active && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown' || ev.key === 'Unidentified'))
             holdFinish();
@@ -38256,7 +38241,9 @@ else{dupChecks.forEach(function(c){c.checked=false;});focusDup(dupIdx[0]);}
 if(document.querySelectorAll('.gh-file-chk:checked').length)oGh.apply(self,args);});}catch(e){return oGh.apply(this,arguments);}};})();</script>
 <style id="umit-noscroll-shell-css">#app,#vodview{overflow:clip!important}@supports not (overflow:clip){#app,#vodview{overflow:hidden!important}}</style>
 <script id="umit-noscroll-shell-js">(function(){var ids=['app','vodview','main'];function fix(){try{ids.forEach(function(i){var el=document.getElementById(i);if(el&&(el.scrollTop||el.scrollLeft)){el.scrollTop=0;el.scrollLeft=0;}});var se=document.scrollingElement;if(se&&(se.scrollTop||se.scrollLeft)){se.scrollTop=0;se.scrollLeft=0;}}catch(e){}}
-document.addEventListener('scroll',function(e){var t=e.target;if(t===document||(t&&ids.indexOf(t.id)>=0))fix();},true);['focusin','click','touchend'].forEach(function(n){document.addEventListener(n,function(){requestAnimationFrame(fix);setTimeout(fix,250);},true);});window.addEventListener('resize',fix);window.addEventListener('orientationchange',fix);setInterval(function(){var cl=document.documentElement.classList;if(cl.contains('tv-device')||cl.contains('umit-lite')||cl.contains('perf-lite'))return;fix();},1500);})();</script>
+document.addEventListener('scroll',function(e){var t=e.target;if(t===document||(t&&ids.indexOf(t.id)>=0))fix();},true);var __lite=function(){var cl=document.documentElement.classList;return cl.contains('tv-device')||cl.contains('umit-lite')||cl.contains('perf-lite');},__fxP=0,__fxT=0;
+/* v11: #app/#vodview overflow:clip ile zaten kaydırılamaz; TV/lite'ta her focusin'de scrollTop okuyup zorunlu yerleşim yapmak liste gezintisini kasıyordu (gerçek kaydırma 'scroll' dinleyicisiyle yine yakalanır) */
+['focusin','click','touchend'].forEach(function(n){document.addEventListener(n,function(){if(__lite())return;if(!__fxP){__fxP=1;requestAnimationFrame(function(){__fxP=0;fix();});}if(!__fxT){__fxT=setTimeout(function(){__fxT=0;fix();},250);}},true);});window.addEventListener('resize',fix);window.addEventListener('orientationchange',fix);setInterval(function(){var cl=document.documentElement.classList;if(cl.contains('tv-device')||cl.contains('umit-lite')||cl.contains('perf-lite'))return;fix();},1500);})();</script>
 <script id="umit-topbar-guard">(function(){var CLS=['fs-fallback','umit-fs-on','umit-fs-list','umit-fs-snap','umk-watch','umit-resume-fs','vod-full','vod-skin'];function browsing(){try{if(typeof mediaMode==='undefined'||mediaMode==='live')return false;if(typeof curPlayItem!=='undefined'&&curPlayItem)return false;if(typeof pipActive!=='undefined'&&pipActive)return false;var m=document.getElementById('main');if(m&&m.style.display!=='none'&&m.style.display!=='')return false;var ef=document.getElementById('embedFrame');if(ef&&ef.style.display!=='none'&&ef.getAttribute('src')&&ef.getAttribute('src')!=='about:blank')return false;return true;}catch(e){return false;}}
 function fix(){if(!browsing())return;var de=document.documentElement,had=false;CLS.forEach(function(c){if(de.classList.contains(c)){de.classList.remove(c);had=true;}});try{if(document.fullscreenElement||document.webkitFullscreenElement){had=true;var ex=document.exitFullscreen||document.webkitExitFullscreen;if(ex)ex.call(document);}}catch(e){}
 if(had){try{window.__umitResumedVod=false;if(typeof syncSidebarFsVisibility==='function')syncSidebarFsVisibility();if(typeof syncMobCatsVisibility==='function')syncMobCatsVisibility();}catch(e){}}}
@@ -39687,7 +39674,7 @@ b.style.top=Math.round(y-br.top)+'px';if(leftPos!==null){b.style.left=Math.round
 function upd(){try{if(document.hidden||(window.__umitNavBusy&&window.__umitNavBusy())||!visible())return;
 var c=conn();tEl.textContent=c[0];b.setAttribute('data-net',c[1]);
 var m=mbps();if(m>0)lastM=m;mEl.textContent=lastM>0?(lastM>=100?String(Math.round(lastM)):lastM.toFixed(2))+' Mbps':'… Mbps';
-var r=res();rEl.textContent=r;rEl.style.display=r?'':'none';dec();var __pn=Date.now();if(__pn-(window.__umitNbPosT||0)>500){window.__umitNbPosT=__pn;pos();}}catch(e){}}
+var r=res();rEl.textContent=r;rEl.style.display=r?'':'none';dec();var __pn=Date.now();if(__pn-(window.__umitNbPosT||0)>500){var __vv=document.getElementById('vid'),__sg=(window.innerWidth||0)+'x'+(window.innerHeight||0)+'|'+(__vv?(__vv.videoWidth||0)+'x'+(__vv.videoHeight||0):'')+'|'+pw.className+'|'+document.documentElement.className;if(__sg!==window.__umitNbSig||__pn-(window.__umitNbPosFull||0)>5000){window.__umitNbSig=__sg;window.__umitNbPosFull=__pn;window.__umitNbPosT=__pn;pos();}}}catch(e){}}
 setInterval(upd,1000);
 try{new MutationObserver(upd).observe(pw,{attributes:true,attributeFilter:['class']});}catch(e){}
 try{var __cw=document.documentElement.classList.contains('ctrl-on');new MutationObserver(function(){var n=document.documentElement.classList.contains('ctrl-on');if(n===__cw)return;__cw=n;if(n)upd();}).observe(document.documentElement,{attributes:true,attributeFilter:['class']});}catch(e){}
