@@ -43463,15 +43463,41 @@ function loadRepos(force){
 function jGet(k){try{var o=JSON.parse(localStorage.getItem(k)||'{}');return o&&typeof o==='object'?o:{};}catch(e){return {};}}
 function jSet(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}
 var srcMap=Object.create(null);
+var repoTab=null;
 function repoName(u){
   var k=normU(u);if(!k)return 'Repo bilinmiyor';
-  var n=jGet('umitCsRepoNames')[k];if(n)return n;
-  var all=(repoCache||[]).concat(customRepos(),DEFAULT_REPOS.map(function(d){return {name:d[0],url:d[1]};}));
-  for(var i=0;i<all.length;i++)if(normU(all[i].url)===k&&all[i].name&&all[i].name!==all[i].url)return all[i].name;
-  var m=String(u).match(/(?:githubusercontent\.com|github\.com)\/([^\/]+)\/([^\/]+)/i);return m?m[1]+'/'+m[2]:u;
+  if(!repoTab){
+    repoTab=Object.create(null);
+    var put=function(url,n){var key=normU(url);if(key&&n&&n!==url&&!repoTab[key])repoTab[key]=n;};
+    var saved=jGet('umitCsRepoNames');Object.keys(saved).forEach(function(x){put(x,saved[x]);});
+    (repoCache||[]).concat(customRepos()).forEach(function(r){put(r.url,r.name);});
+    DEFAULT_REPOS.forEach(function(d){put(d[1],d[0]);});
+    setTimeout(function(){repoTab=null;},3000);
+  }
+  if(repoTab[k])return repoTab[k];
+  var m=String(u).match(/(?:githubusercontent\.com|github\.com)\/([^\/]+)\/([^\/]+)/i);
+  return m?m[1]+'/'+m[2]:String(u).replace(/^\w+:\/\//,'').replace(/\/(repo|plugins)\.json.*$/i,'').split('/').filter(Boolean).slice(-2).join('/');
 }
-function srcText(name){var i=srcMap[name];return i?(i.name||i.internalName)+' · '+repoName(i.repo):'Kaynak bilinmiyor';}
-function loadSources(){return native('installed').then(function(a){srcMap=Object.create(null);(a||[]).forEach(function(i){(i.providers||[]).forEach(function(n){srcMap[n]=i;});});}).catch(function(){});}
+function srcKey(n){return String(n||'').toLocaleLowerCase('tr').replace(/ı/g,'i').replace(/[^a-z0-9çğöşü]/g,'').replace(/(provider|plugin)$/,'');}
+/* Sıra: APK'nın bildirdiği eklenti > kurulumda kaydedilen liste > ad eşleşmesi (≈ tahmin) */
+function srcText(name){
+  var i=srcMap[name],g='';
+  if(!i){var k=srcKey(name);i=srcByName[k];if(i)g='≈ ';}
+  return i?g+(i.name||i.internalName)+' · '+repoName(i.repo):'Kaynak bilinmiyor';
+}
+var srcByName=Object.create(null);
+function loadSources(){
+  loadRepos().then(function(){repoTab=null;}).catch(function(){});
+  var inst=native('installed').then(function(a){
+    srcMap=Object.create(null);srcByName=Object.create(null);
+    (a||[]).forEach(function(i){
+      (i.providers||[]).forEach(function(n){srcMap[n]=i;});
+      [i.name,i.internalName].forEach(function(n){var k=srcKey(n);if(k)srcByName[k]=i;});
+    });
+  }).catch(function(){});
+  return inst;
+}
+function srcNative(list){(list||[]).forEach(function(p){if(p.plugin)srcMap[p.name]={name:p.plugin,repo:p.repo||''};});return list;}
 function logResult(method,args,ok,res){
   if(method==='install'){
     var p=args.plugin||{},e=jGet('umitCsInstErr'),id=String(p.internalName||p.name||'');
@@ -43536,9 +43562,10 @@ function viewBroken(){var self;return {title:'ÜmitStream · Çalışmayanlar',d
   wait('Liste hazırlanıyor…');
   loadSources().then(function(){return native('providers');}).then(function(all){
     if(!live())return;
+    srcNative(all);
     var b=csBroken(),bad=all.filter(function(p){return csIsBroken(p.name);});
     el.innerHTML='<div class="cs-row"><button class="cs-b pri" id="csRetest" type="button">Çalışmayanları dene ('+bad.length+')</button><button class="cs-b" id="csScan" type="button">Tüm sağlayıcıları tara ('+all.length+')</button></div><div class="cs-s" id="csScanInfo" style="margin-bottom:8px"></div><div class="cs-list">'+
-      (bad.length?bad.map(function(p,i){return '<div class="cs-item"><div class="cs-t"><div class="cs-n">'+esc(p.name)+'</div><div class="cs-s">'+esc(srcText(p.name))+'</div><div class="cs-s">'+esc(b[p.name].why)+'</div></div><button class="cs-b pri" data-r="'+i+'" type="button">Dene</button><button class="cs-b" data-b="'+i+'" type="button">Geri al</button></div>';}).join(''):'<div class="cs-msg">Çalışmayan sağlayıcı yok</div>')+'</div>';
+      (bad.length?bad.map(function(p,i){return '<div class="cs-item"><div class="cs-t"><div class="cs-n">'+(i+1)+'. '+esc(p.name)+'</div><div class="cs-s">'+esc(srcText(p.name))+'</div><div class="cs-s">'+esc(b[p.name].why)+'</div></div><button class="cs-b pri" data-r="'+i+'" type="button">Dene</button><button class="cs-b" data-b="'+i+'" type="button">Geri al</button></div>';}).join(''):'<div class="cs-msg">Çalışmayan sağlayıcı yok</div>')+'</div>';
     function run(list,btn){
       if(!list.length){T('Denenecek sağlayıcı yok');return;}
       scanAll(list,function(j,total,end){
@@ -43889,6 +43916,7 @@ function csBindCards(root_,items){root_.querySelectorAll('.cs-card').forEach(fun
 function viewProviders(){return {title:'ÜmitStream',draw:function(el){
   wait('Sağlayıcılar yükleniyor…');
   loadSources().then(function(){return native('providers');}).then(function(all){
+    srcNative(all);
     var list=all.filter(function(p){return !csIsBroken(p.name);}),badN=all.length-list.length;
     if(!list.length&&badN){el.innerHTML='<div class="cs-msg">Tüm sağlayıcılar çalışmayanlara alındı.</div><div style="text-align:center"><button class="cs-b pri" id="csGoBad" type="button">Çalışmayanlar ('+badN+')</button></div>';el.querySelector('#csGoBad').onclick=function(){push(viewBroken());};focusFirst();return;}
     if(!list.length){el.innerHTML='<div class="cs-msg">Henüz sağlayıcı yok.<br>Önce <b>Repolar</b>dan bir eklenti kur.</div><div style="text-align:center"><button class="cs-b pri" id="csGoRepo" type="button">Repolara git</button></div>';el.querySelector('#csGoRepo').onclick=function(){push(viewRepos());};return;}
@@ -43896,7 +43924,7 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
     if(cur<0){cur=list.findIndex(function(p){return p.hasMainPage;});if(cur<0)cur=0;}
     el.innerHTML='<div class="cs-row"><input class="cs-in" id="csQ" placeholder="Tüm sağlayıcılarda ara…"><button class="cs-b pri" id="csGo" type="button">Ara</button><button class="cs-b" id="csMic" type="button">🎤 Sesli ara</button></div>'+
       '<div class="cs-providerbar"><button class="cs-b pri" id="csProviderToggle" type="button">☰ Sağlayıcılar ('+list.length+')</button><button class="cs-b" id="csBookmarksBtn" type="button">☆ Kaydedilenler</button><button class="cs-b" id="csBrokenBtn" type="button">⚠ Çalışmayanlar ('+badN+')</button><span class="cs-provider-current" id="csProviderCurrent"></span></div>'+
-      '<div class="cs-drawer-shade" id="csProviderShade"></div><aside class="cs-provider-drawer" id="csProviderDrawer" aria-hidden="true"><div class="cs-provider-drawer-head"><span>Sağlayıcı seç<em class="pv-cnt">'+list.length+'</em></span><button class="cs-b" id="csProviderClose" type="button">Kapat</button></div><input class="pv-q" id="csProvQ" type="text" placeholder="Sağlayıcı ara…" autocomplete="off" aria-label="Sağlayıcı ara"><div class="pv-hint">Kaldırmak için sağlayıcıya basılı tut</div><div class="cs-provider-list" id="csProvs">'+list.map(function(p,i){return '<button class="cs-chip'+(i===cur?' on':'')+'" data-i="'+i+'" type="button"><span class="pv-ic" aria-hidden="true">'+esc(pvLetter(p.name))+'</span><span class="pv-nm">'+esc(p.name)+'<small class="pv-src">'+esc(srcText(p.name))+'</small></span></button>';}).join('')+'<div class="pv-empty" id="csProvEmpty">Sonuç yok</div></div></aside>'+
+      '<div class="cs-drawer-shade" id="csProviderShade"></div><aside class="cs-provider-drawer" id="csProviderDrawer" aria-hidden="true"><div class="cs-provider-drawer-head"><span>Sağlayıcı seç<em class="pv-cnt">'+list.length+'</em></span><button class="cs-b" id="csProviderClose" type="button">Kapat</button></div><input class="pv-q" id="csProvQ" type="text" placeholder="Sağlayıcı ara…" autocomplete="off" aria-label="Sağlayıcı ara"><div class="pv-hint">Kaldırmak için sağlayıcıya basılı tut</div><div class="cs-provider-list" id="csProvs">'+list.map(function(p,i){return '<button class="cs-chip'+(i===cur?' on':'')+'" data-i="'+i+'" type="button"><span class="pv-ic" aria-hidden="true">'+(i+1)+'</span><span class="pv-nm">'+esc(p.name)+'<small class="pv-src">'+esc(srcText(p.name))+'</small></span></button>';}).join('')+'<div class="pv-empty" id="csProvEmpty">Sonuç yok</div></div></aside>'+
       '<div id="csCats" class="cs-prov"></div><div id="csHome"></div>';
     function go(names){var q=el.querySelector('#csQ').value.trim();if(!q){T('Aranacak kelimeyi yaz','err');return;}var here=stack[stack.length-1];
       (q.indexOf(' ')>0?findActor(q).catch(function(){return null;}):Promise.resolve(null)).then(function(a){
@@ -44093,7 +44121,13 @@ window.vsPlayEpisodeFromQuickPanel=function(epId){
   window.closeVodPlayer=function(){var r=o.apply(this,arguments);if(window.__umitCsReturn){window.__umitCsReturn=false;setTimeout(function(){root.classList.add('on');render();},80);}return r;};})();
 
 /* ---------- açma / kapama / geri ---------- */
+var opening=false;
 function open(){
+  if(!opening&&typeof curPlayItem!=='undefined'&&curPlayItem){
+    opening=true;window.__umitCsReturn=false;
+    try{vid.pause();window.closeVodPlayer();}catch(e){}
+    setTimeout(function(){open();opening=false;},300);return;
+  }
   root.classList.add('on');
   if(!hasNative()){stack=[{title:'Cloudstream',draw:function(el){el.innerHTML='<div class="cs-msg">ÜmitStream yalnızca güncel ÜmitTV uygulamasında çalışır.</div>';}}];render();return;}
   refreshInstalled().then(function(){
@@ -44305,6 +44339,7 @@ html.tv-device #umitCs .cs-provider-list .cs-chip,html.perf-lite #umitCs .cs-pro
 #umitCs .cs-provider-list .cs-chip.on:after{content:"\2713";position:absolute;right:10px;top:50%;margin-top:-10px;width:20px;height:20px;line-height:20px;text-align:center;border-radius:50%;font-size:.8rem;font-weight:800;background:var(--acc,#7c3aed);color:var(--on-acc,#fff)}
 #umitCs .cs-provider-list .cs-chip.on .pv-ic{background:linear-gradient(135deg,var(--acc2,#a78bfa),var(--acc,#7c3aed));border-color:var(--acc,#7c3aed);color:var(--on-acc,#fff)}
 #umitCs .cs-provider-list .cs-chip:focus,#umitCs .cs-provider-list .cs-chip:focus-visible{background:var(--bg4,#221800)!important;border-color:var(--acc2,#a78bfa)!important;outline:3px solid var(--acc2,#a78bfa)!important;outline-offset:1px!important}
+html:not(#umx) #umitCs .cs-provider-list .cs-chip .pv-ic{font-size:.85rem!important;font-variant-numeric:tabular-nums}
 #umitCs .pv-src{display:block;font-size:.68rem;font-weight:500;opacity:.65;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #umitCs .pv-empty{display:none;grid-column:1/-1;text-align:center;padding:24px 0;color:var(--text2,#9a9ab0)}
 @media (orientation:portrait){
