@@ -43418,7 +43418,8 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){retur
 function T(m,t){window.__umitCsT=1;try{toast(m,t||'ok');}catch(e){}window.__umitCsT=0;}
 function hasNative(){return !!(window.UmitCS&&typeof UmitCS.call==='function');}
 window.__umitCsResult=function(id,ok,payload){var f=cb[id];if(!f)return;delete cb[id];f(ok,payload);};
-function native(method,args){return new Promise(function(res,rej){
+function native(method,args){return nativeRaw(method,args).then(function(r){logResult(method,args||{},true,r);return r;},function(e){logResult(method,args||{},false,e.message);throw e;});}
+function nativeRaw(method,args){return new Promise(function(res,rej){
   if(!hasNative()){rej(new Error('ÜmitStream yalnızca ÜmitTV uygulamasında çalışır (güncel APK gerekli)'));return;}
   var id='c'+(++cbn);var to=setTimeout(function(){delete cb[id];rej(new Error('Zaman aşımı'));},method==='links'?60000:method==='install'?120000:45000);
   cb[id]=function(ok,p){clearTimeout(to);if(!ok){rej(new Error(p));return;}try{res(JSON.parse(p));}catch(e){res(p);}};
@@ -43458,8 +43459,104 @@ function loadRepos(force){
 }
 
 
+/* ===== 40.11: kaynak (eklenti · repo), hata kaydı, çalışmayan sağlayıcılar ===== */
+function jGet(k){try{var o=JSON.parse(localStorage.getItem(k)||'{}');return o&&typeof o==='object'?o:{};}catch(e){return {};}}
+function jSet(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}
+var srcMap=Object.create(null);
+function repoName(u){
+  var k=normU(u);if(!k)return 'Repo bilinmiyor';
+  var n=jGet('umitCsRepoNames')[k];if(n)return n;
+  var all=(repoCache||[]).concat(customRepos(),DEFAULT_REPOS.map(function(d){return {name:d[0],url:d[1]};}));
+  for(var i=0;i<all.length;i++)if(normU(all[i].url)===k&&all[i].name&&all[i].name!==all[i].url)return all[i].name;
+  var m=String(u).match(/(?:githubusercontent\.com|github\.com)\/([^\/]+)\/([^\/]+)/i);return m?m[1]+'/'+m[2]:u;
+}
+function srcText(name){var i=srcMap[name];return i?(i.name||i.internalName)+' · '+repoName(i.repo):'Kaynak bilinmiyor';}
+function loadSources(){return native('installed').then(function(a){srcMap=Object.create(null);(a||[]).forEach(function(i){(i.providers||[]).forEach(function(n){srcMap[n]=i;});});}).catch(function(){});}
+function logResult(method,args,ok,res){
+  if(method==='install'){
+    var p=args.plugin||{},e=jGet('umitCsInstErr'),id=String(p.internalName||p.name||'');
+    if(ok){delete e[id];((res&&res.providers)||[]).forEach(function(n){csOk(n);});}
+    else e[id]={name:p.name||id,repo:p.repo||'',msg:String(res).slice(0,200)};
+    jSet('umitCsInstErr',e);
+  }else if(method==='repo'){
+    var k=normU(args.url),re=jGet('umitCsRepoErr'),nm=jGet('umitCsRepoNames');
+    if(ok){delete re[k];if(res&&res.name){nm[k]=res.name;jSet('umitCsRepoNames',nm);}}else re[k]=String(res).slice(0,200);
+    jSet('umitCsRepoErr',re);
+  }
+}
+var failStreak=0;
+function csBroken(){return jGet('umitCsBroken');}
+function csIsBroken(n){return Object.prototype.hasOwnProperty.call(csBroken(),n);}
+function csOk(n){
+  failStreak=0;
+  var f=jGet('umitCsFails');if(f[n]){delete f[n];jSet('umitCsFails',f);}
+  var b=csBroken();if(csIsBroken(n)){delete b[n];jSet('umitCsBroken',b);return true;}
+  return false;
+}
+function csBreak(n,why){var b=csBroken();b[n]={at:Date.now(),why:String(why||'Sonuç vermedi').slice(0,160)};jSet('umitCsBroken',b);}
+/* İnternet yokken ya da art arda 15 hata gelirse (ağ sorunu) sağlayıcı suçlanmaz */
+function netBad(){return navigator.onLine===false||failStreak>=15;}
+/* Arama hatası: aynı sağlayıcıda 2 kez üst üste olursa listeden çıkar */
+function csStrike(n,why){
+  failStreak++;if(netBad())return;
+  var f=jGet('umitCsFails');f[n]=(f[n]||0)+1;jSet('umitCsFails',f);
+  if(f[n]>=2)csBreak(n,why);
+}
+/* Gerçek deneme: önce ana sayfa, olmazsa arama. true=çalışıyor, false=çalışmıyor, null=belli değil */
+function csTest(p){
+  var why='',words=['a','love','aşk'],i=0;
+  function search(){
+    if(i>=words.length)return Promise.resolve(why||p.hasMainPage?false:null);
+    return native('search',{api:p.name,q:words[i++]}).then(function(r){return (r||[]).length?true:search();},function(e){why=e.message;return false;});
+  }
+  var home=p.hasMainPage?native('mainPage',{api:p.name,idx:-1,page:1}).then(function(d){if((d.sections||[]).length)return true;why=(d.errors||[]).join(' · ');return false;},function(e){why=e.message;return false;}):Promise.resolve(false);
+  return home.then(function(ok){return ok||search();}).then(function(ok){
+    if(ok){csOk(p.name);return true;}
+    if(ok===null||navigator.onLine===false)return null;
+    csBreak(p.name,why);return false;
+  });
+}
+var scan=null;
+function scanAll(list,onStep){
+  if(scan){scan.stop=true;return;}
+  var job=scan={stop:false,i:0,done:0,ok:0,bad:0,run:0},lim=window.__umitLowEnd||document.documentElement.classList.contains('tv-device')?1:3;
+  failStreak=0;
+  function next(){
+    while(!job.stop&&job.run<lim&&job.i<list.length){(function(p){job.run++;
+      csTest(p).then(function(r){if(r===true){job.ok++;failStreak=0;}else if(r===false){job.bad++;failStreak++;if(failStreak>=15){job.stop=true;T('Art arda 15 hata: internet/DPI kontrol et, tarama durdu','err');}}})
+      .catch(function(){}).then(function(){job.run--;job.done++;onStep(job,list.length);next();});
+    })(list[job.i++]);}
+    if(!job.run&&(job.stop||job.i>=list.length)&&scan===job){scan=null;onStep(job,list.length,true);}
+  }
+  onStep(job,list.length);next();
+}
+function viewBroken(){var self;return {title:'ÜmitStream · Çalışmayanlar',draw:self=function(el){
+  var here=stack[stack.length-1];
+  function live(){return root.classList.contains('on')&&stack[stack.length-1]===here;}
+  wait('Liste hazırlanıyor…');
+  loadSources().then(function(){return native('providers');}).then(function(all){
+    if(!live())return;
+    var b=csBroken(),bad=all.filter(function(p){return csIsBroken(p.name);});
+    el.innerHTML='<div class="cs-row"><button class="cs-b pri" id="csRetest" type="button">Çalışmayanları dene ('+bad.length+')</button><button class="cs-b" id="csScan" type="button">Tüm sağlayıcıları tara ('+all.length+')</button></div><div class="cs-s" id="csScanInfo" style="margin-bottom:8px"></div><div class="cs-list">'+
+      (bad.length?bad.map(function(p,i){return '<div class="cs-item"><div class="cs-t"><div class="cs-n">'+esc(p.name)+'</div><div class="cs-s">'+esc(srcText(p.name))+'</div><div class="cs-s">'+esc(b[p.name].why)+'</div></div><button class="cs-b pri" data-r="'+i+'" type="button">Dene</button><button class="cs-b" data-b="'+i+'" type="button">Geri al</button></div>';}).join(''):'<div class="cs-msg">Çalışmayan sağlayıcı yok</div>')+'</div>';
+    function run(list,btn){
+      if(!list.length){T('Denenecek sağlayıcı yok');return;}
+      scanAll(list,function(j,total,end){
+        if(end){T(j.ok+' çalışıyor, '+j.bad+' çalışmıyor');if(live())self(el);return;}
+        var x=el.querySelector('#csScanInfo');if(x&&btn.isConnected){btn.textContent='Durdur';x.textContent=j.done+' / '+total+' · '+j.ok+' çalışıyor · '+j.bad+' çalışmıyor';}
+      });
+    }
+    el.querySelector('#csRetest').onclick=function(){run(bad,this);};
+    el.querySelector('#csScan').onclick=function(){run(all,this);};
+    el.querySelectorAll('[data-r]').forEach(function(x){x.onclick=function(){var p=bad[+x.dataset.r];x.disabled=true;x.innerHTML=IC.spin;failStreak=0;
+      csTest(p).then(function(ok){T(ok?p.name+' çalışıyor, listeye alındı':p.name+' hâlâ çalışmıyor',ok?'ok':'err');if(live())self(el);});};});
+    el.querySelectorAll('[data-b]').forEach(function(x){x.onclick=function(){csOk(bad[+x.dataset.b].name);if(live())self(el);};});
+    focusFirst();
+  }).catch(function(e){msg(e.message);});
+}};}
+
 /* ===== 34.1: birleşik arama, sesli arama, toplu kur, basılı tutup silme ===== */
-function providerList(){return hasNative()?native('providers').catch(function(){return [];}):Promise.resolve([]);}
+function providerList(){return hasNative()?native('providers').then(function(l){return (l||[]).filter(function(p){return !csIsBroken(p.name);});}).catch(function(){return [];}):Promise.resolve([]);}
 /* Kütüphane arama penceresine ÜmitStream sonuçlarını ekler */
 window.umitCsSearchInto=function(target,box,status,alive){
   var targets=[].concat(target).slice(0,10);
@@ -43483,7 +43580,7 @@ window.umitCsSearchInto=function(target,box,status,alive){
     function next(){while(alive()&&found<60&&run<8&&i<jobs.length){(function(j){run++;
       var slot=true;function free(){if(!slot)return;slot=false;run--;done++;upd();next();}
       var to=setTimeout(free,12000); /* yavaş sağlayıcı sırayı tıkamasın; sonucu gelirse yine eklenir */
-      native('search',{api:j.a,q:j.t.title}).then(function(r){if(alive())(r||[]).forEach(function(it){if(itemTitleMatches(it.name,j.t))add(j.a,it);});}).catch(function(){}).then(function(){clearTimeout(to);free();});
+      native('search',{api:j.a,q:j.t.title}).then(function(r){if((r||[]).length)csOk(j.a);if(alive())(r||[]).forEach(function(it){if(itemTitleMatches(it.name,j.t))add(j.a,it);});}).catch(function(e){csStrike(j.a,e.message);}).then(function(){clearTimeout(to);free();});
     })(jobs[i++]);}}
     upd();next();
   });
@@ -43604,14 +43701,14 @@ function bulkInstall(list,btnText,done){
   if(!q.length){bulkPaused=false;T('Hepsi zaten kurulu');return;}
   /* Arka planda sürer: ÜmitStream kapatılsa da (yayın izlenirken) kurulum devam eder. İzlerken 2, arayüz açıkken 3 paralel. */
   bulkPaused=false;
-  var job=bulk={stop:false,total:q.length,fin:0,fail:0},next=0,run=0,lastUi=0,ended=false;
+  var job=bulk={stop:false,total:q.length,fin:0,fail:0,names:[]},next=0,run=0,lastUi=0,ended=false;
   function lim(){var lo=window.__umitLowEnd===true||/(^|\s)(tv-device|umit-lite|perf-lite|umit-lowend)(\s|$)/.test(document.documentElement.className);return lo?1:(root.classList.contains('on')?3:2);}
   function ui(force){var n=Date.now();if(!force&&n-lastUi<250)return;lastUi=n;
     if(typeof btnText==='function'&&!job.stop)try{btnText('Durdur ('+Math.min(job.fin+1,job.total)+'/'+job.total+')');}catch(_){}
     hudShow(job.stop?'Durduruluyor…':'Eklentiler kuruluyor',job.fin,job.total);}
   function end(){
     if(ended)return;ended=true;bulk=null;hudHide();
-    var okN=job.fin-job.fail,complete=!job.stop&&next>=q.length,bad=job.fail?' · '+job.fail+' hatalı':'';
+    var okN=job.fin-job.fail,complete=!job.stop&&next>=q.length,bad=job.fail?' · '+job.fail+' hatalı: '+job.names.slice(0,2).join(', ')+(job.fail>2?'… (Repolar ekranına bak)':''):'';
     if(complete){bulkPaused=false;instToast('Eklentiler kurulmuştur','Ümit iyi seyirler diler'+bad,6500,'note');}
     else{bulkPaused=true;instToast(okN+' eklenti kurulmuştur','Kalanlar için "Devam et"e bas'+bad,4200,'stop');}
     refreshInstalled().then(function(){if(typeof done==='function')done();});
@@ -43620,7 +43717,7 @@ function bulkInstall(list,btnText,done){
     while(!job.stop&&run<lim()&&next<q.length){
       (function(p){
         run++;
-        native('install',{plugin:pluginPayload(p)}).catch(function(){job.fail++;}).then(function(){run--;job.fin++;ui(false);if(window.__umitLowEnd===true||/(^|\s)(tv-device|umit-lite|perf-lite|umit-lowend)(\s|$)/.test(document.documentElement.className))setTimeout(pump,350);else pump();});
+        native('install',{plugin:pluginPayload(p)}).catch(function(){job.fail++;job.names.push(p.name+' ('+repoName(p.repo)+')');}).then(function(){run--;job.fin++;ui(false);if(window.__umitLowEnd===true||/(^|\s)(tv-device|umit-lite|perf-lite|umit-lowend)(\s|$)/.test(document.documentElement.className))setTimeout(pump,350);else pump();});
       })(q[next++]);
     }
     if(run===0&&(job.stop||next>=q.length))end();
@@ -43655,7 +43752,10 @@ function viewRepos(){return {title:'ÜmitStream · Repolar',draw:function(el){
   el.querySelector('#csUpdCheck').onclick=function(){this.disabled=true;this.textContent='Kontrol ediliyor…';csCheckInstalledUpdates(true,true).then(function(){var b=el.querySelector('#csUpdCheck');if(b){b.disabled=false;b.textContent='Güncellemeleri denetle';}});};
   loadRepos().then(function(list){
     var h=list.map(function(r,i){return '<div class="cs-item"><div class="cs-t"><div class="cs-n">'+esc(r.name)+'</div><div class="cs-s">'+esc(r.src)+(r.lang?' · '+esc(r.lang):'')+' · '+esc(r.url)+'</div></div><button class="cs-b pri" data-i="'+i+'" type="button">Aç</button></div>';}).join('');
-    var L=el.querySelector('#csRepoList');if(L){L.innerHTML=h||'<div class="cs-msg">Repo yok</div>';L.querySelectorAll('button[data-i]').forEach(function(b){b.onclick=function(){push(viewPlugins(list[+b.dataset.i]));};bindHold(b,function(){removeRepo(list[+b.dataset.i]);});bindHold(b.parentNode,function(){removeRepo(list[+b.dataset.i]);});b.parentNode.removeAttribute('data-hold');});focusFirst();if(csUpdateMode()==='auto')setTimeout(function(){if(root.classList.contains('on'))csCheckInstalledUpdates(false,false);},700);}
+    var L=el.querySelector('#csRepoList');if(L){
+    var ie=jGet('umitCsInstErr'),re=jGet('umitCsRepoErr');
+    var errs=Object.keys(ie).map(function(k){var x=ie[k];return '<div class="cs-item"><div class="cs-t"><div class="cs-n">⚠ '+esc(x.name)+'</div><div class="cs-s">Repo: '+esc(repoName(x.repo))+'</div><div class="cs-s">'+esc(x.msg)+'</div></div></div>';}).concat(Object.keys(re).map(function(k){return '<div class="cs-item"><div class="cs-t"><div class="cs-n">⚠ Repo okunamadı: '+esc(repoName(k))+'</div><div class="cs-s">'+esc(k)+'</div><div class="cs-s">'+esc(re[k])+'</div></div></div>';})).join('');
+    L.innerHTML=errs+(h||'<div class="cs-msg">Repo yok</div>');L.querySelectorAll('button[data-i]').forEach(function(b){b.onclick=function(){push(viewPlugins(list[+b.dataset.i]));};bindHold(b,function(){removeRepo(list[+b.dataset.i]);});bindHold(b.parentNode,function(){removeRepo(list[+b.dataset.i]);});b.parentNode.removeAttribute('data-hold');});focusFirst();if(csUpdateMode()==='auto')setTimeout(function(){if(root.classList.contains('on'))csCheckInstalledUpdates(false,false);},700);}
   });
 }};}
 
@@ -43788,13 +43888,15 @@ function csBindCards(root_,items){root_.querySelectorAll('.cs-card').forEach(fun
 
 function viewProviders(){return {title:'ÜmitStream',draw:function(el){
   wait('Sağlayıcılar yükleniyor…');
-  native('providers').then(function(list){
+  loadSources().then(function(){return native('providers');}).then(function(all){
+    var list=all.filter(function(p){return !csIsBroken(p.name);}),badN=all.length-list.length;
+    if(!list.length&&badN){el.innerHTML='<div class="cs-msg">Tüm sağlayıcılar çalışmayanlara alındı.</div><div style="text-align:center"><button class="cs-b pri" id="csGoBad" type="button">Çalışmayanlar ('+badN+')</button></div>';el.querySelector('#csGoBad').onclick=function(){push(viewBroken());};focusFirst();return;}
     if(!list.length){el.innerHTML='<div class="cs-msg">Henüz sağlayıcı yok.<br>Önce <b>Repolar</b>dan bir eklenti kur.</div><div style="text-align:center"><button class="cs-b pri" id="csGoRepo" type="button">Repolara git</button></div>';el.querySelector('#csGoRepo').onclick=function(){push(viewRepos());};return;}
     var cur=-1;try{var sv=localStorage.getItem('umitCsProv');cur=list.findIndex(function(p){return p.name===sv;});}catch(e){}
     if(cur<0){cur=list.findIndex(function(p){return p.hasMainPage;});if(cur<0)cur=0;}
     el.innerHTML='<div class="cs-row"><input class="cs-in" id="csQ" placeholder="Tüm sağlayıcılarda ara…"><button class="cs-b pri" id="csGo" type="button">Ara</button><button class="cs-b" id="csMic" type="button">🎤 Sesli ara</button></div>'+
-      '<div class="cs-providerbar"><button class="cs-b pri" id="csProviderToggle" type="button">☰ Sağlayıcılar ('+list.length+')</button><button class="cs-b" id="csBookmarksBtn" type="button">☆ Kaydedilenler</button><span class="cs-provider-current" id="csProviderCurrent"></span></div>'+
-      '<div class="cs-drawer-shade" id="csProviderShade"></div><aside class="cs-provider-drawer" id="csProviderDrawer" aria-hidden="true"><div class="cs-provider-drawer-head"><span>Sağlayıcı seç<em class="pv-cnt">'+list.length+'</em></span><button class="cs-b" id="csProviderClose" type="button">Kapat</button></div><input class="pv-q" id="csProvQ" type="text" placeholder="Sağlayıcı ara…" autocomplete="off" aria-label="Sağlayıcı ara"><div class="pv-hint">Kaldırmak için sağlayıcıya basılı tut</div><div class="cs-provider-list" id="csProvs">'+list.map(function(p,i){return '<button class="cs-chip'+(i===cur?' on':'')+'" data-i="'+i+'" type="button"><span class="pv-ic" aria-hidden="true">'+esc(pvLetter(p.name))+'</span><span class="pv-nm">'+esc(p.name)+'</span></button>';}).join('')+'<div class="pv-empty" id="csProvEmpty">Sonuç yok</div></div></aside>'+
+      '<div class="cs-providerbar"><button class="cs-b pri" id="csProviderToggle" type="button">☰ Sağlayıcılar ('+list.length+')</button><button class="cs-b" id="csBookmarksBtn" type="button">☆ Kaydedilenler</button><button class="cs-b" id="csBrokenBtn" type="button">⚠ Çalışmayanlar ('+badN+')</button><span class="cs-provider-current" id="csProviderCurrent"></span></div>'+
+      '<div class="cs-drawer-shade" id="csProviderShade"></div><aside class="cs-provider-drawer" id="csProviderDrawer" aria-hidden="true"><div class="cs-provider-drawer-head"><span>Sağlayıcı seç<em class="pv-cnt">'+list.length+'</em></span><button class="cs-b" id="csProviderClose" type="button">Kapat</button></div><input class="pv-q" id="csProvQ" type="text" placeholder="Sağlayıcı ara…" autocomplete="off" aria-label="Sağlayıcı ara"><div class="pv-hint">Kaldırmak için sağlayıcıya basılı tut</div><div class="cs-provider-list" id="csProvs">'+list.map(function(p,i){return '<button class="cs-chip'+(i===cur?' on':'')+'" data-i="'+i+'" type="button"><span class="pv-ic" aria-hidden="true">'+esc(pvLetter(p.name))+'</span><span class="pv-nm">'+esc(p.name)+'<small class="pv-src">'+esc(srcText(p.name))+'</small></span></button>';}).join('')+'<div class="pv-empty" id="csProvEmpty">Sonuç yok</div></div></aside>'+
       '<div id="csCats" class="cs-prov"></div><div id="csHome"></div>';
     function go(names){var q=el.querySelector('#csQ').value.trim();if(!q){T('Aranacak kelimeyi yaz','err');return;}var here=stack[stack.length-1];
       (q.indexOf(' ')>0?findActor(q).catch(function(){return null;}):Promise.resolve(null)).then(function(a){
@@ -43804,7 +43906,7 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
     el.querySelector('#csGo').onclick=function(){go(list.map(function(p){return p.name;}));};
     el.querySelector('#csQ').addEventListener('keydown',function(e){if(e.key==='Enter')go(list.map(function(p){return p.name;}));});
     var home=el.querySelector('#csHome'),cats=el.querySelector('#csCats'),tok=0,drawer=el.querySelector('#csProviderDrawer'),shade=el.querySelector('#csProviderShade'),toggle=el.querySelector('#csProviderToggle'),pq=el.querySelector('#csProvQ');
-    var pqTimer=0,provSearchNames=list.map(function(p){return String(p.name||'').toLocaleLowerCase('tr');});
+    var pqTimer=0,provSearchNames=list.map(function(p){return (String(p.name||'')+' '+srcText(p.name)).toLocaleLowerCase('tr');});
     pq.oninput=function(){
       var q=pq.value.trim().toLocaleLowerCase('tr');
       clearTimeout(pqTimer);
@@ -43818,6 +43920,7 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
     function closeDrawer(){if(pq&&pq.value){pq.value='';pq.oninput();}drawer.classList.remove('on');shade.classList.remove('on');drawer.setAttribute('aria-hidden','true');toggle.setAttribute('aria-expanded','false');}
     function openDrawer(){drawer.classList.add('on');shade.classList.add('on');drawer.setAttribute('aria-hidden','false');toggle.setAttribute('aria-expanded','true');var f=drawer.querySelector('.cs-chip.on')||drawer.querySelector('.cs-chip'),L=drawer.querySelector('#csProvs');if(f){try{f.focus({preventScroll:true});}catch(_){}try{L.scrollTop=Math.max(0,f.offsetTop-(L.clientHeight-f.offsetHeight)/2);}catch(e){}}}
     toggle.setAttribute('aria-expanded','false');toggle.onclick=openDrawer;shade.onclick=closeDrawer;el.querySelector('#csProviderClose').onclick=function(){closeDrawer();toggle.focus();};
+    el.querySelector('#csBrokenBtn').onclick=function(){push(viewBroken());};
     el.querySelector('#csBookmarksBtn').onclick=function(){push(viewBookmarks());};
     function paintHome(p,d,my){
       if(my!==tok)return;
@@ -43840,12 +43943,13 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
     function loadHome(i){
       var p=list[i],my=++tok;if(!p)return;cur=i;try{localStorage.setItem('umitCsProv',p.name);}catch(e){}
       var prev=el.querySelector('#csProvs .cs-chip.on'),next=el.querySelector('#csProvs .cs-chip[data-i="'+i+'"]');if(prev&&prev!==next)prev.classList.remove('on');if(next)next.classList.add('on');
-      el.querySelector('#csProviderCurrent').textContent='Seçili: '+p.name;closeDrawer();cats.innerHTML='';
+      el.querySelector('#csProviderCurrent').textContent='Seçili: '+p.name+' ('+srcText(p.name)+')';closeDrawer();cats.innerHTML='';
       if(!p.hasMainPage){home.innerHTML='<div class="cs-msg">'+esc(p.name)+' ana sayfa sunmuyor.<br>Yukarıdan arama yapabilirsin.</div>';return;}
       var cached=homeCache[p.name],fresh=!!(cached&&Date.now()-cached.at<120000);
       if(cached)paintHome(p,cached.data,my);else home.innerHTML=csLoad(p.name,'İçerik yükleniyor…');
       if(fresh)return;
-      native('mainPage',{api:p.name,idx:-1,page:1}).then(function(d){homeCache[p.name]={data:d,at:Date.now()};var keys=Object.keys(homeCache);if(keys.length>5)delete homeCache[keys[0]];paintHome(p,d,my);}).catch(function(e){if(my===tok&&!cached)home.innerHTML='<div class="cs-msg">Ana sayfa yüklenemedi: '+esc(e.message)+'</div>';});
+      function verify(){csTest(p).then(function(ok){if(ok!==false)return;delete homeCache[p.name];T(p.name+' çalışmıyor, listeden çıkarıldı','err');if(my===tok&&root.classList.contains('on')&&stack[stack.length-1].title==='ÜmitStream')render();});}
+      native('mainPage',{api:p.name,idx:-1,page:1}).then(function(d){if((d.sections||[]).length){csOk(p.name);homeCache[p.name]={data:d,at:Date.now()};}else verify();var keys=Object.keys(homeCache);if(keys.length>5)delete homeCache[keys[0]];paintHome(p,d,my);}).catch(function(e){verify();if(my===tok&&!cached)home.innerHTML='<div class="cs-msg">Ana sayfa yüklenemedi: '+esc(e.message)+'</div>';});
     }
     el.querySelectorAll('#csProvs .cs-chip').forEach(function(b){b.onclick=function(){loadHome(+b.dataset.i);try{toggle.focus({preventScroll:true});}catch(_){}};bindHold(b,function(){closeDrawer();removeProvider(list[+b.dataset.i].name);});});
     loadHome(cur);
@@ -43883,7 +43987,7 @@ function viewResults(apis,q){var res=null;return {title:'“'+q+'” sonuçları
   if(res){paint();return;}
   wait('Aranıyor…');res=[];var left=apis.length,i=0,running=0,fail=0;
   var searchParallel=window.__umitLowEnd||document.documentElement.classList.contains('tv-device')?1:3;
-  function next(){while(running<searchParallel&&i<apis.length){(function(a){running++;native('search',{api:a,q:q}).then(function(r){res=res.concat((r||[]).filter(function(x){return csRelevant(x.name,q);}));}).catch(function(){fail++;}).then(function(){running--;left--;if(stack[stack.length-1]&&stack[stack.length-1].title===('“'+q+'” sonuçları')){if(res.length||left===0){paint();}}if(left>0)next();else if(!res.length){el.innerHTML='<div class="cs-msg">Sonuç bulunamadı'+(fail?' ('+fail+' sağlayıcı hata verdi)':'')+'</div>';}});})(apis[i++]);}}
+  function next(){while(running<searchParallel&&i<apis.length){(function(a){running++;native('search',{api:a,q:q}).then(function(r){if((r||[]).length)csOk(a);res=res.concat((r||[]).filter(function(x){return csRelevant(x.name,q);}));}).catch(function(e){fail++;csStrike(a,e.message);}).then(function(){running--;left--;if(stack[stack.length-1]&&stack[stack.length-1].title===('“'+q+'” sonuçları')){if(res.length||left===0){paint();}}if(left>0)next();else if(!res.length){el.innerHTML='<div class="cs-msg">Sonuç bulunamadı'+(fail?' ('+fail+' sağlayıcı hata verdi)':'')+'</div>';}});})(apis[i++]);}}
   next();
 }};}
 
@@ -44201,6 +44305,7 @@ html.tv-device #umitCs .cs-provider-list .cs-chip,html.perf-lite #umitCs .cs-pro
 #umitCs .cs-provider-list .cs-chip.on:after{content:"\2713";position:absolute;right:10px;top:50%;margin-top:-10px;width:20px;height:20px;line-height:20px;text-align:center;border-radius:50%;font-size:.8rem;font-weight:800;background:var(--acc,#7c3aed);color:var(--on-acc,#fff)}
 #umitCs .cs-provider-list .cs-chip.on .pv-ic{background:linear-gradient(135deg,var(--acc2,#a78bfa),var(--acc,#7c3aed));border-color:var(--acc,#7c3aed);color:var(--on-acc,#fff)}
 #umitCs .cs-provider-list .cs-chip:focus,#umitCs .cs-provider-list .cs-chip:focus-visible{background:var(--bg4,#221800)!important;border-color:var(--acc2,#a78bfa)!important;outline:3px solid var(--acc2,#a78bfa)!important;outline-offset:1px!important}
+#umitCs .pv-src{display:block;font-size:.68rem;font-weight:500;opacity:.65;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #umitCs .pv-empty{display:none;grid-column:1/-1;text-align:center;padding:24px 0;color:var(--text2,#9a9ab0)}
 @media (orientation:portrait){
  #umitCs .cs-provider-drawer{height:78vh!important;height:78dvh!important;border-radius:22px 22px 0 0!important;padding:10px 14px calc(12px + env(safe-area-inset-bottom))!important}
