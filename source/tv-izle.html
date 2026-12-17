@@ -9650,7 +9650,7 @@ function splitEmbedVodFromChannels(chs) {
 }
 /* EPG kaynakları yalnızca güncelleme worker'ından gelir (/epg?i=N).
    Kaynak linkleri worker.js içindedir, HTML'de link tutulmaz. */
-window.UMIT_HTML_VER = '40.8';
+window.UMIT_HTML_VER = '41.0';
 window.umitHtmlVerText = function () { var v = String(window.UMIT_HTML_VER || ''); return /^__HTML/.test(v) ? 'dev' : 'v' + v; };
 const UMIT_EPGW_K = '';
 const __EWD = 'q8gZBEtRDHUWrd8IGBYeTjMFrowJWk8EUTEUsc9DEF0d';
@@ -24685,47 +24685,72 @@ function vodFinalFallbackMpegts(url, vodOpts) {
 }
 function vodGiveUpAuth(url) { vodDebugLog('HATA: Tüm proxy yolları HTTP 401/403 döndürdü — sunucu proxy erişimini reddediyor; motor zinciri atlandı, harici oynatıcı öneriliyor: ' + url, 'error'); showSpin(false); setStatus('Sunucu proxy erişimini reddetti', 'err'); toast('Bu sunucu proxy üzerinden izin vermiyor (HTTP 401). Harici oynatıcıda (VLC vb.) açmayı deneyin.', 'err'); showExternalPlayerHint(url, 'auth'); }
 function vodGiveUp(url) { vodDebugLog('HATA: vodGiveUp — tüm zincir tükendi, harici oynatıcı öneriliyor: ' + url, 'error'); showSpin(false); setStatus('Bu formatta oynatılamadı', 'err'); toast('Tarayıcı bu dosya formatını oynatamıyor. Harici bir oynatıcıda (VLC vb.) açmayı deneyin.', 'err'); showExternalPlayerHint(url); }
+function umitRestoreSavedPosition(kind, id, prog, token) {
+    if (!prog || !Number.isFinite(Number(prog.time)) || Number(prog.time) < 5) return false;
+    const v = vid, target = Math.max(0, Number(prog.time) || 0);
+    let tries = 0, finished = false, timer = 0;
+    const valid = () => v._resumeSeekTok === token && curPlayItem && curPlayItem.kind === kind && String(curPlayItem.id) === String(id);
+    const cleanup = () => {
+        v.removeEventListener('loadedmetadata', attempt);
+        v.removeEventListener('durationchange', attempt);
+        v.removeEventListener('canplay', attempt);
+        v.removeEventListener('playing', verify);
+        if (timer) clearTimeout(timer);
+    };
+    const finish = () => {
+        if (finished || !valid()) return;
+        finished = true; cleanup();
+        v._resumePending = false;
+        v._pendingResumeSeek = null;
+        try { v.play().catch(() => {}); } catch (_) {}
+    };
+    const verify = () => {
+        if (!valid() || finished) return;
+        const d = vodDuration();
+        if (d > 0 && Math.abs((Number(v.currentTime)||0)-target) <= 3) finish();
+    };
+    function attempt() {
+        if (!valid() || finished) { cleanup(); return; }
+        tries++;
+        const ready = v.readyState >= 1 || (v.seekable && v.seekable.length > 0) || (window.__umitNV_state && window.__umitNV_state().native);
+        if (!ready) {
+            if (tries < 80) timer = setTimeout(attempt, 200);
+            else finish();
+            return;
+        }
+        try {
+            if (typeof vodCommitSeek === 'function') vodCommitSeek(target);
+            else v.currentTime = target;
+        } catch (_) {
+            try { v.currentTime = target; } catch (__) {}
+        }
+        // HLS/ExoPlayer may expose metadata before the seek range is ready; verify and retry.
+        const now = Number(v.currentTime) || 0;
+        if (Math.abs(now-target) <= 3) { finish(); return; }
+        if (tries < 80) timer = setTimeout(attempt, 250);
+        else finish();
+    }
+    v.addEventListener('loadedmetadata', attempt);
+    v.addEventListener('durationchange', attempt);
+    v.addEventListener('canplay', attempt);
+    v.addEventListener('playing', verify);
+    v._pendingResumeSeek = attempt;
+    attempt();
+    return true;
+}
 function resumeSilently(kind, id) {
     const prog = getProgress(kind, id);
     const hint = document.getElementById('resume-hint');
-    if (hint)
-        hint.classList.remove('show');
+    if (hint) hint.classList.remove('show');
     if (!prog || prog.time < 5) {
         vid._resumePending = null;
+        vid._pendingResumeSeek = null;
         return;
     }
     vid._resumePending = true;
-    let tries = 0;
     const myTok = (vid._resumeSeekTok = (vid._resumeSeekTok || 0) + 1);
-    const trySeek = () => {
-        if (vid._resumeSeekTok !== myTok)
-            return;
-        tries++;
-        const sk = vid.seekable;
-        const covered = sk && sk.length > 0 && prog.time >= sk.start(0) && prog.time <= sk.end(sk.length - 1) + 1;
-        if (covered || vid.readyState >= 1) {
-            vid.currentTime = prog.time;
-            if (!covered && tries < 20) {
-                setTimeout(trySeek, 150);
-                return;
-            }
-        }
-        else if (tries < 40) {
-            setTimeout(trySeek, 150);
-            return;
-        }
-        vid._resumePending = false;
-        vid.play().catch(() => { });
-    };
-    vid._pendingResumeSeek = trySeek;
     vid._resumeAutoToken = null;
-    trySeek();
-    setTimeout(() => {
-        if (vid._resumeSeekTok === myTok && vid._resumePending && vid._pendingResumeSeek === trySeek) {
-            vid._resumePending = false;
-            vid.play().catch(() => { });
-        }
-    }, 12000);
+    umitRestoreSavedPosition(kind, id, prog, myTok);
 }
 function maybeOfferResume(kind, id) {
     const prog = getProgress(kind, id);
@@ -24733,6 +24758,7 @@ function maybeOfferResume(kind, id) {
     if (!prog || prog.time < 5) {
         hint.classList.remove('show');
         vid._resumePending = null;
+        vid._pendingResumeSeek = null;
         return;
     }
     hint.innerHTML = `<span class="rh-txt">Kaldığınız yerden devam edilsin mi?</span>
@@ -24740,38 +24766,12 @@ function maybeOfferResume(kind, id) {
     <button class="sec" onclick="dismissResume()">Baştan Başlat</button>`;
     hint.classList.add('show');
     vid._resumePending = true;
-    const seekWhenReady = () => {
-        let tries = 0;
-        const myTok = (vid._resumeSeekTok = (vid._resumeSeekTok || 0) + 1);
-        const trySeek = () => {
-            if (vid._resumeSeekTok !== myTok)
-                return;
-            tries++;
-            const sk = vid.seekable;
-            const covered = sk && sk.length > 0 && prog.time >= sk.start(0) && prog.time <= sk.end(sk.length - 1) + 1;
-            if (covered || vid.readyState >= 1) {
-                vid.currentTime = prog.time;
-                if (!covered && tries < 20) {
-                    setTimeout(trySeek, 150);
-                    return;
-                }
-            }
-            else if (tries < 40) {
-                setTimeout(trySeek, 150);
-                return;
-            }
-            vid._resumePending = false;
-            vid.play().catch(() => { });
-        };
-        trySeek();
-    };
-    hint.dataset.pending = '1';
-    vid._pendingResumeSeek = seekWhenReady;
+    const myTok = (vid._resumeSeekTok = (vid._resumeSeekTok || 0) + 1);
+    vid._pendingResumeSeek = () => umitRestoreSavedPosition(kind, id, prog, myTok);
     const autoResumeToken = Symbol();
     vid._resumeAutoToken = autoResumeToken;
     setTimeout(() => {
-        if (vid._resumeAutoToken === autoResumeToken && vid._resumePending)
-            resumeToSaved();
+        if (vid._resumeAutoToken === autoResumeToken && vid._resumePending) resumeToSaved();
     }, 8000);
 }
 function resumeToSaved() {
@@ -24791,12 +24791,14 @@ vid.addEventListener('timeupdate', () => {
         return;
     if (sec % 5 !== 0 || sec === _lastProgSaveSec)
         return;
-    {
-        const _pn = Date.now();
-        if (_pn - (window.__umitProgAt || 0) < 10000)
-            return;
-        window.__umitProgAt = _pn;
+    const _saveKey = curPlayItem.kind + ':' + String(curPlayItem.id);
+    if (window.__umitProgLastKey !== _saveKey) {
+        window.__umitProgLastKey = _saveKey;
+        window.__umitProgLastSec = -1;
     }
+    if (sec - (window.__umitProgLastSec || 0) < 5 && sec !== 0)
+        return;
+    window.__umitProgLastSec = sec;
     _lastProgSaveSec = sec;
     try {
         umitNoteLastVod();
@@ -24825,6 +24827,25 @@ vid.addEventListener('pause', () => {
         return;
     saveProgress(curPlayItem.kind, curPlayItem.id, vid.currentTime, vodDuration(), { name: curPlayItem.name, poster: curPlayItem.poster, seriesId: curPlayItem.seriesId, seriesName: curPlayItem.seriesName, seriesPoster: curPlayItem.seriesPoster, plName: (typeof actPl === 'number' && pls[actPl] ? pls[actPl].name : '') });
 });
+function umitFlushEpisodeProgress() {
+    try {
+        if (!curPlayItem || !vid || vid.seeking) return;
+        const t = Number(vid.currentTime) || 0, d = vodDuration();
+        if (t < 5) return;
+        saveProgress(curPlayItem.kind, curPlayItem.id, t, d, {
+            name: curPlayItem.name, poster: curPlayItem.poster,
+            seriesId: curPlayItem.seriesId, seriesName: curPlayItem.seriesName,
+            seriesPoster: curPlayItem.seriesPoster,
+            season: curPlayItem.season, episode: curPlayItem.episode,
+            plName: (typeof actPl === 'number' && pls[actPl] ? pls[actPl].name : '')
+        });
+    } catch (_) {}
+}
+window.addEventListener('pagehide', umitFlushEpisodeProgress, true);
+document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') umitFlushEpisodeProgress();
+}, true);
+
 const EMBED_URL_PATTERNS = [/vidmody\.com\/vs\//i];
 function isEmbedUrl(url) { return EMBED_URL_PATTERNS.some(re => re.test(url)); }
 function openEmbedPlayer(url, title) { window.open(url, '_blank', 'noopener,noreferrer'); showSpin(false); setStatus((title || '') + ' — yeni sekmede açıldı', 'ok'); toast((title ? title + ' — ' : '') + 'Yeni sekmede açıldı', 'ok'); }
@@ -44031,7 +44052,7 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
       var f=drawer.querySelector('#csProvs .cs-chip.on')||drawer.querySelector('#csProvs .cs-chip')||drawer.querySelector('.pv-sort button');
       if(f){try{f.focus({preventScroll:true});}catch(_){}try{f.scrollIntoView({block:'center'});}catch(e){}}
     }
-    toggle.setAttribute('aria-expanded','false');toggle.onclick=openDrawer;shade.onclick=closeDrawer;el.querySelector('#csProviderClose').onclick=function(){closeDrawer();toggle.focus();};
+    toggle.textContent='☰ Sağlayıcı değiştir';toggle.setAttribute('aria-expanded','false');toggle.onclick=openDrawer;shade.onclick=closeDrawer;el.querySelector('#csProviderClose').onclick=function(){closeDrawer();toggle.focus();};
     el.querySelector('#csBrokenBtn').onclick=function(){push(viewBroken());};
     el.querySelector('#csBookmarksBtn').onclick=function(){push(viewBookmarks());};
     function paintHome(p,d,my){
@@ -44053,7 +44074,7 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
       appendBatch();
     }
     function loadHome(i){
-      var p=list[i],my=++tok;if(!p)return;cur=i;try{localStorage.setItem('umitCsProv',p.name);}catch(e){}
+      var p=list[i],my=++tok;if(!p)return;cur=i;el.classList.add('cs-provider-selected');try{localStorage.setItem('umitCsProv',p.name);}catch(e){}
       var prev=el.querySelector('#csProvs .cs-chip.on'),next=el.querySelector('#csProvs .cs-chip[data-i="'+i+'"]');if(prev&&prev!==next)prev.classList.remove('on');if(next)next.classList.add('on');
       el.querySelector('#csProviderCurrent').textContent='Seçili: '+p.name+' ('+srcText(p.name)+')';closeDrawer();cats.innerHTML='';
       if(!p.hasMainPage){home.innerHTML='<div class="cs-msg">'+esc(p.name)+' ana sayfa sunmuyor.<br>Yukarıdan arama yapabilirsin.</div>';return;}
@@ -44720,7 +44741,28 @@ html.umit-lowend #chlist .chi,html.umit-lowend #vodgrid>*{contain:layout style}
 
 <style id="umit-recording-redesign-v9">
 #rec-btn{border-radius:12px!important;padding:9px 15px!important;font-weight:800!important;letter-spacing:.01em!important;background:rgba(15,20,30,.94)!important;border:1px solid rgba(255,255,255,.18)!important;box-shadow:none!important}
-#rec-btn.recording{background:#9f1239!important;border:1px solid #fb7185!important;color:#fff!important}
+#rec-btn.recording{background:#9f1239!important;border:1px solid #fb71
+<style id="umit-cs-provider-layout-40-9">
+/* Sağlayıcı seçilince yalnızca eklentinin kategorileri ve afişleri gösterilir. */
+#umitCs .cs-provider-selected>.cs-row:first-child{display:none!important}
+#umitCs .cs-provider-selected>.cs-providerbar{margin:0 0 12px;min-height:0}
+#umitCs .cs-provider-selected>.cs-providerbar #csBookmarksBtn,
+#umitCs .cs-provider-selected>.cs-providerbar #csBrokenBtn,
+#umitCs .cs-provider-selected>.cs-providerbar .cs-provider-current{display:none!important}
+#umitCs .cs-provider-selected>.cs-providerbar #csProviderToggle{min-height:38px;padding:0 14px;font-size:.88rem}
+#umitCs .cs-provider-selected>.cs-prov{display:grid!important;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:8px;overflow:visible!important;padding:4px 2px 12px;margin:0 0 8px;-webkit-overflow-scrolling:auto}
+#umitCs .cs-provider-selected>.cs-prov .cs-cat{box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:100%;min-width:0;min-height:42px;height:auto;padding:9px 11px;white-space:normal!important;overflow-wrap:anywhere;text-align:center;line-height:1.25;font-size:.88rem}
+#umitCs .cs-provider-selected>#csHome{min-width:0;width:100%}
+#umitCs .cs-provider-selected #csHome .cs-sec{min-width:0}
+#umitCs .cs-provider-selected #csHome .cs-hs{max-width:100%;overscroll-behavior-x:contain}
+#umitCs .cs-provider-selected .cs-drawer-shade{position:fixed!important;inset:0!important;z-index:9998!important;background:rgba(0,0,0,.76)!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+#umitCs .cs-provider-selected .cs-provider-drawer{position:fixed!important;z-index:9999!important;top:10px!important;bottom:10px!important;left:10px!important;width:min(420px,calc(100vw - 20px))!important;max-width:calc(100vw - 20px)!important;max-height:calc(100dvh - 20px)!important;height:auto!important;border:1px solid var(--bord2,#34345a)!important;border-radius:18px!important;transform:translate3d(-110%,0,0)!important;visibility:hidden!important;padding:14px!important;gap:10px!important}
+#umitCs .cs-provider-selected .cs-provider-drawer.on{transform:translate3d(0,0,0)!important;visibility:visible!important}
+#umitCs .cs-provider-selected .cs-provider-list{flex:1 1 auto;min-height:0;overflow-y:auto!important}
+#umitCs .cs-provider-selected .cs-provider-drawer-head,#umitCs .cs-provider-selected .pv-q,#umitCs .cs-provider-selected .pv-sort,#umitCs .cs-provider-selected .pv-hint{flex:0 0 auto}
+@media(max-width:360px){#umitCs .cs-provider-selected>.cs-prov{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+85!important;color:#fff!important}
 #rec-status-bar{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;box-shadow:0 5px 22px rgba(0,0,0,.45)!important;border:1px solid rgba(255,255,255,.2)!important}
 #recLibOv{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;background:rgba(0,0,0,.82)!important}
 #recLibOv .rl-sheet{border:1px solid rgba(255,255,255,.13)!important;border-radius:22px!important;box-shadow:0 18px 60px rgba(0,0,0,.55)!important;animation:none!important}
