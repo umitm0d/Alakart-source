@@ -43833,7 +43833,7 @@ var NX_PLAT=[
   {n:'tabii',re:/^tabii$/i,show:'Gassal'},
   {n:'GAİN',re:/^ga[iİı]n$/i,show:'Ayak İşleri'}
 ];
-function nxIsApi(a){a=String(a||'');return a===NX_API||a.indexOf(NX_API+' · ')===0||a.indexOf('Platform · ')===0;}
+function nxIsApi(a){a=String(a||'');return a===NX_API||a.indexOf(NX_API+' · ')===0||a.indexOf('Platform · ')===0||a.indexOf('Stremio · ')===0;}
 var nxPlatCache={},nxWpCache=null;
 function nxWatchList(){
   if(!nxWpCache)nxWpCache=Promise.all(['movie','tv'].map(function(k){return nxTmdb('watch/providers/'+k+'?watch_region=TR').then(function(j){return j.results||[];});}))
@@ -43851,24 +43851,52 @@ function nxNetworkId(pl){
 function nxPlatSections(name){
   if(nxPlatCache[name])return Promise.resolve(nxPlatCache[name]);
   var pl=NX_PLAT.filter(function(x){return x.n===name;})[0];
-  return nxWatchList().then(function(w){
+  /* Sağlayıcı (watch/providers) kaydı TMDB'de çoğu zaman eksik (ör. Prime'daki yerli yapımlar). Bu yüzden her dizi bölümü
+     hem "sağlayıcı" hem "kanal/network" sorgusunun birleşimi olarak çekilir (alt yol = s[3], sıralama anahtarı = s[4]). */
+  return Promise.all([nxWatchList(),nxNetworkId(pl).catch(function(){return null;})]).then(function(r){
+    var w=r[0],nid=r[1];
     function ids(k){return w[k].filter(function(x){return pl.re.test(x.provider_name);}).map(function(x){return x.provider_id;}).join('|');}
     var m=ids('movie'),t=ids('tv'),today=new Date().toISOString().slice(0,10),S=[];
     function wp(v){return 'watch_region=TR&with_watch_providers='+encodeURIComponent(v);}
-    function tvSecs(f){S.push(['Popüler diziler','discover/tv?sort_by=popularity.desc&'+f,'tv'],['Yeni diziler','discover/tv?sort_by=first_air_date.desc&first_air_date.lte='+today+'&'+f,'tv'],['En çok oy alan diziler','discover/tv?sort_by=vote_average.desc&vote_count.gte=20&'+f,'tv']);}
-    if(m)S.push(['Popüler filmler','discover/movie?sort_by=popularity.desc&'+wp(m),'movie'],['Yeni filmler','discover/movie?sort_by=primary_release_date.desc&primary_release_date.lte='+today+'&vote_count.gte=5&'+wp(m),'movie']);
-    if(t){tvSecs(wp(t));return S;}
-    return nxNetworkId(pl).then(function(id){if(id)tvSecs('with_networks='+id);return S;});
+    function tv(title,sortBy,key,extra){
+      var p=[];extra=extra||'';
+      if(t)p.push('discover/tv?sort_by='+sortBy+'&'+wp(t)+extra);
+      if(nid)p.push('discover/tv?sort_by='+sortBy+'&with_networks='+nid+extra);
+      if(p.length)S.push([title,p[0],'tv',p.slice(1),key]);
+    }
+    function mv(title,sortBy,extra){
+      if(m)S.push([title,'discover/movie?sort_by='+sortBy+'&'+wp(m)+(extra||''),'movie']);
+    }
+    var past='&first_air_date.lte='+today;
+    mv('Popüler filmler','popularity.desc');
+    mv('Yeni filmler','primary_release_date.desc','&primary_release_date.lte='+today+'&vote_count.gte=5');
+    tv('Popüler diziler','popularity.desc','popularity');
+    tv('Yeni diziler','first_air_date.desc','first_air_date',past);
+    tv('Türk dizileri','popularity.desc','popularity','&with_original_language=tr');
+    tv('Talk show','popularity.desc','popularity','&with_genres=10767');
+    tv('Yarışma ve reality','popularity.desc','popularity','&with_genres=10764');
+    tv('Belgesel diziler','popularity.desc','popularity','&with_genres=99');
+    mv('Belgesel filmler','popularity.desc','&with_genres=99');
+    tv('En çok oy alan diziler','vote_average.desc','vote_average','&vote_count.gte=20');
+    return S;
   }).then(function(S){if(!S.length)throw new Error('TMDB’de '+name+' kataloğu bulunamadı');nxPlatCache[name]=S;return S;});
 }
 function nxProviders(){
-  if(!nxHasScrapers())return [];
+  if(!nxHasScrapers()&&!nxStList().length)return [];
   var sc=nxScr(),used={},out=[NX_PROVIDER];
   Object.keys(sc).forEach(function(k){
     var s=sc[k];if(s.enabled===false||localStorage.getItem('umitNxCode:'+k)==null)return;
     var n=NX_API+' · '+(s.name||k);if(used[n])n+=' ('+k+')';used[n]=1;
     var t=[];if(nxSupports(s,'movie'))t.push('Movie');if(nxSupports(s,'tv'))t.push('TvSeries');
     out.push({plugin:'Nuvio',repo:s.repo||'',name:n,lang:s.lang||'',mainUrl:NX_PROVIDER.mainUrl,hasMainPage:true,types:t,nxId:k});
+  });
+  var stn={};
+  nxStList().forEach(function(a){
+    if(a.enabled===false)return;
+    var t=[];if((a.catalogs||[]).some(function(c){return c.type==='movie';}))t.push('Movie');if((a.catalogs||[]).some(function(c){return c.type==='series';}))t.push('TvSeries');
+    if(!t.length)return;
+    var n='Stremio · '+a.name;if(stn[n])n+=' ('+a.key+')';stn[n]=1;
+    out.push({plugin:'Nuvio',repo:a.url||'',name:n,lang:'',mainUrl:NX_PROVIDER.mainUrl,hasMainPage:(a.catalogs||[]).some(function(c){return !c.needs&&!c.onlySearch;}),types:t,stId:a.key});
   });
   NX_PLAT.forEach(function(pl){out.push({plugin:'Nuvio',repo:'',name:'Platform · '+pl.n,lang:'',mainUrl:NX_PROVIDER.mainUrl,hasMainPage:true,types:['Movie','TvSeries'],platform:pl.n});});
   return out;
@@ -43929,7 +43957,7 @@ function nxBaseOf(mu){return mu.replace(/[?#].*$/,'').replace(/[^\/]*$/,'');}
 function nxFetchManifest(url){
   var c=nxManifestCandidates(url),i=0,last='Manifest alınamadı';
   function next(){if(i>=c.length)return Promise.reject(new Error(last));var mu=c[i++];
-    return nxText(mu).then(function(t){if(/^[\s\uFEFF]*</.test(t))throw new Error('Bu adres manifest.json değil, web sayfası döndürdü');var j;try{j=JSON.parse(t);}catch(x){throw new Error('Adresten gelen veri JSON değil');}if(j&&Array.isArray(j.resources)&&!j.scrapers)throw new Error('Bu bir Stremio eklentisi; Nuvio sağlayıcı reposu değil, desteklenmiyor');if(j&&Array.isArray(j.pluginLists))throw new Error('CS_REPO');if(!j||!Array.isArray(j.scrapers))throw new Error('Geçerli Nuvio manifest.json değil');return {manifest:j,base:nxBaseOf(mu),mu:mu};}).catch(function(e){last=e.message;return next();});}
+    return nxText(mu).then(function(t){if(/^[\s\uFEFF]*</.test(t))throw new Error('Bu adres manifest.json değil, web sayfası döndürdü');var j;try{j=JSON.parse(t);}catch(x){throw new Error('Adresten gelen veri JSON değil');}if(j&&Array.isArray(j.resources)&&!j.scrapers)throw new Error('STREMIO');if(j&&Array.isArray(j.pluginLists))throw new Error('CS_REPO');if(!j||!Array.isArray(j.scrapers))throw new Error('Geçerli Nuvio manifest.json değil');return {manifest:j,base:nxBaseOf(mu),mu:mu};}).catch(function(e){last=e.message;if(last==='STREMIO')return Promise.reject(e);return next();});}
   return next();
 }
 function nxPool(items,lim,fn){return new Promise(function(res){var i=0,run=0,out=[];if(!items.length){res(out);return;}function nx(){while(run<lim&&i<items.length){(function(k){run++;Promise.resolve().then(function(){return fn(items[k],k);}).then(function(v){out[k]=v;},function(e){out[k]={error:e&&e.message||String(e)};}).then(function(){run--;if(i>=items.length&&!run)res(out);else nx();});})(i++);}}nx();});}
@@ -44003,9 +44031,20 @@ function nxTmdb(path,extra){
 }
 function nxPoster(p){return p?'https://image.tmdb.org/t/p/w342'+p:'';}
 function nxItem(x,kind){kind=kind||(x.media_type==='tv'?'tv':'movie');return {name:x.title||x.name||'',url:'tmdb:'+kind+':'+x.id,apiName:NX_API,type:kind==='tv'?'TvSeries':'Movie',poster:nxPoster(x.poster_path)};}
+function nxFetchSec(s,page){
+  var paths=[s[1]].concat(s[3]||[]),err=null;
+  return Promise.all(paths.map(function(p){return nxTmdb(p,'&page='+(page||1)).catch(function(e){err=e;return null;});})).then(function(rs){
+    rs=rs.filter(Boolean);if(!rs.length)throw err||new Error('TMDB yanıt vermedi');
+    if(rs.length===1)return rs[0];
+    var seen={},all=[],k=s[4]||'popularity';
+    rs.forEach(function(j){(j.results||[]).forEach(function(x){if(!seen[x.id]){seen[x.id]=1;all.push(x);}});});
+    all.sort(function(a,b){return k==='first_air_date'?String(b.first_air_date||'').localeCompare(String(a.first_air_date||'')):(b[k]||0)-(a[k]||0);});
+    return {page:page||1,total_pages:Math.max.apply(null,rs.map(function(j){return j.total_pages||1;})),results:all};
+  });
+}
 function nxMain(idx,page,S){
   var targets=idx>=0&&idx<S.length?[idx]:[0,1,2].filter(function(i){return i<S.length;});
-  return Promise.all(targets.map(function(i){var s=S[i];return nxTmdb(s[1],'&page='+(page||1)).then(function(j){return {name:s[0],idx:i,hasNext:(j.page||1)<(j.total_pages||1),items:(j.results||[]).filter(function(x){return x.poster_path;}).slice(0,idx<0?24:60).map(function(x){return nxItem(x,s[2]);})};}).catch(function(e){return {err:e.message};});})).then(function(r){
+  return Promise.all(targets.map(function(i){var s=S[i];return nxFetchSec(s,page).then(function(j){return {name:s[0],idx:i,hasNext:(j.page||1)<(j.total_pages||1),items:(j.results||[]).filter(function(x){return x.poster_path;}).slice(0,idx<0?24:60).map(function(x){return nxItem(x,s[2]);})};}).catch(function(e){return {err:e.message};});})).then(function(r){
     var secs=r.filter(function(x){return x.items&&x.items.length;}),errs=r.filter(function(x){return x.err;}).map(function(x){return x.err;});
     return {pages:S.map(function(s){return s[0];}),sections:secs,errors:errs.slice(0,3)};});
 }
@@ -44026,12 +44065,16 @@ function nxLoad(url){
 function nxQuality(s){var t=(String(s.quality||'')+' '+String(s.name||'')+' '+String(s.title||'')).toLowerCase();var m=t.match(/(\d{3,4})\s*p/);if(m)return +m[1];if(/4k|uhd|2160/.test(t))return 2160;if(/1440|2k/.test(t))return 1440;return 0;}
 function nxLinks(data,only){
   var d;try{d=JSON.parse(data);}catch(e){return Promise.reject(new Error('Geçersiz veri'));}
-  var started=Date.now(),sc=nxScr(),list=Object.keys(sc).map(function(k){return sc[k];}).filter(function(s){return s.enabled!==false&&(!only||s.id===only)&&nxSupports(s,d.t==='tv'?'tv':'movie');});
-  if(!list.length)return Promise.resolve({links:[],subs:[],timedOut:false,error:'Etkin Nuvio eklentisi yok',elapsedMs:0});
-  var links=[],subs=[],seen={},errs=[];
+  var started=Date.now(),sc=nxScr();
+  var list=d.id?Object.keys(sc).map(function(k){return sc[k];}).filter(function(s){return s.enabled!==false&&(!only||s.id===only)&&nxSupports(s,d.t==='tv'?'tv':'movie');}):[];
+  var stl=only?[]:nxStList().filter(function(a){return a.enabled!==false&&a.stream;});
+  if(!list.length&&!stl.length)return Promise.resolve({links:[],subs:[],timedOut:false,error:'Etkin Nuvio/Stremio eklentisi yok',elapsedMs:0});
+  var links=[],subs=[],seen={};
   var req={tmdbId:String(d.id),mediaType:d.t==='tv'?'tv':'movie',season:d.t==='tv'?d.s:undefined,episode:d.t==='tv'?d.e:undefined};
-  return nxPool(list,4,function(s){
-    return nxRun(s,req).then(function(arr){
+  var jobs=list.map(function(s){return {s:s,run:function(){return nxRun(s,req);}};}).concat(stl.map(function(a){return {s:{name:a.name},run:function(){return nxStStreams(a,d);}};}));
+  return nxPool(jobs,4,function(j){
+    var s=j.s;
+    return j.run().then(function(arr){
       (arr||[]).forEach(function(x){
         var u=x&&x.url;if(u&&typeof u==='object')u=u.url;
         if(!u||typeof u!=='string'||/^magnet:/i.test(u)||/\[object/.test(u)||seen[u])return;
@@ -44051,22 +44094,124 @@ function nxCall(method,a){
   if(a.api!==NX_API&&!p)return Promise.reject(new Error('Bu Nuvio eklentisi kapalı ya da silinmiş'));
   switch(method){
     case 'mainPage':var idx=a.idx==null?-1:a.idx;
+      if(p&&p.stId)return nxStMain(p,idx,a.page||1);
       if(p&&p.platform)return nxPlatSections(p.platform).then(function(S){return nxMain(idx,a.page||1,S);});
       var ks=nxKinds(a.api);return nxMain(idx,a.page||1,NX_SECTIONS.filter(function(s){return ks.indexOf(s[2])>=0;}));
-    case 'search':var k=nxKinds(a.api);return nxSearch(a.q||'').then(function(r){return r.filter(function(x){x.apiName=a.api;return k.indexOf(x.type==='TvSeries'?'tv':'movie')>=0;});});
-    case 'load':return nxLoad(a.url).then(function(d){d.apiName=a.api;return d;});
+    case 'search':if(p&&p.stId)return nxStSearch(p,a.q||'');var k=nxKinds(a.api);return nxSearch(a.q||'').then(function(r){return r.filter(function(x){x.apiName=a.api;return k.indexOf(x.type==='TvSeries'?'tv':'movie')>=0;});});
+    case 'load':if(/^stremio:/.test(String(a.url)))return nxStLoad(a.url,a.api);return nxLoad(a.url).then(function(d){d.apiName=a.api;return d;});
     case 'links':return nxLinks(a.data,p&&p.nxId);
   }
   return Promise.reject(new Error('Nuvio: desteklenmeyen işlem '+method));
 }
 
+
+/* ===== Stremio eklenti desteği =====
+   Stremio eklentisi (manifest.json + /catalog, /meta, /stream uçları) doğrudan HTTP ile konuşulur (APK köprüsü üzerinden, CORS'suz).
+   - Katalogları "Stremio · Ad" sağlayıcısı olarak görünür (film/dizi)
+   - Yayın kaynakları (stream), TMDB/Nuvio kaynaklarıyla birlikte tüm film/dizi izlemelerinde taranır
+   Torrent (infoHash), YouTube ve dış bağlantı (externalUrl) yayınları oynatılamadığı için atlanır. */
+function nxStAll(){var o=nxJ('umitNxStremio',{});return o&&typeof o==='object'&&!Array.isArray(o)?o:{};}
+function nxStList(){var o=nxStAll();return Object.keys(o).map(function(k){return o[k];});}
+function nxStHash(x){var h=5381,i;for(i=0;i<x.length;i++)h=((h<<5)+h+x.charCodeAt(i))|0;return (h>>>0).toString(36);}
+function nxStBase(u){u=String(u||'').trim().replace(/^stremio:\/\//i,'https://');return u.replace(/[?#].*$/,'').replace(/\/manifest\.json$/i,'').replace(/\/+$/,'')+'/';}
+function nxStRes(m,name){
+  var rs=(m&&m.resources)||[],i,r;
+  for(i=0;i<rs.length;i++){r=rs[i];
+    if(typeof r==='string'){if(r===name)return {types:m.types||[],idPrefixes:m.idPrefixes||[]};}
+    else if(r&&r.name===name)return {types:r.types||m.types||[],idPrefixes:r.idPrefixes||m.idPrefixes||[]};}
+  return null;
+}
+function nxStTypeOk(arr,t){return !arr||!arr.length||arr.indexOf(t)>=0;}
+function nxStIdOk(pf,id){return !pf||!pf.length||pf.some(function(p){return String(id).indexOf(p)===0;});}
+function nxInstallStremio(url){
+  var base=nxStBase(url);
+  return nxText(base+'manifest.json').then(function(t){
+    var j;try{j=JSON.parse(String(t).replace(/^\uFEFF/,''));}catch(e){throw new Error('Stremio manifest.json okunamadı (JSON değil)');}
+    if(!j||!Array.isArray(j.resources))throw new Error('Geçerli Stremio manifesti değil');
+    var cats=(j.catalogs||[]).filter(function(c){return c&&c.id&&(c.type==='movie'||c.type==='series');}).map(function(c){
+      var req=(c.extraRequired||[]).slice(),srch=false;
+      (c.extra||[]).forEach(function(e){if(!e)return;var n=typeof e==='string'?e:e.name;if(n==='search')srch=true;if(e&&e.isRequired)req.push(n);});
+      (c.extraSupported||[]).forEach(function(n){if(n==='search')srch=true;});
+      return {type:c.type,id:c.id,name:c.name||c.id,search:srch,onlySearch:req.indexOf('search')>=0,needs:req.some(function(n){return n!=='search';})};
+    });
+    var st=nxStRes(j,'stream');
+    if(st&&!(nxStTypeOk(st.types,'movie')||nxStTypeOk(st.types,'series')))st=null;
+    if(st&&st.types&&st.types.length&&st.types.indexOf('movie')<0&&st.types.indexOf('series')<0)st=null;
+    if(!st&&!cats.length)throw new Error('Bu Stremio eklentisi film/dizi içermiyor (yalnızca canlı TV vb.)');
+    var all=nxStAll(),key=nxStHash(base),old=all[key];
+    all[key]={key:key,name:j.name||base,version:j.version||'',base:base,url:url,enabled:old?old.enabled!==false:true,stream:st?{types:st.types,idPrefixes:st.idPrefixes}:null,meta:!!nxStRes(j,'meta'),catalogs:cats,at:Date.now()};
+    nxS('umitNxStremio',all);
+    return all[key];
+  });
+}
+function nxInstallAny(url,name,onStep){
+  function st(){return nxInstallStremio(url).then(function(a){return {ok:1,fail:[],total:1,stremio:true,name:a.name};});}
+  if(/^stremio:\/\//i.test(url))return st();
+  return nxInstallRepo(url,name,onStep).catch(function(e){if(e&&e.message==='STREMIO')return st();throw e;});
+}
+function nxStRemove(key){var o=nxStAll();delete o[key];nxS('umitNxStremio',o);}
+function nxStGet(a,path){return nxText(a.base+path).then(function(t){try{return JSON.parse(String(t).replace(/^\uFEFF/,''));}catch(e){throw new Error('Stremio yanıtı JSON değil');}});}
+function nxStStreams(a,d){
+  var type=d.sty||(d.t==='tv'?'series':'movie'),id=d.sid||(d.imdb?(d.t==='tv'?d.imdb+':'+d.s+':'+d.e:d.imdb):'');
+  if(!id||!a.stream||!nxStTypeOk(a.stream.types,type)||!nxStIdOk(a.stream.idPrefixes,id))return Promise.resolve([]);
+  return nxStGet(a,'stream/'+type+'/'+encodeURIComponent(id).replace(/%3A/gi,':')+'.json').then(function(j){
+    return (j.streams||[]).map(function(x){
+      var bh=x.behaviorHints||{},ph=(bh.proxyHeaders&&bh.proxyHeaders.request)||{};
+      return {url:x.url||'',name:String(x.name||'').replace(/\s+/g,' ').trim(),title:String(x.title||x.description||'').split('\n')[0],headers:ph,subtitles:(x.subtitles||[]).map(function(sb){return {url:sb.url,lang:sb.lang};})};
+    });
+  });
+}
+var nxStSize={};
+function nxStItem(a,m,type,api){return {name:m.name||m.title||'',url:'stremio:'+a.key+'|'+type+'|'+m.id,apiName:api,type:type==='series'?'TvSeries':'Movie',poster:m.poster||''};}
+function nxStMain(p,idx,page){
+  var a=nxStAll()[p.stId];if(!a)return Promise.reject(new Error('Stremio eklentisi silinmiş'));
+  var cats=(a.catalogs||[]).filter(function(c){return !c.needs&&!c.onlySearch;});
+  var targets=idx>=0&&idx<cats.length?[idx]:cats.map(function(c,i){return i;}).slice(0,3);
+  return Promise.all(targets.map(function(i){var c=cats[i],sk=(page||1)>1?'/skip='+((page-1)*(nxStSize[a.key+c.id]||20)):'';
+    return nxStGet(a,'catalog/'+c.type+'/'+encodeURIComponent(c.id)+sk+'.json').then(function(j){
+      var ms=j.metas||[];if((page||1)===1)nxStSize[a.key+c.id]=ms.length||20;
+      return {name:c.name+(c.type==='series'?' (dizi)':' (film)'),idx:i,hasNext:ms.length>=15,items:ms.filter(function(x){return x&&x.id&&x.poster;}).slice(0,idx<0?24:60).map(function(x){return nxStItem(a,x,c.type,p.name);})};
+    }).catch(function(e){return {err:e.message};});
+  })).then(function(r){
+    return {pages:cats.map(function(c){return c.name+(c.type==='series'?' (dizi)':' (film)');}),sections:r.filter(function(x){return x.items&&x.items.length;}),errors:r.filter(function(x){return x.err;}).map(function(x){return x.err;}).slice(0,3)};
+  });
+}
+function nxStSearch(p,q){
+  var a=nxStAll()[p.stId];if(!a)return Promise.resolve([]);
+  var cats=(a.catalogs||[]).filter(function(c){return c.search;}).slice(0,4);
+  return Promise.all(cats.map(function(c){return nxStGet(a,'catalog/'+c.type+'/'+encodeURIComponent(c.id)+'/search='+encodeURIComponent(q)+'.json').then(function(j){return (j.metas||[]).filter(function(x){return x&&x.id;}).map(function(x){return nxStItem(a,x,c.type,p.name);});}).catch(function(){return [];});})).then(function(r){return [].concat.apply([],r).slice(0,60);});
+}
+function nxStLoad(url,api){
+  var u=String(url).slice(8),i=u.indexOf('|'),j=u.indexOf('|',i+1);
+  if(i<0||j<0)return Promise.reject(new Error('Geçersiz Stremio adresi'));
+  var key=u.slice(0,i),type=u.slice(i+1,j),id=u.slice(j+1),all=nxStAll(),a=all[key];
+  if(!a)return Promise.reject(new Error('Stremio eklentisi silinmiş'));
+  var srcs=[a].concat(nxStList().filter(function(x){return x.key!==key&&x.meta&&x.enabled!==false;}));
+  function tryMeta(k){if(k>=srcs.length)return Promise.reject(new Error('Eklenti bu içerik için bilgi vermedi'));
+    return nxStGet(srcs[k],'meta/'+type+'/'+encodeURIComponent(id).replace(/%3A/gi,':')+'.json').then(function(r){if(!r||!r.meta)throw 0;return r.meta;}).catch(function(){return tryMeta(k+1);});}
+  return tryMeta(0).then(function(m){
+    var imdb=/^tt\d+/.test(id)?id.split(':')[0]:(m.imdb_id||''),year=parseInt(String(m.year||m.releaseInfo||'').slice(0,4),10)||null;
+    var base={name:m.name||'',url:url,apiName:api,type:type==='series'?'TvSeries':'Movie',poster:m.poster||'',plot:m.description||'',year:year,episodes:[]};
+    var tm=imdb?nxTmdb('find/'+imdb,'&external_source=imdb_id').then(function(f){var r=(type==='series'?f.tv_results:f.movie_results)||[];return r[0]?String(r[0].id):'';}).catch(function(){return '';}):Promise.resolve('');
+    return tm.then(function(tid){
+      if(type!=='series'){base.movieData=JSON.stringify({t:'movie',id:tid,imdb:imdb,title:base.name,year:year,sid:id,sty:'movie'});return base;}
+      (m.videos||[]).forEach(function(v){
+        var se=v.season!=null?+v.season:0,ep=v.episode!=null?+v.episode:(v.number!=null?+v.number:0);if(!v.id||!ep)return;
+        base.episodes.push({data:JSON.stringify({t:'tv',id:tid,imdb:imdb,s:se,e:ep,title:base.name,sid:v.id,sty:'series'}),name:v.title||v.name||('Bölüm '+ep),season:se,episode:ep,poster:v.thumbnail||'',desc:v.overview||v.description||''});
+      });
+      return base;
+    });
+  });
+}
+
 /* --- Nuvio yönetim ekranı --- */
 function viewNuvio(){var self;return {title:'ÜmitStream · Nuvio',draw:self=function(el){
   var here=stack[stack.length-1];function live(){return root.classList.contains('on')&&stack[stack.length-1]===here;}
-  var repos=nxRepos(),sc=nxScr(),ids=Object.keys(sc),store=(window.__nxStore||[]).filter(function(s){return !repos.some(function(r){return r.url===s.url;});});
+  var repos=nxRepos(),sc=nxScr(),ids=Object.keys(sc),stl=nxStList(),store=(window.__nxStore||[]).filter(function(s){return !repos.some(function(r){return r.url===s.url;})&&!stl.some(function(r){return r.url===s.url;});});
   function row(n,s,btns){return '<div class="cs-item"><div class="cs-t"><div class="cs-n">'+esc(n)+'</div><div class="cs-s">'+esc(s)+'</div></div>'+btns+'</div>';}
-  var h='<div class="cs-row"><input class="cs-in" id="nxIn" placeholder="Nuvio repo bağlantısı (manifest.json / GitHub adresi)"><button class="cs-b pri" id="nxAdd" type="button">Ekle ve kur</button></div><div class="cs-s" id="nxInfo" style="margin-bottom:8px">Nuvio eklentileri, TMDB üzerinden film/dizi seçince kaynakları arar. Sağlayıcılar listesinde <b>Nuvio</b> olarak görünür.</div>';
+  var h='<div class="cs-row"><input class="cs-in" id="nxIn" placeholder="Nuvio repo veya Stremio eklenti bağlantısı (manifest.json)"><button class="cs-b pri" id="nxAdd" type="button">Ekle ve kur</button></div><div class="cs-s" id="nxInfo" style="margin-bottom:8px">Nuvio eklentileri ve Stremio eklentileri (film/dizi kataloğu ve yayın kaynakları) buradan eklenir; bağlantının türü otomatik anlaşılır. Stremio eklentileri Sağlayıcılar listesinde <b>Stremio · Ad</b> olarak görünür.</div>';
   h+='<div class="cs-n" style="margin:8px 0">Kayıtlı Nuvio repoları ('+repos.length+')</div><div class="cs-list">'+(repos.length?repos.map(function(r,i){return row(r.name,r.url+' · '+(r.count||0)+' eklenti','<button class="cs-b pri" data-up="'+i+'" type="button">Güncelle</button><button class="cs-b dng" data-rm="'+i+'" type="button">Sil</button>');}).join(''):'<div class="cs-msg">Henüz Nuvio repo yok</div>')+'</div>';
+  h+='<div class="cs-n" style="margin:12px 0 8px">Kayıtlı Stremio eklentileri ('+stl.length+')</div><div class="cs-list">'+(stl.length?stl.map(function(a,i){return row(a.name+(a.version?' v'+a.version:''),a.base+' · '+((a.stream?'yayın':'')+(a.stream&&(a.catalogs||[]).length?' + ':'')+((a.catalogs||[]).length?(a.catalogs.length+' katalog'):'')),'<button class="cs-b'+(a.enabled!==false?' pri':'')+'" data-stg="'+i+'" type="button">'+(a.enabled!==false?'Açık':'Kapalı')+'</button><button class="cs-b dng" data-strm="'+i+'" type="button">Sil</button>');}).join(''):'<div class="cs-msg">Henüz Stremio eklentisi yok</div>')+'</div>';
   if(store.length)h+='<div class="cs-n" style="margin:12px 0 8px">Store\'daki Nuvio repoları ('+store.length+')</div><div class="cs-list">'+store.map(function(r,i){return row(r.name||r.url,(r.lang?r.lang+' · ':'')+r.url,'<button class="cs-b pri" data-st="'+i+'" type="button">Kur</button>');}).join('')+'</div>';
   h+='<div class="cs-n" style="margin:12px 0 8px">Kurulu eklentiler ('+ids.length+')</div><div class="cs-list">'+(ids.length?ids.map(function(k){var s=sc[k];return row(s.name+(s.version?' v'+s.version:''),(s.supportedTypes||[]).join(', ')+(s.lang?' · '+s.lang:''),'<button class="cs-b'+(s.enabled!==false?' pri':'')+'" data-tg="'+esc(k)+'" type="button">'+(s.enabled!==false?'Açık':'Kapalı')+'</button>');}).join(''):'<div class="cs-msg">Kurulu eklenti yok</div>')+'</div>';
   var preset=window.__nxPreset||[],pend=preset.filter(function(p){return !(p.cs?customRepos():repos).some(function(r){return r.url===p.url;});});
@@ -44082,7 +44227,7 @@ function viewNuvio(){var self;return {title:'ÜmitStream · Nuvio',draw:self=fun
       if(i>=pend.length){T(okN+' Nuvio repo kuruldu'+(csN?' · '+csN+' Cloudstream repo eklendi':'')+(bad.length?' · '+bad.length+' kurulamadı':''),okN||csN?'ok':'err');if(live()){self(el);var x=el.querySelector('#nxInfo');if(x&&bad.length)x.textContent='Kurulamayanlar: '+bad.join(' | ');}return;}
       var r=pend[i++];info.textContent='Repo '+i+' / '+pend.length+': '+r.name;
       if(r.cs){addCs(r.url,r.name);csN++;step();return;}
-      nxInstallRepo(r.url,r.name).then(function(x){if(x.ok)okN++;else bad.push(r.name+': '+(x.fail[0]||'eklenti yok'));},function(e){bad.push(r.name+': '+(e.message==='CS_REPO'?'Cloudstream reposu':e.message));}).then(step);
+      nxInstallAny(r.url,r.name).then(function(x){if(x.ok)okN++;else bad.push(r.name+': '+(x.fail[0]||'eklenti yok'));},function(e){bad.push(r.name+': '+(e.message==='CS_REPO'?'Cloudstream reposu':e.message));}).then(step);
     })();
   };
   /* repo.json bir Cloudstream reposudur: Nuvio yerine Cloudstream repolarına eklenir */
@@ -44100,13 +44245,15 @@ function viewNuvio(){var self;return {title:'ÜmitStream · Nuvio',draw:self=fun
     if(/^cloudstreamrepo:|\/repo\.json([?#]|$)/i.test(url)){toCs(url);return;}
     if(btn){btn.disabled=true;}
     info.textContent='Manifest alınıyor…';
-    nxInstallRepo(url,name,function(d,t){if(live())info.textContent='Eklentiler indiriliyor… '+d+' / '+t;}).then(function(r){
-      T(r.ok+'/'+r.total+' Nuvio eklentisi kuruldu'+(r.fail.length?' · '+r.fail.length+' hata':''),r.ok?'ok':'err');
+    nxInstallAny(url,name,function(d,t){if(live())info.textContent='Eklentiler indiriliyor… '+d+' / '+t;}).then(function(r){
+      if(r.stremio)T('Stremio eklentisi kuruldu: '+r.name,'ok');else T(r.ok+'/'+r.total+' Nuvio eklentisi kuruldu'+(r.fail.length?' · '+r.fail.length+' hata':''),r.ok?'ok':'err');
       if(r.fail.length)try{console.warn('Nuvio hatalar',r.fail);}catch(e){}
       if(live())self(el);
     }).catch(function(e){if(e.message==='CS_REPO'){toCs(url);return;}T('Nuvio repo kurulamadı: '+e.message,'err');if(live()){info.textContent='Hata: '+e.message;if(btn)btn.disabled=false;}});
   }
   el.querySelector('#nxAdd').onclick=function(){var u=el.querySelector('#nxIn').value.trim();if(!u){T('Repo bağlantısını yaz','err');return;}install(u,'',this);};
+  el.querySelectorAll('[data-stg]').forEach(function(b){b.onclick=function(){var a=stl[+b.dataset.stg],o=nxStAll();if(!a||!o[a.key])return;o[a.key].enabled=o[a.key].enabled===false;nxS('umitNxStremio',o);b.textContent=o[a.key].enabled!==false?'Açık':'Kapalı';b.classList.toggle('pri',o[a.key].enabled!==false);};});
+  el.querySelectorAll('[data-strm]').forEach(function(b){b.onclick=function(){var a=stl[+b.dataset.strm];if(!a)return;ask('"'+a.name+'" Stremio eklentisi kaldırılsın mı?',function(){nxStRemove(a.key);T('Stremio eklentisi kaldırıldı');if(live())self(el);});};});
   el.querySelectorAll('[data-up]').forEach(function(b){b.onclick=function(){var r=repos[+b.dataset.up];install(r.url,r.name,b);};});
   el.querySelectorAll('[data-rm]').forEach(function(b){b.onclick=function(){var r=repos[+b.dataset.rm];ask('"'+r.name+'" ve eklentileri kaldırılsın mı?',function(){nxRemoveRepo(r.url);T('Nuvio repo kaldırıldı');if(live())self(el);});};});
   el.querySelectorAll('[data-st]').forEach(function(b){b.onclick=function(){var r=store[+b.dataset.st];install(r.url,r.name,b);};});
@@ -44247,7 +44394,7 @@ function removeRepo(r){
 }
 function removeProvider(name){
   if(name===NX_API){T('Tekli eklentileri ya da Nuvio ekranındaki repoyu sil','err');return;}
-  if(nxIsApi(name)){var np=nxProv(name);if(!np)return;if(np.platform){T('Platform katalogları silinmez');return;}ask('"'+name+'" eklentisi silinsin mi?',function(){var sc=nxScr();delete sc[np.nxId];nxS('umitNxScr',sc);try{localStorage.removeItem('umitNxCode:'+np.nxId);}catch(e){}T('Silindi');render();});return;}
+  if(nxIsApi(name)){var np=nxProv(name);if(!np)return;if(np.platform){T('Platform katalogları silinmez');return;}if(np.stId){ask('"'+name+'" eklentisi silinsin mi?',function(){nxStRemove(np.stId);T('Silindi');render();});return;}ask('"'+name+'" eklentisi silinsin mi?',function(){var sc=nxScr();delete sc[np.nxId];nxS('umitNxScr',sc);try{localStorage.removeItem('umitNxCode:'+np.nxId);}catch(e){}T('Silindi');render();});return;}
   var p=Object.keys(installed).map(function(k){return installed[k];}).filter(function(i){return (i.providers||[]).indexOf(name)>=0;})[0];
   if(!p){T('Bu sağlayıcının eklentisi bulunamadı; repo ekranından Kaldır ile sil','err');return;}
   var n=(p.providers||[]).length;
