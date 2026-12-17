@@ -43824,11 +43824,11 @@ function nxSupports(sc,type){var t=sc.supportedTypes&&sc.supportedTypes.length?s
 /* Platform katalogları (TMDB). re: platform/kanal adı; show: kanal numarasını bulmak için platformun bilinen bir yapımı.
    TMDB numaraları elle yazılmaz, ada göre çalışma anında bulunur. */
 var NX_PLAT=[
-  {n:'Netflix',re:/^netflix$/i,show:'Stranger Things'},
-  {n:'Disney+',re:/^disney ?(\+|plus)$/i,show:'The Mandalorian'},
-  {n:'HBO Max',re:/^(hbo ?max|max|blutv|hbo)$/i,show:'House of the Dragon'},
-  {n:'Prime Video',re:/^(amazon )?prime( video)?$/i,show:'The Boys'},
-  {n:'Apple TV+',re:/^apple ?tv ?(\+|plus)?$/i,show:'Severance'},
+  {n:'Netflix',net:213,re:/^netflix$/i,show:'Stranger Things'},
+  {n:'Disney+',net:2739,re:/^disney ?(\+|plus)$/i,show:'The Mandalorian'},
+  {n:'HBO Max',net:49,re:/^(hbo ?max|max|blutv|hbo)$/i,show:'House of the Dragon'},
+  {n:'Prime Video',net:1024,re:/^(amazon )?prime( video)?$/i,show:'The Boys'},
+  {n:'Apple TV+',net:2552,re:/^apple ?tv ?(\+|plus)?$/i,show:'Severance'},
   {n:'Exxen',re:/^exxen$/i,show:'Gibi'},
   {n:'tabii',re:/^tabii$/i,show:'Gassal'},
   {n:'GAİN',re:/^ga[iİı]n$/i,show:'Ayak İşleri'}
@@ -43841,6 +43841,7 @@ function nxWatchList(){
   return nxWpCache;
 }
 function nxNetworkId(pl){
+  if(pl.net)return Promise.resolve(pl.net);
   return nxTmdb('search/tv?query='+encodeURIComponent(pl.show)).then(function(j){
     var ids=(j.results||[]).slice(0,6).map(function(x){return x.id;});
     function next(i){if(i>=ids.length)return null;return nxTmdb('tv/'+ids[i]).then(function(d){var n=(d.networks||[]).filter(function(x){return pl.re.test(x.name);})[0];return n?n.id:next(i+1);});}
@@ -43882,6 +43883,45 @@ function nxHttp(o){
 }
 function nxText(url){return nxHttp({url:url,method:'GET',headers:{'User-Agent':NX_UA},follow:true}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.body;});}
 
+/* --- eklenti kodu deposu: IndexedDB; olmazsa localStorage --- */
+function nxIdb(mode,fn){
+  return new Promise(function(res,rej){
+    var o=indexedDB.open('umitNx',1);
+    o.onupgradeneeded=function(){o.result.createObjectStore('code');};
+    o.onerror=function(){rej(o.error);};
+    o.onsuccess=function(){var db=o.result,tx=db.transaction('code',mode),r=fn(tx.objectStore('code'));tx.oncomplete=function(){db.close();res(r.result);};tx.onerror=tx.onabort=function(){db.close();rej(tx.error);};};
+  });
+}
+function nxSaveCode(id,code){
+  return Promise.resolve().then(function(){return nxIdb('readwrite',function(st){return st.put(code,id);});})
+    .then(function(){localStorage.setItem('umitNxCode:'+id,'@idb');},function(){localStorage.setItem('umitNxCode:'+id,code);})
+    .catch(function(){throw new Error('Depolama dolu');});
+}
+function nxReadCode(id){
+  var c=null;try{c=localStorage.getItem('umitNxCode:'+id);}catch(e){}
+  if(c!=='@idb')return Promise.resolve(c);
+  return nxIdb('readonly',function(st){return st.get(id);}).then(function(v){return v==null?null:v;},function(){return null;});
+}
+
+/* --- hazır Türkçe repo listesi (TVMatik APK'sındaki kaynak) --- */
+var NX_PRESET_URL='https://raw.githubusercontent.com/NuvioTR/nuvio-tr-repos/refs/heads/main/repos.json';
+function nxParsePreset(j){
+  var out=[],seen={};
+  (function walk(v,name){
+    if(typeof v==='string'){if(/^https?:\/\/\S+$/i.test(v)&&!/\.(png|jpe?g|webp|svg|gif)(\?|$)/i.test(v)&&!seen[v]){seen[v]=1;out.push({url:v,name:name||v.split('/').slice(3,5).join('/')||v});}return;}
+    if(!v||typeof v!=='object')return;
+    if(Array.isArray(v)){v.forEach(function(x){walk(x,'');});return;}
+    var u=v.url||v.manifestUrl||v.manifest_url||v.repoUrl||v.repo_url||v.manifest||v.repo,n=v.name||v.title||name;
+    if(typeof u==='string'){walk(u,n);return;}
+    Object.keys(v).forEach(function(k){walk(v[k],Array.isArray(v[k])?'':k);});
+  })(j,'');
+  return out;
+}
+function nxLoadPreset(){
+  if(window.__nxPreset)return Promise.resolve(window.__nxPreset);
+  return nxText(NX_PRESET_URL).then(function(t){var l=nxParsePreset(JSON.parse(t.replace(/^\uFEFF/,'')));if(!l.length)throw new Error('Listede repo bulunamadı');return window.__nxPreset=l;});
+}
+
 /* --- repo / manifest --- */
 function nxManifestCandidates(u){
   u=String(u||'').trim();if(!u)return [];
@@ -43911,10 +43951,11 @@ function nxInstallRepo(url,name,onStep){
     return nxPool(list,3,function(s){
       var cu=/^https?:\/\//i.test(s.filename)?s.filename:mf.base+s.filename.replace(/^\/+/,'');
       return nxText(cu).then(function(code){
-        try{localStorage.setItem('umitNxCode:'+s.id,code);}catch(e){throw new Error('Depolama dolu');}
+        return nxSaveCode(s.id,code).then(function(){
         var old=sc[s.id];
         sc[s.id]={id:s.id,name:s.name||s.id,version:s.version||'',supportedTypes:s.supportedTypes||['movie','tv'],logo:s.logo||'',enabled:old?old.enabled!==false:true,repo:mf.mu,lang:(s.contentLanguage||[]).join(','),limited:!!s.limited};
         ok++;
+        });
       }).catch(function(e){fail.push(s.name+': '+e.message);}).then(function(){done++;if(onStep)onStep(done,list.length);});
     }).then(function(){
       nxS('umitNxScr',sc);
@@ -43941,9 +43982,8 @@ function nxLoadCrypto(){
   return nxCryptoP=nxText('https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.2.0/crypto-js.min.js').then(function(t){nxCrypto=t;try{localStorage.setItem('umitNxCryptoJs',t);}catch(e){}return t;}).catch(function(){nxCryptoP=null;return '';});
 }
 function nxRun(sc,req){
-  var code=null;try{code=localStorage.getItem('umitNxCode:'+sc.id);}catch(e){}
-  if(code==null)return Promise.resolve([]);
-  return (/crypto-?js/i.test(code)?nxLoadCrypto():Promise.resolve('')).then(function(cr){return new Promise(function(res){
+  var code=null;
+  return nxReadCode(sc.id).then(function(c){code=c;return code!=null&&/crypto-?js/i.test(code)?nxLoadCrypto():'';}).then(function(cr){if(code==null)return [];return new Promise(function(res){
     var fr=document.createElement('iframe'),dead=false,t0=0;
     fr.setAttribute('sandbox','allow-scripts');fr.setAttribute('aria-hidden','true');fr.tabIndex=-1;
     fr.style.cssText='position:fixed;width:0;height:0;border:0;opacity:0;pointer-events:none;left:-9999px';
@@ -44035,8 +44075,21 @@ function viewNuvio(){var self;return {title:'ÜmitStream · Nuvio',draw:self=fun
   h+='<div class="cs-n" style="margin:8px 0">Kayıtlı Nuvio repoları ('+repos.length+')</div><div class="cs-list">'+(repos.length?repos.map(function(r,i){return row(r.name,r.url+' · '+(r.count||0)+' eklenti','<button class="cs-b pri" data-up="'+i+'" type="button">Güncelle</button><button class="cs-b dng" data-rm="'+i+'" type="button">Sil</button>');}).join(''):'<div class="cs-msg">Henüz Nuvio repo yok</div>')+'</div>';
   if(store.length)h+='<div class="cs-n" style="margin:12px 0 8px">Store\'daki Nuvio repoları ('+store.length+')</div><div class="cs-list">'+store.map(function(r,i){return row(r.name||r.url,(r.lang?r.lang+' · ':'')+r.url,'<button class="cs-b pri" data-st="'+i+'" type="button">Kur</button>');}).join('')+'</div>';
   h+='<div class="cs-n" style="margin:12px 0 8px">Kurulu eklentiler ('+ids.length+')</div><div class="cs-list">'+(ids.length?ids.map(function(k){var s=sc[k];return row(s.name+(s.version?' v'+s.version:''),(s.supportedTypes||[]).join(', ')+(s.lang?' · '+s.lang:''),'<button class="cs-b'+(s.enabled!==false?' pri':'')+'" data-tg="'+esc(k)+'" type="button">'+(s.enabled!==false?'Açık':'Kapalı')+'</button>');}).join(''):'<div class="cs-msg">Kurulu eklenti yok</div>')+'</div>';
+  var preset=window.__nxPreset||[],pend=preset.filter(function(p){return !repos.some(function(r){return r.url===p.url;});});
+  h+='<div class="cs-n" style="margin:12px 0 8px">Hazır Türkçe repolar ('+pend.length+')</div>'+(pend.length?'<div class="cs-row"><button class="cs-b pri" id="nxAllPre" type="button">Hepsini kur</button></div><div class="cs-list">'+pend.map(function(r,i){return row(r.name,r.url,'<button class="cs-b pri" data-pre="'+i+'" type="button">Kur</button>');}).join('')+'</div>':'<div class="cs-s" id="nxPreInfo">'+(preset.length?'Hepsi kurulu':'Liste alınıyor…')+'</div>');
   el.innerHTML=h;
+  if(!window.__nxPreset)nxLoadPreset().then(function(){if(live())self(el);},function(e){var x=el.querySelector('#nxPreInfo');if(x)x.textContent='Liste alınamadı: '+e.message;});
   var info=el.querySelector('#nxInfo');
+  el.querySelectorAll('[data-pre]').forEach(function(b){b.onclick=function(){var r=pend[+b.dataset.pre];install(r.url,r.name,b);};});
+  var all=el.querySelector('#nxAllPre');
+  if(all)all.onclick=function(){
+    all.disabled=true;var i=0,okN=0,bad=[];
+    (function step(){
+      if(i>=pend.length){T(okN+' repo kuruldu'+(bad.length?' · '+bad.length+' kurulamadı':''),okN?'ok':'err');if(live()){self(el);var x=el.querySelector('#nxInfo');if(x&&bad.length)x.textContent='Kurulamayanlar: '+bad.join(' | ');}return;}
+      var r=pend[i++];info.textContent='Repo '+i+' / '+pend.length+': '+r.name;
+      nxInstallRepo(r.url,r.name).then(function(x){if(x.ok)okN++;else bad.push(r.name+': '+(x.fail[0]||'eklenti yok'));},function(e){bad.push(r.name+': '+(e.message==='CS_REPO'?'Cloudstream reposu':e.message));}).then(step);
+    })();
+  };
   /* repo.json bir Cloudstream reposudur: Nuvio yerine Cloudstream repolarına eklenir */
   function toCs(u){
     try{localStorage.setItem('umitCsHidden',JSON.stringify(hiddenRepos().filter(function(k){return k!==normU(u);})));}catch(e){}
