@@ -44019,7 +44019,7 @@ function nxRun(sc,req){
       if(m.t==='result'){done(m.streams);}
     }
     window.addEventListener('message',onMsg);
-    t0=setTimeout(function(){done([]);},40000);
+    t0=setTimeout(function(){done([]);},20000);
     fr.srcdoc='<!doctype html><html><head><meta charset="utf-8"></head><body><scr'+'ipt>'+NX_SANDBOX+'<\/scr'+'ipt></body></html>';
     document.body.appendChild(fr);
   });});
@@ -44064,7 +44064,7 @@ function nxLoad(url){
   });
 }
 function nxQuality(s){var t=(String(s.quality||'')+' '+String(s.name||'')+' '+String(s.title||'')).toLowerCase();var m=t.match(/(\d{3,4})\s*p/);if(m)return +m[1];if(/4k|uhd|2160/.test(t))return 2160;if(/1440|2k/.test(t))return 1440;return 0;}
-function nxLinks(data,only){
+function nxLinks(data,only,onPart){
   var d;try{d=JSON.parse(data);}catch(e){return Promise.reject(new Error('Geçersiz veri'));}
   var started=Date.now(),sc=nxScr();
   var list=d.id?Object.keys(sc).map(function(k){return sc[k];}).filter(function(s){return s.enabled!==false&&(!only||s.id===only)&&nxSupports(s,d.t==='tv'?'tv':'movie');}):[];
@@ -44072,10 +44072,15 @@ function nxLinks(data,only){
   if(!list.length&&!stl.length)return Promise.resolve({links:[],subs:[],timedOut:false,error:'Etkin Nuvio/Stremio eklentisi yok',elapsedMs:0});
   var links=[],subs=[],seen={};
   var req={tmdbId:String(d.id),mediaType:d.t==='tv'?'tv':'movie',season:d.t==='tv'?d.s:undefined,episode:d.t==='tv'?d.e:undefined};
-  var jobs=list.map(function(s){return {s:s,run:function(){return nxRun(s,req);}};}).concat(stl.map(function(a){return {s:{name:a.name},run:function(){return nxStStreams(a,d);}};}));
-  return nxPool(jobs,4,function(j){
+  var hits=nxJ('umitNxHits',{});
+  list.sort(function(a,b){return (hits[b.id]||0)-(hits[a.id]||0);});
+  var jobs=stl.map(function(a){return {s:{name:a.name},run:function(){return nxStStreams(a,d);}};}).concat(list.map(function(s){return {s:s,run:function(){return nxRun(s,req);}};}));
+  var lim=(window.__umitLowEnd||document.documentElement.classList.contains('tv-device'))?6:10,total=jobs.length,fin=0,over=false,hitsDirty=false;
+  function snap(){return {links:links.slice(),subs:subs.slice(),timedOut:over,error:null,elapsedMs:Date.now()-started};}
+  var work=nxPool(jobs,lim,function(j){
     var s=j.s;
     return j.run().then(function(arr){
+      var before=links.length;
       (arr||[]).forEach(function(x){
         var u=x&&x.url;if(u&&typeof u==='object')u=u.url;
         if(!u||typeof u!=='string'||/^magnet:/i.test(u)||/\[object/.test(u)||seen[u])return;
@@ -44087,9 +44092,14 @@ function nxLinks(data,only){
         if(hasNative()&&(ref||Object.keys(hh).length))nativeRaw0('nxMeta',{url:u,referer:ref,headers:hh}).catch(function(){});
         (x.subtitles||[]).forEach(function(sb){if(sb&&sb.url)subs.push({lang:sb.lang||sb.language||'',url:sb.url});});
       });
-    });
-  }).then(function(){return {links:links,subs:subs,timedOut:false,error:null,elapsedMs:Date.now()-started};});
+      if(links.length>before&&s.id){hits[s.id]=(hits[s.id]||0)+1;hitsDirty=true;}
+    }).catch(function(){}).then(function(){fin++;if(onPart&&!over)try{onPart(links.slice(),fin,total);}catch(e){}});
+  });
+  /* En geç 30 sn: yavaş eklentiler beklenmez, eldeki bağlantılarla devam edilir. */
+  var cap=new Promise(function(res){setTimeout(function(){over=true;res();},30000);});
+  return Promise.race([work,cap]).then(function(){if(hitsDirty)nxS('umitNxHits',hits);return snap();});
 }
+function nxLinksLive(api,data,onPart){var p=nxProv(api);return nxLinks(data,p&&p.nxId,onPart);}
 function nxCall(method,a){
   var p=nxProv(a.api);
   if(a.api!==NX_API&&!p)return Promise.reject(new Error('Bu Nuvio eklentisi kapalı ya da silinmiş'));
@@ -44987,15 +44997,31 @@ function playData(api,data,title,poster,episodeCtx,selectedEpisode){
   pk.__requestToken=requestToken;
   function closePick(){cancelled=true;if(pk.__requestToken===requestToken){pk.classList.remove('on');busy=false;}}
   var cancelBtn=pin.querySelector('#csPickX');if(cancelBtn)cancelBtn.onclick=closePick;
-  native('links',{api:api,data:data}).then(function(r){
-    if(cancelled||pk.__requestToken!==requestToken)return;
-    var L=(r.links||[]).slice().sort(function(a,b){return (b.quality||0)-(a.quality||0);});
-    if(!L.length){pk.classList.remove('on');busy=false;T('Oynatılabilir bağlantı bulunamadı','err');return;}
-    if(L.length===1){pk.classList.remove('on');busy=false;start(L[0],title,poster,data,api,episodeCtx,selectedEpisode);return;}
-    pin.innerHTML='<div style="font-weight:800;margin-bottom:8px">Kaynak seç</div><div class="cs-list">'+L.map(function(l,i){return '<button class="cs-b" style="justify-content:space-between;width:100%" data-i="'+i+'" type="button"><span>'+esc(l.name||l.source)+'</span><span style="color:var(--text2,#9a9ab0)">'+esc(qLabel(l.quality))+(l.isM3u8?' · HLS':'')+'</span></button>';}).join('')+'</div><div style="margin-top:8px"><button class="cs-b" id="csPickX" type="button">Vazgeç</button></div>';
+  function pickHtml(L,scan){
+    return '<div style="font-weight:800;margin-bottom:8px">Kaynak seç</div>'+(scan?'<div class="cs-s" style="margin-bottom:8px">'+IC.spin+' Diğer kaynaklar aranıyor… '+scan+'</div>':'')+'<div class="cs-list">'+L.map(function(l,i){return '<button class="cs-b" style="justify-content:space-between;width:100%" data-i="'+i+'" type="button"><span>'+esc(l.name||l.source)+'</span><span style="color:var(--text2,#9a9ab0)">'+esc(qLabel(l.quality))+(l.isM3u8?' · HLS':'')+'</span></button>';}).join('')+'</div><div style="margin-top:8px"><button class="cs-b" id="csPickX" type="button">Vazgeç</button></div>';
+  }
+  function renderPick(L,scan,keep){
+    var fi=keep&&document.activeElement&&pin.contains(document.activeElement)&&document.activeElement.dataset.i!=null?document.activeElement.dataset.i:null,wasX=keep&&document.activeElement&&document.activeElement.id==='csPickX';
+    pin.innerHTML=pickHtml(L,scan);
     pin.querySelectorAll('[data-i]').forEach(function(b){b.onclick=function(){if(cancelled)return;pk.classList.remove('on');busy=false;start(L[+b.dataset.i],title,poster,data,api,episodeCtx,selectedEpisode);};});
     var x=pin.querySelector('#csPickX');if(x)x.onclick=closePick;
-    var f=pin.querySelector('[data-i]');if(f)f.focus();
+    var f=fi!=null?pin.querySelector('[data-i="'+fi+'"]'):(wasX?x:pin.querySelector('[data-i]'));if(f)try{f.focus({preventScroll:true});}catch(e){}
+  }
+  function byQ(l){return l.slice().sort(function(a,b){return (b.quality||0)-(a.quality||0);});}
+  var live=nxIsApi(api),lastN=0,firstShown=false;
+  var req=live
+    ?nxLinksLive(api,data,function(links,fin,total){
+        if(cancelled||pk.__requestToken!==requestToken)return;
+        if(!links.length||links.length===lastN)return;
+        lastN=links.length;renderPick(byQ(links),fin+' / '+total,firstShown);firstShown=true;
+      })
+    :native('links',{api:api,data:data});
+  req.then(function(r){
+    if(cancelled||pk.__requestToken!==requestToken)return;
+    var L=byQ(r.links||[]);
+    if(!L.length){pk.classList.remove('on');busy=false;T('Oynatılabilir bağlantı bulunamadı','err');return;}
+    if(L.length===1&&!firstShown){pk.classList.remove('on');busy=false;start(L[0],title,poster,data,api,episodeCtx,selectedEpisode);return;}
+    renderPick(L,'',firstShown);
   }).catch(function(e){
     if(cancelled||pk.__requestToken!==requestToken)return;
     pk.classList.remove('on');busy=false;T('Bağlantı alınamadı: '+e.message,'err');
