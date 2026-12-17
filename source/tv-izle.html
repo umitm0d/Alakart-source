@@ -3881,6 +3881,9 @@ html.perf-lite #voice-listen-modal .vlm-wave i,html.umit-lite #voice-listen-moda
                 <svg id="vs-fit-ico" viewBox="0 0 24 24" fill="currentColor"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V6h16v12z"/></svg>
               </button>
               
+              <button class="vs-top-btn" id="src-vs-btn" type="button" onclick="umitSrcOpen()" title="Kaynak değiştir" aria-label="Kaynak değiştir" style="display:none;">
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6.99 11 3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
+              </button>
               <button class="vs-top-btn" id="episodes-vs-btn" onclick="openEpisodesQuickPanel()" title="Bölümler" style="display:none;">
                 <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h10v2H4zm12-1l4 3-4 3v-6z"/></svg>
               </button>
@@ -32800,6 +32803,7 @@ function updVodSettingsBtnVisibility() {
         return;
     const show = (mediaMode === 'vod' || mediaMode === 'series') && !!curPlayItem;
     btn.style.display = show ? '' : 'none';
+    try { if (window.__umitSrcBtn) window.__umitSrcBtn(); } catch (_) { }
     if (!show)
         closeVodSettings();
     if (typeof updEpisodesQuickBtn === 'function')
@@ -45007,26 +45011,103 @@ function playData(api,data,title,poster,episodeCtx,selectedEpisode){
     var x=pin.querySelector('#csPickX');if(x)x.onclick=closePick;
     var f=fi!=null?pin.querySelector('[data-i="'+fi+'"]'):(wasX?x:pin.querySelector('[data-i]'));if(f)try{f.focus({preventScroll:true});}catch(e){}
   }
-  function byQ(l){return l.slice().sort(function(a,b){return (b.quality||0)-(a.quality||0);});}
-  var live=nxIsApi(api),lastN=0,firstShown=false;
+  /* Çalışan kaynağı direkt oynat: ilk bağlantı gelince kısa süre (1,2 sn) daha iyi kalite beklenir, en iyisi hemen başlar.
+     Kalan kaynaklar arkada toplanır; oynatıcıdaki "Kaynak değiştir" düğmesinden seçilebilir. Açılmayan kaynakta sıradakine geçilir. */
+  var live=nxIsApi(api),sess=null,started=false,timer=null,allDone=false;
+  function begin(){
+    if(started||cancelled||pk.__requestToken!==requestToken||!sess||!sess.links.length)return;
+    started=true;clearTimeout(timer);
+    pk.classList.remove('on');busy=false;
+    sess.idx=0;sess.cur=sess.links[0].url;sess.tried={};sess.tried[sess.cur]=1;
+    window.__umitSrc=sess;
+    start(sess.links[0],title,poster,data,api,episodeCtx,selectedEpisode);
+    try{window.__umitSrcBtn();}catch(e){}
+  }
+  function feed(links){
+    var L=byQ(links);
+    if(!sess){sess={links:L,idx:0,title:title,poster:poster,done:false};}
+    else{var cu=sess.cur;sess.links=L;if(cu){var k=-1;L.forEach(function(x,i){if(x.url===cu)k=i;});if(k>=0)sess.idx=k;}}
+    if(started){try{window.__umitSrcBtn();window.__umitSrcRefresh();}catch(e){}}
+    else if(!timer){timer=setTimeout(begin,1200);}
+  }
   var req=live
     ?nxLinksLive(api,data,function(links,fin,total){
         if(cancelled||pk.__requestToken!==requestToken)return;
-        if(!links.length||links.length===lastN)return;
-        lastN=links.length;renderPick(byQ(links),fin+' / '+total,firstShown);firstShown=true;
+        if(links.length)feed(links);
       })
     :native('links',{api:api,data:data});
   req.then(function(r){
+    allDone=true;
     if(cancelled||pk.__requestToken!==requestToken)return;
-    var L=byQ(r.links||[]);
-    if(!L.length){pk.classList.remove('on');busy=false;T('Oynatılabilir bağlantı bulunamadı','err');return;}
-    if(L.length===1&&!firstShown){pk.classList.remove('on');busy=false;start(L[0],title,poster,data,api,episodeCtx,selectedEpisode);return;}
-    renderPick(L,'',firstShown);
+    var L=r.links||[];
+    if(!L.length&&!started){pk.classList.remove('on');busy=false;clearTimeout(timer);T('Oynatılabilir bağlantı bulunamadı','err');return;}
+    feed(L);if(sess)sess.done=true;
+    begin();
   }).catch(function(e){
     if(cancelled||pk.__requestToken!==requestToken)return;
-    pk.classList.remove('on');busy=false;T('Bağlantı alınamadı: '+e.message,'err');
+    if(started)return;
+    clearTimeout(timer);pk.classList.remove('on');busy=false;T('Bağlantı alınamadı: '+e.message,'err');
   });
 }
+function byQ(l){return l.slice().sort(function(a,b){return (b.quality||0)-(a.quality||0);});}
+
+/* ---------- oynatıcıda kaynak değiştirme ---------- */
+function srcCur(){var S=window.__umitSrc;if(!S||!S.links||!S.links.length)return null;try{var u=curPlayItem&&curPlayItem.url;if(!u)return null;return S.links.some(function(l){return l.url===u;})?S:null;}catch(e){return null;}}
+window.__umitSrcBtn=function(){var b=document.getElementById('src-vs-btn');if(!b)return;var S=srcCur();b.style.display=S&&S.links.length>1?'':'none';};
+function srcSwitch(i,auto){
+  var S=window.__umitSrc;if(!S||!S.links[i])return;
+  var l=S.links[i],t=0;try{t=+vid.currentTime||0;}catch(e){}
+  S.idx=i;S.cur=l.url;S.tried=S.tried||{};S.tried[l.url]=1;
+  try{curPlayItem.url=l.url;}catch(e){}
+  try{
+    loadVodStream(l.url);
+    if(t>5&&typeof umitRestoreSavedPosition==='function'&&curPlayItem){vid._resumePending=true;var tok=(vid._resumeSeekTok=(vid._resumeSeekTok||0)+1);umitRestoreSavedPosition(curPlayItem.kind,curPlayItem.id,{time:t,duration:+vid.duration||0},tok);}
+  }catch(e){T('Kaynak açılamadı: '+e.message,'err');return;}
+  T((auto?'Sıradaki kaynak deneniyor: ':'Kaynak: ')+(l.name||l.source||''),auto?'err':'ok');
+  srcClose();try{window.__umitSrcBtn();}catch(e){}
+}
+var srcEl=null;
+function srcRows(){var S=srcCur();if(!S)return '';return S.links.map(function(l,i){var on=l.url===S.cur;return '<button type="button" class="umit-src-row'+(on?' on':'')+'" data-i="'+i+'"><span class="umit-src-n">'+(on?'▶ ':'')+esc(l.name||l.source||('Kaynak '+(i+1)))+'</span><span class="umit-src-q">'+esc(qLabel(l.quality))+(l.isM3u8?' · HLS':'')+'</span></button>';}).join('')||'<div class="cs-msg">Kaynak yok</div>';}
+function srcBind(){srcEl.querySelectorAll('.umit-src-row').forEach(function(b){b.onclick=function(){srcSwitch(+b.dataset.i,false);};});var x=srcEl.querySelector('#umitSrcX');if(x)x.onclick=srcClose;}
+window.umitSrcOpen=function(){
+  var S=srcCur();if(!S)return;
+  if(!document.getElementById('umitSrcCss')){var st=document.createElement('style');st.id='umitSrcCss';st.textContent='#umitSrc{position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.6);padding:16px;padding-top:max(16px,env(safe-area-inset-top))}#umitSrc .box{width:min(560px,100%);max-height:80vh;display:flex;flex-direction:column;background:#1c1a14;border:1px solid #6b5a22;border-radius:18px;padding:16px;color:#f5efe0;font-family:inherit}#umitSrc .hd{font-weight:800;font-size:18px;margin-bottom:4px}#umitSrc .sb{font-size:13px;opacity:.7;margin-bottom:10px}#umitSrc .ls{overflow:auto;display:flex;flex-direction:column;gap:8px}#umitSrc button{font:inherit;color:inherit;border:1px solid #4a4026;background:#2a261b;border-radius:12px;padding:12px 14px;display:flex;justify-content:space-between;gap:12px;text-align:left;cursor:pointer}#umitSrc button.on{border-color:#d4af37;background:#3a3216}#umitSrc button:focus{outline:3px solid #ffb020;outline-offset:2px;background:#4a3d12}#umitSrc .umit-src-q{opacity:.75;white-space:nowrap}#umitSrc #umitSrcX{margin-top:10px;justify-content:center}';document.head.appendChild(st);}
+  srcClose();
+  srcEl=document.createElement('div');srcEl.id='umitSrc';srcEl.setAttribute('role','dialog');srcEl.setAttribute('aria-label','Kaynak değiştir');
+  srcEl.innerHTML='<div class="box"><div class="hd">Kaynak değiştir</div><div class="sb" id="umitSrcSb"></div><div class="ls" id="umitSrcLs">'+srcRows()+'</div><button type="button" id="umitSrcX">Kapat</button></div>';
+  srcEl.addEventListener('click',function(e){if(e.target===srcEl)srcClose();});
+  (document.fullscreenElement||document.webkitFullscreenElement||document.body).appendChild(srcEl);
+  srcBind();srcSb();
+  var f=srcEl.querySelector('.umit-src-row.on')||srcEl.querySelector('.umit-src-row')||srcEl.querySelector('#umitSrcX');if(f)try{f.focus({preventScroll:true});f.scrollIntoView({block:'center'});}catch(e){}
+  try{showControls();}catch(e){}
+};
+function srcSb(){var S=srcCur(),x=document.getElementById('umitSrcSb');if(x&&S)x.textContent=S.links.length+' kaynak'+(S.done?'':' · diğerleri aranıyor…');}
+function srcClose(){if(srcEl){try{srcEl.remove();}catch(e){}srcEl=null;try{var b=document.getElementById('src-vs-btn');if(b&&b.offsetParent)b.focus({preventScroll:true});}catch(e){}return true;}return false;}
+window.__umitSrcRefresh=function(){if(!srcEl)return;var fi=document.activeElement&&srcEl.contains(document.activeElement)?document.activeElement.dataset.i:null,ls=srcEl.querySelector('#umitSrcLs');if(!ls)return;ls.innerHTML=srcRows();srcBind();srcSb();if(fi!=null){var f=srcEl.querySelector('[data-i="'+fi+'"]');if(f)try{f.focus({preventScroll:true});}catch(e){}}};
+/* Kumanda: açıkken yukarı/aşağı satırlar arasında gezer, OK seçer; Geri/Esc kapatır. Oynatıcının kendi tuş dinleyicilerine gitmez. */
+document.addEventListener('keydown',function(e){
+  if(!srcEl)return;
+  var k=e.key,c=e.keyCode;
+  if(k==='Escape'||k==='Backspace'||c===4||c===27){e.preventDefault();e.stopPropagation();srcClose();return;}
+  var up=k==='ArrowUp'||c===19,dn=k==='ArrowDown'||c===20,lf=k==='ArrowLeft'||c===21,rt=k==='ArrowRight'||c===22;
+  if(up||dn||lf||rt){
+    e.preventDefault();e.stopPropagation();
+    var bs=[].slice.call(srcEl.querySelectorAll('button')),i=bs.indexOf(document.activeElement);
+    i=i<0?0:(up||lf?Math.max(0,i-1):Math.min(bs.length-1,i+1));
+    bs[i].focus({preventScroll:true});try{bs[i].scrollIntoView({block:'nearest'});}catch(_){}
+    return;
+  }
+  if(k==='Enter'||c===23||c===66||k===' '){e.preventDefault();e.stopPropagation();if(document.activeElement&&srcEl.contains(document.activeElement))document.activeElement.click();}
+},true);
+(function(){var prev=window.__umitCloseTopLayer;window.__umitCloseTopLayer=function(){if(srcClose())return true;return typeof prev==='function'?prev.apply(this,arguments):false;};})();
+/* Açılmayan kaynakta otomatik olarak sıradakine geç (yalnızca oynatma hiç başlamadan) */
+(function(){var v=document.getElementById('vid');if(!v)return;var lastAuto=0;
+  v.addEventListener('error',function(){
+    var S=srcCur();if(!S||!S.cur)return;if(Date.now()-lastAuto<2500)return;
+    try{if(+v.currentTime>3)return;}catch(e){}
+    var n=-1;for(var i=0;i<S.links.length;i++){if(!(S.tried&&S.tried[S.links[i].url])){n=i;break;}}
+    if(n<0)return;lastAuto=Date.now();srcSwitch(n,true);
+  },true);})();
 function start(link,title,poster,data,api,episodeCtx,selectedEpisode){
   window.__umitCsReturn=true;root.classList.remove('on');
   try{if(typeof mediaMode!=='undefined'&&mediaMode==='live'&&typeof setMediaMode==='function')setMediaMode('vod');}catch(e){}
