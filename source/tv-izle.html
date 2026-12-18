@@ -33852,7 +33852,7 @@ function vsSelectSubtitle(idx) {
     toast(idx === -1 ? 'Altyazı kapatıldı' : 'Altyazı açıldı', 'ok');
 }
 
-function vsAddSubtitleTrack(label, rawText, lang, source) {
+function vsAddSubtitleTrack(label, rawText, lang, source, autoSelect) {
     try {
         const cues = vsParseSubs(rawText);
         if (!cues.length) {
@@ -33867,10 +33867,12 @@ function vsAddSubtitleTrack(label, rawText, lang, source) {
             }
             catch (e) { }
         }
-        vsSubSelNative = -1;
-        vsSubSelExt = vsExtSubs.length - 1;
-        vsSubTickStart();
-        vsRefreshMainValues();
+        if (autoSelect !== false) {
+            vsSubSelNative = -1;
+            vsSubSelExt = vsExtSubs.length - 1;
+            vsSubTickStart();
+            vsRefreshMainValues();
+        }
         vodDebugLog('Altyazı eklendi: ' + label + ' (' + cues.length + ' satır)', 'ok');
         return true;
     }
@@ -33882,10 +33884,64 @@ function vsAddSubtitleTrack(label, rawText, lang, source) {
 function vsClearExtSubs() {
     vsExtSubs = [];
     vsSubSelExt = -1;
+    vsAddonSubLoadToken++;
     try {
         vsSubTick();
     }
     catch (e) { }
+}
+let vsAddonSubLoadToken = 0;
+async function vsLoadNuvioAddonSubtitles(items) {
+    const token = ++vsAddonSubLoadToken;
+    if (!Array.isArray(items) || !items.length) return;
+    const seen = Object.create(null), clean = [];
+    items.forEach(function (x) {
+        if (!x || !x.url || !/^https?:\/\//i.test(String(x.url))) return;
+        const key = String(x.url); if (seen[key]) return; seen[key] = 1;
+        clean.push(x);
+    });
+    if (!clean.length) return;
+    const before = vsExtSubs.length;
+    const preferred = clean.slice().sort(function (a, b) {
+        const la = String(a.lang || '').toLowerCase(), lb = String(b.lang || '').toLowerCase();
+        const rank = function (l) { return /^(tr|tur|turkish)/.test(l) ? 0 : /^(en|eng|english)/.test(l) ? 1 : 2; };
+        return rank(la) - rank(lb);
+    }).slice(0, 8);
+    let loaded = 0;
+    for (const sb of preferred) {
+        if (token !== vsAddonSubLoadToken) return;
+        try {
+            let raw = '';
+            if (typeof nxHttp === 'function') {
+                const headers = Object.assign({ 'User-Agent': (typeof NX_UA !== 'undefined' ? NX_UA : 'Mozilla/5.0') }, sb.headers || {});
+                const response = await nxHttp({ url: String(sb.url), method: 'GET', headers: headers, follow: true });
+                if (!response || !response.ok) throw new Error('HTTP ' + (response && response.status || 0));
+                raw = response.body || '';
+            } else {
+                const response = await vsSafeFetch(String(sb.url), { headers: sb.headers || {} }, 10000);
+                if (!response || !response.ok) throw new Error('HTTP ' + (response && response.status || 0));
+                raw = await response.text();
+            }
+            if (token !== vsAddonSubLoadToken) return;
+            if (!raw || raw.length > 8 * 1024 * 1024 || !/-->/.test(raw)) continue;
+            const label = String(sb.label || sb.name || sb.lang || 'Altyazı').replace(/\.(srt|vtt)$/i, '');
+            if (vsAddSubtitleTrack(label, raw, sb.lang || 'und', sb.source || 'Nuvio / Stremio', false)) loaded++;
+        } catch (e) {
+            try { vodDebugLog('Nuvio altyazı indirilemedi (' + String(sb.lang || '') + '): ' + (e.message || e), 'error'); } catch (_) { }
+        }
+    }
+    if (token !== vsAddonSubLoadToken || !loaded) return;
+    const added = vsExtSubs.slice(before);
+    let best = added.findIndex(function (x) { return /^(tr|tur|turkish)/i.test(String(x.lang || '')); });
+    if (best < 0) best = added.findIndex(function (x) { return /^(en|eng|english)/i.test(String(x.lang || '')); });
+    if (best < 0) best = 0;
+    vsSubSelNative = -1;
+    vsSubSelExt = before + best;
+    try { for (let i = 0; i < vid.textTracks.length; i++) vid.textTracks[i].mode = 'disabled'; } catch (_) { }
+    vsApplySubStyle();
+    vsSubTickStart();
+    vsRefreshMainValues();
+    toast('Nuvio altyazısı hazır: ' + (added[best].label || 'Altyazı'), 'ok');
 }
 function vsHandleSubFile(file) {
     if (!file)
@@ -44120,17 +44176,26 @@ function nxLinks(data,only,onPart){
   var started=Date.now(),sc=nxScr();
   var list=d.id?Object.keys(sc).map(function(k){return sc[k];}).filter(function(s){return s.enabled!==false&&(!only||s.id===only)&&nxSupports(s,d.t==='tv'?'tv':'movie');}):[];
   var stl=only?[]:nxStList().filter(function(a){return a.enabled!==false&&a.stream;});
-  if(!list.length&&!stl.length)return Promise.resolve({links:[],subs:[],timedOut:false,error:'Etkin Nuvio/Stremio eklentisi yok',elapsedMs:0});
-  var links=[],subs=[],seen={};
+  var subAddons=nxStList().filter(function(a){return a.enabled!==false&&a.subtitle!==null&&(!only||a.key===only);});
+  if(!list.length&&!stl.length&&!subAddons.length)return Promise.resolve({links:[],subs:[],timedOut:false,error:'Etkin Nuvio/Stremio eklentisi yok',elapsedMs:0});
+  var links=[],subs=[],seen={},subSeen={};
+  function addSub(sb){
+    if(!sb||!sb.url||!/^https?:\/\//i.test(String(sb.url)))return;
+    var key=String(sb.url);if(subSeen[key])return;subSeen[key]=1;
+    subs.push({url:key,lang:sb.lang||sb.language||'und',label:sb.label||sb.name||sb.lang||sb.language||'Altyazı',headers:sb.headers&&typeof sb.headers==='object'?sb.headers:{},source:sb.source||'Nuvio / Stremio'});
+  }
   var req={tmdbId:String(d.id),mediaType:d.t==='tv'?'tv':'movie',season:d.t==='tv'?d.s:undefined,episode:d.t==='tv'?d.e:undefined};
   var hits=nxJ('umitNxHits',{});
   list.sort(function(a,b){return (hits[b.id]||0)-(hits[a.id]||0);});
-  var jobs=stl.map(function(a){return {s:{name:a.name},run:function(){return nxStStreams(a,d);}};}).concat(list.map(function(s){return {s:s,run:function(){return nxRun(s,req);}};}));
+  var jobs=stl.map(function(a){return {s:{name:a.name},run:function(){return nxStStreams(a,d);}};})
+    .concat(list.map(function(s){return {s:s,run:function(){return nxRun(s,req);}};}))
+    .concat(subAddons.map(function(a){return {s:{name:a.name},subtitleOnly:true,run:function(){return nxStSubtitleSearch(a,d);}};}));
   var lim=(window.__umitLowEnd||document.documentElement.classList.contains('tv-device'))?6:10,total=jobs.length,fin=0,over=false,hitsDirty=false;
   function snap(){return {links:links.slice(),subs:subs.slice(),timedOut:over,error:null,elapsedMs:Date.now()-started};}
   var work=nxPool(jobs,lim,function(j){
     var s=j.s;
     return j.run().then(function(arr){
+      if(j.subtitleOnly){(arr||[]).forEach(addSub);return;}
       var before=links.length;
       (arr||[]).forEach(function(x){
         var u=x&&x.url;if(u&&typeof u==='object')u=u.url;
@@ -44139,12 +44204,13 @@ function nxLinks(data,only,onPart){
         var hh=x.headers&&typeof x.headers==='object'?x.headers:((x.behaviorHints&&x.behaviorHints.proxyHeaders&&x.behaviorHints.proxyHeaders.request)||{});
         var ref=hh.Referer||hh.referer||'';
         var label=(s.name||'Nuvio')+(x.name&&x.name!==s.name?' · '+String(x.name).replace(/\s+/g,' ').slice(0,60):(x.title?' · '+String(x.title).replace(/\s+/g,' ').slice(0,60):''));
-        links.push({url:u,name:label,source:s.name,quality:nxQuality(x),referer:ref,headers:hh,isM3u8:/\.m3u8(\?|$)/i.test(u)||/hls/i.test(String(x.type||'')),isDash:/\.mpd(\?|$)/i.test(u),type:/\.m3u8(\?|$)/i.test(u)?'M3U8':/\.mpd(\?|$)/i.test(u)?'DASH':'VIDEO'});
+        var ownSubs=(x.subtitles||[]).filter(function(sb){return sb&&sb.url;}).map(function(sb){return {url:sb.url,lang:sb.lang||sb.language||'und',label:sb.label||sb.name||sb.lang||sb.language||'Altyazı',headers:sb.headers||{},source:s.name||'Nuvio'};});
+        ownSubs.forEach(addSub);
+        links.push({url:u,name:label,source:s.name,quality:nxQuality(x),referer:ref,headers:hh,subtitles:ownSubs,isM3u8:/\.m3u8(\?|$)/i.test(u)||/hls/i.test(String(x.type||'')),isDash:/\.mpd(\?|$)/i.test(u),type:/\.m3u8(\?|$)/i.test(u)?'M3U8':/\.mpd(\?|$)/i.test(u)?'DASH':'VIDEO'});
         if(hasNative()&&(ref||Object.keys(hh).length))nativeRaw0('nxMeta',{url:u,referer:ref,headers:hh}).catch(function(){});
-        (x.subtitles||[]).forEach(function(sb){if(sb&&sb.url)subs.push({lang:sb.lang||sb.language||'',url:sb.url});});
       });
       if(links.length>before&&s.id){hits[s.id]=(hits[s.id]||0)+1;hitsDirty=true;}
-    }).catch(function(){}).then(function(){fin++;if(onPart&&!over)try{onPart(links.slice(),fin,total);}catch(e){}});
+    }).catch(function(){}).then(function(){fin++;if(onPart&&!over)try{onPart(links.slice(),fin,total,subs.slice());}catch(e){}});
   });
   /* En geç 30 sn: yavaş eklentiler beklenmez, eldeki bağlantılarla devam edilir. */
   var cap=new Promise(function(res){setTimeout(function(){over=true;res();},30000);});
@@ -44199,9 +44265,11 @@ function nxInstallStremio(url){
     var st=nxStRes(j,'stream');
     if(st&&!(nxStTypeOk(st.types,'movie')||nxStTypeOk(st.types,'series')))st=null;
     if(st&&st.types&&st.types.length&&st.types.indexOf('movie')<0&&st.types.indexOf('series')<0)st=null;
-    if(!st&&!cats.length)throw new Error('Bu Stremio eklentisi film/dizi içermiyor (yalnızca canlı TV vb.)');
+    var sub=nxStRes(j,'subtitles')||nxStRes(j,'subtitle');
+    if(sub&&!(nxStTypeOk(sub.types,'movie')||nxStTypeOk(sub.types,'series')))sub=null;
+    if(!st&&!sub&&!cats.length)throw new Error('Bu Stremio eklentisi film/dizi içermiyor (yalnızca canlı TV vb.)');
     var all=nxStAll(),key=nxStHash(base),old=all[key];
-    all[key]={key:key,name:j.name||base,version:j.version||'',base:base,url:url,enabled:old?old.enabled!==false:true,stream:st?{types:st.types,idPrefixes:st.idPrefixes}:null,meta:!!nxStRes(j,'meta'),catalogs:cats,at:Date.now()};
+    all[key]={key:key,name:j.name||base,version:j.version||'',base:base,url:url,enabled:old?old.enabled!==false:true,stream:st?{types:st.types,idPrefixes:st.idPrefixes}:null,subtitle:sub?{types:sub.types,idPrefixes:sub.idPrefixes}:null,meta:!!nxStRes(j,'meta'),catalogs:cats,at:Date.now()};
     nxS('umitNxStremio',all);
     return all[key];
   });
@@ -44213,6 +44281,17 @@ function nxInstallAny(url,name,onStep){
 }
 function nxStRemove(key){var o=nxStAll();delete o[key];nxS('umitNxStremio',o);}
 function nxStGet(a,path){return nxText(a.base+path).then(function(t){try{return JSON.parse(String(t).replace(/^\uFEFF/,''));}catch(e){throw new Error('Stremio yanıtı JSON değil');}});}
+function nxStSubtitleSearch(a,d){
+  var type=d.sty||(d.t==='tv'?'series':'movie');
+  var id=d.sid||(d.imdb?(d.t==='tv'?d.imdb+':'+d.s+':'+d.e:d.imdb):(d.t==='tv'?String(d.id)+':'+d.s+':'+d.e:String(d.id)));
+  if(!id||a.subtitle===null||a.subtitle&&(!nxStTypeOk(a.subtitle.types,type)||!nxStIdOk(a.subtitle.idPrefixes,id)))return Promise.resolve([]);
+  var path='subtitles/'+type+'/'+encodeURIComponent(id).replace(/%3A/gi,':')+'.json';
+  return nxStGet(a,path).then(function(j){
+    return (j.subtitles||[]).filter(function(x){return x&&x.url&&/^https?:\/\//i.test(String(x.url));}).map(function(x){
+      return {url:x.url,lang:x.lang||x.language||'und',label:x.label||x.name||x.lang||'Altyazı',headers:x.headers||{},source:a.name||'Stremio'};
+    });
+  }).catch(function(e){try{vodDebugLog('Stremio altyazı '+(a.name||'')+': '+(e.message||e),'error');}catch(_){}return [];});
+}
 function nxStStreams(a,d){
   var type=d.sty||(d.t==='tv'?'series':'movie'),id=d.sid||(d.imdb?(d.t==='tv'?d.imdb+':'+d.s+':'+d.e:d.imdb):'');
   if(!id||!a.stream||!nxStTypeOk(a.stream.types,type)||!nxStIdOk(a.stream.idPrefixes,id))return Promise.resolve([]);
@@ -45139,17 +45218,18 @@ function playData(api,data,title,poster,episodeCtx,selectedEpisode){
     start(sess.links[0],title,poster,data,api,episodeCtx,selectedEpisode);
     try{window.__umitSrcBtn();}catch(e){}
   }
-  function feed(links){
-    var L=byQ(links);
-    if(!sess){sess={links:L,idx:0,title:title,poster:poster,done:false};}
-    else{var cu=sess.cur;sess.links=L;if(cu){var k=-1;L.forEach(function(x,i){if(x.url===cu)k=i;});if(k>=0)sess.idx=k;}}
+  function feed(links,subtitles){
+    var L=byQ(links),S=Array.isArray(subtitles)?subtitles:[];
+    if(!sess){sess={links:L,idx:0,title:title,poster:poster,done:false,subtitles:S};}
+    else{var cu=sess.cur;sess.links=L;sess.subtitles=S;if(cu){var k=-1;L.forEach(function(x,i){if(x.url===cu)k=i;});if(k>=0)sess.idx=k;}}
+    sess.links.forEach(function(x){x.__sessionSubtitles=sess.subtitles;});
     if(started){try{window.__umitSrcBtn();window.__umitSrcRefresh();}catch(e){}}
     else if(!timer){timer=setTimeout(begin,1200);}
   }
   var req=live
-    ?nxLinksLive(api,data,function(links,fin,total){
+    ?nxLinksLive(api,data,function(links,fin,total,subtitles){
         if(cancelled||pk.__requestToken!==requestToken)return;
-        if(links.length)feed(links);
+        if(links.length||subtitles&&subtitles.length)feed(links,subtitles);
       })
     :native('links',{api:api,data:data});
   req.then(function(r){
@@ -45157,7 +45237,7 @@ function playData(api,data,title,poster,episodeCtx,selectedEpisode){
     if(cancelled||pk.__requestToken!==requestToken)return;
     var L=r.links||[];
     if(!L.length&&!started){pk.classList.remove('on');busy=false;clearTimeout(timer);T('Oynatılabilir bağlantı bulunamadı','err');return;}
-    feed(L);if(sess)sess.done=true;
+    feed(L,r.subs||[]);if(sess)sess.done=true;
     begin();
   }).catch(function(e){
     if(cancelled||pk.__requestToken!==requestToken)return;
@@ -45178,6 +45258,7 @@ function srcSwitch(i,auto){
   try{curPlayItem.url=l.url;}catch(e){}
   try{
     loadVodStream(l.url);
+    if(typeof vsLoadNuvioAddonSubtitles==='function')vsLoadNuvioAddonSubtitles((S.subtitles||[]).concat(l.subtitles||[]));
     if(t>5&&typeof umitRestoreSavedPosition==='function'&&curPlayItem){vid._resumePending=true;var tok=(vid._resumeSeekTok=(vid._resumeSeekTok||0)+1);umitRestoreSavedPosition(curPlayItem.kind,curPlayItem.id,{time:t,duration:+vid.duration||0},tok);}
   }catch(e){T('Kaynak açılamadı: '+e.message,'err');return;}
   T((auto?'Sıradaki kaynak deneniyor: ':'Kaynak: ')+(l.name||l.source||''),auto?'err':'ok');
@@ -45257,6 +45338,7 @@ function start(link,title,poster,data,api,episodeCtx,selectedEpisode){
   try{
     if(episodeCtx&&selectedEpisode)csStartEpisode(link,title,poster,data,api,episodeCtx,selectedEpisode);
     else playVod({id:(episodeCtx&&episodeCtx.csMovie&&episodeCtx.id)?episodeCtx.id:csVodProgressId(api,data,title),name:title,url:link.url,poster:poster||''},true);
+    if(typeof vsLoadNuvioAddonSubtitles==='function')vsLoadNuvioAddonSubtitles((link.__sessionSubtitles||[]).concat(link.subtitles||[]));
     /* Devam ettirmede tam ekrana ancak oynatıcı gerçekten açılınca geç (boş siyah tam ekranda kalma). */
     if(window.__umitCsResuming){try{if(typeof umitStartVodFs==='function')umitStartVodFs();}catch(e){}}
   }catch(e){window.__umitCsReturn=false;root.classList.add('on');T('Oynatıcı açılamadı: '+e.message,'err');}
