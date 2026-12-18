@@ -2177,7 +2177,11 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
         if (!__lv && typeof B.lastVod === 'function') {   // film/dizi: bir sonraki açılışta yerel oynatıcı kaldığı yerden hemen başlar
           var __vm = (typeof mediaMode !== 'undefined') ? mediaMode : '';
           if ((__vm === 'vod' || __vm === 'series' || __vm === 'new') && !window.__umitMemberBlocked && !localStorage.getItem('umit_member_blocked') &&
-            (typeof isLastChEnabled === 'function' ? isLastChEnabled() : true)) B.lastVod(url, ua, ref, why || '');
+            (typeof isLastChEnabled === 'function' ? isLastChEnabled() : true)) {
+              var __resumeId = '';
+              try { if (typeof curPlayItem !== 'undefined' && curPlayItem && curPlayItem.id != null) __resumeId = String(curPlayItem.kind || __vm || 'vod') + ':' + String(curPlayItem.id); } catch (e) {}
+              B.lastVod(url, ua, ref, why || '', __resumeId);
+            }
         }
       }
     } catch (e) {}
@@ -2547,6 +2551,16 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
     var nd = (j.s === 0) ? NaN : ((j.d > 0 && !j.lv) ? j.d / 1000 : Infinity);
     S.dur = nd;
     if (S.dropped < 0) S.dropped = 0;
+    // ExoPlayer state is authoritative on TV Box: persist the exact native position
+    // even if WebView timeupdate is throttled while backgrounding or under load.
+    try {
+      var __saveAt = Date.now();
+      if (!S.live && S.pos >= 5 && typeof window.__umitNativeSaveProgress === 'function' &&
+          __saveAt - (window.__umitNativeProgressSavedAt || 0) >= 5000) {
+        window.__umitNativeProgressSavedAt = __saveAt;
+        window.__umitNativeSaveProgress(S.pos, isFinite(S.dur) ? S.dur : 0);
+      }
+    } catch (_) {}
 
     /* meta / hazır */
     if (j.s >= 2 && !S.meta) {
@@ -33509,23 +33523,43 @@ function vsCueHtml(t) {
 }
 function vsParseSubs(raw) {
     const txt = String(raw || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-    const re = /(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})/;
-    const tm = function (h, m, sec, f) { return parseInt(h || '0', 10) * 3600 + parseInt(m, 10) * 60 + parseInt(sec, 10) + parseInt((f + '00').slice(0, 3), 10) / 1000; };
     const out = [];
-    txt.split(/\n{2,}/).forEach(function (b) {
-        const ln = b.split('\n');
-        let i = 0;
-        while (i < ln.length && !re.test(ln[i]))
-            i++;
-        if (i >= ln.length)
-            return;
-        const m = ln[i].match(re);
-        const h = vsCueHtml(ln.slice(i + 1).join('\n'));
-        if (!h)
-            return;
-        out.push({ s: tm(m[1], m[2], m[3], m[4]), e: tm(m[5], m[6], m[7], m[8]), h: h });
+    const assTime = function (v) {
+        const m = String(v || '').trim().match(/^(\d+):(\d{1,2}):(\d{1,2})[.](\d{1,3})$/);
+        return m ? (+m[1] * 3600 + +m[2] * 60 + +m[3] + +(m[4] + '00').slice(0,3) / 1000) : NaN;
+    };
+    // Advanced SubStation Alpha / SubStation Alpha
+    if (/^\s*\[Events\]/im.test(txt) && /^\s*Dialogue:/im.test(txt)) {
+        txt.split('\n').forEach(function (line) {
+            if (!/^\s*Dialogue:/i.test(line)) return;
+            const m = line.match(/^\s*Dialogue:\s*[^,]*,([^,]+),([^,]+),[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(.*)$/i);
+            if (!m) return;
+            const a = assTime(m[1]), b = assTime(m[2]);
+            if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return;
+            let text = m[3].replace(/\\[Nn]/g, '\n').replace(/\\h/g, ' ')
+                .replace(/\{\\i1\}/gi, '<i>').replace(/\{\\i0\}/gi, '</i>')
+                .replace(/\{\\b1\}/gi, '<b>').replace(/\{\\b0\}/gi, '</b>')
+                .replace(/\{\\u1\}/gi, '<u>').replace(/\{\\u0\}/gi, '</u>')
+                .replace(/\{[^}]*\}/g, '');
+            const h = vsCueHtml(text);
+            if (h) out.push({ s:a, e:b, h:h });
+        });
+        out.sort(function(a,b){return a.s-b.s;});
+        if (out.length) return out;
+    }
+    // SubRip / WebVTT
+    const re = /(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})/;
+    const tm = function (h,m,sec,f) { return parseInt(h || '0',10)*3600 + parseInt(m,10)*60 + parseInt(sec,10) + parseInt((f+'00').slice(0,3),10)/1000; };
+    txt.replace(/^WEBVTT[^\n]*\n/i,'').split(/\n{2,}/).forEach(function (block) {
+        const lines=block.split('\n'); let i=0;
+        while(i<lines.length && !re.test(lines[i])) i++;
+        if(i>=lines.length) return;
+        const m=lines[i].match(re), h=vsCueHtml(lines.slice(i+1).join('\n'));
+        if(!h) return;
+        const a=tm(m[1],m[2],m[3],m[4]), b=tm(m[5],m[6],m[7],m[8]);
+        if(Number.isFinite(a)&&Number.isFinite(b)&&b>a) out.push({s:a,e:b,h:h});
     });
-    out.sort(function (a, b) { return a.s - b.s; });
+    out.sort(function(a,b){return a.s-b.s;});
     return out;
 }
 function vsCueAt(cues, t) {
@@ -33693,7 +33727,7 @@ function vsSubtitleOptionsHtml() {
     const builtIn = tracks.filter(t => !t.ext);
     const ext = tracks.filter(t => t.ext);
     const noneActive = tracks.every(t => !t.active);
-    let html = '<div class="vs-sub-sect">BUILT-IN SUBTITLES</div>';
+    let html = '<div class="vs-sub-sect">DAHİLİ ALTYAZILAR</div>';
     html += '<button class="vs-sub-card' + (noneActive ? ' on' : '') + '" onclick="vsSelectSubtitle(-1)">' +
         '<span class="vs-sub-card-ico">' + PI('ban') + '</span><span class="vs-sub-card-txt">' +
         '<span class="vs-sub-card-name">Kapalı</span></span></button>';
@@ -33702,7 +33736,7 @@ function vsSubtitleOptionsHtml() {
             '<span class="vs-sub-card-ico">' + PI('chat') + '</span><span class="vs-sub-card-txt">' +
             '<span class="vs-sub-card-name">' + e(t.label) + '</span></span></button>';
     });
-    html += '<div class="vs-sub-sect">EXTERNAL SUBTITLES</div>';
+    html += '<div class="vs-sub-sect">HARİCİ ALTYAZILAR</div>'; 
     if (ext.length) {
         ext.forEach(function (t) {
             const meta = t.meta;
@@ -33715,20 +33749,24 @@ function vsSubtitleOptionsHtml() {
         });
     }
     else {
-        html += '<div class="vs-opt-empty">Henüz harici altyazı eklenmedi.</div>';
+        html += '<div class="vs-opt-empty">Henüz harici altyazı eklenmedi. Aşağıdan altyazı arayabilir veya dosya yükleyebilirsin.</div>';
     }
     html += `<div class="vs-sub-actionrow">
     <button class="vs-sub-actbtn" onclick="vsOpenSubSearch()">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      <span>OpenSubtitles</span>
+      <span>Altyazı Ara</span>
+    </button>
+    <button class="vs-sub-actbtn" onclick="vsReloadNuvioAddonSubtitles()">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.6 9a7 7 0 0111.8-2L20 12M4 12l2.6 5a7 7 0 0011.8-2"/></svg>
+      <span>Eklenti Altyazılarını Yenile</span>
     </button>
     <button class="vs-sub-actbtn" onclick="document.getElementById('vs-sub-file-input').click()">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12"/><path d="M7 8l5-5 5 5"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>
-      <span>Upload</span>
+      <span>Dosya Yükle</span>
     </button>
     <button class="vs-sub-actbtn" onclick="vsOpenSubOptions()">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.34 1.87l.06.06a2 2 0 11-2.83 2.83l-.06-.06a1.7 1.7 0 00-1.87-.34 1.7 1.7 0 00-1.04 1.56V21a2 2 0 11-4 0v-.09A1.7 1.7 0 009 19.37a1.7 1.7 0 00-1.87.34l-.06.06a2 2 0 11-2.83-2.83l.06-.06A1.7 1.7 0 004.63 15a1.7 1.7 0 00-1.56-1.04H3a2 2 0 110-4h.09A1.7 1.7 0 004.63 9a1.7 1.7 0 00-.34-1.87l-.06-.06a2 2 0 112.83-2.83l.06.06A1.7 1.7 0 009 4.63a1.7 1.7 0 001.04-1.56V3a2 2 0 114 0v.09a1.7 1.7 0 001.04 1.56 1.7 1.7 0 001.87-.34l.06-.06a2 2 0 112.83 2.83l-.06.06A1.7 1.7 0 0019.37 9a1.7 1.7 0 001.56 1.04H21a2 2 0 110 4h-.09a1.7 1.7 0 00-1.56 1.04z"/></svg>
-      <span>Options</span>
+      <span>Altyazı Ayarları</span>
     </button>
   </div>
   <input type="file" id="vs-sub-file-input" accept=".srt,.vtt,text/vtt,application/x-subrip" style="display:none;" onchange="vsHandleSubFile(this.files[0])">`;
@@ -33909,7 +33947,7 @@ async function vsLoadNuvioAddonSubtitles(items) {
     const seen = Object.create(null), clean = [];
     items.forEach(function (x) {
         if (!x || !x.url || !/^https?:\/\//i.test(String(x.url))) return;
-        const key = String(x.url); if (seen[key]) return; seen[key] = 1;
+        const key = String(x.url); if (seen[key] || vsExtSubs.some(function(t){return t.url===key;})) return; seen[key] = 1;
         clean.push(x);
     });
     if (!clean.length) return;
@@ -33937,7 +33975,7 @@ async function vsLoadNuvioAddonSubtitles(items) {
             if (token !== vsAddonSubLoadToken) return;
             if (!raw || raw.length > 8 * 1024 * 1024 || !/-->/.test(raw)) continue;
             const label = String(sb.label || sb.name || sb.lang || 'Altyazı').replace(/\.(srt|vtt)$/i, '');
-            if (vsAddSubtitleTrack(label, raw, sb.lang || 'und', sb.source || 'Nuvio / Stremio', false)) loaded++;
+            if (vsAddSubtitleTrack(label, raw, sb.lang || 'und', sb.source || 'Nuvio / Stremio', false)) { vsExtSubs[vsExtSubs.length-1].url=String(sb.url); loaded++; }
         } catch (e) {
             try { vodDebugLog('Nuvio altyazı indirilemedi (' + String(sb.lang || '') + '): ' + (e.message || e), 'error'); } catch (_) { }
         }
@@ -33954,6 +33992,28 @@ async function vsLoadNuvioAddonSubtitles(items) {
     vsSubTickStart();
     vsRefreshMainValues();
     toast('Nuvio altyazısı hazır: ' + (added[best].label || 'Altyazı'), 'ok');
+}
+function vsReloadNuvioAddonSubtitles() {
+    try {
+        const S = window.__umitSrc || null;
+        const L = S && Array.isArray(S.links) ? S.links[S.idx || 0] : null;
+        const items = [];
+        if (S && Array.isArray(S.subtitles)) items.push.apply(items, S.subtitles);
+        if (L && Array.isArray(L.__sessionSubtitles)) items.push.apply(items, L.__sessionSubtitles);
+        if (L && Array.isArray(L.subtitles)) items.push.apply(items, L.subtitles);
+        if (!items.length) {
+            toast('Bu kaynak için eklenti altyazısı bulunamadı', 'warn');
+            return;
+        }
+        toast('Eklenti altyazıları kontrol ediliyor…', 'info');
+        vsLoadNuvioAddonSubtitles(items).then(function(){
+            vsOpenSub('sub');
+            if (vsExtSubs.length) toast('Eklenti altyazıları listelendi', 'ok');
+        }).catch(function(err){
+            vodDebugLog('Eklenti altyazısı yenileme: '+(err&&err.message||err),'error');
+            toast('Eklenti altyazıları alınamadı', 'err');
+        });
+    } catch(e) { toast('Eklenti altyazıları alınamadı', 'err'); }
 }
 function vsHandleSubFile(file) {
     if (!file)
@@ -34007,7 +34067,7 @@ async function vsFetchJson(url, extraHeaders, label, needsAuthHeaders) {
         if (needsAuthHeaders && !proxy.forwardsHeaders)
             continue;
         try {
-            const r = await vsHardTimeout(vsSafeFetch(proxy.url + encodeURIComponent(url), { headers: { 'Accept': 'application/json' } }, 9000), 9500, label + '-proxy(' + proxy.url + ')');
+            const r = await vsHardTimeout(vsSafeFetch(proxy.url + encodeURIComponent(url), { headers: proxy.forwardsHeaders ? hdrs : { 'Accept': 'application/json' } }, 9000), 9500, label + '-proxy(' + proxy.url + ')');
             if (r && r.ok) {
                 const txt = await r.text();
                 try {
@@ -44139,7 +44199,23 @@ function nxRun(sc,req){
     }
     window.addEventListener('message',onMsg);
     t0=setTimeout(function(){done([]);},20000);
-    fr.srcdoc='<!doctype html><html><head><meta charset="utf-8"></head><body><scr'+'ipt>'+NX_SANDBOX+'<\/scr'+'ipt></body></html>';
+    fr.srcdoc='<!doctype html><html><head><meta charset="utf-8"></head><body><scr'+'ipt>'+NX_SANDBOX+'<\/scr'+'ipt>
+<style id="umit-cs-category-focus-v9-css">
+/* TV Box: category focus is unmistakable; vertical D-pad order is categories first, close last. */
+#umitCs #csCategoryDrawer #csCats .cs-cat:focus,
+#umitCs #csCategoryDrawer #csCats .cs-cat:focus-visible,
+#umitCs #csCategoryDrawer #csCategoryClose:focus,
+#umitCs #csCategoryDrawer #csCategoryClose:focus-visible{
+  outline:4px solid #ffe15a!important;outline-offset:3px!important;
+  background:#39256f!important;color:#fff!important;
+  box-shadow:0 0 0 3px rgba(255,225,90,.28),0 4px 18px rgba(0,0,0,.42)!important;
+  position:relative!important;z-index:40!important;
+}
+#umitCs #csCategoryDrawer #csCats .cs-cat{
+  flex:0 0 auto!important;min-height:58px!important;
+}
+</style>
+</body></html>';
     document.body.appendChild(fr);
   });});
 }
@@ -46790,7 +46866,7 @@ function vis(e){if(!e||!e.isConnected)return false;var r=e.getBoundingClientRect
 function isLive(){try{return typeof mediaMode!=='undefined'&&mediaMode==='live';}catch(e){return false;}}
 function panelOpen(){var P=$('vodSettingsPanel');return !!(P&&P.classList.contains('open'));}
 function subOpen(){var s=$('vs-sub');return panelOpen()&&!!s&&s.style.display!=='none';}
-var ITEM='.vs-opt,.vs-lang-row,.vs-sub-file-row,.vs-sub-card,.vs-sub-actbtn,.vs-ep-row,.vs-ep-tab,.vs-sub-search-tabs button,.vs-fx-sl,button';
+var ITEM='.vs-opt,.vs-lang-row,.vs-sub-file-row,.vs-sub-card,.vs-sub-actbtn,.vs-ep-row,.vs-ep-tab,.vs-sub-search-tabs button,.vs-fx-sl,input:not([type=file]),select,button';
 function items(body){return [].filter.call(body.querySelectorAll(ITEM),vis);}
 var lastRow=null;
 document.addEventListener('focusin',function(e){var t=e.target,m=$('vs-main');if(m&&t&&t.classList&&t.classList.contains('vs-row')&&m.contains(t))lastRow=t;},true);
@@ -48068,7 +48144,7 @@ function fallback(){
  'use strict';
  if(window.__umitCsTvFocusV8)return;window.__umitCsTvFocusV8=1;
  var ROOT='umitCs',SEL={
-  cat:'#csCategoryClose,#csCats .cs-cat:not([hidden])',
+  cat:'#csCats .cs-cat:not([hidden]),#csCategoryClose',
   provider:'#csProviderClose,#csProvQ,#csProvSort button:not([disabled]),#csProvs .cs-chip:not([hidden]):not([disabled]),#csBadWrap button:not([disabled])'
  };
  function root(){return document.getElementById(ROOT);}
@@ -48146,4 +48222,16 @@ function fallback(){
 #umitCs #csCats .cs-cat{display:flex!important;flex:0 0 auto!important;width:100%!important;min-height:54px!important;justify-content:flex-start!important;text-align:left!important;}
 html.tv-device #umitCs .cs-provider-list,html.perf-lite #umitCs .cs-provider-list,html.umit-lowend #umitCs .cs-provider-list{display:flex!important;flex-direction:column!important;min-height:0!important;overflow-y:auto!important;}
 html.tv-device #umitCs .cs-provider-list .cs-chip,html.perf-lite #umitCs .cs-provider-list .cs-chip,html.umit-lowend #umitCs .cs-provider-list .cs-chip{width:100%!important;min-height:58px!important;flex:0 0 auto!important;}
+</style>
+
+
+<style id="umit-v13-subtitle-ui">
+#vodSettingsPanel .vs-sub-sect{padding:13px 18px 7px!important;color:var(--acc2,#fbbf24)!important;font-size:.76rem!important;font-weight:900!important;letter-spacing:.08em!important}
+#vodSettingsPanel .vs-sub-actionrow{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:8px!important;padding:10px 12px 14px!important}
+#vodSettingsPanel .vs-sub-actbtn{min-height:52px!important;display:flex!important;align-items:center!important;justify-content:flex-start!important;gap:9px!important;padding:10px 12px!important;border:1px solid var(--bord2)!important;border-radius:13px!important;background:color-mix(in srgb,var(--acc) 9%,var(--bg2))!important;color:var(--text)!important;font-weight:800!important;text-align:left!important;white-space:normal!important}
+#vodSettingsPanel .vs-sub-card{min-height:52px!important}
+#vodSettingsPanel .vs-sub-actbtn:focus,#vodSettingsPanel .vs-sub-actbtn:focus-visible,#vodSettingsPanel .vs-sub-file-row:focus,#vodSettingsPanel .vs-lang-row:focus,#vodSettingsPanel .vs-sub-card:focus{outline:3px solid var(--acc2,#fbbf24)!important;outline-offset:2px!important;background:linear-gradient(120deg,rgba(245,158,11,.32),rgba(124,58,237,.24))!important;border-color:var(--acc2,#fbbf24)!important;box-shadow:0 0 0 2px rgba(245,158,11,.22)!important;transform:scale(1.025)!important;z-index:4!important}
+#vodSettingsPanel #vs-sub-q{min-height:48px!important;font-size:1rem!important;border:1px solid var(--bord2)!important;outline:none!important}
+#vodSettingsPanel #vs-sub-q:focus{border:2px solid var(--acc2,#fbbf24)!important;box-shadow:0 0 0 3px rgba(245,158,11,.2)!important}
+html.tv-device #vodSettingsPanel .vs-sub-actionrow{grid-template-columns:repeat(2,minmax(0,1fr))!important}
 </style>
