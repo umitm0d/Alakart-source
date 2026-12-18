@@ -9761,7 +9761,7 @@ function splitEmbedVodFromChannels(chs) {
 }
 /* EPG kaynakları yalnızca güncelleme worker'ından gelir (/epg?i=N).
    Kaynak linkleri worker.js içindedir, HTML'de link tutulmaz. */
-window.UMIT_HTML_VER = '41.4';
+window.UMIT_HTML_VER = '41.6';
 window.umitHtmlVerText = function () { var v = String(window.UMIT_HTML_VER || ''); return /^__HTML/.test(v) ? 'dev' : 'v' + v; };
 const UMIT_EPGW_K = '';
 const __EWD = 'q8gZBEtRDHUWrd8IGBYeTjMFrowJWk8EUTEUsc9DEF0d';
@@ -17183,10 +17183,23 @@ function svSeriesModalInit(item, myToken) {
             }
         }
         (async () => {
-            if (item.m3uSeasons)
+            if (item.m3uSeasons && item.m3uSeasons.length)
                 return { seasons: item.m3uSeasons, info: {} };
+            /* Kaldığın yerden açılan Cloudstream/Nuvio dizilerinde Xtream nesnesi bulunmayabilir.
+               Daha önce bölüm ekranında elde edilen sezon/bölüm listesini yerel olarak kullan. */
+            try {
+                const __raw = localStorage.getItem('umit_series_eps_v1:' + String(item.id));
+                const __cached = __raw ? JSON.parse(__raw) : null;
+                if (__cached && Array.isArray(__cached.seasons) && __cached.seasons.length)
+                    return { seasons: __cached.seasons, info: {} };
+            } catch (_) {}
+            try {
+                const __ctx = window.__umitSeriesCtx;
+                if (__ctx && __ctx.series && String(__ctx.series.id) === String(item.id) && Array.isArray(__ctx.seasons) && __ctx.seasons.length)
+                    return { seasons: __ctx.seasons, info: {} };
+            } catch (_) {}
             if (!curXtream)
-                throw new Error('Bölüm bilgisi bu kaynak türü için desteklenmiyor');
+                throw new Error('Bu dizi için kayıtlı bölüm listesi bulunamadı. Diziyi sağlayıcıdan tekrar açıp bölüm listesini yükleyin.');
             return await xtFetchSeriesInfo(curXtream, item.id, (v, old) => {
                 if (!svCtx || myToken !== dmFetchToken || !openSeries)
                     return;
@@ -17389,7 +17402,15 @@ function svShowSeason(activeSeason) {
             });
             more.onclick = (ev) => { ev.stopPropagation(); const open = plotEl.classList.toggle('open'); more.classList.toggle('open', open); more.firstChild.nodeValue = open ? 'Daralt ' : 'Devamını Oku '; };
         }
-        card.onclick = () => { playEpisode(ep, series); closeDetailModal(); };
+        card.onclick = () => {
+            if (ep && ep.csData !== undefined && ep.csApi && ep.csCtx && ep.csEpisode) {
+                const ttl = (series.name || ep.csCtx.seriesName || 'Dizi') + ' · ' + (ep.season ? 'S' + ep.season + ' ' : '') + 'B' + ep.episode_num + (ep.title ? ' ' + ep.title : '');
+                playData(ep.csApi, ep.csData, ttl, ep.poster || series.poster || '', ep.csCtx, ep.csEpisode);
+            } else {
+                playEpisode(ep, series);
+            }
+            closeDetailModal();
+        };
         card.onkeydown = (ev) => {
             if (ev.target === card && (ev.key === 'Enter' || ev.key === ' ')) {
                 ev.preventDefault();
@@ -18325,6 +18346,25 @@ function umitRecLiveFs() {
     go();
     setTimeout(go, 450); /* setMediaMode/liste yüklemesi ekranı yeniden çizdiyse tekrar dene */
 }
+function umitCsRestoreRecentSeries(rec) {
+    try {
+        if (!rec || rec.kind !== 'ep' || !rec.seriesId || String(rec.seriesId).indexOf('cs-series:') !== 0) return null;
+        const raw = localStorage.getItem('umit_cs_series_cache_v1:' + String(rec.seriesId));
+        if (!raw) return null;
+        const c = JSON.parse(raw);
+        if (!c || !c.api || !Array.isArray(c.episodes) || !c.episodes.length) return null;
+        const ctx = { api: c.api, item: c.item || {}, seriesName: c.seriesName || rec.title || 'Dizi', seriesPoster: c.seriesPoster || rec.poster || '', episodes: c.episodes };
+        const seasonsMap = new Map();
+        c.episodes.forEach(function(x) {
+            const sn = Number(x.season) || 1, en = Number(x.episode) || 1;
+            const ep = { id: x.id, title: x.name || ('Bölüm ' + en), episode_num: en, season: sn, url: '', poster: x.poster || ctx.seriesPoster, csData: x.data, csApi: c.api, csCtx: ctx, csEpisode: x };
+            if (!seasonsMap.has(sn)) seasonsMap.set(sn, []);
+            seasonsMap.get(sn).push(ep);
+        });
+        const seasons = Array.from(seasonsMap.keys()).sort((a,b)=>a-b).map(sn=>({season:sn,episodes:seasonsMap.get(sn)}));
+        return { id: rec.seriesId, name: ctx.seriesName, poster: ctx.seriesPoster, m3uSeasons: seasons };
+    } catch (_) { return null; }
+}
 function umitRecPlayDirect(rec) {
     if (!rec)
         return false;
@@ -18380,6 +18420,10 @@ function umitRecPlayDirect(rec) {
 }
 function openRecentlyWatchedItem(rec, originCardEl) {
     if (rec && rec.kind === 'live' && umitRecPlayDirect(rec)) return;
+    if (rec && rec.kind === 'ep') {
+        const __csSeries = umitCsRestoreRecentSeries(rec);
+        if (__csSeries) { openDetailModal(__csSeries, false, originCardEl); return; }
+    }
     const isVod = rec.kind === 'vod';
     const findIn = (vods, sers) => umitRecFind(rec, vods, sers);
     const openIt = (item) => {
@@ -18387,9 +18431,13 @@ function openRecentlyWatchedItem(rec, originCardEl) {
             umitRecMigrate(rec, 'vod', item.id);
         else {
             try {
+                if ((!item.m3uSeasons || !item.m3uSeasons.length)) {
+                    const __raw = localStorage.getItem('umit_series_eps_v1:' + String(item.id));
+                    const __cache = __raw ? JSON.parse(__raw) : null;
+                    if (__cache && Array.isArray(__cache.seasons) && __cache.seasons.length) item.m3uSeasons = __cache.seasons;
+                }
                 const ep = item.m3uSeasons && umitRecFindEp(rec, item.m3uSeasons);
-                if (ep)
-                    umitRecMigrate(rec, 'ep', ep.id);
+                if (ep) umitRecMigrate(rec, 'ep', ep.id);
             }
             catch (e) { }
         }
@@ -19818,6 +19866,12 @@ function playEpisode(ep, series, skipResumePrompt) {
     curPlayItem = { kind: 'ep', id: ep.id, name: series.name + ' — ' + ep.episode_num + '. ' + ep.title, url: ep.url, poster: series.poster, seriesId: series.id, seriesName: series.name, seriesPoster: series.poster, season: Number(ep.season) || 1, episode: Number(ep.episode_num) || 1 };
     try {
         window.__umitSeriesCtx = umitCaptureSeriesCtx(series);
+        const __ctx = window.__umitSeriesCtx;
+        const __seasons = (__ctx && __ctx.seasons) || series.m3uSeasons || series.seasons || null;
+        if (Array.isArray(__seasons) && __seasons.length) {
+            const __cache = { series: { id: series.id, name: series.name || '', poster: series.poster || '' }, seasons: __seasons, at: Date.now() };
+            localStorage.setItem('umit_series_eps_v1:' + String(series.id), JSON.stringify(__cache));
+        }
     }
     catch (e) { }
     try {
@@ -44199,23 +44253,7 @@ function nxRun(sc,req){
     }
     window.addEventListener('message',onMsg);
     t0=setTimeout(function(){done([]);},20000);
-    fr.srcdoc='<!doctype html><html><head><meta charset="utf-8"></head><body><scr'+'ipt>'+NX_SANDBOX+'<\/scr'+'ipt>
-<style id="umit-cs-category-focus-v9-css">
-/* TV Box: category focus is unmistakable; vertical D-pad order is categories first, close last. */
-#umitCs #csCategoryDrawer #csCats .cs-cat:focus,
-#umitCs #csCategoryDrawer #csCats .cs-cat:focus-visible,
-#umitCs #csCategoryDrawer #csCategoryClose:focus,
-#umitCs #csCategoryDrawer #csCategoryClose:focus-visible{
-  outline:4px solid #ffe15a!important;outline-offset:3px!important;
-  background:#39256f!important;color:#fff!important;
-  box-shadow:0 0 0 3px rgba(255,225,90,.28),0 4px 18px rgba(0,0,0,.42)!important;
-  position:relative!important;z-index:40!important;
-}
-#umitCs #csCategoryDrawer #csCats .cs-cat{
-  flex:0 0 auto!important;min-height:58px!important;
-}
-</style>
-</body></html>';
+    fr.srcdoc='<!doctype html><html><head><meta charset="utf-8"></head><body><scr'+'ipt>'+NX_SANDBOX+'<\/scr'+'ipt></body></html>';
     document.body.appendChild(fr);
   });});
 }
@@ -44953,7 +44991,21 @@ function csBindCards(root_,items){root_.querySelectorAll('.cs-card').forEach(fun
 
 function viewProviders(){return {title:'ÜmitStream',draw:function(el){
   wait('Sağlayıcılar yükleniyor…');
-  loadSources().then(function(){return native('providers');}).then(function(all){
+  loadSources().then(function(){return new Promise(function(resolve,reject){
+    var started=Date.now();
+    function poll(){native('providerStatus').then(function(st){
+      var all=st&&Array.isArray(st.providers)?st.providers:[];
+      if(all.length||st.ready||Date.now()-started>10000){resolve({all:all,ready:!!(st&&st.ready)});return;}
+      setTimeout(poll,500);
+    },reject);}
+    poll();
+  });}).then(function(state){
+    var all=state.all||[];
+    if(!all.length&&!state.ready){
+      el.innerHTML='<div class="cs-msg">ÜmitStream sağlayıcıları hâlâ hazırlanıyor. Bir eklenti yüklemesi gecikmiş olabilir.</div><div style="text-align:center"><button class="cs-b pri" id="csProviderRetry" type="button">Tekrar dene</button></div>';
+      var retry=el.querySelector('#csProviderRetry');if(retry)retry.onclick=function(){render();};
+      return;
+    }
     srcNative(all);
     var list=all.filter(function(p){return !csIsBroken(p.name);}),bad=all.filter(function(p){return csIsBroken(p.name);}),badN=all.length-list.length;
     if(!list.length&&badN){el.innerHTML='<div class="cs-msg">Tüm sağlayıcılar çalışmayanlara alındı.</div><div style="text-align:center"><button class="cs-b pri" id="csGoBad" type="button">Çalışmayanlar ('+badN+')</button></div>';el.querySelector('#csGoBad').onclick=function(){push(viewBroken());};focusFirst();return;}
@@ -45202,9 +45254,25 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
       native('mainPage',{api:p.name,idx:-1,page:1}).then(function(d){if((d.sections||[]).length){csOk(p.name);homeCache[p.name]={data:d,at:Date.now()};}else verify();var keys=Object.keys(homeCache);if(keys.length>5)delete homeCache[keys[0]];paintHome(p,d,my);}).catch(function(e){verify();if(my===tok&&!cached)home.innerHTML='<div class="cs-msg">Ana sayfa yüklenemedi: '+esc(e.message)+'</div>';});
     }
     loadHome(cur);
+    // İlk ekran kısmi sağlayıcılarla hemen açılır; eklenti yüklemesi tamamlanınca
+    // sağlayıcı listesi bir kez tazelenir. Tek bir yavaş eklenti ekranı kilitlemez.
+    if(!state.ready){
+      var statusTry=0,initialCount=all.length;
+      (function waitForPluginBootstrap(){
+        if(!root.classList.contains('on')||!stack.length||stack[stack.length-1].title!=='ÜmitStream'||statusTry++>30)return;
+        setTimeout(function(){native('providerStatus').then(function(st){
+          var n=st&&st.providers&&st.providers.length||0;
+          if(st&&st.ready&&n!==initialCount){render();return;}
+          if(st&&!st.ready)waitForPluginBootstrap();
+        }).catch(function(){});},1000);
+      })();
+    }
     /* Çekmece listesini ilk açılışta değil, boşta kalınca hazırla: açılış anında takılma olmasın. */
     setTimeout(function(){if(window.requestIdleCallback)requestIdleCallback(fillProvs,{timeout:2500});else setTimeout(fillProvs,800);},500);
-  }).catch(function(e){msg(e.message);});
+  }).catch(function(e){
+    el.innerHTML='<div class="cs-msg">ÜmitStream açılamadı: '+esc(e&&e.message||e)+'</div><div style="text-align:center"><button class="cs-b pri" id="csProviderRetry" type="button">Yeniden dene</button></div>';
+    var retry=el.querySelector('#csProviderRetry');if(retry)retry.onclick=function(){render();};
+  });
 }};}
 
 /* ---------- ekran: bir kategorinin tüm içeriği (sayfalı) ---------- */
@@ -45446,6 +45514,13 @@ function csStartEpisode(link,title,poster,data,api,ctx,selected){
   var seasons=Object.keys(seasonMap).map(Number).sort(function(a,b){return a-b;}).map(function(sn){return {season:sn,episodes:seasonMap[sn]};});
   var series={id:seriesId,name:ctx.seriesName,poster:ctx.seriesPoster};
   window.__umitSeriesCtx={series:series,seasons:seasons};
+  /* Nuvio/Cloudstream: sakla ki Kaldığın yerden kartı açıldığında tüm sezonlar tekrar görünsün. */
+  try {
+    var __cacheEpisodes=(ctx.episodes||[]).map(function(e){
+      return {id:csVodProgressId(api,e.data,csEpisodeTitle(ctx.seriesName,e)),season:Number(e.season)||1,episode:Number(e.episode)||1,name:e.name||'',poster:e.poster||ctx.seriesPoster,data:e.data};
+    });
+    localStorage.setItem('umit_cs_series_cache_v1:'+seriesId,JSON.stringify({api:api,item:ctx.item||{},seriesName:ctx.seriesName,seriesPoster:ctx.seriesPoster,episodes:__cacheEpisodes,at:Date.now()}));
+  } catch(__cacheErr) { try{console.warn('Cloudstream bölüm listesi saklanamadı',__cacheErr);}catch(_){} }
   curPlayItem={kind:'ep',id:chosen.id,name:title,url:link.url,poster:poster||ctx.seriesPoster,seriesId:seriesId,seriesName:ctx.seriesName,seriesPoster:ctx.seriesPoster,season:chosen.season,episode:chosen.episode_num};
   openPlayerOverlay(title,poster||ctx.seriesPoster);loadVodStream(link.url);
   try{if(window.__umitCsResuming&&typeof getProgress==='function'&&typeof umitRestoreSavedPosition==='function'){var _rp=getProgress('ep',chosen.id);if(_rp&&_rp.time>5){vid._resumePending=true;var _tk=(vid._resumeSeekTok=(vid._resumeSeekTok||0)+1);umitRestoreSavedPosition('ep',chosen.id,{time:_rp.time,duration:+vid.duration||0},_tk);}}}catch(e){}
@@ -45488,11 +45563,7 @@ function open(){
   /* Önce arayüzü çiz; yerel kurulu eklenti sorgusu arka planda tamamlanır. */
   if(!stack.length){stack=[viewProviders()];render();}
   else render();
-  /* 40.6: ÜmitStream açıldığında kayıtlı repo kaynaklarından kurulu eklentilerin
-     sürümlerini sessizce denetle. Kontrol 20 dk önbellekli; indirme/yükleme arka planda. */
-  refreshInstalled().then(function(){
-    if(typeof csCheckInstalledUpdates==='function')return csCheckInstalledUpdates(false,false);
-  }).catch(function(){});
+  /* Repo güncelleme kontrolü açılış tıklamasından çıkarıldı; kullanıcı arayüzü önce açılır. */
 }
 function close(){root.classList.remove('on');}
 window.umitCsOpen=open;window.umitCsClose=close;
@@ -48234,4 +48305,19 @@ html.tv-device #umitCs .cs-provider-list .cs-chip,html.perf-lite #umitCs .cs-pro
 #vodSettingsPanel #vs-sub-q{min-height:48px!important;font-size:1rem!important;border:1px solid var(--bord2)!important;outline:none!important}
 #vodSettingsPanel #vs-sub-q:focus{border:2px solid var(--acc2,#fbbf24)!important;box-shadow:0 0 0 3px rgba(245,158,11,.2)!important}
 html.tv-device #vodSettingsPanel .vs-sub-actionrow{grid-template-columns:repeat(2,minmax(0,1fr))!important}
+</style>
+
+
+<style id="umit-cs-category-focus-v9-css">
+/* TV Box: category focus is unmistakable; vertical D-pad order is categories first, close last. */
+#umitCs #csCategoryDrawer #csCats .cs-cat:focus,
+#umitCs #csCategoryDrawer #csCats .cs-cat:focus-visible,
+#umitCs #csCategoryDrawer #csCategoryClose:focus,
+#umitCs #csCategoryDrawer #csCategoryClose:focus-visible{
+  outline:4px solid #ffe15a!important;outline-offset:3px!important;
+  background:#39256f!important;color:#fff!important;
+  box-shadow:0 0 0 3px rgba(255,225,90,.28),0 4px 18px rgba(0,0,0,.42)!important;
+  position:relative!important;z-index:40!important;
+}
+#umitCs #csCategoryDrawer #csCats .cs-cat{flex:0 0 auto!important;min-height:58px!important;}
 </style>
