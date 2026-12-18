@@ -31217,12 +31217,45 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         return;
       }
 
+      // [fix: "Şifremi unuttum'a basıyorum ama mail gelmiyor"]
+      // Kök nedenler: (1) Hesap Google ile açıldıysa şifre sağlayıcısı yoktur;
+      // Firebase bu durumda HATA VERMEDEN ve mail GÖNDERMEDEN başarılı döner.
+      // (2) Mail dili ayarlanmadığı için İngilizce/şüpheli görünüp spam'e düşüyordu.
+      // (3) Kullanıcı tekrar tekrar basıyordu; art arda istek Firebase'de
+      // kısıtlamaya (too-many-requests) takılıp maili tamamen engelliyordu.
+      const nowTs = Date.now();
+      const lastTs = window.__forumResetLastTs || 0;
+      if (nowTs - lastTs < 60000) {
+        const wait = Math.ceil((60000 - (nowTs - lastTs)) / 1000);
+        if (gateError) { gateError.textContent = 'Mail zaten gönderildi. Tekrar denemek için ' + wait + ' sn bekle ve spam/gereksiz klasörüne bak.'; gateError.style.display = 'block'; }
+        return;
+      }
+
       if (gateLoading) gateLoading.style.display = 'block';
       try {
+        try { firebaseAuth.languageCode = 'tr'; } catch (e) {}
+
+        // Hesap hangi yöntemle açılmış? (E-posta numaralandırma koruması açıksa boş döner.)
+        let methods = [];
+        try { methods = await firebaseAuth.fetchSignInMethodsForEmail(email); } catch (e) { methods = []; }
+        if (methods.length && !methods.includes('password')) {
+          if (gateError) {
+            gateError.style.color = '#ffb020';
+            gateError.textContent = methods.includes('google.com')
+              ? 'Bu hesap Google ile açılmış, şifresi yok. Şifre sıfırlamaya gerek yok: ana ekrandaki "Google ile Giriş" butonunu kullan.'
+              : 'Bu hesapta şifre tanımlı değil. Hesabı açtığın yöntemle (' + methods.join(', ') + ') giriş yap.';
+            gateError.style.display = 'block';
+          }
+          return;
+        }
+
+        window.__forumResetLastTs = Date.now();
         await firebaseAuth.sendPasswordResetEmail(email);
         if (gateError) {
           gateError.style.color = '#00ff88';
-          gateError.textContent = 'Sıfırlama linki e-postana gönderildi. Gelen kutunu (ve spam klasörünü) kontrol et.';
+          gateError.textContent = methods.length
+            ? 'Sıfırlama linki ' + email + ' adresine gönderildi (noreply@umitstore-4ed52.firebaseapp.com). Birkaç dakika sürebilir; Gelen Kutusu, Spam/Gereksiz ve Hotmail\'de "Diğer" sekmesine bak.'
+            : 'İstek alındı. Bu e-posta ile şifreli bir hesap varsa link birkaç dakika içinde gelir (noreply@umitstore-4ed52.firebaseapp.com). Gelmezse adresi doğru yazdığından ve hesabı Google ile açmadığından emin ol; Spam/Gereksiz klasörüne de bak.';
           gateError.style.display = 'block';
         }
       } catch (e) {
