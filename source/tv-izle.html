@@ -2195,6 +2195,7 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
     if (auto && vid && !vid.autoplay) { S.paused = true; S.pwr = false; B.pause(); }   // sayfa loadstart'ta autoplay'i kapattıysa (ön tampon vb.) beklet
     else if (auto) ev('play');
     pushRect(true);
+    nvAfterStart();
   }
   function stopNative() {
     if (!S.native) return;
@@ -2293,6 +2294,17 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
     } catch (e) {}
   }
   var lastGoodRect = null;
+  /* Arka plana gidip dönünce SurfaceView yeniden oluşur; yeni yayın (ör. "Kaldığın yerden devam et" kartı) ses verir ama
+     görüntü gelmezse yüzeyi tekrar bağla. needRecover: son arka plandan beri yüzey yenilenmedi. */
+  var needRecover = false;
+  function nvResync() { try { if (S.native && vid) { markActive(true); lastRect = ''; pushRect(true); } } catch (e) {} }
+  function nvAfterStart() {
+    [350, 900, 2000].forEach(function (t) { setTimeout(nvResync, t); });
+    if (needRecover) {
+      needRecover = false;
+      [700, 2200].forEach(function (t) { setTimeout(function () { try { if (S.native && typeof B.mainRecover === 'function') { nvResync(); B.mainRecover(); } } catch (e) {} }, t); });
+    }
+  }
   function sysPipActive() {
     try {
       return window.__umitInSysPip === true ||
@@ -2374,9 +2386,11 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) {
       /* PiP etkinse yüzeyi gizleme; PiP değilse arka planda yalnızca görünürlük kapatılır. */
+      needRecover = true;
       pushRect(true);
       return;
     }
+    [600, 1400, 3000].forEach(function (t) { setTimeout(nvResync, t); });   /* yüzey geç yeniden oluşabilir */
     /* Uygulamaya geri dönünce saydam katmanı ve SurfaceView alanını tekrar bağla. */
     try { if (S.native) markActive(true); } catch (e) {}
     lastRect = '';
@@ -45726,6 +45740,64 @@ window.vsPlayEpisodeFromQuickPanel=function(epId){
 (function(){var o=window.closeVodPlayer;if(typeof o!=='function')return;
   window.closeVodPlayer=function(){var r=o.apply(this,arguments);if(window.__umitCsReturn){window.__umitCsReturn=false;setTimeout(function(){root.classList.add('on');render();},80);}return r;};})();
 
+/* ---------- ÜmitStream açılınca "Kaldığın yerden devam et" penceresi ---------- */
+(function(){var st=document.createElement('style');st.id='umit-cs-resume-css';
+st.textContent='#umitCsRm{position:absolute;left:0;top:0;right:0;bottom:0;z-index:60;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(0,0,0,.66);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}'
++'#umitCsRm .rm{width:min(440px,100%);box-sizing:border-box;background:#1b1810;border:1px solid #6b5a22;border-radius:22px;padding:18px;box-shadow:0 24px 70px rgba(0,0,0,.7),0 0 0 1px rgba(212,177,58,.12) inset;color:#f3ead0;font-family:inherit}'
++'#umitCsRm .rm-h{font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#d4b13a;font-weight:700;margin:0 0 12px}'
++'#umitCsRm .rm-b{display:flex;gap:14px;align-items:stretch}'
++'#umitCsRm .rm-p{flex:0 0 86px;height:124px;border-radius:12px;background:#2a2415 center/cover no-repeat;border:1px solid rgba(212,177,58,.3)}'
++'#umitCsRm .rm-i{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:6px}'
++'#umitCsRm .rm-t{font-size:20px;font-weight:800;line-height:1.2;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}'
++'#umitCsRm .rm-s{font-size:14px;color:#cdbf94;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}'
++'#umitCsRm .rm-tr{height:6px;border-radius:6px;background:rgba(255,255,255,.12);overflow:hidden;margin-top:4px}'
++'#umitCsRm .rm-tr i{display:block;height:100%;background:#d4b13a;border-radius:6px}'
++'#umitCsRm .rm-n{font-size:13px;color:#cdbf94}'
++'#umitCsRm .rm-bt{display:flex;gap:10px;margin-top:16px}'
++'#umitCsRm .rm-bt button{flex:1;min-height:50px;border-radius:14px;border:1px solid #6b5a22;background:#2a2415;color:#f3ead0;font-size:16px;font-weight:700;font-family:inherit;cursor:pointer}'
++'#umitCsRm .rm-bt button.pri{background:#d4b13a;color:#1b1810;border-color:#d4b13a}'
++'#umitCsRm .rm-bt button:focus{outline:3px solid #ffb21c;outline-offset:2px}';
+document.head.appendChild(st);})();
+function csRmFmt(sec){sec=Math.max(0,Math.floor(+sec||0));var h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),x=sec%60;function p(n){return n<10?'0'+n:''+n;}return h?h+':'+p(m)+':'+p(x):m+':'+p(x);}
+function csRmClose(){var o=document.getElementById('umitCsRm');if(o&&o.parentNode)o.parentNode.removeChild(o);}
+function csResumeModal(){
+  csRmClose();
+  if(window.__umitCsResuming||opening)return;
+  var lc=null;try{lc=JSON.parse(localStorage.getItem('umittv_lastcs')||'null');}catch(e){}
+  if(!lc||!lc.api||!lc.data||!lc.id)return;
+  if(Date.now()-(lc.at||0)>60*864e5)return;
+  var pr=null;try{pr=getProgress(lc.kind==='ep'?'ep':'vod',lc.id);}catch(e){}
+  if(!pr||!(pr.time>=5))return;
+  var isEp=lc.kind==='ep'&&lc.ctx&&lc.sel,dur=pr.duration||0;
+  var title=isEp?(lc.ctx.seriesName||lc.title):lc.title;
+  var sub='';
+  if(isEp){var sn=Number(lc.sel.season)||0,en=Number(lc.sel.episode)||0;sub=(sn&&en?'S'+sn+' · B'+en:(en?'Bölüm '+en:''))+(lc.sel.name?(sn||en?' · ':'')+lc.sel.name:'');}
+  else sub='Film';
+  var pct=dur?Math.max(2,Math.min(99,Math.round(pr.time/dur*100))):6;
+  var o=document.createElement('div');o.id='umitCsRm';o.setAttribute('role','dialog');o.setAttribute('aria-label','Kaldığın yerden devam et');
+  var box=document.createElement('div');box.className='rm';
+  var h=document.createElement('div');h.className='rm-h';h.textContent='Kaldığın yerden devam et';
+  var b=document.createElement('div');b.className='rm-b';
+  var p=document.createElement('div');p.className='rm-p';if(lc.poster){try{p.style.backgroundImage='url("'+String(lc.poster).replace(/"/g,'%22')+'")';}catch(e){}}
+  var i=document.createElement('div');i.className='rm-i';
+  var t=document.createElement('div');t.className='rm-t';t.textContent=title||'';
+  var s2=document.createElement('div');s2.className='rm-s';s2.textContent=sub;
+  var tr=document.createElement('div');tr.className='rm-tr';var bar=document.createElement('i');bar.style.width=pct+'%';tr.appendChild(bar);
+  var n=document.createElement('div');n.className='rm-n';n.textContent=csRmFmt(pr.time)+(dur?' / '+csRmFmt(dur):'')+' izlendi';
+  i.appendChild(t);if(sub)i.appendChild(s2);i.appendChild(tr);i.appendChild(n);b.appendChild(p);b.appendChild(i);
+  var bt=document.createElement('div');bt.className='rm-bt';
+  var go=document.createElement('button');go.type='button';go.className='pri';go.textContent='Devam et';
+  var no=document.createElement('button');no.type='button';no.textContent='Kapat';
+  go.onclick=function(){csRmClose();try{window.umitCsResumeNow(lc);}catch(e){}};
+  no.onclick=csRmClose;
+  bt.appendChild(go);bt.appendChild(no);
+  box.appendChild(h);box.appendChild(b);box.appendChild(bt);o.appendChild(box);
+  o.addEventListener('click',function(ev){if(ev.target===o)csRmClose();});
+  o.addEventListener('keydown',function(ev){var k=ev.key;if(k==='Escape'||k==='Backspace'||k==='GoBack'){ev.preventDefault();ev.stopPropagation();csRmClose();}
+    else if(k==='ArrowLeft'||k==='ArrowRight'){ev.preventDefault();(document.activeElement===go?no:go).focus();}});
+  root.appendChild(o);
+  setTimeout(function(){try{go.focus({preventScroll:true});}catch(e){}},60);
+}
 /* ---------- açma / kapama / geri ---------- */
 var opening=false;
 function open(){
@@ -45762,8 +45834,9 @@ function open(){
     }
   }
   /* Repo güncelleme kontrolü açılış tıklamasından çıkarıldı; kullanıcı arayüzü önce açılır. */
+  setTimeout(function(){try{csResumeModal();}catch(e){}},250);
 }
-function close(){root.classList.remove('on');}
+function close(){csRmClose();root.classList.remove('on');}
 window.umitCsOpen=open;window.umitCsClose=close;
 document.getElementById('csClose').onclick=close;
 function closeProviderDrawer(){var d=root.querySelector('.cs-provider-drawer.on');if(!d)return false;d.classList.remove('on');var shade=root.querySelector('.cs-drawer-shade.on');if(shade)shade.classList.remove('on');d.setAttribute('aria-hidden','true');var t=root.querySelector('#csProviderToggle');if(t){t.setAttribute('aria-expanded','false');try{t.focus();}catch(e){}}return true;}
