@@ -7845,6 +7845,7 @@ function progKey(kind, id) { return kind + ':' + id; }
 function saveProgress(kind, id, time, duration, extra) {
     if (!id || !time || time < 5)
         return;
+    try { if (window.__umitPrefNote) window.__umitPrefNote(); } catch (_) { }
     if (duration && time > duration * 0.95) {
         delete watchProgress[progKey(kind, id)];
         saveProgressStore();
@@ -45641,6 +45642,8 @@ function umitPickNext(S){var t=S.tried||{},m=S.st||{},i,u,g=umitPrefSigs(S);
   for(i=0;i<S.links.length;i++){u=S.links[i].url;if(!t[u]&&m[u]!==false)return i;}
   for(i=0;i<S.links.length;i++){u=S.links[i].url;if(!t[u])return i;}
   return -1;}
+/* Kaynak tercihini yalnızca <video> olayları değil, ilerleme kaydı (native ExoPlayer dahil) da tetikler. */
+window.__umitPrefNote=function(){try{var S=srcCur();if(S&&S.cur&&S.pkeys&&S.__saved!==S.cur){S.__saved=S.cur;var cl=S.links.filter(function(x){return x.url===S.cur;})[0];umitPrefSave(S.pkeys,umitSrcSig(cl));}}catch(e){}};
 /* Açılmayan kaynakta otomatik olarak sıradakine geç (yalnızca oynatma hiç başlamadan) */
 (function(){var v=document.getElementById('vid');if(!v)return;var lastAuto=0,stallT=null;
   /* Kaynak 10 sn içinde oynamaya başlamazsa sıradakini dene */
@@ -45685,29 +45688,45 @@ function csContResolve(r){
       if(hit){sel=hit;p=best.q;}
     }
   }
-  if(!p||!(p.time>=5))return null;
-  return {r:r,sel:sel,p:p,key:csContKeyOf(r)};
+  if(p&&p.time>=5)return {r:r,sel:sel,p:p,key:csContKeyOf(r),next:false};
+  /* İlerleme silindiyse (bölüm bitti): izlendi işaretli son bölümden sonrakini öner. */
+  if(r.kind==='ep'&&r.ctx){
+    var eps2=r.ctx.episodes||[],wm=epFlagMap('w'),last=-1;
+    for(var j=0;j<eps2.length;j++){var v=wm[csVodProgressId(r.api,eps2[j].data,csEpisodeTitle(r.ctx.seriesName,eps2[j]))];if(v&&!v.del)last=j;}
+    if(last>=0&&last+1<eps2.length)return {r:r,sel:eps2[last+1],p:null,key:csContKeyOf(r),next:true};
+  }
+  return null;
 }
 function csContFmt(sec){sec=Math.max(0,Math.floor(sec||0));var h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;return (h?h+':'+(m<10?'0':''):'')+m+':'+(s<10?'0':'')+s;}
 function csContCardHtml(x,i){
   var r=x.r,p=x.p,sel=x.sel,isEp=r.kind==='ep'&&sel;
   var name=isEp?(r.name||r.title):(r.name||r.title),poster=(isEp&&(sel.poster||r.sPoster))||r.poster||'';
-  var pct=p.duration>0?Math.max(2,Math.min(98,Math.round(p.time/p.duration*100))):0;
+  var pct=p&&p.duration>0?Math.max(2,Math.min(98,Math.round(p.time/p.duration*100))):0;
   var sub=isEp?((sel.season?'S'+sel.season+' ':'')+(sel.episode!=null?'B'+sel.episode:'')):'Film';
-  var left=p.duration>0?Math.max(1,Math.round((p.duration-p.time)/60))+' dk kaldı':csContFmt(p.time)+' izlendi';
+  var left=x.next?'Sıradaki bölüm':(p.duration>0?Math.max(1,Math.round((p.duration-p.time)/60))+' dk kaldı':csContFmt(p.time)+' izlendi');
   return '<div class="cs-card cs-cont-card" tabindex="0" data-i="'+i+'">'+
     (poster?'<img loading="lazy" decoding="async" src="'+esc(poster)+'" onerror="this.style.visibility=\'hidden\'" alt="">':'<img alt="" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">')+
     '<div class="cs-pb"><i style="width:'+pct+'%"></i></div>'+
     '<div class="cs-n">'+esc(name)+'</div><div class="cs-s">'+esc(sub)+(sub?' · ':'')+esc(left)+'</div></div>';
 }
+function csContSeed(){
+  /* Daha önce izlenen son içeriği (umittv_lastcs) devam listesine bir kez aktar. */
+  try{
+    if(localStorage.getItem('umitCsContSeeded')==='1')return;
+    localStorage.setItem('umitCsContSeeded','1');
+    var r=JSON.parse(localStorage.getItem('umittv_lastcs')||'null');
+    if(r&&r.api&&r.data!==undefined&&r.id&&!csContList().length)csContPush(r);
+  }catch(_){}
+}
 function csContRender(box){
   if(!box)return;
+  csContSeed();
   if(!document.getElementById('umit-cs-cont-css')){var st=document.createElement('style');st.id='umit-cs-cont-css';
     st.textContent='#umitCs .cs-cont-card .cs-pb{height:4px;background:rgba(255,255,255,.2);flex:0 0 4px}#umitCs .cs-cont-card .cs-pb>i{display:block;height:100%;background:var(--acc3,#ffb020);border-radius:0 3px 3px 0}#umitCs .cs-cont-sec .cs-sh span:before{content:"";display:inline-block;width:4px;height:1em;margin-right:8px;vertical-align:-2px;border-radius:3px;background:var(--acc3,#ffb020)}#umitCs .cs-cont-card .cs-s{white-space:normal;line-height:1.25}';
     (document.head||document.documentElement).appendChild(st);}
   var items=[];csContList().forEach(function(r){var x=csContResolve(r);if(x)items.push(x);});
   items=items.slice(0,12);
-  var sig=items.map(function(x){return x.key+':'+(x.sel?csStableDataKey(x.sel.data):'')+':'+Math.round(x.p.time/10);}).join('|');
+  var sig=items.map(function(x){return x.key+':'+(x.sel?csStableDataKey(x.sel.data):'')+':'+(x.p?Math.round(x.p.time/10):'n');}).join('|');
   if(box.__sig===sig)return;box.__sig=sig;
   var ae=document.activeElement,fi=(ae&&box.contains(ae))?Array.prototype.indexOf.call(box.querySelectorAll('.cs-card'),ae):-1;
   if(!items.length){box.innerHTML='';return;}
