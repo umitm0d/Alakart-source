@@ -42777,7 +42777,9 @@ function hash(s){var h=5381;s=String(s);for(var i=0;i<s.length;i++)h=((h<<5)+h+s
 function vidEl(){return document.getElementById('vid');}
 function nowItem(){try{var v=vidEl();
  if(typeof mediaMode!=='undefined'&&mediaMode!=='live'&&typeof curPlayItem!=='undefined'&&curPlayItem&&curPlayItem.url)
-  return{k:curPlayItem.kind==='ep'?'ep':'vod',id:curPlayItem.id,n:curPlayItem.name,u:curPlayItem.url,p:curPlayItem.poster||'',t:Math.floor(v&&v.currentTime||0),d:Math.floor(v&&isFinite(v.duration)?v.duration:0)};
+  {var __k=curPlayItem.kind==='ep'?'ep':'vod',__t=Math.floor(v&&v.currentTime||0),__d=Math.floor(v&&isFinite(v.duration)?v.duration:0);
+   if(!__t){try{var __p=getProgress(__k,curPlayItem.id);if(__p&&__p.time>0){__t=Math.floor(__p.time);if(!__d)__d=Math.floor(__p.duration||0);}}catch(e){}}
+   return{k:__k,id:curPlayItem.id,n:curPlayItem.name,u:curPlayItem.url,p:curPlayItem.poster||'',t:__t,d:__d};}
  if(typeof curIdx!=='undefined'&&curIdx>=0&&typeof channels!=='undefined'&&channels[curIdx]){var c=channels[curIdx];return{k:'live',id:'',n:c.name,u:c.url,p:'',t:0,d:0};}
 }catch(e){}return null;}
 function playingNow(){var v=vidEl();return!!(v&&!v.paused&&!v.ended&&nowItem());}
@@ -42792,10 +42794,20 @@ function latestOther(data){if(!data||typeof data!=='object')return null;var best
  Object.keys(data).forEach(function(k){if(k.indexOf('umittv_')!==0)return;var r=decodeRec(data[k],k);if(!r||r.dev===me)return;if(!best||Number(r.at)>Number(best.at))best=r;});
  if(!best){var legacy=decodeRec(data.umittv_handoff,'umittv_handoff');if(legacy&&legacy.dev!==me)best=legacy;}
  return best;}
+var csSentFor='';
+function csPayload(it){try{var o=JSON.parse(g('umittv_lastcs')||'null');if(!o||!o.api||String(o.id)!==String(it.id))return null;
+ if(o.ctx&&o.ctx.episodes&&o.sel){var eps=o.ctx.episodes,sk=JSON.stringify(o.sel.data),ix=eps.findIndex(function(e){return JSON.stringify(e.data)===sk;});if(ix<0)ix=0;var c2={},k;for(k in o.ctx)if(Object.prototype.hasOwnProperty.call(o.ctx,k))c2[k]=o.ctx[k];c2.episodes=eps.slice(Math.max(0,ix-2),ix+40);o.ctx=c2;}
+ var st=JSON.stringify(o);if(st.length>200000){if(o.ctx)o.ctx.episodes=o.sel?[o.sel]:[];st=JSON.stringify(o);}
+ return st.length>250000?null:st;}catch(e){return null;}}
+function csPath(dev){return 'tvStorage/umitcs_'+String(dev).replace(/[^a-zA-Z0-9_-]/g,'');}
 function put(it,push,from){if(!code()||!it||!it.u)return Promise.resolve(false);
- var key=it.k+'|'+it.u;if(key!==sessKey){sessKey=key;sess=Date.now();}
- var rec={dev:me,lbl:lbl(),k:it.k,id:it.id||'',n:String(it.n||'').slice(0,200),u:String(it.u).slice(0,1500),p:/^https?:\/\//i.test(it.p||'')?String(it.p).slice(0,600):'',t:it.t||0,d:it.d||0,s:sess,push:push?1:0,from:from||'',at:Date.now()};
- return api('PUT',JSON.stringify(rec),devicePath()).then(function(){return true;}).catch(function(e){try{console.warn('[Cihazlar arası devam] Gönderme hatası:',e&&e.message||e);}catch(_){}return false;});}
+ var key=it.k+'|'+it.u;if(key!==sessKey){sessKey=key;sess=Date.now();csSentFor='';}
+ var csP=Promise.resolve(csSentFor===key);
+ if(it.k!=='live'&&csSentFor!==key){var cp=csPayload(it);if(cp)csP=api('PUT',cp,csPath(me)).then(function(){csSentFor=key;return true;}).catch(function(){return false;});}
+ return csP.then(function(hasCs){
+ var rec={dev:me,lbl:lbl(),k:it.k,id:it.id||'',n:String(it.n||'').slice(0,200),u:String(it.u).slice(0,1500),p:/^https?:\/\//i.test(it.p||'')?String(it.p).slice(0,600):'',t:it.t||0,d:it.d||0,s:sess,push:push?1:0,from:from||'',at:Date.now(),cs:hasCs?1:0};
+ return api('PUT',JSON.stringify(rec),devicePath()).then(function(){return true;});})
+ .catch(function(e){try{console.warn('[Cihazlar arası devam] Gönderme hatası:',e&&e.message||e);}catch(_){}return false;});}
 function getRec(){if(!code())return Promise.resolve(null);
  return api('GET',undefined,'tvStorage').then(function(v){return latestOther(v);}).catch(function(e){try{console.warn('[Cihazlar arası devam] Okuma hatası:',e&&e.message||e);}catch(_){}return undefined;});}
 function sig(r){return r.dev+'|'+r.u+'|'+r.s+(r.push?'|p'+r.at:'');}
@@ -42846,17 +42858,29 @@ document.addEventListener('visibilitychange',function(){if(document.hidden)stopS
 window.addEventListener('focus',function(){startStream();setTimeout(poll,500);});
 
 /* ---- devam et ---- */
-function seekTo(t){if(!(t>5))return;var v=vidEl();if(!v)return;var n=0,iv=setInterval(function(){n++;
+function seekTo(t,mx){if(!(t>5))return;var v=vidEl();if(!v)return;var n=0,iv=setInterval(function(){n++;
  try{if(v.readyState>=1&&isFinite(v.duration)&&v.duration>0){var tg=Math.min(t,v.duration-3);if(Math.abs(v.currentTime-tg)>4)v.currentTime=tg;else if(n>=3&&v.readyState>=3){clearInterval(iv);}}}catch(e){}
- if(n>45)clearInterval(iv);},700);}
+ if(n>(mx||45))clearInterval(iv);},700);}
 function apply(r){sv(K_SEEN,sig(r));
  try{if(r.k==='live'){var i=-1;if(typeof channels!=='undefined'&&channels){i=channels.findIndex(function(c){return c.url===r.u;});if(i<0)i=channels.findIndex(function(c){return c.name===r.n;});}
    if(i>=0&&typeof playIdx==='function')playIdx(i);else if(typeof streamLoad==='function')streamLoad(r.u);
    say((LOC[r.lbl]||'Diğer cihazda')+' izlenen yayın açılıyor');setTimeout(function(){var it=nowItem();if(it)put(it,false,r.dev);},4000);return;}
-  var item={id:'ho:'+hash(r.u),name:r.n,url:r.u,poster:r.p||''};
-  if(typeof playVod==='function')playVod(item,true);else if(typeof streamLoad==='function')streamLoad(r.u);
-  seekTo(r.t);say(r.t>30?fmt(r.t)+' noktasından devam ediliyor':'Açılıyor');
-  setTimeout(function(){var it=nowItem();if(it)put(it,false,r.dev);},6000);
+  function plain(){try{var item={id:'ho:'+hash(r.u),name:r.n,url:r.u,poster:r.p||''};
+   if(typeof playVod==='function')playVod(item,true);else if(typeof streamLoad==='function')streamLoad(r.u);
+   seekTo(r.t);say(r.t>30?fmt(r.t)+' noktasından devam ediliyor':'Açılıyor');
+   setTimeout(function(){var it=nowItem();if(it)put(it,false,r.dev);},6000);}catch(e){say('Açılamadı','err');}}
+  if(r.cs){
+   api('GET',undefined,csPath(r.dev)).then(function(v){var c=null;try{c=typeof v==='string'?JSON.parse(v):v;}catch(e){}
+    if(!(c&&c.api))return plain();
+    var n=0;(function wait(){if(typeof window.umitCsResumeNow==='function'){
+      try{if(r.t>5&&typeof saveProgress==='function')saveProgress(c.kind==='ep'?'ep':'vod',c.id,r.t,r.d||0,{name:r.n,poster:r.p||''});}catch(e){}
+      window.__umitCsReturn=false;window.umitCsResumeNow(c);seekTo(r.t,170);
+      say(r.t>30?fmt(r.t)+' noktasından devam ediliyor':'Açılıyor');
+      setTimeout(function(){var it=nowItem();if(it)put(it,false,r.dev);},9000);
+     }else if(++n<12)setTimeout(wait,500);else plain();})();
+   }).catch(plain);
+   return;}
+  plain();
  }catch(e){say('Açılamadı','err');}}
 
 /* ---- modal ---- */
