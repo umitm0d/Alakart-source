@@ -6,15 +6,19 @@
  var ua=navigator.userAgent||'',android=/Android/i.test(ua);
  var tv=/Android TV|GoogleTV|AFT[A-Z0-9]*|BRAVIA|MiTV|H96|X96|MXQ|T95|Matrix|Hiremco|Allwinner|sunxi|TV Box|TVBox/i.test(ua)||(android&&!/Mobile/i.test(ua));
  if(tv){var d=document.documentElement;d.classList.add('umit-perf-v2','umit-lite','perf-lite','umit-lowend','umit-vidlean');window.__umitPerfProfile='tvbox';}
- /* Keep a tiny local ring-buffer of fatal JS errors for support diagnostics; never intercept or suppress errors. */
- function log(kind,msg){try{var a=JSON.parse(localStorage.getItem('umit_v44_diag')||'[]');a.push({t:Date.now(),k:kind,m:String(msg||'').slice(0,240)});if(a.length>24)a=a.slice(-24);localStorage.setItem('umit_v44_diag',JSON.stringify(a));}catch(e){}}
+ /* Diagnostics stay in memory during playback. localStorage is written once on pagehide,
+    not synchronously from every PerformanceObserver callback. */
+ var ring=[],longCount=0,flushed=false;
+ function log(kind,msg){try{ring.push({t:Date.now(),k:kind,m:String(msg||'').slice(0,240)});if(ring.length>24)ring.shift();}catch(e){}}
+ function flush(){if(flushed||!ring.length)return;flushed=true;try{var old=JSON.parse(localStorage.getItem('umit_v44_diag')||'[]');if(!Array.isArray(old))old=[];var all=old.concat(ring);if(all.length>24)all=all.slice(-24);localStorage.setItem('umit_v44_diag',JSON.stringify(all));}catch(e){}}
  window.addEventListener('error',function(e){log('error',(e.message||'')+' '+(e.filename||'')+':'+(e.lineno||0));},true);
  window.addEventListener('unhandledrejection',function(e){log('rejection',e.reason&&e.reason.message||e.reason||'unknown');});
- window.addEventListener('pagehide',function(){log('pagehide','persisted='+!!(event&&event.persisted));});
- if(window.PerformanceObserver){try{var po=new PerformanceObserver(function(list){list.getEntries().forEach(function(x){if(x.duration>180)log('longtask',Math.round(x.duration)+'ms');});});po.observe({entryTypes:['longtask']});}catch(e){}}
+ window.addEventListener('pagehide',function(e){log('pagehide','persisted='+!!(e&&e.persisted));flush();},{capture:true});
+ window.addEventListener('visibilitychange',function(){if(document.visibilityState==='hidden')flush();},{passive:true});
+ if(window.PerformanceObserver){try{var po=new PerformanceObserver(function(list){list.getEntries().forEach(function(x){if(x.duration>180&&longCount++<12)log('longtask',Math.round(x.duration)+'ms');});});po.observe({entryTypes:['longtask']});}catch(e){}}
 }catch(e){}})();</script>
 
-<!-- ÜmitTV TV Box performance pass v44: low-cost rendering + lazy image policy -->
+<!-- ÜmitTV TV Box performance pass v44.1: low-cost rendering + lazy image policy -->
 <script id="umit-tvbox-performance-v44">(function(){'use strict';try{
  if(window.__umitPerfV44)return;window.__umitPerfV44=1;
  var d=document.documentElement,ua=navigator.userAgent||'',android=/Android/i.test(ua);
@@ -46356,8 +46360,9 @@ function init(){['ov','ovnm','ovpr','chbadge','ct-epg-title','ct-epg-desc','ct-n
 init();document.addEventListener('DOMContentLoaded',init);window.addEventListener('load',init);setTimeout(init,1500);setTimeout(init,5000);
 })();</script>
 <script id="umit-defer-loader">(function(){try{
-/* V44: defer one feature module per idle slice. Never flush the entire 650KB queue on the first remote key. */
-var Q=[].slice.call(document.querySelectorAll('script[type="text/umit-defer"]')),started=false,scheduled=false,restore=null,finished=false;
+/* V44.1: run one deferred feature module only in a genuinely quiet slice.
+   Recent remote input and pending WebView input always take priority over background setup. */
+var Q=[].slice.call(document.querySelectorAll('script[type="text/umit-defer"]')),started=false,scheduled=false,restore=null,finished=false,lastInputAt=0;
 if(!Q.length)return;
 function shim(){var wa=window.addEventListener,da=document.addEventListener;
 window.addEventListener=function(t,f,o){if(t==='load'&&document.readyState==='complete'&&typeof f==='function'){setTimeout(function(){try{f.call(window,new Event('load'));}catch(e){}},0);return;}return wa.apply(this,arguments);};
@@ -46365,27 +46370,25 @@ document.addEventListener=function(t,f,o){if(t==='DOMContentLoaded'&&document.re
 return function(){window.addEventListener=wa;document.addEventListener=da;};}
 function exec(s){try{var n=document.createElement('script');n.text=s.text;(document.head||document.documentElement).appendChild(n);if(n.parentNode)n.parentNode.removeChild(n);}catch(e){try{console.warn('[ÜmitTV] deferred module error',e);}catch(_){}}}
 function finish(){if(finished)return;finished=true;try{if(restore)restore();}catch(e){}window.__umitDeferDone=true;try{window.dispatchEvent(new Event('umit-defer-done'));}catch(e){}}
-function step(){
- scheduled=false;
- if(!Q.length){finish();return;}
- /* A single module per slice keeps TV-box input and video compositing responsive. */
+function inputPending(){try{return !!(navigator.scheduling&&navigator.scheduling.isInputPending&&navigator.scheduling.isInputPending({includeContinuous:true}));}catch(e){return false;}}
+function step(deadline){
+ scheduled=false;if(!Q.length){finish();return;}
+ var now=Date.now();
+ if((now-lastInputAt)<260||inputPending()) {schedule(180);return;}
+ /* Avoid starting another parser task when the idle budget is already exhausted. */
+ if(deadline&&typeof deadline.timeRemaining==='function'&&deadline.timeRemaining()<5&&!deadline.didTimeout){schedule(120);return;}
  var s=Q.shift();exec(s);
- if(Q.length)schedule();else finish();
+ if(Q.length)schedule(80);else finish();
 }
-function schedule(){
- if(scheduled||finished)return;scheduled=true;
- if(window.requestIdleCallback)window.requestIdleCallback(step,{timeout:900});
- else setTimeout(step,90);
-}
-function run(){if(started)return;started=true;restore=shim();schedule();}
-window.umitDeferFlush=function(){run();};
-['keydown','pointerdown','touchstart','mousedown'].forEach(function(e){
- window.addEventListener(e,function(){run();},{capture:true,passive:true,once:true});
-});
-var v=document.getElementById('vid');
-if(v)v.addEventListener('playing',function(){setTimeout(run,1200);},{once:true});
-function arm(){setTimeout(run,4500);}
-if(document.readyState==='complete')arm();else window.addEventListener('load',arm,{once:true});
+function schedule(delay){if(scheduled||finished)return;scheduled=true;
+ var later=function(){if(window.requestIdleCallback)window.requestIdleCallback(step,{timeout:2500});else setTimeout(function(){step(null);},Math.max(100,delay||180));};
+ if(delay)setTimeout(later,delay);else later();}
+function markInput(){lastInputAt=Date.now();if(!started)run();}
+function run(){if(started)return;started=true;restore=shim();schedule(120);}
+window.umitDeferFlush=function(){/* Explicit flush is still input-aware; it never bypasses the safety gate. */run();};
+['keydown','pointerdown','touchstart','mousedown'].forEach(function(e){window.addEventListener(e,markInput,{capture:true,passive:true});});
+var v=document.getElementById('vid');if(v)v.addEventListener('playing',function(){setTimeout(run,1800);},{once:true});
+function arm(){setTimeout(run,5500);}if(document.readyState==='complete')arm();else window.addEventListener('load',arm,{once:true});
 }catch(e){}})();</script>
 
 <!-- 38.10: Keşif sekmesi özgün #mmtabs konumunda bırakıldı; taşıma/yeniden sıralama kaldırıldı. -->
