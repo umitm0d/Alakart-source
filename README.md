@@ -40,3 +40,12 @@ satırları hangi kategoride kaç kayıt geldiğini gösterir.
 
 Bu toplayıcı kilitli/reklam karşılığı kaynakların erişim kontrolünü atlatmaz; yalnızca normal şekilde
 erişilebilir kaynakları dışa aktarır. Kaynak erişim izni olan hesap/kanallarla kullan.
+
+
+## ÜmitTV Ezan ve Kur'an-ı Kerim modülü
+
+`source/tv-izle.html` içindeki ÜmitTV menüsüne Ezan & Kur'an girişi eklenmiştir.
+Modülün web kaynakları `source/ezan-kuran/` altında tutulur. Pages deploy iş akışı
+`source` içeriğini yayın köküne kopyalıyorsa uygulama `./ezan-kuran/mobile/index.html`
+adresinden açılır. HTML dosyası ve `ezan-kuran/` klasörü aynı yayın kökünde kalmalıdır.
+Android TV kumandası için yön tuşu odağı, OK seçimi ve Geri dönüşü eklenmiştir.
