@@ -46257,12 +46257,14 @@ var csHeroMeta={};
 function csHeroInfo(it){
   var m=String(it.url).match(/^tmdb:(movie|tv):(\d+)$/),tv=it.type==='TvSeries';
   if(!m)return Promise.resolve({genre:it.genre,dur:it.runtime,logo:it.logo,cert:'',status:''});
-  if(!csHeroMeta[it.url])csHeroMeta[it.url]=nxTmdb(m[1]+'/'+m[2]+'?append_to_response=images,'+(tv?'content_ratings':'release_dates'),'').then(function(d){
+  if(!csHeroMeta[it.url])csHeroMeta[it.url]=nxTmdb(m[1]+'/'+m[2]+'?append_to_response=images,videos,'+(tv?'content_ratings':'release_dates'),'&include_video_language=tr,en,null&include_image_language=tr,en,null').then(function(d){
     var logos=(d.images&&d.images.logos)||[],lg=logos.filter(function(x){return x.iso_639_1==='tr';})[0]||logos.filter(function(x){return x.iso_639_1==='en';})[0]||logos.filter(function(x){return x.iso_639_1===d.original_language;})[0]||logos[0];
     var rs=((tv?d.content_ratings:d.release_dates)||{}).results||[],cert='';
     ['TR','US'].forEach(function(c){if(cert)return;rs.filter(function(x){return x.iso_3166_1===c;}).forEach(function(x){if(tv)cert=cert||x.rating;else(x.release_dates||[]).forEach(function(y){cert=cert||y.certification;});});});
     var min=tv?((d.episode_run_time||[])[0]||(d.last_episode_to_air&&d.last_episode_to_air.runtime)):d.runtime;
-    return {genre:((d.genres||[])[0]||{}).name||'',dur:min?(min>=60?Math.floor(min/60)+' sa '+(min%60?min%60+' dk':''):min+' dk'):'',logo:lg?'https://image.tmdb.org/t/p/w500'+lg.file_path:'',cert:cert,
+    var sc=function(v){return (v.iso_639_1==='tr'?8:0)+(v.type==='Trailer'?4:2)+(v.official?1:0);};
+    var vs=((d.videos||{}).results||[]).filter(function(v){return v.site==='YouTube'&&/Trailer|Teaser|Clip/.test(v.type);}).sort(function(a,b){return sc(b)-sc(a);});
+    return {key:vs.length?vs[0].key:'',genres:(d.genres||[]).slice(0,2).map(function(g){return g.name;}).join(' • '),genre:((d.genres||[])[0]||{}).name||'',dur:min?(min>=60?Math.floor(min/60)+' sa '+(min%60?min%60+' dk':''):min+' dk'):'',logo:lg?'https://image.tmdb.org/t/p/w500'+lg.file_path:'',cert:cert,
       status:tv?(d.status==='Ended'||d.status==='Canceled'?'SONA ERDİ':d.status==='Returning Series'?'DEVAM EDİYOR':''):''};
   }).catch(function(){delete csHeroMeta[it.url];return {};});
   return csHeroMeta[it.url];
@@ -46274,30 +46276,57 @@ function csHero(box,p,secs){
   var sig=list.map(function(x){return x.url;}).join('|');
   if(box.__sig===sig&&box.firstChild)return;box.__sig=sig;
   if(!list.length){box.innerHTML='';return;}
-  box.innerHTML='<div class="nv-hero" tabindex="0" role="button"><img class="nv-bg" alt=""><div class="nv-cap"><img class="nv-logo" alt=""><div class="nv-title"></div><div class="nv-meta"></div><div class="nv-meta nv-rate"></div><div class="nv-dots">'+list.map(function(){return '<i></i>';}).join('')+'</div></div></div>';
-  var h=box.firstChild,bg=h.querySelector('.nv-bg'),logo=h.querySelector('.nv-logo'),ttl=h.querySelector('.nv-title'),meta=h.querySelector('.nv-meta'),rate=h.querySelector('.nv-rate'),dots=h.querySelectorAll('.nv-dots i'),cur=0,last=Date.now(),sx=null,swiped=false;
+  box.innerHTML='<div class="nv-hero" tabindex="0" role="button"><img class="nv-bg" alt=""><div class="nv-v"></div><div class="nv-shade"></div><div class="nv-cap"><img class="nv-logo" alt=""><div class="nv-title"></div><div class="nv-meta"></div><div class="nv-dots">'+list.map(function(){return '<i><b></b></i>';}).join('')+'</div></div></div>';
+  var h=box.firstChild,bg=h.querySelector('.nv-bg'),vbox=h.querySelector('.nv-v'),logo=h.querySelector('.nv-logo'),ttl=h.querySelector('.nv-title'),meta=h.querySelector('.nv-meta'),dots=h.querySelectorAll('.nv-dots i'),
+    cur=0,t0=Date.now(),sx=null,swiped=false,pl=null,key='',asked=false,playing=false,gen=0;
+  var lite=/umit-lite|perf-lite|umit-1gb/.test(document.documentElement.className);
+  function stop(){gen++;if(pl){try{pl.destroy();}catch(e){}pl=null;}vbox.innerHTML='';vbox.classList.remove('on');asked=false;playing=false;}
+  function trailer(){
+    asked=true;var my=gen;
+    if(!document.querySelector('script[src*="youtube.com/iframe_api"]')){var s=document.createElement('script');s.src='https://www.youtube.com/iframe_api';document.head.appendChild(s);}
+    (function make(n){
+      if(my!==gen||!h.isConnected)return;
+      if(!(window.YT&&YT.Player)){if(n<30)setTimeout(function(){make(n+1);},200);return;}
+      /* kırpma: çerçeve videonun 3 katı yüksek, YouTube başlığı ve logosu görünmez */
+      var W=h.clientWidth,H=h.clientHeight,w=Math.max(W,H*16/9),vh=w*9/16,wrap=document.createElement('div'),host=document.createElement('div');
+      wrap.style.cssText='position:absolute;width:'+w+'px;height:'+vh*3+'px;left:'+(W-w)/2+'px;top:'+(H/2-vh*1.5)+'px';
+      wrap.appendChild(host);vbox.appendChild(wrap);
+      var pv={autoplay:1,mute:1,controls:0,playsinline:1,rel:0,fs:0,disablekb:1,iv_load_policy:3,start:8};
+      if(/^http/.test(location.origin))pv.origin=location.origin;
+      pl=new YT.Player(host,{videoId:key,width:'100%',height:'100%',playerVars:pv,events:{
+        onReady:function(){if(my===gen){pl.mute();pl.playVideo();}},
+        onStateChange:function(ev){if(my!==gen)return;if(ev.data===0)return show(cur+1);playing=ev.data===1;
+          if(playing)setTimeout(function(){if(my===gen&&playing)vbox.classList.add('on');},600);else if(ev.data===2)vbox.classList.remove('on');},
+        onError:function(){if(my===gen){stop();asked=true;}}
+      }});
+    })(0);
+  }
   function show(i){
-    cur=(i+list.length)%list.length;last=Date.now();var it=list[cur];
+    stop();cur=(i+list.length)%list.length;t0=Date.now();key='';var it=list[cur];
     bg.src=it.bg||it.poster;ttl.textContent=it.name;ttl.hidden=false;logo.hidden=true;logo.removeAttribute('src');h.setAttribute('aria-label',it.name);
-    [].forEach.call(dots,function(d,k){d.className=k===cur?'on':'';});
+    [].forEach.call(dots,function(d,k){d.className=k===cur?'on':'';d.firstChild.style.width='0';});
     function fill(x){
-      meta.textContent=[it.type==='TvSeries'?'Dizi':'Film',x.genre||it.genre,x.dur,it.year].filter(Boolean).join('  •  ');
-      var badge=[x.cert?(/^\d+$/.test(x.cert)?x.cert+'+':x.cert):'',x.status].filter(Boolean).join('  |  '),sc=it.imdbScore||it.score;
-      rate.innerHTML=(badge?'<span class="nv-cert">'+esc(badge)+'</span>':'')+(sc?'<span><b>'+(it.imdbScore?'IMDb':'TMDB')+'</b> '+(+sc).toFixed(1)+'</span>':'');
+      var g=x.genres||x.genre||it.genre;
+      meta.innerHTML='<span class="nv-kind">'+(it.type==='TvSeries'?'DİZİ':'FİLM')+'</span>'+(g?'<span>'+esc(g)+'</span>':'')+
+        (it.year?'<span class="nv-year"><svg viewBox="0 0 24 24"><path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4"/></svg>'+esc(String(it.year))+'</span>':'');
     }
     fill({});
-    csHeroInfo(it).then(function(x){if(list[cur]!==it||!h.isConnected)return;fill(x);if(x.logo){logo.onload=function(){if(list[cur]===it){logo.hidden=false;ttl.hidden=true;}};logo.src=x.logo;}});
+    csHeroInfo(it).then(function(x){if(list[cur]!==it||!h.isConnected)return;fill(x);key=x.key||'';if(x.logo){logo.onload=function(){if(list[cur]===it){logo.hidden=false;ttl.hidden=true;}};logo.src=x.logo;}});
   }
-  h.addEventListener('touchstart',function(e){sx=e.touches[0].clientX;swiped=false;last=Date.now();},{passive:true});
+  h.addEventListener('touchstart',function(e){sx=e.touches[0].clientX;swiped=false;},{passive:true});
   h.addEventListener('touchend',function(e){if(sx===null)return;var dx=e.changedTouches[0].clientX-sx;sx=null;if(Math.abs(dx)>40){swiped=true;show(cur+(dx<0?1:-1));}},{passive:true});
-  h.onclick=function(){if(swiped){swiped=false;return;}push(viewDetail(list[cur]));};
+  h.onclick=function(){if(swiped){swiped=false;return;}stop();push(viewDetail(list[cur]));};
   show(0);
   var t=setInterval(function(){
-    if(!h.isConnected){clearInterval(t);return;}
+    if(!h.isConnected){clearInterval(t);stop();return;}
     var pk=document.getElementById('csPick');
-    if(document.hidden||!root.classList.contains('on')||(pk&&pk.classList.contains('on'))||document.activeElement===h){last=Date.now();return;}
-    if(Date.now()-last>=6000)show(cur+1);
-  },1000);
+    if(document.hidden||!root.classList.contains('on')||(pk&&pk.classList.contains('on'))||document.getElementById('umitShorts')||h.getBoundingClientRect().bottom<120){
+      if(pl||asked)stop();t0=Date.now();return;}
+    var el=Date.now()-t0,dur=playing||(key&&el<9000)?24000:6000;
+    if(!asked&&key&&!lite&&el>=3000)trailer();
+    dots[cur].firstChild.style.width=Math.min(100,el/dur*100)+'%';
+    if(el>=dur&&document.activeElement!==h)show(cur+1);
+  },200);
 }
 function providerStatusCompat(){return native('providerStatus').catch(function(e){if(!/bilinmeyen y|unknown method|providerStatus/i.test(String(e&&e.message||e)))throw e;return native('providers').then(function(l){return {providers:Array.isArray(l)?l:[],ready:true};});});}
 function viewProviders(){return {title:'ÜmitStream',draw:function(el){
@@ -52193,6 +52222,7 @@ STALE.forEach(function(c){if(R.classList.contains(c))R.classList.remove(c);});
 if(!R.classList.contains('vod-skin'))R.classList.add('vod-skin');
 }catch(e){}}
 setInterval(fix,400);})();</script>
+<style id="umit-hero-video">html #umitCs #csBodyEl .nv-hero{height:62vh!important;max-height:none!important;min-height:300px!important;margin:-4px -12px 4px!important;border:0!important;border-radius:0!important;box-shadow:none!important;background:#000}html #umitCs #csBodyEl .nv-hero:focus{outline:3px solid #fff!important;outline-offset:-3px!important}html #umitCs #csBodyEl .nv-hero:after{display:none!important}html #umitCs #csBodyEl .nv-bg{border-radius:0!important}html #umitCs #csBodyEl .nv-v{position:absolute;top:0;right:0;bottom:0;left:0;overflow:hidden;opacity:0;transition:opacity .6s!important;pointer-events:none}html #umitCs #csBodyEl .nv-v.on{opacity:1}html #umitCs #csBodyEl .nv-v iframe{width:100%;height:100%;border:0;pointer-events:none}html #umitCs #csBodyEl .nv-shade{position:absolute;top:0;right:0;bottom:-1px;left:0;pointer-events:none;background:linear-gradient(180deg,rgba(0,0,0,.25),transparent 18%,transparent 48%,rgba(0,0,0,.55) 72%,var(--bg1,#0b0b12))}html #umitCs #csBodyEl .nv-cap{z-index:2;gap:12px;padding-bottom:10px}html #umitCs #csBodyEl .nv-logo{max-width:74%;max-height:130px}html #umitCs #csBodyEl .nv-meta{flex-wrap:wrap;gap:8px;font-weight:600}html #umitCs #csBodyEl .nv-kind{padding:2px 7px;border-radius:5px;border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,.1);font-size:.68rem;font-weight:800}html #umitCs #csBodyEl .nv-year{display:inline-flex;align-items:center;gap:4px}html #umitCs #csBodyEl .nv-year svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2}html #umitCs #csBodyEl .nv-dots i{position:relative;overflow:hidden;width:13px;height:5px;border-radius:5px;background:rgba(255,255,255,.3)}html #umitCs #csBodyEl .nv-dots i.on{width:44px;background:rgba(255,255,255,.35)}html #umitCs #csBodyEl .nv-dots b{display:block;height:100%;width:0;background:#fff}@media (orientation:landscape){html #umitCs #csBodyEl .nv-hero{height:72vh!important;min-height:220px!important}}</style>
 </body>
 <style id="umit-modal-pro">
 /* Tüm modallar seçili temanın rengini kullanır */
