@@ -45295,6 +45295,24 @@ function nxHttp(o){
   return fetch(o.url,{method:o.method||'GET',headers:o.headers||{},body:(o.method==='GET'||o.method==='HEAD')?undefined:o.body}).then(function(r){return r.text().then(function(t){var h={};r.headers.forEach(function(v,k){h[k]=v;});return {ok:r.ok,status:r.status,statusText:r.statusText,url:r.url,headers:h,body:t};});});
 }
 window.umitNxHttp=nxHttp;
+/* Arka plan güncellemeleri: listeyi APK'ya bildir, inen kodları uygula */
+function nxAutoSync(){
+  if(!hasNative())return;
+  nativeRaw0('nxPending').then(function(l){
+    var sc=nxScr(),ids=[],n=0;
+    return (l||[]).reduce(function(c,u){return c.then(function(){
+      if(!sc[u.id]){ids.push(u.id);return;}
+      return nxSaveCode(u.id,u.code).then(function(){sc[u.id].version=u.version;ids.push(u.id);n++;});
+    });},Promise.resolve()).then(function(){
+      if(n){nxS('umitNxScr',sc);window.__nxProv=null;T(n+' Nuvio eklentisi güncellendi');}
+      return ids.length?nativeRaw0('nxAck',{ids:ids}):null;
+    });
+  }).then(function(){
+    var sc=nxScr(),o={};Object.keys(sc).forEach(function(k){o[k]={repo:sc[k].repo,version:String(sc[k].version||'')};});
+    return nativeRaw0('nxSync',{scrapers:o});
+  }).catch(function(){});
+}
+setTimeout(nxAutoSync,8000);setInterval(nxAutoSync,300000);
 function nxText(url){return nxHttp({url:url,method:'GET',headers:{'User-Agent':NX_UA},follow:true}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.body;});}
 
 
@@ -51708,6 +51726,7 @@ function release(play){
 }
 function pick(c){
  choice=c;try{localStorage.setItem(LAST,c.id);}catch(e){}
+ remember(c.sub?{id:c.id,sub:true}:{id:c.id,sub:false});
  var src=c.src;release(false);apply(c);
  if(src!==undefined&&window.__umitSrcSwitch){window.__umitSrcSwitch(src);return;}
  try{var p=vid.play();if(p&&p.catch)p.catch(function(){});}catch(e){}
@@ -51735,6 +51754,42 @@ function render(list){
 function hold(){
  try{vid.muted=true;if(!vid.paused&&(vid.readyState>=2||vid.currentTime>0.05))vid.pause();}catch(e){}
 }
+/* Altyazı hafızası: film bazında seçim + indirilen altyazı saklanır, tekrar sorulmaz */
+var MEM='umittv_sub_mem';
+function mkey(){var c=item();return c?c.kind+':'+(c.name||c.id):'';}
+function all(){try{return JSON.parse(localStorage.getItem(MEM)||'{}')||{};}catch(e){return {};}}
+function mem(){return all()[mkey()]||null;}
+function db(mode,fn){return new Promise(function(res){try{var o=indexedDB.open('umitSubMem',1);
+ o.onupgradeneeded=function(){o.result.createObjectStore('s');};o.onerror=function(){res(null);};
+ o.onsuccess=function(){var d=o.result,t=d.transaction('s',mode),r=fn(t.objectStore('s'));t.oncomplete=function(){d.close();res(r.result);};t.onerror=t.onabort=function(){d.close();res(null);};};
+}catch(e){res(null);}});}
+function remember(p){var k=mkey();if(!k)return;var m=all(),o=m[k]||{};for(var x in p)o[x]=p[x];o.at=Date.now();m[k]=o;
+ Object.keys(m).sort(function(a,b){return m[b].at-m[a].at;}).slice(100).forEach(function(old){delete m[old];db('readwrite',function(st){return st.delete(old);});});
+ try{localStorage.setItem(MEM,JSON.stringify(m));}catch(e){}}
+function keep(e){if(!e||!e.raw)return;var k=mkey();remember({sub:true,ext:{label:e.label,lang:e.lang,source:e.source}});db('readwrite',function(st){return st.put(e.raw,k);});}
+function extIdx(s){if(!s.ext)return -1;for(var i=0;i<vsExtSubs.length;i++)if(vsExtSubs[i].label===s.ext.label)return i;return -1;}
+var addSub=window.vsAddSubtitleTrack;
+window.vsAddSubtitleTrack=function(label,raw,lang,source,auto){var ok=addSub.apply(this,arguments);
+ if(ok){var e=vsExtSubs[vsExtSubs.length-1];e.raw=raw;if(auto!==false)keep(e);}return ok;};
+var selSub=window.vsSelectSubtitle;
+window.vsSelectSubtitle=function(i){selSub.apply(this,arguments);
+ if(i<0)remember({sub:false});else if(i>=1000)keep(vsExtSubs[i-1000]);else remember({sub:true,ext:null});};
+function restore(){var s=mem(),k=mkey();if(!s||!s.sub||!s.ext||extIdx(s)>=0)return Promise.resolve();
+ return db('readonly',function(st){return st.get(k);}).then(function(t){if(t&&mkey()===k&&extIdx(s)<0)addSub(s.ext.label,t,s.ext.lang,s.ext.source,false);});}
+function useSaved(s){if(!s.sub){subOff();return;}var i=extIdx(s);if(i<0){subOn();return;}
+ subOff();vsSubSelExt=i;try{vsApplySubStyle();vsSubTickStart();vsRefreshMainValues();}catch(e){}}
+function auto(s){
+ if(!G.rs){G.rs=1;var g=G;restore().then(function(){g.rs=2;});}
+ if(G.rs<2)return;
+ var list=options(),o=list.filter(function(x){return x.id===s.id;})[0]||list.filter(function(x){return x.sub===s.sub;})[0];
+ var have=!s.sub||(s.ext?extIdx(s)>=0:(trSub()!==null||!!(o&&o.sub)));
+ if(!have&&Date.now()-G.ready<8000)return;
+ choice={id:s.id,sub:s.sub};release(false);
+ if(o&&o.audio!==undefined)setAudio(o.audio);
+ useSaved(s);
+ if(o&&o.src!==undefined&&window.__umitSrcSwitch){window.__umitSrcSwitch(o.src);return;}
+ try{var p=vid.play();if(p&&p.catch)p.catch(function(){});}catch(e){}
+}
 function step(){
  if(!G)return;
  if(key()!==G.key){release(false);return;}
@@ -51744,6 +51799,7 @@ function step(){
  if(!G.ready&&(vid.readyState>=2||vid.currentTime>0.05))G.ready=now;
  if(!G.ready){if(now-G.at>30000)release(false);return;}
  if(now-G.ready<2500)return;
+ var s=mem();if(s){auto(s);return;}
  var list=options();
  if(list.length)render(list);
  else if(!dlg){release(true);}
@@ -51765,6 +51821,7 @@ window.loadVodStream=function(url){
 /* Sonradan gelen eklenti altyazıları: seçim yapılmadan açılmaz */
 window.__umitTrackSubsArrived=function(){
  if(G)return;
+ var s=mem();if(s){restore().then(function(){useSaved(s);});return;}
  if(choice){if(choice.sub)subOn();else subOff();return;}
  subOff();var list=options();if(!list.length||!item())return;
  G={key:key(),at:Date.now(),ready:Date.now()-2500,resolving:false,muted:vid.muted};window.__umitTrackGateOn=true;timer=setInterval(step,150);
