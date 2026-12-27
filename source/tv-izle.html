@@ -27962,7 +27962,7 @@ function voiceHandleCommand(rawText, opts) {
     if (window.__umitVoiceCapture && window.__umitVoiceCapture(rawText))
         return;
     {
-        const o = text.match(/^(?:oyuncu|aktör|aktris)\s+(.+?)(?:\s+(?:ara|bul))?$/) || text.match(/^(.+?)\s+(?:(?:dizi\s*(?:ve\s*)?)?film(?:leri)?(?:ni)?|dizileri(?:ni)?|oynadığı\s+(?:dizi|film)\S*(?:\s+ve\s+(?:dizi|film)\S*)?)(?:\s+(?:ara|bul|göster|aç))?$/);
+        const o = text.match(/^(?:oyuncu|aktör|aktris)\s+(.+?)(?:\s+(?:ara|bul))?$/) || text.match(/^(.+?)\s+(?:(?:(?:dizi|film)(?:leri)?(?:ni)?(?:\s+(?:ve|ile))?\s*)+|oynadığı\s+(?:dizi|film)\S*(?:\s+ve\s+(?:dizi|film)\S*)?)(?:\s*(?:ara|bul|göster|aç|getir))?$/);
         if (o && /(leri|oynadığı|^oyuncu|^aktör|^aktris)/.test(text)) {
             voiceActorSearch(o[1].replace(/['’]?(n?[ıiuü]n)$/, m => m.indexOf("'") >= 0 || m.indexOf('’') >= 0 ? '' : m).trim());
             return;
@@ -28591,7 +28591,22 @@ async function voiceActorSearch(name, opts) {
     const index = new Map();
     const targets = items.map(c => ({ title: c.title || c.name || '', original: c.original_title || c.original_name, year: +String(c.release_date || c.first_air_date || '').slice(0, 4) || 0, media_type: c.media_type, poster: discoverPosterUrl(c.poster_path) || '' }));
     targets.forEach(t => [t.title, t.original].forEach(n => n && cleanTitleParts(n).parts.forEach(k => { if (!index.has(k)) index.set(k, t); })));
-    let done = 0, found = 0;
+    let done = 0, found = 0, auto = null;
+    const mkSec = name => {
+        const s = document.createElement('div');
+        s.style.display = 'none';
+        s.innerHTML = '<div style="grid-column:1/-1;font-weight:800;font-size:1rem;padding:8px 4px 2px;color:var(--acc3,#ffb020);text-align:left">' + name + '</div>';
+        box.appendChild(s);
+        return s;
+    };
+    const films = mkSec('Filmler'), shows = mkSec('Diziler');
+    const place = (el, year, tv) => {
+        const s = tv ? shows : films;
+        el.dataset.y = year || 0;
+        s.insertBefore(el, Array.from(s.children).slice(1).find(x => +x.dataset.y < +el.dataset.y) || null);
+        s.style.display = 'contents';
+        box.style.display = '';
+    };
     await Promise.all(pls.map(async (pl, i) => {
         const r = await libLoad(pl, i);
         if (!alive())
@@ -28605,18 +28620,23 @@ async function voiceActorSearch(name, opts) {
             el.className = 'ls-result-item umit-actor-item';
             el.tabIndex = 0;
             el.innerHTML = (it.poster || t.poster ? `<img loading="lazy" src="${e(it.poster || t.poster)}">` : `<div class="ls-ph">${e(((it.name || '?').trim().charAt(0) || '?').toLocaleUpperCase('tr-TR'))}</div>`) +
-                `<div><div class="ls-result-name">${e(it.name)}</div><div class="ls-result-src">${isVod ? 'Film' : 'Dizi'} · ${e(pl.name)}</div></div>`;
+                `<div><div class="ls-result-name">${e(it.name)}</div><div class="ls-result-src">${t.year ? t.year + ' · ' : ''}${e(pl.name)}</div></div>`;
             el.onclick = () => openLibSearchResult({ item: it, isVod: isVod, plName: pl.name });
-            box.appendChild(el);
-            box.style.display = 'flex';
-            if (found === 1)
+            place(el, t.year, !isVod);
+            if (found === 1) {
+                auto = el;
                 el.focus();
+            }
         }));
         fill.style.width = Math.round((++done / pls.length) * 100) + '%';
         status.textContent = 'Listelerinizde ' + found + ' sonuç';
     }));
+    /* kullanıcı gezinmediyse odağı en yeni sonuca al */
+    const top = box.querySelector('.ls-result-item');
+    if (alive() && top && document.activeElement === auto)
+        top.focus();
     if (alive() && window.umitCsSearchInto)
-        window.umitCsSearchInto(targets, box, status, alive);
+        window.umitCsSearchInto(targets, box, status, alive, place);
 }
 
 window.addEventListener('keydown', function (ev) {
@@ -28649,7 +28669,7 @@ window.addEventListener('keydown', function (ev) {
             const q = el.getBoundingClientRect(), dx = q.left + q.width / 2 - x, dy = q.top + q.height / 2 - y;
             const side = k === 'ArrowLeft' || k === 'ArrowRight';
             const ok = k === 'ArrowLeft' ? dx < -4 && Math.abs(dy) < r.height / 2 : k === 'ArrowRight' ? dx > 4 && Math.abs(dy) < r.height / 2 : k === 'ArrowUp' ? dy < -r.height / 2 : dy > r.height / 2;
-            const d = side ? Math.abs(dx) : Math.abs(dy) * 3 + Math.abs(dx);
+            const d = (side ? Math.abs(dx) : Math.abs(dy) * 3 + Math.abs(dx)) + (el.classList.contains('ls-close') ? 1e6 : 0); /* Kapat: yalnız üstte sonuç kalmadıysa */
             if (el !== a && ok && d < best) {
                 best = d;
                 next = el;
@@ -45908,7 +45928,7 @@ function viewBroken(){var self;return {title:'ÜmitStream · Çalışmayanlar',d
 
 function providerList(){return hasNative()?native('providers').then(function(l){return (l||[]).filter(function(p){return !csIsBroken(p.name);});}).catch(function(){return [];}):Promise.resolve([]);}
 
-window.umitCsSearchInto=function(target,box,status,alive){
+window.umitCsSearchInto=function(target,box,status,alive,place){
   var targets=[].concat(target).slice(0,10);
   providerList().then(function(list){
     if(!alive()||!list.length||!targets.length)return;
@@ -45927,10 +45947,10 @@ g.el.style.opacity=n?'':'.55';
 function card(nx,t,tv,it){
 var g={nx:nx,tv:tv,srcs:[],it:it,itOk:false,el:document.createElement('div')};
 var d=g.el;d.className='ls-result-item umit-actor-item';d.tabIndex=0;
-var po=t.poster||(it&&it.poster),nm=single?(nx?'Nuvio':'Stream'):t.title||it.name;
+var po=t.poster||(it&&it.poster),nm=single&&!place?(nx?'Nuvio':'Stream'):(t.title||it.name)+(place&&t.year?' ('+t.year+')':'');
 d.innerHTML=(po?'<img loading="lazy" src="'+esc(po)+'">':'<div class="ls-ph">'+esc(String(nm||'?').charAt(0).toUpperCase())+'</div>')+'<div><div class="ls-result-name">'+esc(nm)+'</div><div class="ls-result-src"></div></div>';
 d.onclick=function(){if(g.srcs.length)csOpenGroup(g);else T(done<jobs.length?'Henüz taranıyor…':'Eklentilerde bulunamadı');};
-if(single)wrap.insertBefore(d,note);else wrap.appendChild(d);
+if(place)place(d,t.year,tv);else if(single)wrap.insertBefore(d,note);else wrap.appendChild(d);
 return g;
 }
 if(single){
