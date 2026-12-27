@@ -7713,7 +7713,7 @@ function umitInstantFinish() {
     catch (e) { }
     return true;
 }
-window.UMIT_MEMBER_CFG = window.UMIT_MEMBER_CFG || { enabled: true, db: 'https://umitstore-4ed52-default-rtdb.europe-west1.firebasedatabase.app', key: 'AIzaSyDoG6Y9hYmPs97jJEuhGpUU58q4eycTvZ0', authKey: 'umitTvAuth', path: 'users/{uid}', pollMs: 30000 };
+window.UMIT_MEMBER_CFG = window.UMIT_MEMBER_CFG || { enabled: true, db: 'https://umitstore-4ed52-default-rtdb.europe-west1.firebasedatabase.app', key: 'AIzaSyDoG6Y9hYmPs97jJEuhGpUU58q4eycTvZ0', authKey: 'umitTvAuth', path: 'users/{uid}', pollMs: 600000 };
 function umitMemberAuthRec(cfg) {
     try {
         var v = null;
@@ -7774,6 +7774,8 @@ function umitMemberVerdictOf(u) {
         return 'blocked';
     if (u.approved === false)
         return 'cancelled';
+    if (Number(u.kickedUntil || 0) > Date.now())
+        return 'kicked';
     return 'ok';
 }
 function umitMemberVerdict() {
@@ -7880,7 +7882,7 @@ function umitMemberBlock(reason) {
     catch (e) { }
     try {
         if (window.UmitCrash)
-            UmitCrash.setMembershipVerification(reason === 'banned' || reason === 'blocked' || reason === 'cancelled' ? 'denied' : 'unverified', reason === 'no_login' ? 'Üyelik oturumu bulunamadı' : 'Üyelik sunucudan doğrulanamadı', '');
+            UmitCrash.setMembershipVerification(reason === 'banned' || reason === 'blocked' || reason === 'cancelled' || reason === 'kicked' ? 'denied' : 'unverified', reason === 'no_login' ? 'Üyelik oturumu bulunamadı' : 'Üyelik sunucudan doğrulanamadı', '');
     }
     catch (e) { }
     try {
@@ -7930,6 +7932,11 @@ function umitMemberBlock(reason) {
         var msg = reason === 'banned' ? 'Hesabınız engellendi.' : (reason === 'blocked' ? 'Erişiminiz engellendi.' : (reason === 'cancelled' ? 'Üyeliğiniz iptal edilmiş veya onaylanmamış.' : 'Üyeliğiniz doğrulanamadı. Hesabınızla giriş yapın ve internet bağlantınızı kontrol ederek tekrar deneyin.'));
         if (reason === 'banned' && typeof u.banReason === 'string' && u.banReason)
             msg += '\nSebep: ' + u.banReason;
+        if (reason === 'kicked') {
+            msg = 'Hesabınız geçici olarak uzaklaştırıldı.\nBitiş: ' + new Date(Number(u.kickedUntil)).toLocaleString('tr-TR');
+            if (typeof u.kickReason === 'string' && u.kickReason)
+                msg += '\nSebep: ' + u.kickReason;
+        }
         mEl.textContent = msg;
         var fEl = document.createElement('div');
         fEl.setAttribute('style', 'margin-top:18px;font-size:.9rem;opacity:.6');
@@ -8016,7 +8023,7 @@ function umitMemberInit() {
         busy = true;
         umitMemberVerdict().then(function (v) {
             busy = false;
-            if (v === 'banned' || v === 'blocked' || v === 'cancelled')
+            if (v === 'banned' || v === 'blocked' || v === 'cancelled' || v === 'kicked')
                 umitMemberBlock(v);
             else if (v === 'ok') {
                 window.__umitMemberVerified = true;
@@ -8043,11 +8050,81 @@ function umitMemberInit() {
                 softFail();
         }, function () { busy = false; softFail(); });
     }
+    /* Ban bildirimi: sunucu yalnizca deger degisince veri yollar */
+    var banStreams = [], banOpening = false, banTimer = 0;
+    function banStop() {
+        banStreams.forEach(function (es) { es.close(); });
+        banStreams = [];
+    }
+    function banKick() {
+        if (window.__umitMemberBlocked)
+            return banStop();
+        if (busy)
+            return setTimeout(banKick, 2000);
+        last = 0;
+        run();
+    }
+    function banRetry(ms) {
+        banStop();
+        clearTimeout(banTimer);
+        banTimer = setTimeout(banStart, ms);
+    }
+    function banStart() {
+        var r = umitMemberAuthRec(cfg);
+        if (!r || !window.EventSource || banOpening || banStreams.length || document.hidden || window.__umitMemberBlocked)
+            return;
+        banOpening = true;
+        var tok = (r.idToken && (r.exp || 0) > Date.now() + 60000) ? Promise.resolve(r.idToken) : fetch('https://securetoken.googleapis.com/v1/token?key=' + cfg.key, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(r.refreshToken || '') }).then(function (res) { return res.json(); }).then(function (j) { return j.id_token || j.access_token; });
+        tok.then(function (t) {
+            banOpening = false;
+            if (!t)
+                return banRetry(60000);
+            if (document.hidden || banStreams.length)
+                return;
+            /* Tek baglanti: accessBlocked..kickedUntil araligi (tvStorage disarida) */
+            var state = {};
+            var es = new EventSource(cfg.db + '/' + cfg.path.replace('{uid}', r.uid) + '.json?orderBy=%22%24key%22&startAt=%22accessBlocked%22&endAt=%22kickedUntil%22&auth=' + encodeURIComponent(t));
+            function apply(ev) {
+                try {
+                    var msg = JSON.parse(ev.data);
+                    var base = msg.path.split('/').filter(Boolean);
+                    if (!base.length && ev.type === 'put')
+                        state = msg.data || {};
+                    else if (ev.type === 'put') {
+                        if (base.length === 1)
+                            state[base[0]] = msg.data;
+                    }
+                    else if (!base.length)
+                        Object.keys(msg.data || {}).forEach(function (k) { state[k] = msg.data[k]; });
+                    if (state.banned === true || state.accessBlocked === true || state.approved === false || Number(state.kickedUntil || 0) > Date.now())
+                        banKick();
+                }
+                catch (e) { }
+            }
+            es.addEventListener('put', apply);
+            es.addEventListener('patch', apply);
+            es.addEventListener('auth_revoked', function () { banRetry(1000); });
+            es.addEventListener('cancel', function () { banRetry(60000); });
+            es.onerror = function () {
+                if (es.readyState === 2)
+                    banRetry(60000);
+            };
+            banStreams.push(es);
+        }).catch(function () { banOpening = false; banRetry(60000); });
+    }
     run();
-    setInterval(run, cfg.pollMs || 600000);
+    banStart();
+    /* Periyodik kontrol yok; yalnizca canli baglanti desteklenmiyorsa yedek */
+    if (!window.EventSource)
+        setInterval(run, cfg.pollMs || 600000);
     document.addEventListener('visibilitychange', function () {
-        if (!document.hidden)
-            run();
+        if (!document.hidden) {
+            if (!window.EventSource || window.__umitMemberVerified !== true)
+                run();
+            banStart();
+        }
+        else
+            banStop();
     });
 }
 try {
