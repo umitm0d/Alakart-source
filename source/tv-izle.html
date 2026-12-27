@@ -10352,16 +10352,24 @@ function matchSeasonEpisode(name, group) {
         return { season: 1, episode: 0, auto: true, seriesName: solo, title: solo };
     return null;
 }
-function splitEmbedVodFromChannels(chs) {
+function* umitSplitGen(chs) {
     try {
         __umitVodGroups = umitBuildVodGroups(chs);
     }
     catch (_) {
         __umitVodGroups = null;
     }
+    const vg = __umitVodGroups;
+    let t0 = Date.now();
     const live = [], vod = [];
     const seriesMap = new Map();
-    chs.forEach((c, i) => {
+    for (let i = 0; i < chs.length; i++) {
+        if ((i & 255) === 0 && Date.now() - t0 > 12) {
+            yield;
+            __umitVodGroups = vg;
+            t0 = Date.now();
+        }
+        const c = chs[i];
         const se = matchSeasonEpisode(c.name, c.group);
         const isSeriesLike = se && (isDiziGroup(c.group) || isEmbedUrl(c.url) || isFilmGroup(c.group) === false);
         if (se && (isDiziGroup(c.group) || !isFilmGroup(c.group))) {
@@ -10382,11 +10390,11 @@ function splitEmbedVodFromChannels(chs) {
                 s.poster = c.logo;
             if (se.kind === 'ilk') {
                 (s.firsts || (s.firsts = [])).push({ season: se.season, id: 'm3u_ep_' + i, url: c.url });
-                return;
+                continue;
             }
             if (se.kind === 'son') {
                 (s.finals || (s.finals = [])).push({ season: se.season, id: 'm3u_ep_' + i, url: c.url });
-                return;
+                continue;
             }
             if (!s.seasons.has(se.season))
                 s.seasons.set(se.season, []);
@@ -10403,7 +10411,7 @@ function splitEmbedVodFromChannels(chs) {
         else {
             live.push(c);
         }
-    });
+    }
     seriesMap.forEach(s => {
         if (s.firsts)
             s.firsts.forEach(f => {
@@ -10434,6 +10442,19 @@ function splitEmbedVodFromChannels(chs) {
     const _ordered = _all.filter(x => x.ozel).concat(_all.filter(x => !x.ozel));
     const series = _ordered.map(s => ({ id: s.id, name: s.name, poster: s.poster, rating: s.rating, group: s.group, m3uSeasons: Array.from(s.seasons.keys()).sort((a, b) => a - b).map(seasonNum => ({ season: seasonNum, episodes: s.seasons.get(seasonNum).sort((a, b) => a.episode_num - b.episode_num) })) }));
     return { live, vod, series };
+}
+function splitEmbedVodFromChannels(chs) {
+    const g = umitSplitGen(chs);
+    let r;
+    do { r = g.next(); } while (!r.done);
+    return r.value;
+}
+async function umitSplitAsync(chs) {
+    const g = umitSplitGen(chs);
+    let r;
+    while (!(r = g.next()).done)
+        await umitLdYield();
+    return r.value;
 }
 
 window.UMIT_HTML_VER = '41.7';
@@ -11003,7 +11024,7 @@ function plSnapRefresh(key, url, delay) {
         try {
             fetchM3UNet(url).then(chs => {
                 try {
-                    plSnapSet(key, splitEmbedVodFromChannels(chs));
+                    umitSplitAsync(chs).then(sp => plSnapSet(key, sp)).catch(() => { });
                 }
                 catch (_) { }
             }).catch(() => { });
@@ -11058,8 +11079,8 @@ function umitFreshBgRefresh(pl, snapKey, delay) {
         }).catch(function () { pl.__bgFresh = false; });
     }, delay || 1500);
 }
-function umitApplyFreshList(pl, snapKey, chs) {
-    var split = splitEmbedVodFromChannels(chs);
+async function umitApplyFreshList(pl, snapKey, chs) {
+    var split = await umitSplitAsync(chs);
     var oldLive = pl.channels || [], nl = split.live || [];
     var same = oldLive.length === nl.length && nl.length > 0;
     if (same) {
@@ -11229,8 +11250,8 @@ async function launchImpl(_triedPlIdxs, __tok) {
                 setLdMsg('Kanallar hazırlanıyor...');
                 epgLater(pl);
                 await umitLdYield();
+                const split = await umitSplitAsync(pl.channels);
                 pl.loaded = true;
-                const split = splitEmbedVodFromChannels(pl.channels);
                 pl.channels = split.live;
                 pl.vod = split.vod;
                 pl.series = split.series;
@@ -11290,8 +11311,8 @@ async function launchImpl(_triedPlIdxs, __tok) {
                 setLdMsg(__freshList ? 'Süreli liste yenileniyor...' : 'Kanallar hazırlanıyor...');
                 epgLater(pl);
                 await umitLdYield();
+                const split = await umitSplitAsync(pl.channels);
                 pl.loaded = true;
-                const split = splitEmbedVodFromChannels(pl.channels);
                 pl.channels = split.live;
                 pl.vod = split.vod;
                 pl.series = split.series;
