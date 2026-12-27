@@ -18084,6 +18084,10 @@ const TMDB_API_KEY = '778bc93a59f5372fd28e7e9992ff6986';
 let dmCurItem = null, dmCurIsVod = false, dmFetchToken = 0, dmCurOriginEl = null;
 const TMDB_PROXIES = [STREAM_PROXY2, GENERIC_TEXT_PROXY_OWN];
 // Sıra: yakında çıkacaklar (yakın tarih önce), yayınlananlar (yeni önce), tarihsizler
+// Konuk oyunculuk: oyuncunun 4 bölümden az göründüğü dizi (henüz başlamamış diziler hariç)
+function umitKonuk(c) {
+    return c.media_type === 'tv' && !c.job && c.episode_count > 0 && c.episode_count < 4 && !(c.first_air_date > new Date().toISOString().slice(0, 10));
+}
 function umitYeniOnce(a, b) {
     const t = new Date().toISOString().slice(0, 10);
     const d = c => c.date || c.release_date || c.first_air_date || '';
@@ -18141,7 +18145,46 @@ function umitBilgiCoz(tv, d) {
     }
     const upcoming = !date || date > today;
     const tarih = date ? new Date(date + 'T12:00:00').toLocaleDateString('tr-TR', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Tarih açıklanmadı';
-    return { upcoming: upcoming, text: (upcoming && !on ? 'YAKINDA · ' : '') + on + tarih + ' · ' + (platform || 'Platform açıklanmadı') };
+    const vizyon = !tv && !upcoming && platform === 'Sinema' && date >= new Date(Date.now() - 90 * 864e5).toISOString().slice(0, 10);
+    return { upcoming: upcoming, date: date || '', text: (upcoming && !on ? 'YAKINDA · ' : vizyon ? 'VİZYONDA · ' : '') + on + tarih + ' · ' + (platform || 'Platform açıklanmadı') };
+}
+// Yakında yayınlanacaklar: Keşif ve ÜmitStream ortak listesi (tarihe göre sıralı)
+var _umitYakin = null;
+function umitYaklasan() {
+    if (_umitYakin) return _umitYakin;
+    const gun = n => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
+    const a = gun(1), b = gun(120), s = '&sort_by=popularity.desc';
+    const sorgular = [
+        [false, `discover/movie?with_companies=178464&primary_release_date.gte=${a}&primary_release_date.lte=${b}${s}`],
+        [false, `discover/movie?region=TR&with_release_type=2|3&release_date.gte=${a}&release_date.lte=${b}${s}`],
+        [false, `discover/movie?region=TR&with_release_type=4&release_date.gte=${a}&release_date.lte=${b}${s}`],
+        [true, `discover/tv?with_networks=213|1024|2739|2552&first_air_date.gte=${a}&first_air_date.lte=${b}${s}`]
+    ];
+    _umitYakin = Promise.all(sorgular.map(([tv, q]) => tmdbGetJSON(q).catch(() => []).then(l => l.slice(0, 15).map(x => ({ tv: tv, x: x }))))).then(gruplar => {
+        const gorulen = {};
+        const aday = [].concat(...gruplar).filter(c => {
+            const k = c.tv + ':' + c.x.id;
+            return c.x.poster_path && !c.x.adult && !gorulen[k] && (gorulen[k] = true);
+        });
+        return Promise.all(aday.map(c => umitBilgi(c.tv, c.x.id).then(i => i && i.upcoming && i.date ? { id: c.x.id, tv: c.tv, title: c.x.title || c.x.name || '', poster_path: c.x.poster_path, date: i.date, text: i.text } : null)));
+    }).then(l => {
+        const liste = l.filter(Boolean).sort((x, y) => x.date.localeCompare(y.date)).slice(0, 30);
+        if (!liste.length) _umitYakin = null;
+        return liste;
+    });
+    return _umitYakin;
+}
+function umitYakinKesif() {
+    umitYaklasan().then(l => {
+        const box = document.getElementById('discYakin');
+        if (!box || box.firstChild || !l.length) return;
+        box.innerHTML = discoverRowHtml('Yakında', l, (x, i) => discoverCardHtml({ poster_path: x.poster_path, title: x.title, media_type: x.tv ? 'tv' : 'movie' }, i).replace('data-disc-idx=', 'data-yakin='));
+        box.querySelectorAll('[data-yakin]').forEach(c => {
+            const x = l[+c.dataset.yakin];
+            umitBilgiEkle(c.querySelector('.vcard-poster'), x.tv, x.id);
+            c.onclick = ev => { ev.stopPropagation(); toast(x.title + ' — ' + x.text); };
+        });
+    });
 }
 function umitBilgiEkle(host, tv, id) {
     if (!host || !id || host.querySelector('.umit-bilgi')) return;
@@ -18939,8 +18982,10 @@ function renderDiscoverView() {
             discoverRowHtml('Kaldığın Yerde', rs.media, discoverRecentCardHtml, 'disc-row-resume') +
             discoverRowHtml('Son İzlenenler', rs.live, (it, i) => discoverRecentCardHtml(it, i + rs.media.length), 'disc-row-resume disc-row-live') +
             svMyRowsHtml() +
+            '<div id="discYakin"></div>' +
             discoverRowHtml('Bugünün Popüler Filmleri', discoverState.movies, discoverCardHtml) +
             discoverRowHtml('Bugünün Popüler Dizileri', discoverState.series, discoverCardHtml);
+    umitYakinKesif();
     discHeroIdx = 0;
     discoverHeroGoto(0);
     discoverHeroStart();
@@ -28676,7 +28721,7 @@ async function voiceActorSearch(name, opts) { { const n = document.getElementByI
     const items = ((d && d.cast) || []).filter(c => {
         const k = c.media_type + c.id;
         
-        if (seen[k] || c.adult || (c.genre_ids || []).some(g => g === 10767 || g === 10763 || g === 10764 || g === 99) || /^(self|himself|herself|kendisi)/i.test(c.character || ''))
+        if (seen[k] || c.adult || umitKonuk(c) || (c.genre_ids || []).some(g => g === 10767 || g === 10763 || g === 10764 || g === 99) || /^(self|himself|herself|kendisi)/i.test(c.character || ''))
             return false;
         return (seen[k] = true);
     }).sort((a, b) => (b.vote_count || 0) - (a.vote_count || 0));
@@ -28695,7 +28740,8 @@ async function voiceActorSearch(name, opts) { { const n = document.getElementByI
     const alive = () => token === libSearchToken && (!!window.__lsRet || m.classList.contains('show'));
     
     const index = new Map();
-    const targets = items.map(c => ({ id: c.id, up: (c.release_date || c.first_air_date || '') > new Date().toISOString().slice(0, 10), title: c.title || c.name || '', original: c.original_title || c.original_name, year: +String(c.release_date || c.first_air_date || '').slice(0, 4) || 0, media_type: c.media_type, poster: discoverPosterUrl(c.poster_path) || '' }));
+    const yeniSinir = new Date(Date.now() - 90 * 864e5).toISOString().slice(0, 10);
+    const targets = items.map(c => ({ id: c.id, yeni: c.media_type === 'movie' && (c.release_date || '') >= yeniSinir && c.release_date <= new Date().toISOString().slice(0, 10), up: (c.release_date || c.first_air_date || '') > new Date().toISOString().slice(0, 10), title: c.title || c.name || '', original: c.original_title || c.original_name, year: +String(c.release_date || c.first_air_date || '').slice(0, 4) || 0, media_type: c.media_type, poster: discoverPosterUrl(c.poster_path) || '' }));
     targets.forEach(t => [t.title, t.original].forEach(n => n && cleanTitleParts(n).parts.forEach(k => { if (!index.has(k)) index.set(k, t); })));
     let done = 0, found = 0, auto = null;
     const cat = document.createElement('div'), bar = document.createElement('div');
@@ -28746,13 +28792,13 @@ async function voiceActorSearch(name, opts) { { const n = document.getElementByI
         el.innerHTML = (img ? `<img loading="lazy" decoding="async" src="${e(String(img).replace(/(tmdb\.org\/t\/p\/)[^/]+/, '$1w185'))}">` : `<div class="ls-ph">${e(String(t.title || '?').charAt(0).toLocaleUpperCase('tr-TR'))}</div>`) +
             `<div><div class="ls-result-name">${e(t.title)}</div><div class="ls-result-src"></div></div>`;
         const r = t[k] = { el, list: [], groups: [] };
-        el.onclick = () => (r.list.length || r.groups.length || !t.up) ? pick(t, r) : toast('Henüz yayında değil');
+        el.onclick = () => (r.list.length || r.groups.length || !(t.up || t.yeni)) ? pick(t, r) : toast(t.up ? 'Henüz yayında değil' : 'Henüz izlenecek kaynak bulunamadı');
         umitBilgiEkle(el.lastElementChild, t.media_type === 'tv', t.id);
         place(el, t.year, tv);
         return r;
     };
     place.merge = (g, t, tv) => { const r = make(t, tv, g.it && g.it.poster); r.groups.push(g); g.up = () => paint(t, r); g.up(); };
-    targets.filter(t => t.up).forEach(t => { make(t, t.media_type === 'tv').el.querySelector('.ls-result-src').textContent = 'Henüz yayında değil'; });
+    targets.filter(t => t.up || t.yeni).forEach(t => { make(t, t.media_type === 'tv').el.querySelector('.ls-result-src').textContent = t.up ? 'Henüz yayında değil' : 'Yeni çıktı'; });
     await Promise.all(pls.map(async (pl, i) => {
         const r = await libLoad(pl, i);
         if (!alive())
@@ -46474,7 +46520,7 @@ function viewActor(q,type,known){var person=known||null,items=null,filter=type||
         if(!d){if(live())fail('Oyuncu bilgisi alınamadı. İnternet bağlantısını kontrol et.');return;}
         var all=(d.cast||[]).concat(p.known_for_department&&p.known_for_department!=='Acting'?(d.crew||[]).filter(function(c){return c.job==='Director'||c.job==='Creator';}):[]),seen={};
         items=all.filter(function(c){var k=c.media_type+c.id;
-          if(seen[k]||c.adult||(c.genre_ids||[]).some(function(g){return g===10767||g===10763||g===10764||g===99;})||/^(self|himself|herself|kendisi)/i.test(c.character||''))return false;
+          if(seen[k]||c.adult||umitKonuk(c)||(c.genre_ids||[]).some(function(g){return g===10767||g===10763||g===10764||g===99;})||/^(self|himself|herself|kendisi)/i.test(c.character||''))return false;
           return (seen[k]=true);})
           .sort(umitYeniOnce)
           .map(function(c){return {id:c.id,title:c.title||c.name||'',original:c.original_title||c.original_name||'',year:String(c.release_date||c.first_air_date||'').slice(0,4),tv:c.media_type==='tv',poster:discoverPosterUrl(c.poster_path)||''};})
@@ -47214,6 +47260,12 @@ function viewProviders(){return {title:'ÜmitStream',draw:function(el){
       var old=el.querySelector('#csGnRows');if(old)old.remove();
       var box=document.createElement('div');box.id='csGnRows';home.parentNode.insertBefore(box,home);
       var S=gnSections();
+      var yk=document.createElement('div');box.appendChild(yk);
+      umitYaklasan().then(function(l){
+        if(my!==tok||!yk.isConnected||!l.length)return;
+        yk.className='cs-sec';yk.innerHTML='<div class="cs-sh"><span>Yakında</span></div><div class="cs-hs">'+l.map(function(x,i){return csCardHtml({name:x.title,poster:discoverPosterUrl(x.poster_path),type:x.text.replace('YAKINDA · ','')},i);}).join('')+'</div>';
+        yk.querySelectorAll('.cs-card').forEach(function(c){var x=l[+c.dataset.i];umitBilgiEkle(c,x.tv,x.id);c.onclick=function(){T(x.title+' — '+x.text);};});
+      });
       S.forEach(function(x,k){
         if(!catOn('gn:'+x[3]))return;
         var slot=document.createElement('div');box.appendChild(slot);
