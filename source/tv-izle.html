@@ -6,8 +6,9 @@
 <script id="umit-perf-core">(function(){
 var w=window,d=document.documentElement,last=-1e4,busy=false,tv=false;
 try{var U=w.UmitVideo||parent.UmitVideo;tv=!!(U&&U.isTvDevice&&U.isTvDevice()&&!w.__umitTablet);}catch(e){}
-function on(){d.classList.add('um-perf');}
-if(tv||/Android TV|GoogleTV|SmartTV|AFT|BRAVIA|MiBOX|TV ?Box/i.test(navigator.userAgent))on();
+function isTvMode(){return tv||d.classList.contains('um-perf')||d.classList.contains('tv-device')||d.classList.contains('umit-lowend');}
+function on(){if(!d.classList.contains('um-perf'))d.classList.add('um-perf');if(!d.classList.contains('um-kbd'))d.classList.add('um-kbd');}
+if(tv||/Android TV|GoogleTV|SmartTV|AFT|BRAVIA|MiBOX|MiTV|H96|X96|MXQ|T95|Hiremco|Allwinner|TV ?Box/i.test(navigator.userAgent)){tv=true;on();}
 function nav(){return performance.now()-last<350;}
 /* tus tekrari: onceki adim ekrana cizilmeden yenisi islenmez, kuyruk birikmez */
 w.addEventListener('keydown',function(e){
@@ -17,32 +18,55 @@ w.addEventListener('keydown',function(e){
  busy=true;requestAnimationFrame(function(){setTimeout(function(){busy=false;},0);});
 },true);
 w.addEventListener('keyup',function(){w.__umRep=false;},true);
-/* gezinirken periyodik isleri beklet */
+/* pasif scroll/touch dinleyicileri: WebView kaydirma gecikmesini onler */
+try{
+ var _ael=EventTarget.prototype.addEventListener;
+ var PASSIVE_EV={scroll:1,touchstart:1,touchmove:1,wheel:1};
+ EventTarget.prototype.addEventListener=function(t,fn,opt){
+  if(PASSIVE_EV[t]&&opt===undefined)return _ael.call(this,t,fn,{passive:true});
+  if(PASSIVE_EV[t]&&typeof opt==='boolean')return _ael.call(this,t,fn,{capture:opt,passive:true});
+  return _ael.call(this,t,fn,opt);
+ };
+}catch(e){}
+/* gezinirken ve TV Box bosta iken periyodik isleri sakinlestir (CPU/GC tasarrufu) */
 var slow={};w.__umitSlowInt=function(){return Object.keys(slow).map(function(k){return '\n  en uzun '+slow[k]+' ms · '+k;}).join('');};
 var SI=w.setInterval,MAX_SLOW=40;
 w.setInterval=function(f,t){
- if(typeof f!=='function'||t>30000)return SI.apply(w,arguments);
- var a=arguments.length>2?[].slice.call(arguments,2):null,n=0,ms=+t||0;
+ if(typeof f!=='function')return SI.apply(w,arguments);
+ var ms=+t||0;
+ if(ms>30000)return SI.apply(w,arguments);
+ var eff=ms;
+ if(isTvMode()){
+  if(ms>=100&&ms<1000)eff=Math.max(Math.round(ms*3),1200);
+  else if(ms>=1000&&ms<2000)eff=Math.max(Math.round(ms*1.5),2000);
+ }
+ var a=arguments.length>2?[].slice.call(arguments,2):null,n=0;
  return SI.call(w,function(){
-  if(document.hidden&&ms<=5000)return;
+  if(document.hidden&&eff<=10000)return;
   if(nav()&&n<8){n++;return;}n=0;
   var prof=!!w.__umitProfOn,s=prof?performance.now():0;
   if(a)f.apply(w,a);else f.call(w);
-  if(prof){s=performance.now()-s;if(s>50){var k=t+' ms aralık: '+String(f).slice(0,90);if(slow[k]||Object.keys(slow).length<MAX_SLOW)slow[k]=Math.max(slow[k]||0,Math.round(s));}}
- },t);
+  if(prof){s=performance.now()-s;if(s>50){var k=ms+' ms aralık: '+String(f).slice(0,90);if(slow[k]||Object.keys(slow).length<MAX_SLOW)slow[k]=Math.max(slow[k]||0,s|0);}}
+ },eff);
 };
-/* tum sayfayi izleyen gozlemciler: kuyruk sinirli tutulur, bellek/GC donmasi onlenir */
-var MO=w.MutationObserver,MAX_Q=120;
+/* tum sayfayi izleyen gozlemciler: TV Box'ta agresif birlestirme ve sinirli kuyruk */
+var MO=w.MutationObserver,MAX_Q=60;
 w.MutationObserver=function(cb){
  var q=[],t=0,wide=false,o;
- function run(){if(nav()&&q.length<MAX_Q){t=setTimeout(run,90);return;}t=0;var r=q;q=[];if(r.length)cb.call(o,r,o);}
+ function run(){
+  if(nav()&&q.length<MAX_Q){t=setTimeout(run,280);return;}
+  t=0;var r=q;q=[];if(r.length)cb.call(o,r,o);
+ }
  o=new MO(function(r){
   if(!wide)return cb.call(o,r,o);
   if(q.length<MAX_Q){var room=MAX_Q-q.length;for(var i=0;i<r.length&&i<room;i++)q.push(r[i]);}
-  if(!t)run();
+  if(!t){t=setTimeout(run,isTvMode()?240:90);}
  });
  var ob=o.observe,dc=o.disconnect;
- o.observe=function(n,c){if((n===document||n===d||n===document.body)&&c&&c.subtree)wide=true;return ob.call(o,n,c);};
+ o.observe=function(n,c){
+  if((n===document||n===d||n===document.body)&&c&&c.subtree)wide=true;
+  return ob.call(o,n,c);
+ };
  o.disconnect=function(){clearTimeout(t);t=0;q=[];return dc.call(o);};
  return o;
 };
@@ -51,10 +75,10 @@ w.MutationObserver.prototype=MO.prototype;
 w.__umitScrollPatched=true;
 [[Element.prototype,'scrollIntoView'],[Element.prototype,'scrollTo'],[Element.prototype,'scrollBy'],[w,'scrollTo'],[w,'scrollBy']].forEach(function(x){
  var f=x[0][x[1]];if(!f)return;
- x[0][x[1]]=function(a){if(a&&typeof a==='object'&&a.behavior==='smooth'&&(d.classList.contains('um-perf')||d.classList.contains('umit-tvperf')||d.classList.contains('tv-device'))){var b={},k;for(k in a)b[k]=a[k];b.behavior='auto';return f.call(this,b);}return f.apply(this,arguments);};
+ x[0][x[1]]=function(a){if(a&&typeof a==='object'&&a.behavior==='smooth'&&(d.classList.contains('um-perf')||d.classList.contains('tv-device')||d.classList.contains('umit-lowend'))){var b={};for(var k in a)b[k]=a[k];b.behavior='auto';return f.call(this,b);}return f.apply(this,arguments);};
 });
 })();</script>
-<style id="umit-perf-css">html.um-perf *,html.um-perf *::before,html.um-perf *::after{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;transition-duration:.001s!important;transition-delay:0s!important;scroll-behavior:auto!important;will-change:auto!important}html.um-perf :focus,html.um-perf :focus *{animation:none!important}</style>
+<style id="umit-perf-css">html.um-perf *,html.um-perf *::before,html.um-perf *::after{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;filter:none!important;text-shadow:none!important;mix-blend-mode:normal!important;transition-duration:.001ms!important;transition-delay:0s!important;scroll-behavior:auto!important;will-change:auto!important}html.um-perf *{box-shadow:none!important}html.um-perf :focus-visible{outline:2px solid var(--acc,#e50914)!important;outline-offset:1px!important}html.um-perf :focus,html.um-perf :focus *{animation:none!important}html.um-perf #chlist,html.um-perf #vodGrid,html.um-perf .cs-grid,html.um-perf .grid{contain:layout style}html.um-perf .chi,html.um-perf .vcard,html.um-perf .cs-card{content-visibility:auto;contain-intrinsic-size:auto 84px}html.um-perf button,html.um-perf a,html.um-perf .chi,html.um-perf .vcard,html.um-perf .cs-card{touch-action:manipulation;-webkit-tap-highlight-color:transparent}</style>
 <script id="umit-resume-hold-first">(function(){function f(e){var h=window.__umitResumeHold;if(h)h(e);}window.addEventListener("keydown",f,true);window.addEventListener("keyup",f,true);})();</script>
 <!-- umit-smooth-sched kaldırıldı: global zamanlayıcı/gözlemci yamaları performansı düşürüyordu. -->
 <script id="umit-tv-perf">(function(){
@@ -74,8 +98,7 @@ if(!window.__umitScrollPatched)[[Element.prototype,'scrollIntoView'],[Element.pr
  };
 });
 })();</script>
-<style id="umit-tv-perf-css">html.umit-tvperf:not(#_):not(#_) *,html.umit-tvperf:not(#_):not(#_) *::before,html.umit-tvperf:not(#_):not(#_) *::after{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;transition-duration:.01ms!important;transition-delay:0s!important;scroll-behavior:auto!important}
-html.umit-tvperf:not(#_):not(#_) .brand-badge,html.umit-tvperf:not(#_):not(#_) .tl-in{animation:none!important}</style>
+<style id="umit-tv-perf-css">html.umit-tvperf .brand-badge,html.umit-tvperf .tl-in{animation:none!important}</style>
 <!-- umit-turbo kaldırıldı: global zamanlayıcı/gözlemci yamaları performansı düşürüyordu. -->
 <style id="umit-remote-lite">
 html.umit-remote *,html.umit-remote *::before,html.umit-remote *::after{animation-delay:0s!important}
@@ -264,11 +287,13 @@ html.um-kbd #ov :focus,html.um-kbd #csProviderDrawer :focus{outline:3px solid #f
  /* Hafif kumanda gezinme sesi */
  var navAudio=null,navLastSound=0;
  function navTick(){
+  if(!window.__umitRemoteSound&&(document.documentElement.classList.contains('um-perf')||document.documentElement.classList.contains('tv-device')))return;
   var now=Date.now();if(now-navLastSound<85)return;navLastSound=now;
   try{
    var AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;
    if(!navAudio)navAudio=new AC();
-   if(navAudio.state==='suspended')navAudio.resume();
+   if(navAudio.state==='closed')return;
+   if(navAudio.state==='suspended'){var pr=navAudio.resume();if(pr&&pr.catch)pr.catch(function(){});}
    var osc=navAudio.createOscillator(),gain=navAudio.createGain(),t=navAudio.currentTime;
    osc.type='sine';osc.frequency.value=690;
    gain.gain.setValueAtTime(0.0001,t);
@@ -503,18 +528,7 @@ html:not(#u) body #umitStatsPanel#umitStatsPanel{content-visibility:visible!impo
  function trimFonts(){try{var a=document.querySelectorAll('link[rel="stylesheet"][href*="fonts.googleapis.com"]');for(var i=a.length-1;i>=0;i--)if(!a[i].hasAttribute('data-keep-font'))a[i].disabled=true;}catch(_){}}
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',trimFonts,{once:true});else trimFonts();
 }catch(_){}})();</script>
-<style id="umit-tvbox-performance-v44-css">
-html.umit-perf-v2,html.umit-perf-v2 body{scroll-behavior:auto!important;text-rendering:optimizeSpeed!important;-webkit-font-smoothing:auto!important}
-html.umit-perf-v2 body{font-family:Roboto,Arial,sans-serif!important}
-html.umit-perf-v2 *,html.umit-perf-v2 *::before,html.umit-perf-v2 *::after{-webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important;filter:none!important;mix-blend-mode:normal!important;will-change:auto!important}
-html.umit-perf-v2 *{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
-html.umit-perf-v2 #topbar *,html.umit-perf-v2 #chpanel *,html.umit-perf-v2 #vodgrid *,html.umit-perf-v2 .vcard *,html.umit-perf-v2 .cs-item *{box-shadow:none!important}
-html.umit-perf-v2 #vodgrid>*,html.umit-perf-v2 .sv-sim-grid>*,html.umit-perf-v2 .dm-grid>*{content-visibility:auto;contain-intrinsic-size:auto 220px}
-html.umit-perf-v2 #vodgrid>*,html.umit-perf-v2 .sv-sim-grid>*,html.umit-perf-v2 .dm-grid>*{contain:layout style}
-html.umit-perf-v2 #chlist .chi{contain:layout style;contain-intrinsic-size:auto 68px}
-html.umit-perf-v2 video,html.umit-perf-v2 canvas{filter:none!important;backdrop-filter:none!important}
-@media(prefers-reduced-motion:reduce){html.umit-perf-v2 *{animation:none!important;transition:none!important}}
-</style>
+<style id="umit-tvbox-performance-v44-css"></style>
                                                                                                          
 <script id="umit-lowend-early-bootstrap">(function(){try{var ua=navigator.userAgent||'',cores=navigator.hardwareConcurrency||0,mem=navigator.deviceMemory||0;var tv=/Android/i.test(ua)&&(!/Mobile/i.test(ua)||/Android TV|GoogleTV|AFT|BRAVIA|MiTV|H96|X96|MXQ|T95|Matrix|Hiremco|Allwinner|sunxi/i.test(ua));var weak=(cores>0&&cores<=4)||(mem>0&&mem<=2);if(!tv||!weak)return;var r=document.documentElement;if(!r)return;window.__umitLowEnd=true;window.__umitUltra=true;r.classList.add('umit-lowend','umit-lowend-tv','perf-lite','umit-lite','umit-vidlean','umit-hd-lean');}catch(e){}})();</script>
 <script id="umit-xlite-early">(function(){try{
@@ -1036,16 +1050,16 @@ window.__umitFlushKeys=function(){var q=Q.splice(0,Q.length),i=0;(function next(
  };
 }catch(e){}})();</script>
                                                                                                
-<script>if(window.UmitVideo)document.write('<link rel="preload" href="/.umit-fonts/font-01.woff" as="font" type="font/woff" crossorigin><link rel="preload" href="/.umit-fonts/font-02.woff" as="font" type="font/woff" crossorigin><link rel="preload" href="/.umit-fonts/font-03.woff" as="font" type="font/woff" crossorigin><link rel="preload" href="/.umit-fonts/font-05.woff" as="font" type="font/woff" crossorigin>');</script>
+<script>if(window.UmitVideo&&/^https?:$/.test(location.protocol))document.write('<link rel="preload" href="/.umit-fonts/font-01.woff" as="font" type="font/woff" crossorigin><link rel="preload" href="/.umit-fonts/font-02.woff" as="font" type="font/woff" crossorigin><link rel="preload" href="/.umit-fonts/font-03.woff" as="font" type="font/woff" crossorigin><link rel="preload" href="/.umit-fonts/font-05.woff" as="font" type="font/woff" crossorigin>');</script>
 <style id="umit-embedded-fonts">
                                                                                                          
-@font-face{font-family:'Outfit';font-style:normal;font-weight:400 500;font-display:block;src:url('/.umit-fonts/font-01.woff') format('woff')}
-@font-face{font-family:'Outfit';font-style:normal;font-weight:600 900;font-display:block;src:url('/.umit-fonts/font-02.woff') format('woff')}
-@font-face{font-family:'Inter';font-style:normal;font-weight:400;font-display:block;src:url('/.umit-fonts/font-03.woff') format('woff')}
-@font-face{font-family:'Inter';font-style:normal;font-weight:500;font-display:block;src:url('/.umit-fonts/font-04.woff') format('woff')}
-@font-face{font-family:'Inter';font-style:normal;font-weight:600;font-display:block;src:url('/.umit-fonts/font-05.woff') format('woff')}
-@font-face{font-family:'Inter';font-style:normal;font-weight:700 900;font-display:block;src:url('/.umit-fonts/font-06.woff') format('woff')}
-@font-face{font-family:'JetBrains Mono';font-style:normal;font-weight:400 700;font-display:block;src:url('/.umit-fonts/font-07.woff') format('woff')}
+@font-face{font-family:'Outfit';font-style:normal;font-weight:400 500;font-display:swap;src:url('/.umit-fonts/font-01.woff') format('woff')}
+@font-face{font-family:'Outfit';font-style:normal;font-weight:600 900;font-display:swap;src:url('/.umit-fonts/font-02.woff') format('woff')}
+@font-face{font-family:'Inter';font-style:normal;font-weight:400;font-display:swap;src:url('/.umit-fonts/font-03.woff') format('woff')}
+@font-face{font-family:'Inter';font-style:normal;font-weight:500;font-display:swap;src:url('/.umit-fonts/font-04.woff') format('woff')}
+@font-face{font-family:'Inter';font-style:normal;font-weight:600;font-display:swap;src:url('/.umit-fonts/font-05.woff') format('woff')}
+@font-face{font-family:'Inter';font-style:normal;font-weight:700 900;font-display:swap;src:url('/.umit-fonts/font-06.woff') format('woff')}
+@font-face{font-family:'JetBrains Mono';font-style:normal;font-weight:400 700;font-display:swap;src:url('/.umit-fonts/font-07.woff') format('woff')}
 </style>
 <script>(function(){if(window.UmitVideo)return;['Outfit:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;700&family=Caveat:wght@600;700','Inter:wght@400;500;600;700'].forEach(function(f){var l=document.createElement('link');l.rel='stylesheet';l.href='https://fonts.googleapis.com/css2?family='+f+'&display=swap';document.head.appendChild(l);});})();</script>
 
@@ -1626,7 +1640,7 @@ if(on){window.__umitLiteOff=false;window.__umitLowEnd=true;de.classList.add('per
 else{window.__umitLiteOff=true;window.__umitLowEnd=false;dropLite();watchOff();}
 window.umitLitePaint();};if(window.__umitLiteOff){dropLite();watchOff();}
 })();</script>
-<style id="umit-hiremco-v23-css">html.umit-lite #pw *:not(video),html.tv-device.perf-lite #pw *:not(video){text-shadow:none!important;filter:none!important;mix-blend-mode:normal!important}html.umit-lite #chpanel .chi,html.umit-lite #vodgrid > *{box-shadow:none!important}html.umit-lite #chlist .chi,html.umit-lite #vodgrid > *{contain:layout style}html.umit-lite *::before,html.umit-lite *::after{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}  html.umit-lite *{box-shadow:none!important;text-shadow:none!important;filter:none!important}html.umit-lite :focus{outline:3px solid var(--acc,#f97316)!important;outline-offset:-3px!important}</style>
+<style id="umit-hiremco-v23-css"></style>
 
 <script id="umit-focus-mode">(function(){
 try{if(window.__umitFocusInstalled)return;window.__umitFocusInstalled=true;}catch(e){}
@@ -1838,7 +1852,7 @@ if(known.has(k)){img.__pend=v;getRec(v).then(function(r){if(img.__pend!==v)retur
 D.set.call(img,v);}
 if(D&&D.set&&D.get){Object.defineProperty(P,'src',{configurable:true,enumerable:D.enumerable,get:function(){var c=D.get.call(this);return(this.__uo&&this.__ub&&c===this.__ub)?this.__uo:c;},set:function(v){try{hook(this,v);}catch(e){D.set.call(this,v);}}});var SA=Element.prototype.setAttribute;P.setAttribute=function(n,v){if(String(n).toLowerCase()==='src'){try{hook(this,v);return;}catch(e){}}
 return SA.apply(this,arguments);};}
-document.addEventListener('load',function(ev){var t=ev.target;if(!t||t.tagName!=='IMG'||t.__uL||t.__ub||/(^|\s)nv-bg(\s|$)/.test(t.className))return;var u=t.getAttribute('src');if(remote(u)){t.__uo=u;enqueue(u);}},true);document.addEventListener('error',function(ev){var t=ev.target;if(!t||t.tagName!=='IMG'||t.__uL||t.__ub||/(^|\s)nv-bg(\s|$)/.test(t.className))return;var u=t.getAttribute('src');if(remote(u)){t.__uo=u;fromCache(t,u);}},true);try{var pend=[],sched=false;var flush=function(){sched=false;var l=pend.splice(0);l.forEach(function(img){if(img.__uL||img.__ub||!img.isConnected)return;var u=img.getAttribute('src');if(!remote(u))return;var k=key(u);if(!(known.has(k)||mem.has(k)))return;img.__uo=u;getRec(u).then(function(r){if(r&&img.getAttribute('src')===u)useRec(img,u,r);});});};new MutationObserver(function(ms){if(window.__umitLowEnd||document.documentElement.classList.contains('tv-device'))return;for(var i=0;i<ms.length;i++){var a=ms[i].addedNodes;for(var j=0;j<a.length;j++){var n=a[j];if(n.nodeType!==1)continue;if(n.tagName==='IMG'){try{n.decoding='async';}catch(_){}pend.push(n);}
+document.addEventListener('load',function(ev){var t=ev.target;if(!t||t.tagName!=='IMG'||t.__uL||t.__ub||/(^|\s)nv-bg(\s|$)/.test(t.className))return;var u=t.getAttribute('src');if(remote(u)){t.__uo=u;enqueue(u);}},true);document.addEventListener('error',function(ev){var t=ev.target;if(!t||t.tagName!=='IMG'||t.__uL||t.__ub||/(^|\s)nv-bg(\s|$)/.test(t.className))return;var u=t.getAttribute('src');if(remote(u)){t.__uo=u;fromCache(t,u);}},true);try{var pend=[],sched=false;var flush=function(){sched=false;var l=pend.splice(0);l.forEach(function(img){if(img.__uL||img.__ub||!img.isConnected)return;var u=img.getAttribute('src');if(!remote(u))return;var k=key(u);if(!(known.has(k)||mem.has(k)))return;img.__uo=u;getRec(u).then(function(r){if(r&&img.getAttribute('src')===u)useRec(img,u,r);});});};if(!(window.__umitLowEnd||document.documentElement.classList.contains('tv-device')||document.documentElement.classList.contains('um-perf')))new MutationObserver(function(ms){if(window.__umitLowEnd||document.documentElement.classList.contains('tv-device'))return;for(var i=0;i<ms.length;i++){var a=ms[i].addedNodes;for(var j=0;j<a.length;j++){var n=a[j];if(n.nodeType!==1)continue;if(n.tagName==='IMG'){try{n.decoding='async';}catch(_){}pend.push(n);}
 else if(n.querySelectorAll){var im=n.querySelectorAll('img[src]');for(var x=0;x<im.length&&x<(window.__umitLowEnd?48:200);x++){try{im[x].decoding='async';}catch(_){}pend.push(im[x]);}}}}
 if(pend.length&&!sched){sched=true;(window.requestAnimationFrame||setTimeout)(flush);}}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
 function allRefs(db){return new Promise(function(res){try{var r=db.transaction(RF,'readonly').objectStore(RF).getAll();r.onsuccess=function(){res(r.result||[]);};r.onerror=function(){res([]);};}catch(e){res([]);}});}
@@ -3113,8 +3127,8 @@ try{if(window.parent&&window.parent!==window){window.parent.postMessage({source:
 
 
 <script id="umit-cast-lazy">window.addEventListener('load',function(){setTimeout(function(){try{var c=document.documentElement.classList;if(c.contains('tv-device')||c.contains('perf-lite')||c.contains('umit-lite'))return;var s=document.createElement('script');s.async=true;s.src='https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';document.head.appendChild(s);}catch(e){}},2500);});</script>
-<script>if('serviceWorker' in navigator){navigator.serviceWorker.getRegistrations().then(regs=>{if(window._vodDebugSwCheck)window._vodDebugSwCheck(regs.length);regs.forEach(r=>r.unregister());});}
-if('caches' in window){caches.keys().then(keys=>keys.forEach(k=>caches.delete(k)));}</script>
+<script>if('serviceWorker' in navigator&&/^https?:$/.test(location.protocol)){navigator.serviceWorker.getRegistrations().then(regs=>{if(window._vodDebugSwCheck)window._vodDebugSwCheck(regs.length);regs.forEach(r=>r.unregister());}).catch(()=>{});}
+if('caches' in window&&/^https?:$/.test(location.protocol)){caches.keys().then(keys=>keys.forEach(k=>caches.delete(k))).catch(()=>{});}</script>
 
 <script id="umitPageFsGuard">(function(){try{var P=Document.prototype;['fullscreenElement','webkitFullscreenElement'].forEach(function(n){var d=Object.getOwnPropertyDescriptor(P,n);if(!d||!d.get)return;if(n==='fullscreenElement')window.__umitRealFsEl=function(){return d.get.call(document);};Object.defineProperty(document,n,{configurable:true,get:function(){var e=d.get.call(document);return(e&&e===document.documentElement)?null:e;}});});}catch(e){}})();</script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-visual">
@@ -3232,7 +3246,7 @@ html:not(#u).umit-fs-on:not(.umit-fs-list) body #sidebar,html:not(#u).fs-fallbac
 <style id="umit-fs-cats-drawer">html:not(#u).tv-device.umit-fs-on:not(.mm-nonlive):not(.vod-skin) body #chpanel:not([style*="display: none"]){padding-left:0!important}html:not(#u).tv-device.umit-fs-on.umit-fs-list:not(.umit-fs-cats):not(.mm-nonlive):not(.vod-skin) body #sidebar{transform:translate3d(-320%,0,0)!important;visibility:hidden!important;pointer-events:none!important;transition:transform .16s cubic-bezier(.4,0,.6,1),visibility 0s linear .16s!important}html:not(#u).tv-device.umit-fs-on.umit-fs-list.umit-fs-cats:not(.mm-nonlive):not(.vod-skin) body #sidebar{transform:translate3d(0,0,0)!important;visibility:visible!important;pointer-events:auto!important;transition:transform .18s cubic-bezier(.16,.84,.3,1),visibility 0s linear 0s!important}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.mm-nonlive):not(.vod-skin) body #chpanel.fs-open:not([style*="display: none"]){padding-left:var(--fs-sb,112px)!important;width:calc(50vw + var(--fs-sb,112px))!important}</style>
 <style id="umit-sidebar-modern">html.tv-device.umit-fs-on{--fs-sb:132px}html:not(#u).tv-device.umit-fs-on body #sidebar{background:linear-gradient(180deg,var(--bg1) 0%,var(--bg2,var(--bg1)) 100%)!important;border-right:1px solid rgba(251,191,36,.28)!important;padding:12px 8px!important;gap:5px!important;overscroll-behavior:contain}html:not(#u).tv-device.umit-fs-on body #sidebar::before{content:"KATEGORİLER";display:block;flex-shrink:0;padding:2px 8px 8px;margin-bottom:2px;font-size:.6rem;font-weight:800;letter-spacing:.16em;color:var(--acc3,#fbbf24);opacity:.85;border-bottom:1px solid rgba(255,255,255,.07)}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn{position:relative;border-radius:14px!important;min-height:46px!important;border:1px solid transparent!important;background:transparent!important;padding:6px 8px 6px 10px!important;gap:9px!important;transition:transform .12s ease-out!important}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn .ci{width:30px!important;height:30px!important;padding:5px;box-sizing:border-box;border-radius:10px;background:rgba(255,255,255,.07)}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn .cl{font-size:.7rem!important;font-weight:700!important;color:var(--text,#fff)!important;opacity:.82} html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn.on{background:linear-gradient(90deg,rgba(249,115,22,.26),rgba(249,115,22,.06))!important}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn.on .cl{color:var(--acc3,#fbbf24)!important;opacity:1}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn.on .ci{background:rgba(249,115,22,.30)}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn.on::before{content:"";position:absolute;left:0;top:22%;bottom:22%;width:3px;border-radius:0 3px 3px 0;background:var(--acc3,#fbbf24)} html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn:focus,html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn:focus-visible{outline:2px solid var(--acc)!important;outline-offset:-2px!important;box-shadow:none!important;background:linear-gradient(90deg,var(--bord2),var(--bord2))!important;transform:translate3d(4px,0,0)!important;border-radius:14px!important}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn:focus .cl,html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn:focus-visible .cl{color:#fff!important;opacity:1}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn:focus .ci,html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn:focus-visible .ci{background:var(--bord2)}html:not(#u).tv-device.umit-fs-on body #sidebar .catdiv{height:1px!important;background:linear-gradient(90deg,transparent,rgba(255,255,255,.14),transparent)!important;margin:4px 0!important}html:not(#u).tv-device.umit-fs-on body #sidebar .catbtn-exit{border:1px solid rgba(239,68,68,.45)!important;background:rgba(239,68,68,.10)!important}html:not(#u).tv-device.umit-fs-on body #sidebar .cat-search-side .cat-search-inp{border-radius:12px!important;height:36px!important;background:rgba(255,255,255,.06)!important} @keyframes umitCatIn{from{opacity:0;transform:translate3d(-18px,0,0)}to{opacity:1;transform:translate3d(0,0,0)}}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > *{animation:umitCatIn .22s cubic-bezier(.16,.84,.3,1) backwards}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(1){animation-delay:0ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(2){animation-delay:24ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(3){animation-delay:48ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(4){animation-delay:72ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(5){animation-delay:96ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(6){animation-delay:120ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(7){animation-delay:144ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(8){animation-delay:168ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(9){animation-delay:192ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(10){animation-delay:216ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(11){animation-delay:240ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(12){animation-delay:264ms}html:not(#u).tv-device.umit-fs-on.umit-fs-cats:not(.umit-lowend) body #sidebar > :nth-child(13){animation-delay:288ms}html:not(#u).tv-device.umit-fs-on.umit-lowend body #sidebar .catbtn{transition:none!important}@media(prefers-reduced-motion:reduce){html body #sidebar > *{animation:none!important}html body #sidebar .catbtn{transition:none!important}}</style>
 <style id="umit-hide-native-controls">video::-webkit-media-controls,video::-webkit-media-controls-enclosure,video::-webkit-media-controls-panel,video::-webkit-media-controls-overlay-enclosure,video::-webkit-media-controls-overlay-play-button,video::-webkit-media-controls-start-playback-button,video::-webkit-media-controls-play-button,video::-webkit-media-controls-timeline,video::-webkit-media-controls-current-time-display,video::-webkit-media-controls-time-remaining-display,video::-webkit-media-controls-mute-button,video::-webkit-media-controls-volume-slider,video::-webkit-media-controls-fullscreen-button,video::-webkit-media-controls-toggle-closed-captions-button,video::-webkit-media-controls-overflow-button,video::-webkit-media-controls-picture-in-picture-button{display:none!important;opacity:0!important;visibility:hidden!important;-webkit-appearance:none!important;pointer-events:none!important}video::-internal-media-controls-overlay-cast-button{display:none!important}.plyr__controls,.plyr__control,.plyr__control--overlaid,.plyr__poster,.plyr__captions,.plyr__menu,.plyr__tooltip,.plyr__progress,.plyr__volume,.plyr__time,.plyr__badge,.plyr__preview-thumb,.plyr__sr-only,.vjs-control-bar,.vjs-big-play-button,.vjs-loading-spinner,.vjs-text-track-display,.vjs-modal-dialog,.vjs-error-display,.vjs-poster,.vjs-menu,.vjs-control-text{display:none!important}</style>
-<style id="umit-lite-extra">html.umit-lite *,html.perf-lite *,html.umit-lowend *{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}html.umit-lite:not(.tv-device) #chpanel *:not([class*="spin"]):not([class*="load"]),html.umit-lite:not(.tv-device) #sidebar *:not([class*="spin"]):not([class*="load"]),html.perf-lite:not(.tv-device) #chpanel *:not([class*="spin"]):not([class*="load"]),html.perf-lite:not(.tv-device) #sidebar *:not([class*="spin"]):not([class*="load"]){animation:none!important;transition:none!important}html.umit-lite #chlist,html.umit-lite #sidebar,html.umit-lite #sidebar-catlist,html.perf-lite #chlist,html.perf-lite #sidebar-catlist{scroll-behavior:auto!important}</style>
+<style id="umit-lite-extra"></style>
 <style id="umit-net-badge-css">
 #umitNetBadge{position:absolute;top:14px;z-index:61;display:flex;align-items:center;gap:8px;padding:7px 11px;border-radius:10px;background:rgba(0,0,0,.6);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);color:#fff;font:600 13px/1 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .2s ease}
 #pw.shov #umitNetBadge{opacity:1}
@@ -3800,7 +3814,7 @@ var wait=setInterval(function(){
   var p=document.getElementById('pw'),l=document.getElementById('chlist'),ready=playing&&!c.contains('umit-bootfs')&&(fs||!!document.querySelector('#chlist .chi')),key='';
   if(ready&&p){var a=p.getBoundingClientRect(),b=l?l.getBoundingClientRect():a;key=[a.top,a.left,a.width,a.height,b.top,b.height].map(Math.round).join();}
   if(!ready||key!==last){last=key;since=Date.now();}
-  if((ready&&Date.now()-since>=700)||dt>=12000||(!src&&dt>=8000)){clearInterval(wait);finish();}},50);
+  if((ready&&Date.now()-since>=700)||dt>=12000||(!src&&dt>=8000)){clearInterval(wait);finish();}},200);
 })();
 </script>
 
@@ -39701,7 +39715,7 @@ var lastOk=0;function okOnce(){var n=Date.now();if(n-lastOk<220)return false;las
 function umkNat(t){try{return!!(t&&t.closest&&t.closest('#umkRoot')&&localStorage.getItem('umk_kb')==='n');}catch(e){return false;}}
 function textLike(t){if(!t||t.tagName!=='INPUT'||host.contains(t)||t.readOnly&&!t.__vkRO||umkNat(t))return false;var ty=(t.type||'text').toLowerCase();return ty==='text'||ty==='password'||ty==='url'||ty==='search'||ty==='email'||ty==='tel'||ty==='number';}
 function up(ch){return shift?ch.toLocaleUpperCase('tr'):ch;}
-var ICO={paste:'<svg viewBox="0 0 24 24"><rect x="6" y="5" width="12" height="16" rx="2"/><path d="M9 5V4h6v1M9.5 11h5M9.5 15h5"/></svg>',left:'<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>',right:'<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>',trash:'<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',sndOn:'<svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4z"/><path d="M15.5 9.5a3.5 3.5 0 010 5M18.5 7a7 7 0 010 10"/></svg>',sndOff:'<svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>'};function warm(){try{if(!snd)return;if(!ac){var C=window.AudioContext||window.webkitAudioContext;if(!C)return;ac=new C();}if(ac.state==='suspended')ac.resume();}catch(e){}}
+var ICO={paste:'<svg viewBox="0 0 24 24"><rect x="6" y="5" width="12" height="16" rx="2"/><path d="M9 5V4h6v1M9.5 11h5M9.5 15h5"/></svg>',left:'<svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>',right:'<svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>',trash:'<svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',sndOn:'<svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4z"/><path d="M15.5 9.5a3.5 3.5 0 010 5M18.5 7a7 7 0 010 10"/></svg>',sndOff:'<svg viewBox="0 0 24 24"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>'};function warm(){try{if(!snd)return;if(!ac){var C=window.AudioContext||window.webkitAudioContext;if(!C)return;ac=new C();}if(ac.state==='suspended')ac.resume().catch(function(){});}catch(e){}}
 var tickBuf=null,tickAt=0;function tick(d){if(!snd)return;var n=Date.now();if(n-tickAt<45)return;tickAt=n;setTimeout(function(){try{warm();if(!ac)return;if(!tickBuf){var len=Math.floor(ac.sampleRate*0.018);tickBuf=ac.createBuffer(1,len,ac.sampleRate);var a=tickBuf.getChannelData(0);for(var i=0;i<len;i++)a[i]=Math.sin(i*6.2832*1500/ac.sampleRate)*0.08*(1-i/len);}var src=ac.createBufferSource();src.buffer=tickBuf;src.connect(ac.destination);src.start();}catch(e){}},0);}
 function placePop(){if(popEl&&host.parentNode&&popEl.parentNode!==host.parentNode)host.parentNode.appendChild(popEl);}
 function pop(b,d){return;if(!d||d.t!=='c')return;if(!popEl){popEl=document.createElement('div');popEl.id='umitVkPop';popEl.setAttribute('aria-hidden','true');(host.parentNode||document.body).appendChild(popEl);}
@@ -41215,7 +41229,7 @@ if(!pa){pa=new Audio();}
 pa.preload='auto';try{pa.setAttribute('playsinline','');}catch(e){}}
 return pa;}
 function prime(){if(primed||el)return;primed=true;try{var a=getPA();a.src=SIL;var pr=a.play();if(pr&&pr.then)pr.then(function(){try{if(!el)a.pause();}catch(e){}}).catch(function(){primed=false;});}catch(e){primed=false;}
-try{var AC=window.AudioContext||window.webkitAudioContext;if(AC){var c=new AC();if(c.resume)c.resume();setTimeout(function(){try{c.close();}catch(e){}},600);}}catch(e){}
+try{var AC=window.AudioContext||window.webkitAudioContext;if(AC){var c=new AC();if(c.resume){var _rp=c.resume();if(_rp&&_rp.catch)_rp.catch(function(){});}setTimeout(function(){try{if(c.state!=="closed")c.close();}catch(e){}},600);}}catch(e){}
 try{if(window.speechSynthesis)speechSynthesis.getVoices();}catch(e){}}
 function curKey(){try{var ch=channels[curIdx];if(!ch)return '';return(typeof getChKey==='function')?getChKey(ch):(ch.url||ch.name);}catch(e){return '';}}
 function onGesture(){try{if(pending){var f=pending;pending=null;f();return;}
@@ -44453,7 +44467,7 @@ if(typeof o==='function'&&!o.__scf){
 reorder();
 })();</script>
 <style id="umit-idle-hide-css">
-.um-idlehide:not(#_):not(#_):not(#_):not(#_){opacity:0!important;pointer-events:none!important}
+.um-idlehide{opacity:0!important;pointer-events:none!important}
 </style>
 <script id="umit-idle-hide">(function(){
 if(window.__umitIdleHide)return;window.__umitIdleHide=true;
@@ -49604,7 +49618,7 @@ sync();
 }catch(e){}})();
 </script>
 
-<script id="umit-fmt-autoclose">
+<script id="umit-fmt-autoclose-2">
 (function(){try{
 function arm(){var v=document.getElementById('vid');if(!v||v.__fmtAC)return;v.__fmtAC=1;
  function chk(){try{var m=document.getElementById('fmt-modal');if(!m||!m.classList.contains('show'))return;
@@ -49615,13 +49629,7 @@ arm();document.addEventListener('DOMContentLoaded',arm);setTimeout(arm,1500);set
 </script>
 
                                                              
-<style id="umit-40-5-lowram-css">
-html.umit-lowend,html.umit-lowend body,html.umit-lowend #app{scroll-behavior:auto!important}
-html.umit-lowend *:not(video):not(canvas){-webkit-backdrop-filter:none!important;backdrop-filter:none!important;text-shadow:none!important}
-html.umit-lowend #topbar *,html.umit-lowend #chpanel *,html.umit-lowend #vodgrid *{box-shadow:none!important;filter:none!important}
-html.umit-lowend #chlist .chi,html.umit-lowend #vodgrid>*{contain:layout style}
-@media (prefers-reduced-motion:reduce){html.umit-lowend *{animation:none!important;transition:none!important}}
-</style>
+<style id="umit-40-5-lowram-css"></style>
 <style id="umit-recording-redesign-v9">
 #rec-btn{border-radius:12px!important;padding:9px 15px!important;font-weight:800!important;letter-spacing:.01em!important;background:rgba(15,20,30,.94)!important;border:1px solid rgba(255,255,255,.18)!important;box-shadow:none!important}
 #rec-btn.recording{background:#9f1239!important;border:1px solid #fb7185!important;color:#fff!important}
@@ -50629,7 +50637,7 @@ html body #umit-volume-overlay #umit-volume-panel #umit-volume-value,html body #
  
  var AC=null,lastSfx=0;
  function sfxOn(){try{if(window.__umitVolSfx===false)return false;return localStorage.getItem('umit_vol_sfx')!=='0';}catch(e){return window.__umitVolSfx!==false;}}
- function ctx(){try{if(!AC){var C=window.AudioContext||window.webkitAudioContext;if(!C)return null;AC=new C();}if(AC.state==='suspended'&&AC.resume)AC.resume();return AC;}catch(e){return null;}}
+ function ctx(){try{if(!AC){var C=window.AudioContext||window.webkitAudioContext;if(!C)return null;AC=new C();}if(AC.state==='suspended'&&AC.resume)AC.resume().catch(function(){});return AC;}catch(e){return null;}}
  
  function beep(c,t,freq,dur,vol){
   var o=c.createOscillator(),o2=c.createOscillator(),g=c.createGain(),lp=c.createBiquadFilter();
@@ -50979,40 +50987,40 @@ html:not(#umx) #umitCs .cs-provider-list .cs-chip.on:focus:after{background:#16a
                                                                                                                                           
                                                                                                                                   
                                                                                    
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitInstHud .ih-sp,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-ring,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-ring,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-buf::after,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #recPlayer .rp-spin,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #plsRefresh.spinning svg,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) .pls-refresh-standalone.spinning svg,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) .wtw-roll svg.rolling,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) .x15-ref.spin svg,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs svg.ic .sp,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #spin,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge::before{
+html:root:root #umitInstHud .ih-sp,
+html:root:root #umitCs .cs-ring,
+html:root:root .ug-ring,
+html:root:root .ug-buf::after,
+html:root:root #recPlayer .rp-spin,
+html:root:root #plsRefresh.spinning svg,
+html:root:root .pls-refresh-standalone.spinning svg,
+html:root:root .wtw-roll svg.rolling,
+html:root:root .x15-ref.spin svg,
+html:root:root #umitCs svg.ic .sp,
+html:root:root #spin,
+html:root:root #loading .ld-badge::before{
   animation-duration:.85s!important;animation-iteration-count:infinite!important;animation-timing-function:linear!important;
   animation-delay:0s!important;animation-play-state:running!important}
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitInstHud .ih-sp,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-ring,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-ring,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-buf::after,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #recPlayer .rp-spin,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #spin,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge::before{will-change:transform!important}
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge::before{animation-duration:1.4s!important}
+html:root:root #umitInstHud .ih-sp,
+html:root:root #umitCs .cs-ring,
+html:root:root .ug-ring,
+html:root:root .ug-buf::after,
+html:root:root #recPlayer .rp-spin,
+html:root:root #spin,
+html:root:root #loading .ld-badge::before{will-change:transform!important}
+html:root:root #loading .ld-badge::before{animation-duration:1.4s!important}
                                                          
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-badge::after{animation-duration:1.6s!important;animation-iteration-count:infinite!important;animation-timing-function:ease-in-out!important;animation-delay:0s!important;animation-play-state:running!important}
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #loading .ld-sweep{animation-duration:1.2s!important;animation-iteration-count:infinite!important;animation-timing-function:linear!important;animation-delay:0s!important;animation-play-state:running!important}
+html:root:root #loading .ld-badge,
+html:root:root #loading .ld-badge::after{animation-duration:1.6s!important;animation-iteration-count:infinite!important;animation-timing-function:ease-in-out!important;animation-delay:0s!important;animation-play-state:running!important}
+html:root:root #loading .ld-sweep{animation-duration:1.2s!important;animation-iteration-count:infinite!important;animation-timing-function:linear!important;animation-delay:0s!important;animation-play-state:running!important}
                                                                               
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-load-bar:after{animation-duration:1.15s!important;animation-iteration-count:infinite!important;animation-delay:0s!important;animation-play-state:running!important}
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-sk-row{animation-duration:1.5s!important;animation-iteration-count:infinite!important;animation-delay:0s!important;animation-play-state:running!important}
+html:root:root #umitCs .cs-load-bar:after{animation-duration:1.15s!important;animation-iteration-count:infinite!important;animation-delay:0s!important;animation-play-state:running!important}
+html:root:root #umitCs .cs-sk-row{animation-duration:1.5s!important;animation-iteration-count:infinite!important;animation-delay:0s!important;animation-play-state:running!important}
                                                                                 
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitInstHud .ih-sp,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #umitCs .cs-ring,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) .ug-ring,
-html:root:root:not(#_u1):not(#_u2):not(#_u3) #spin{box-shadow:none!important;filter:none!important}
+html:root:root #umitInstHud .ih-sp,
+html:root:root #umitCs .cs-ring,
+html:root:root .ug-ring,
+html:root:root #spin{box-shadow:none!important;filter:none!important}
 </style>
 <script id="umit-boot-sidebar-fast">(function(){
 
@@ -51049,8 +51057,8 @@ w.__bsf=1;window.renderSidebar=w;
                                                                                             
 html.umit-lite #sidebar-catlist .catbtn,html.perf-lite #sidebar-catlist .catbtn,html.tv-device #sidebar-catlist .catbtn{content-visibility:auto;contain-intrinsic-size:auto 64px}
                                                                                   
-html.umit-lite:not(#_a):not(#_b):not(#_c) #sidebar *,html.perf-lite:not(#_a):not(#_b):not(#_c) #sidebar *,
-html.umit-lite:not(#_a):not(#_b):not(#_c) #chpanel *,html.perf-lite:not(#_a):not(#_b):not(#_c) #chpanel *{text-shadow:none!important;filter:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+html.umit-lite #sidebar *,html.perf-lite #sidebar *,
+html.umit-lite #chpanel *,html.perf-lite #chpanel *{text-shadow:none!important;filter:none!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
                                                                  
 html.umit-lite #umitStatsPanel:not(.on):not(.show),html.perf-lite #umitStatsPanel:not(.on):not(.show){content-visibility:hidden}
 </style>
@@ -51360,7 +51368,7 @@ html.umit-lite #umitCs,html.perf-lite #umitCs,html.tv-device #umitCs{backdrop-fi
     busy=true;last=now;
     try{
       var base=location.href.split('#')[0].replace(/[^\/]*$/,'');
-      var r=await fetch(base+'version.json?build_badge='+now,{cache:'no-store'});
+      if(!/^https?:$/.test(location.protocol)){busy=false;paint();return;}var r=await fetch(base+'version.json?build_badge='+now,{cache:'no-store'});
       if(r.ok){
         var j=await r.json(),b=String(j&&j.build!=null?j.build:'');
         if(/^\d{1,10}$/.test(b))build=b;
@@ -52839,10 +52847,10 @@ window.__umitCsGate=function(e){
 html:not(.um-phone) #as-dockhide-row{display:none!important}
 html body #umDock .p{transition:opacity .35s,translate .35s,visibility 0s}
 html body #umDock.idle .p{opacity:0;translate:0 16px;visibility:hidden;pointer-events:none;transition:opacity .35s,translate .35s,visibility 0s .35s}
-html.um-phone:not(#_a):not(#_b):not(#_c) #mmtabs{display:none!important}
+html.um-phone #mmtabs{display:none!important}
 html.um-phone #umDock{display:flex;flex-direction:column;align-items:center;gap:8px;position:fixed;left:10px;right:10px;bottom:calc(8px + env(safe-area-inset-bottom,0px));z-index:300;pointer-events:none}
 html.um-phone #umDock.hide{display:none}
-html.um-phone.um-docked:not(#_a):not(#_b):not(#_c) :is(#chlist,#vodgrid,#discoverview){padding-bottom:calc(68px + env(safe-area-inset-bottom,0px))!important;scroll-padding-bottom:68px}
+html.um-phone.um-docked :is(#chlist,#vodgrid,#discoverview){padding-bottom:calc(68px + env(safe-area-inset-bottom,0px))!important;scroll-padding-bottom:68px}
 html body #umDock button{font-family:inherit;cursor:pointer;margin:0;transform:none!important;box-shadow:none!important;outline:0;-webkit-tap-highlight-color:transparent}
 html body #umDock .p{pointer-events:auto;display:flex;align-items:center;gap:8px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);color:#fff!important;}
 #umDock .p svg{flex:none}
@@ -53058,12 +53066,12 @@ wrapped.__tvoff=true;window.umitExitApp=wrapped;
 <style id="umit-ppbtn-clip-fix">html:not(.tv-device):root:root:root #app #main #pw #ov .ov-bot .ctrl-row.ctrl-row{overflow:visible!important;padding-top:12px!important;padding-bottom:12px!important}
 html:not(.tv-device):root:root:root #app #main #pw #ov #ppbtn#ppbtn#ppbtn{outline:none!important;box-shadow:none!important;transform:none!important}</style>
 <style id="umit-dock-lite-exempt">
-html:not(#_u1):not(#_u2):not(#_u3):root body #umDock#umDock .p{transition-property:opacity,translate,visibility!important;transition-duration:.35s,.35s,0s!important}
-html:not(#_u1):not(#_u2):not(#_u3):root body #umDock#umDock.idle .p{transition-delay:0s,0s,.35s!important}
-html:not(#_u1):not(#_u2):not(#_u3):root body #umDock#umDock .p .c{transition-property:transform!important;transition-duration:.22s!important}
+html:root body #umDock#umDock .p{transition-property:opacity,translate,visibility!important;transition-duration:.35s,.35s,0s!important}
+html:root body #umDock#umDock.idle .p{transition-delay:0s,0s,.35s!important}
+html:root body #umDock#umDock .p .c{transition-property:transform!important;transition-duration:.22s!important}
 </style>
 <style id="umit-phone-portrait-clean">/* telefonda dikey küçük oynatıcıda yayın tam görünsün */
-@media (orientation:portrait){html.um-phone.um-docked:not(#_0):not(#_1):not(#_2):not(#_3):not(#_4):not(#_5):not(#_6):not(#_7):not(#_8):not(#_9) body #pw #umitNetBadge#umitNetBadge,html.um-phone.um-docked:not(#_0):not(#_1):not(#_2):not(#_3):not(#_4):not(#_5):not(#_6):not(#_7):not(#_8):not(#_9) body #pw #umitMediaBtnBar#umitMediaBtnBar{display:none!important}}</style>
+@media (orientation:portrait){html.um-phone.um-docked body #pw #umitNetBadge#umitNetBadge,html.um-phone.um-docked body #pw #umitMediaBtnBar#umitMediaBtnBar{display:none!important}}</style>
 <style id="umit-dock-above-sb">html.um-phone:not(#_a):not(#_b) body #umDock#umDock{bottom:calc(var(--umit-sb-h,0px) + 6px + env(safe-area-inset-bottom,0px))!important}</style>
 <script id="umit-dock-above-sb-js">(function(){var R=document.documentElement,last='';
 function run(){try{var b=document.getElementById('sb'),h=0;
@@ -53604,33 +53612,7 @@ html.tv-device:not(#u):not(#u) #umitCs #csCategoryDrawer .cs-category-head{font-
 html:not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u) #umitCs #csCategoryDrawer#csCategoryDrawer #csCats#csCats .cs-cat.cs-cat:focus,html:not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u) #umitCs #csCategoryDrawer#csCategoryDrawer #csCats#csCats .cs-cat.cs-cat:focus-visible{background:var(--kat)!important;background-image:none!important;color:var(--katon,#fff)!important;-webkit-text-fill-color:var(--katon,#fff)!important;border-color:var(--kat)!important;outline:3px solid var(--text,#fff)!important;transform:none!important}
 html:not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u):not(#u) #umitCs #csCategoryDrawer#csCategoryDrawer #csCats#csCats .cs-cat.cs-cat:focus::before{background:var(--katon,#fff)!important}
 </style>
-<script id="umit-turbo">(function(){
-/* TV: üst üste binmiş "tüm elemanlar" kurallarını teke indirir (stil hesabı ucuzlar). Telefonda çalışmaz. */
-var H=document.documentElement,n=0;
-var GATE=/^html[^ ]*\.(tv-device|umit-lite|um-perf|umit-tvperf|umit-perf-v2|umit-xlite|umit-fast|umit-lowend|umit-lowend-tv|umit-vidlean|umit-hd-lean|perf-lite|umit-1gb|umit-remote|umit-tvbox-fast)(?![\w-])/;
-var KILL=/^(transition(-[\w-]+)?|animation(-[\w-]+)?|box-shadow|text-shadow|backdrop-filter|-webkit-backdrop-filter|filter|will-change|scroll-behavior)$/;
-function univ(p){p=p.trim();return /[\s>+~](\*|::?[\w-]+(\([^()]*(\([^()]*\))?[^()]*\))?)+$/.test(p)||/[\s>+~]\*[^ >+~]*$/.test(p)||/[\s>+~](:not\([^)]*\))+$/.test(p);}
-function parts(t){var o=[],d=0,c='';for(var i=0;i<t.length;i++){var x=t[i];if(x=='(')d++;if(x==')')d--;if(x==','&&!d){o.push(c.trim());c='';}else c+=x;}o.push(c.trim());return o;}
-function dead(r){var st=r.style;if(!st.length)return false;for(var i=0;i<st.length;i++)if(!KILL.test(st[i]))return false;
- return parts(r.selectorText).every(function(p){return GATE.test(p)&&univ(p)&&!/#(umitMediaBtnBar|um-lock)|:focus(?![\w-]*\))/.test(p.replace(/:not\([^)]*\)/g,''));});}
-function trim(r){var st=r.style,k=st.length>0;for(var i=0;i<st.length;i++)if(!KILL.test(st[i])){k=false;break;}
- var all=parts(r.selectorText),keep=all.filter(function(p){
-  if(/^html[^ ]*:not\(\.tv-device\)/.test(p)||/::selection$/.test(p))return false;
-  return !(k&&GATE.test(p)&&univ(p)&&!/#(umitMediaBtnBar|um-lock)|:focus(?![\w-]*\))/.test(p.replace(/:not\([^)]*\)/g,'')));});
- if(keep.length===all.length)return 0;if(!keep.length)return 1;try{r.selectorText=keep.join(',');n++;}catch(e){}return 0;}
-function walk(o){for(var i=o.cssRules.length-1;i>=0;i--){var r=o.cssRules[i];if(r.selectorText){if(trim(r)){o.deleteRule(i);n++;}}else if(r.cssRules&&r.media)walk(r);}}
-var seen=new WeakSet(),tm=0;
-function run(){tm=0;if(!(H.classList.contains('tv-device')||H.classList.contains('um-perf')||H.classList.contains('umit-lowend')))return;window.__umitTurbo='css-only';
- if(!document.getElementById('umit-turbo-css')){var c=document.createElement('style');c.id='umit-turbo-css';
- c.textContent='html.tv-device *,html.tv-device ::before,html.tv-device ::after{transition:none!important;backdrop-filter:none!important;text-shadow:none!important;will-change:auto!important;scroll-behavior:auto!important}'
- +'html.tv-device *:not(:focus){box-shadow:none!important}'
- +'html.tv-device :not([class*="spin"]):not([class*="load"]):not([class*="wave"]):not([id*="load"]):not([id*="spin"]):not(svg *){animation-duration:.01s!important;animation-iteration-count:1!important}'
- +'html.tv-device #chlist .chi:focus{outline:3px solid var(--acc,#f97316)!important;outline-offset:-3px!important}';
- document.head.appendChild(c);}window.__umitTurbo=n;}
-function later(){if(!tm)tm=setTimeout(run,600);}
-function start(){run();}
-if(document.readyState==='complete')start();else addEventListener('load',start,{once:true});
-})();</script>
+<script id="umit-turbo">window.__umitTurbo="static-preclean";</script>
 <style id="umit-cs-kesif-focus">
 html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) #umitCs .cs-hs{padding:24px 22px 28px!important;scroll-padding:0 22px}
 html:not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx):not(#umx) #umitCs .cs-card{scroll-margin:40px 22px}
@@ -53960,87 +53942,8 @@ if(document.readyState==='complete')setTimeout(init,0);else window.addEventListe
 })();
 </script>
 
-<style id="umit-tvbox-ultimate-perf-css">
-/* TV Box + Dusuk Donanimli Cihazlar (1-3 GB RAM, eski Android/WebView, zayif GPU/ag) */
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite):not(#_tv1):not(#_tv2):not(#_tv3):not(#_tv4):not(#_tv5):not(#_tv6):not(#_tv7):not(#_tv8):not(#_tv9):not(#_tv10) *,
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite):not(#_tv1):not(#_tv2):not(#_tv3):not(#_tv4):not(#_tv5):not(#_tv6):not(#_tv7):not(#_tv8):not(#_tv9):not(#_tv10) *::before,
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite):not(#_tv1):not(#_tv2):not(#_tv3):not(#_tv4):not(#_tv5):not(#_tv6):not(#_tv7):not(#_tv8):not(#_tv9):not(#_tv10) *::after{
-  -webkit-backdrop-filter:none!important;
-  backdrop-filter:none!important;
-  filter:none!important;
-  text-shadow:none!important;
-  mix-blend-mode:normal!important;
-  will-change:auto!important;
-  scroll-behavior:auto!important;
-  transition-duration:.001ms!important;
-  transition-delay:0s!important;
-}
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite):not(#_tv1):not(#_tv2):not(#_tv3):not(#_tv4):not(#_tv5):not(#_tv6):not(#_tv7):not(#_tv8):not(#_tv9):not(#_tv10) *:not(video):not(:focus):not(:focus-visible){
-  box-shadow:none!important;
-}
-/* Dusuk cihazlarda dokunma gecikmesini ve gereksiz vurgu katmanlarini kaldir */
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite) :is(button,a,[role="button"],.chi,.vcard,.cs-card,.cs-chip,.cs-cat){
-  touch-action:manipulation;
-  -webkit-tap-highlight-color:transparent;
-}
-/* Focus sirasinda pahali scale() + blur shadow yerine hafif outline kullan */
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite):not(#_tv1):not(#_tv2):not(#_tv3):not(#_tv4):not(#_tv5):not(#_tv6):not(#_tv7):not(#_tv8):not(#_tv9):not(#_tv10) :is(.vcard,.cs-card,.ls-result-item,.ls-kart,.sv-sim,.sv-cast-item):focus,
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite):not(#_tv1):not(#_tv2):not(#_tv3):not(#_tv4):not(#_tv5):not(#_tv6):not(#_tv7):not(#_tv8):not(#_tv9):not(#_tv10) :is(.vcard,.cs-card,.ls-result-item,.ls-kart,.sv-sim,.sv-cast-item):focus .vcard-poster{
-  transform:none!important;
-  box-shadow:none!important;
-  outline:3px solid var(--acc,#ffc247)!important;
-  outline-offset:2px!important;
-}
-/* Uzun listelerde ekran disi elemanlari cizme (RAM + CPU tasarrufu) */
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite) :is(#vodgrid > *,#umitCs .cs-card,#umitCs #csCats .cs-cat,#umitCs .cs-provider-list .cs-chip,.sv-sim-grid > *,.dm-grid > *){
-  content-visibility:auto;
-  contain:layout style;
-}
-/* Sanallastirilmis kanal listesinde aninda odak ve sifir golge/efekt */
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.tv-device,.perf-lite,.umit-lite) #chlist .chi{
-  contain:layout style paint!important;
-  transition:none!important;
-  animation:none!important;
-  transform:none!important;
-  box-shadow:none!important;
-  text-shadow:none!important;
-}
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.tv-device,.perf-lite,.umit-lite) #chlist .chi:focus,
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.tv-device,.perf-lite,.umit-lite) #chlist .chi.kbd-hi{
-  outline:3px solid var(--acc,#ffc247)!important;
-  outline-offset:-3px!important;
-  box-shadow:none!important;
-  transform:none!important;
-}
-/* Kaydirma alanlarinda bellek dostu izole kaydirma */
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite) :is(#chlist,#vodgrid,#umitCs #csCats,#umitCs .cs-provider-list){
-  overscroll-behavior:contain;
-  contain:layout style;
-}
-/* Dusuk RAM telefonlarda yazi render hizi ve gereksiz hero katmanlarini sadeleştirme */
-html.umit-lowend-mob body{
-  text-rendering:optimizeSpeed!important;
-}
-html.umit-lowend-mob :is(video.hero-bg,.nv-bg,.ambient-bg){
-  display:none!important;
-}
-@media (max-width:720px){
-  html:is(.umit-lowend,.umit-lowend-mob,.perf-lite,.umit-lite) :is(#chlist .chi,#umitCs #csCats .cs-cat,#umitCs .cs-provider-list .cs-chip){
-    min-height:44px!important;
-  }
-  html:is(.umit-lowend,.umit-lowend-mob,.perf-lite,.umit-lite) body{
-    overflow-x:hidden!important;
-  }
-}
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite) :is(#loading .ld-badge,#umit-loader,.brand-badge){
-  animation:none!important;
-}
-/* Yukleme gostergeleri haric surekli donen CSS animasyonlarini kapat */
-html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-lowend-mob,.tv-device,.perf-lite,.umit-lite,.umit-xlite) :not([class*="spin"]):not([class*="load"]):not([id*="spin"]):not([id*="load"]):not(svg *){
-  animation-iteration-count:1!important;
-  animation-duration:.001ms!important;
-}
-</style>
+<style id="umit-tvbox-ultimate-perf-css">/* TV Box consolidated lean focus & image rendering rules */
+html.um-perf .vcard:focus,html.um-perf .cs-card:focus,html.um-perf .ls-result-item:focus,html.um-perf .ls-kart:focus,html.um-perf .sv-sim:focus,html.um-perf .sv-cast-item:focus{transform:none!important;outline:2px solid var(--acc,#e50914)!important;outline-offset:1px!important;box-shadow:none!important}html.um-perf img{decoding:async}</style>
 <script id="umit-tvbox-ultimate-perf-js">(function(){
  'use strict';
  if(window.__umitTvBoxUltimatePerf)return;window.__umitTvBoxUltimatePerf=1;
@@ -54074,7 +53977,7 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
   }
   function activate(isMob){
    if(d.classList.contains('umit-perf-v2')&&(!isMob||d.classList.contains('umit-lowend-mob')))return;
-   d.classList.add('um-perf','umit-perf-v2','umit-lowend','perf-lite','umit-lite');
+   d.classList.add('um-perf','um-kbd','umit-perf-v2','umit-lowend','perf-lite','umit-lite');
    if(isMob)d.classList.add('umit-lowend-mob');
    window.__umitLowEnd=true;
    prepImgs(document);
@@ -54113,13 +54016,13 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
 <style id="umit-ls-phone-portrait-css">
 /* Telefon & dikey ekranlarda #libSearchModal (M3U / UmitStream / Nuvio secim modali) duzeltmesi */
 @media (max-width:720px), (orientation:portrait) and (max-width:860px){
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal{
+  html body #libSearchModal{
     padding:max(10px,env(safe-area-inset-top)) 10px max(12px,env(safe-area-inset-bottom)) 10px!important;
     align-items:center!important;
     justify-content:center!important;
     box-sizing:border-box!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal:not(.umit-smart-channel-search) .ls-card{
+  html body #libSearchModal:not(.umit-smart-channel-search) .ls-card{
     width:min(96vw,520px)!important;
     max-width:100%!important;
     height:auto!important;
@@ -54130,7 +54033,7 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     flex-direction:column!important;
   }
   /* Header: Kapat tusu sagdan tasmaz, tarama bilgisi alt satira tam genislik olarak iner */
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal:not(.umit-smart-channel-search) .ls-head{
+  html body #libSearchModal:not(.umit-smart-channel-search) .ls-head{
     display:flex!important;
     flex-wrap:wrap!important;
     align-items:center!important;
@@ -54139,7 +54042,7 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     box-sizing:border-box!important;
     width:100%!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-poster{
+  html body #libSearchModal .ls-poster{
     order:1!important;
     flex:0 0 44px!important;
     width:44px!important;
@@ -54147,13 +54050,13 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     margin:0!important;
     border-radius:8px!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-meta{
+  html body #libSearchModal .ls-meta{
     order:2!important;
     flex:1 1 0!important;
     min-width:0!important;
     gap:4px!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-title{
+  html body #libSearchModal .ls-title{
     font-size:1rem!important;
     line-height:1.2!important;
     white-space:normal!important;
@@ -54162,11 +54065,11 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     -webkit-box-orient:vertical!important;
     overflow:hidden!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-status{
+  html body #libSearchModal .ls-status{
     font-size:.76rem!important;
     white-space:normal!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-close{
+  html body #libSearchModal .ls-close{
     order:3!important;
     flex:0 0 auto!important;
     margin:0 0 0 auto!important;
@@ -54176,7 +54079,7 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     white-space:nowrap!important;
     border-radius:999px!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal #lsScanNote{
+  html body #libSearchModal #lsScanNote{
     order:4!important;
     flex:1 0 100%!important;
     width:100%!important;
@@ -54189,7 +54092,7 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     box-sizing:border-box!important;
   }
   /* Sonuc alani */
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal:not(.umit-smart-channel-search) .ls-results{
+  html body #libSearchModal:not(.umit-smart-channel-search) .ls-results{
     flex:1 1 auto!important;
     min-height:0!important;
     height:auto!important;
@@ -54203,8 +54106,8 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     box-sizing:border-box!important;
   }
   /* 3 kaynak karti (M3U Listesi / UmitStream / Nuvio): dikey, tam genislik, yatay duzen */
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-uc,
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-pick:not(.ls-alt){
+  html body #libSearchModal .ls-uc,
+  html body #libSearchModal .ls-pick:not(.ls-alt){
     grid-column:1/-1!important;
     display:flex!important;
     flex-direction:column!important;
@@ -54216,7 +54119,7 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     padding:2px!important;
     box-sizing:border-box!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-tab.ls-kart{
+  html body #libSearchModal .ls-tab.ls-kart{
     display:grid!important;
     grid-template-columns:46px minmax(0,1fr)!important;
     grid-template-rows:auto auto!important;
@@ -54235,8 +54138,8 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     box-sizing:border-box!important;
     overflow:hidden!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-tab.ls-kart img,
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-tab.ls-kart i{
+  html body #libSearchModal .ls-tab.ls-kart img,
+  html body #libSearchModal .ls-tab.ls-kart i{
     grid-column:1!important;
     grid-row:1/3!important;
     width:46px!important;
@@ -54247,7 +54150,7 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     border-radius:8px!important;
     margin:0!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-tab.ls-kart strong{
+  html body #libSearchModal .ls-tab.ls-kart strong{
     grid-column:2!important;
     grid-row:1!important;
     align-self:end!important;
@@ -54260,7 +54163,7 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     overflow:hidden!important;
     text-overflow:ellipsis!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-tab.ls-kart small{
+  html body #libSearchModal .ls-tab.ls-kart small{
     grid-column:2!important;
     grid-row:2!important;
     align-self:start!important;
@@ -54273,13 +54176,13 @@ html:is(.um-perf,.umit-tvperf,.umit-perf-v2,.umit-lowend,.umit-lowend-tv,.umit-l
     overflow:hidden!important;
     text-overflow:ellipsis!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-tab.ls-kart:focus,
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-tab.ls-kart:focus-visible{
+  html body #libSearchModal .ls-tab.ls-kart:focus,
+  html body #libSearchModal .ls-tab.ls-kart:focus-visible{
     transform:none!important;
     outline:3px solid var(--acc,#ffc247)!important;
     outline-offset:-2px!important;
   }
-  html:not(#_m1):not(#_m2):not(#_m3):not(#_m4):not(#_m5):not(#_m6):not(#_m7):not(#_m8):not(#_m9):not(#_m10) body #libSearchModal .ls-pick:not(.ls-alt)>.ls-tab:not(.ls-kart){
+  html body #libSearchModal .ls-pick:not(.ls-alt)>.ls-tab:not(.ls-kart){
     width:100%!important;
     min-width:0!important;
     min-height:46px!important;
@@ -54420,12 +54323,12 @@ html body #pw.umit-paused #umitPauseTop#umitPauseTop.has-po #umitPausePo:focus-v
 
 <style id="umit-fs-hide-topbar-css">
 /* Tam ekranda ust menu (#topbar) hicbir cihazda gozukmesin */
-html.fs-fallback:not(#_f1):not(#_f2):not(#_f3):not(#_f4):not(#_f5):not(#_f6) #topbar,
-html.umit-fs-on:not(#_f1):not(#_f2):not(#_f3):not(#_f4):not(#_f5):not(#_f6) #topbar,
-html:fullscreen:not(#_f1):not(#_f2):not(#_f3):not(#_f4):not(#_f5):not(#_f6) #topbar,
-html:-webkit-full-screen:not(#_f1):not(#_f2):not(#_f3):not(#_f4):not(#_f5):not(#_f6) #topbar,
-#app:fullscreen:not(#_f1):not(#_f2):not(#_f3):not(#_f4):not(#_f5):not(#_f6) #topbar,
-#app:-webkit-full-screen:not(#_f1):not(#_f2):not(#_f3):not(#_f4):not(#_f5):not(#_f6) #topbar{
+html.fs-fallback #topbar,
+html.umit-fs-on #topbar,
+html:fullscreen #topbar,
+html:-webkit-full-screen #topbar,
+#app:fullscreen #topbar,
+#app:-webkit-full-screen #topbar{
   display:none!important;
   visibility:hidden!important;
   opacity:0!important;
@@ -54436,10 +54339,10 @@ html:-webkit-full-screen:not(#_f1):not(#_f2):not(#_f3):not(#_f4):not(#_f5):not(#
   margin:0!important;
   border:0!important;
 }
-html.fs-fallback:not(#_f1):not(#_f2):not(#_f3) #app,
-html.umit-fs-on:not(#_f1):not(#_f2):not(#_f3) #app,
-#app:fullscreen:not(#_f1):not(#_f2):not(#_f3),
-#app:-webkit-full-screen:not(#_f1):not(#_f2):not(#_f3){
+html.fs-fallback #app,
+html.umit-fs-on #app,
+#app:fullscreen,
+#app:-webkit-full-screen{
   padding-top:0!important;
 }
 </style>
