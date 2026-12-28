@@ -23264,7 +23264,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       </div>
       <div class="dm-input-bar">
         <button id="dmImageBtn" type="button" title="Resim ekle"><i class="fas fa-image"></i></button>
-        <input type="file" id="dmImageInput" accept="image/*" hidden>
+        <input type="file" id="dmImageInput" accept="image/*" multiple hidden>
         <button id="dmFileBtn" type="button" title="Dosya ekle (.txt .py .js .m3u8 .m3u)"><i class="fas fa-paperclip"></i></button>
         <input type="file" id="dmFileInput" accept=".txt,.py,.js,.m3u8,.m3u,text/plain,text/x-python,application/x-python-code,application/javascript,text/javascript,application/vnd.apple.mpegurl,audio/x-mpegurl,application/x-mpegurl" hidden>
         <textarea id="dmMessageInput" rows="1" maxlength="1000" placeholder="Mesaj yaz..."></textarea>
@@ -59778,7 +59778,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       } else if (e.target.classList.contains('sgs-main')) {
         const list = thumbs.map(t => t.firstElementChild.src);
         const i = Math.max(0, list.indexOf(e.target.src));
-        openSohbetImageLightbox(list[i], list, i);
+        if (box.closest('#sohbetView')) openSohbetImageLightbox(list[i], list, i);
+        else if (window.openForumLightbox) window.openForumLightbox(list[i]);
       }
     });
     setInterval(() => {
@@ -68509,6 +68510,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     let dmActiveOtherUid = null;
     let dmActiveMessagesRef = null;
     let dmSelectedImageUrl = null;
+    let dmImageList = []; // gönderilmeyi bekleyen görseller (en fazla 6)
+    let dmImageBusy = false;
     let dmSelectedFileUrl = null;
     let dmSelectedFileName = null;
     let dmSending = false;
@@ -69547,7 +69550,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const grouped = !!(prevMsg && prevMsg.from === m.from && m.ts && prevMsg.ts && (m.ts - prevMsg.ts) < GROUP_GAP_MS && dayDividerHtml === '');
         prevMsg = m;
         const textHtml = m.text ? `<div>${escapeHtml(m.text)}</div>` : '';
-        const imageHtml = m.image ? `<img class="dm-msg-image" data-allow-save="1" src="${escapeHtml(m.image)}" alt="DM fotoğrafı" role="button" tabindex="0" onclick="if(window.openForumLightbox)window.openForumLightbox(this.currentSrc || this.src);" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();if(window.openForumLightbox)window.openForumLightbox(this.currentSrc || this.src);}">` : '';
+        const imageHtml = (Array.isArray(m.images) && m.images.length > 1) ? `<div class="sgs" data-sgs="dm${m.ts}"><img class="sgs-main" src="${escapeHtml(m.images[0])}" alt=""><div class="sgs-strip">${m.images.map((u, i) => `<button type="button" class="sgs-thumb${i ? '' : ' on'}" aria-label="Görsel ${i + 1}"><img src="${escapeHtml(u)}" alt=""></button>`).join('')}</div></div>` : m.image ? `<img class="dm-msg-image" data-allow-save="1" src="${escapeHtml(m.image)}" alt="DM fotoğrafı" role="button" tabindex="0" onclick="if(window.openForumLightbox)window.openForumLightbox(this.currentSrc || this.src);" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();if(window.openForumLightbox)window.openForumLightbox(this.currentSrc || this.src);}">` : '';
         const fileHtml = m.file ? `
           <a class="dm-msg-file" href="javascript:void(0)" onclick="window.forceDownloadUrl('${escapeHtml(m.file).replace(/'/g, "\\'")}', '${escapeHtml(m.fileName || 'dosya').replace(/'/g, "\\'")}'); return false;">
             <i class="fas fa-file-lines"></i>
@@ -69919,37 +69922,40 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('dmImageBtn')?.addEventListener('click', () => {
       document.getElementById('dmImageInput')?.click();
     });
-    document.getElementById('dmImagePreviewCancelBtn')?.addEventListener('click', () => {
-      dmSelectedImageUrl = null;
-      document.getElementById('dmImagePreviewWrap').style.display = 'none';
-      const input = document.getElementById('dmImageInput');
-      if (input) input.value = '';
-    });
+    document.getElementById('dmImagePreviewCancelBtn')?.addEventListener('click', () => dmClearSelectedImage());
+    // Her seçim listeye EKLENİR: telefon tek tek seçtirse bile birden fazla görsel gönderilebilir.
     document.getElementById('dmImageInput')?.addEventListener('change', async function() {
-      const file = this.files && this.files[0];
+      const files = Array.from(this.files || []);
       this.value = '';
-      if (!file) return;
-      if (!DM_IMAGE_ALLOWED_TYPES.includes(file.type)) { showToast('Sadece JPEG, PNG, GIF veya WEBP resim gönderebilirsin.', 'error'); return; }
-      if (file.size > DM_IMAGE_MAX_BYTES) { showToast('Resim en fazla 5MB olabilir.', 'error'); return; }
-      // Aynı mesajda hem resim hem dosya olmasın — biri seçilirse diğerini iptal et.
+      if (!files.length) return;
+      if (dmImageBusy) { showToast('Önceki görsel yükleniyor, bekle.', 'error'); return; }
       dmClearSelectedFile();
-      const previewWrap = document.getElementById('dmImagePreviewWrap');
-      const previewImg = document.getElementById('dmImagePreviewImg');
-      const previewName = document.getElementById('dmImagePreviewName');
-      // Yükleme bitene kadar yerel önizleme göster.
-      const localUrl = URL.createObjectURL(file);
-      previewImg.src = localUrl;
-      previewName.textContent = 'Yükleniyor...';
-      previewWrap.style.display = 'flex';
+      const wrap = document.getElementById('dmImagePreviewWrap');
+      const img = document.getElementById('dmImagePreviewImg');
+      const name = document.getElementById('dmImagePreviewName');
+      const list = dmImageList;
+      dmImageBusy = true;
       dmSelectedImageUrl = null; // yükleme bitene kadar gönderime izin verme
-      const result = await dmUploadImage(file);
-      if (result.ok) {
-        dmSelectedImageUrl = result.url;
-        previewName.textContent = 'Resim eklendi';
-      } else {
-        previewWrap.style.display = 'none';
-        showToast(result.error || 'Resim yüklenemedi', 'error');
+      wrap.style.display = 'flex';
+      for (const file of files) {
+        if (list !== dmImageList) break; // iptal edildi / sohbet değişti
+        if (list.length >= 6) { showToast('En fazla 6 görsel ekleyebilirsin.', 'error'); break; }
+        if (!DM_IMAGE_ALLOWED_TYPES.includes(file.type)) { showToast('Sadece JPEG, PNG, GIF veya WEBP resim gönderebilirsin.', 'error'); continue; }
+        if (file.size > DM_IMAGE_MAX_BYTES) { showToast('Resim en fazla 5MB olabilir.', 'error'); continue; }
+        img.src = URL.createObjectURL(file);
+        name.textContent = 'Yükleniyor...';
+        try {
+          const result = await dmUploadImage(file);
+          if (result.ok) list.push(result.url);
+          else showToast(result.error || 'Resim yüklenemedi', 'error');
+        } catch (e) { showToast('Resim yüklenemedi', 'error'); }
       }
+      dmImageBusy = false;
+      if (list !== dmImageList) return;
+      if (!list.length) { wrap.style.display = 'none'; return; }
+      dmSelectedImageUrl = list[0];
+      img.src = list[list.length - 1];
+      name.textContent = list.length + ' görsel eklendi (daha eklemek için görsel düğmesine bas)';
     });
 
     // ---------- Dosya eki (.txt .py .js .m3u8 .m3u) ----------
@@ -69967,6 +69973,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }
     function dmClearSelectedImage() {
       dmSelectedImageUrl = null;
+      dmImageList = [];
       const wrap = document.getElementById('dmImagePreviewWrap');
       if (wrap) wrap.style.display = 'none';
       const input = document.getElementById('dmImageInput');
@@ -70093,6 +70100,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const text = (input.value || '').trim();
       const hasImage = !!dmSelectedImageUrl;
       const hasFile = !!dmSelectedFileUrl;
+      if (dmImageBusy) { showToast('Görseller yükleniyor, bekle.', 'error'); return; }
       if (!text && !hasImage && !hasFile) return;
       if (text.length > DM_MAX_TEXT_LEN) { showToast('Mesaj en fazla ' + DM_MAX_TEXT_LEN + ' karakter olabilir', 'error'); return; }
       if (text && typeof forumContainsProfanity === 'function' && forumContainsProfanity(text)) { showToast('Küfür/argo içeren mesaj gönderilemez', 'error'); return; }
@@ -70107,6 +70115,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         const payload = { from: currentUser.uid, ts: now };
         if (text) payload.text = text;
         if (hasImage) payload.image = dmSelectedImageUrl;
+        if (hasImage && dmImageList.length > 1) payload.images = dmImageList.slice();
         if (hasFile) { payload.file = dmSelectedFileUrl; payload.fileName = dmSelectedFileName || 'dosya'; }
         if (dmReplyToMsg) payload.replyTo = { msgId: dmReplyToMsg.id, fromUid: dmReplyToMsg.fromUid, textPreview: dmReplyToMsg.text };
         await msgRef.set(payload);
@@ -79946,14 +79955,15 @@ html.tv-device #appsGrid#appsGrid.apps-grid.view-compact .app-name{font-size:14p
 #sohbetView#sohbetView .sohbet-msg-body:has(.sohbet-msg-image-grid:not(.multi) .dikey)>.sohbet-msg-text{order:1;background:#04342c;color:#e1f5ee;padding:10px 12px;border-radius:0 0 10px 10px}
 #sohbetView#sohbetView .sohbet-msg-body:has(.sohbet-msg-image-grid:not(.multi) .dikey)>.sohbet-msg-source-tg,#sohbetView#sohbetView .sohbet-msg-body:has(.sohbet-msg-image-grid:not(.multi) .dikey)>.sohbet-msg-image-grid~*{order:2}
 #sohbetView#sohbetView .sohbet-msg-body:has(.sgs){flex-basis:82%;display:flex;flex-direction:column;align-items:stretch}
-.sgs{width:100%;margin-top:6px}
-.sgs-main{display:block;width:100%;height:420px;object-fit:contain;background:#000;border-radius:10px;cursor:zoom-in}
+.sgs{width:100%;min-width:min(64vw,320px);margin-top:6px}
+.sgs-main{display:block;width:100%;height:40vh;object-fit:contain;background:#000;border-radius:10px;cursor:zoom-in}
 .sgs-strip{display:flex;gap:6px;overflow-x:auto;padding:6px 0 2px}
 .sgs-thumb{flex:0 0 52px;width:52px;height:52px;padding:0;border:2px solid transparent;border-radius:8px;overflow:hidden;background:#000;cursor:pointer;opacity:.6}
 .sgs-thumb.on{border-color:#00ff88;opacity:1}
 .sgs-thumb img{width:100%;height:100%;object-fit:cover;display:block}
 #sohbetView#sohbetView .sohbet-msg-body:has(.sgs)>.sohbet-msg-text{order:1;background:#04342c;color:#e1f5ee;padding:10px 12px;border-radius:10px;margin-top:4px}
 #sohbetView#sohbetView .sohbet-msg-body:has(.sgs)>.sohbet-msg-source-tg,#sohbetView#sohbetView .sohbet-msg-body:has(.sgs)>.sgs~*{order:2}
+#sohbetView#sohbetView .sohbet-msg-image-grid:not(.multi) .sohbet-msg-image,#sohbetView#sohbetView .sohbet-msg-image-grid:not(.multi) .sohbet-msg-image.dikey{display:block;width:auto;height:auto;max-width:100%;max-height:46vh;object-fit:contain;margin-left:auto;margin-right:auto;border-radius:10px}
 #sohbetView#sohbetView .sohbet-msg-body:is(.sohbet-msg-announcement,.sohbet-msg-yenilik){flex:1;max-width:100%}
 #sohbetView#sohbetView .sohbet-msg:not(.own-msg) .sohbet-msg-body:not([class*="role-"]):not(.sohbet-msg-announcement):not(.sohbet-msg-yenilik):not(.sohbet-msg-bot){background:#1a1f28;border:1px solid #2b3240;border-radius:5px 18px 18px 18px;box-shadow:0 2px 8px rgba(0,0,0,.22)}
 #sohbetView#sohbetView .sohbet-msg.own-msg .sohbet-msg-body:not([class*="role-"]):not(.sohbet-msg-announcement):not(.sohbet-msg-yenilik):not(.sohbet-msg-bot){background:linear-gradient(150deg,#0f6b49,#0a4634);border:1px solid #1a8a62;border-radius:18px 5px 18px 18px;box-shadow:0 3px 12px rgba(0,190,110,.18);color:#f2fff9}
