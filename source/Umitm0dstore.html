@@ -59792,7 +59792,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       });
     }, 3000);
     // ---- Sohbet Görselleri: tüm görseller + altındaki mesaj cümle cümle ----
-    let sgvItems = [], sgvIndex = 0;
+    let sgvItems = [], sgvIndex = 0, sgvTimer = 0;
     function sgvCollect() {
       const out = [];
       document.querySelectorAll('#sohbetMessagesList .sohbet-msg').forEach(msg => {
@@ -59835,12 +59835,20 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       document.getElementById('sgvCount').textContent = (sgvIndex + 1) + ' / ' + n;
       const box = document.getElementById('sgvText');
       box.textContent = ''; box.scrollTop = 0;
-      (item.text.match(/[^.!?…\n]+[.!?…]*|[.!?…]+/g) || []).map(t => t.trim()).filter(Boolean).forEach((t, k) => {
-        const line = document.createElement('p');
-        line.textContent = t;
-        line.style.animationDelay = (0.6 + k * 0.8) + 's'; // önce görsel, sonra cümleler tek tek
-        box.appendChild(line);
-      });
+      const lines = (item.text.match(/[^.!?…\n]+[.!?…]*|[.!?…]+/g) || []).map(t => t.trim()).filter(Boolean);
+      // Harf harf, cümle cümle yazar (CSS animasyonları kapalı cihazlarda da çalışır)
+      clearTimeout(sgvTimer);
+      let li = 0, ci = 0, line = null;
+      const type = () => {
+        if (li >= lines.length || !line && !box.isConnected) return;
+        if (!line) { line = document.createElement('p'); box.appendChild(line); }
+        const chars = Array.from(lines[li]);
+        line.textContent = chars.slice(0, ++ci).join('') + (ci < chars.length ? '▌' : '');
+        box.scrollTop = box.scrollHeight;
+        if (ci < chars.length) { sgvTimer = setTimeout(type, 70); }
+        else { li++; ci = 0; line = null; sgvTimer = setTimeout(type, 500); }
+      };
+      sgvTimer = setTimeout(type, 700); // önce görsel gelsin
       document.querySelectorAll('#sgvStrip button').forEach((b, k) => {
         b.classList.toggle('on', k === sgvIndex);
         if (k === sgvIndex) b.scrollIntoView({ block: 'nearest', inline: 'center' });
@@ -59874,6 +59882,67 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.getElementById('sgvOpenBtn')?.addEventListener('click', () => {
       if (!sgvOpen()) showToast('Sohbette henüz görsel yok.', 'error');
     });
+    // ---- Yeni görsel: ilk görüşte 3B fırlar, 3 sn büyük durur, yerine oturur (cihaz başına bir kez) ----
+    const POP_KEY = 'sohbetPopSeen';
+    let popBusy = false, popSeen = null;
+    try { const raw = localStorage.getItem(POP_KEY); if (raw) popSeen = JSON.parse(raw); } catch (e) {}
+    function popSave() { try { localStorage.setItem(POP_KEY, JSON.stringify(popSeen.slice(-600))); } catch (e) {} }
+    async function popPlay(srcs, anchor) {
+      const layer = document.createElement('div');
+      layer.style.cssText = 'position:fixed;inset:0;z-index:999990;background:rgba(0,0,0,.82);perspective:900px';
+      const img = document.createElement('img');
+      img.alt = '';
+      img.style.cssText = 'position:absolute;left:4vw;top:9vh;width:92vw;height:82vh;object-fit:contain';
+      layer.appendChild(img);
+      let skip = null;
+      layer.onclick = () => { if (skip) skip(); }; // dokununca sıradakine geç
+      document.body.appendChild(layer);
+      try {
+        for (const src of srcs) {
+          img.src = src;
+          const r = anchor.getBoundingClientRect();
+          const dx = r.left + r.width / 2 - window.innerWidth / 2;
+          const dy = r.top + r.height / 2 - window.innerHeight / 2;
+          const small = `translate3d(${dx}px,${dy}px,0) scale(${Math.max(.15, r.width / (window.innerWidth * .92))})`;
+          await img.animate([
+            { transform: small + ' rotateY(-75deg) rotateX(25deg)', opacity: .3 },
+            { transform: 'translate3d(0,0,160px) rotateY(14deg) rotateX(-6deg)', opacity: 1, offset: .7 },
+            { transform: 'none', opacity: 1 }
+          ], { duration: 800, easing: 'cubic-bezier(.2,.8,.3,1)', fill: 'forwards' }).finished;
+          await new Promise(done => { const t = setTimeout(done, 3000); skip = () => { clearTimeout(t); done(); }; });
+          skip = null;
+          await img.animate([
+            { transform: 'none', opacity: 1 },
+            { transform: small + ' rotateY(360deg)', opacity: .4 }
+          ], { duration: 650, easing: 'ease-in', fill: 'forwards' }).finished;
+        }
+      } finally { layer.remove(); }
+    }
+    setInterval(async () => {
+      if (popBusy || document.hidden) return;
+      const list = document.getElementById('sohbetMessagesList');
+      if (!list || !list.offsetParent) return;
+      const msgs = Array.from(list.querySelectorAll('.sohbet-msg')).filter(m => m.querySelector('.sgs, img.sohbet-msg-image'));
+      if (!msgs.length) return;
+      if (!popSeen) { popSeen = msgs.map(m => m.dataset.msgId); popSave(); return; } // eski görseller fırlamasın
+      const view = list.getBoundingClientRect();
+      for (const m of msgs) {
+        if (popSeen.includes(m.dataset.msgId)) continue;
+        const anchor = m.querySelector('.sgs-main, img.sohbet-msg-image');
+        const r = anchor.getBoundingClientRect();
+        const shown = Math.min(r.bottom, view.bottom, window.innerHeight) - Math.max(r.top, view.top, 0);
+        if (shown < 80 || !anchor.complete) continue;
+        // başka bir tam ekran pencere açıksa bekle
+        if (!anchor.contains(document.elementFromPoint(r.left + r.width / 2, Math.max(r.top, view.top, 0) + shown / 2))) continue;
+        const thumbs = Array.from(m.querySelectorAll('.sgs-thumb img'));
+        const srcs = thumbs.length ? thumbs.map(t => t.src) : Array.from(m.querySelectorAll('img.sohbet-msg-image')).map(t => t.src);
+        popBusy = true;
+        popSeen.push(m.dataset.msgId); popSave();
+        try { await popPlay(srcs, anchor); } catch (e) { console.error(e); }
+        popBusy = false;
+        break;
+      }
+    }, 800);
     const SOHBET_MAX_IMAGES = 6; // tek mesajda en fazla kaç görsel eklenebilir
 
     // Görsel/video ekleme butonları SADECE admin'e görünür. Sohbet ekranı her
@@ -80062,7 +80131,7 @@ html.tv-device #appsGrid#appsGrid.apps-grid.view-compact .app-name{font-size:14p
 #sgvImg.in{animation:sgvImg .55s ease both}
 #sgvPrev,#sgvNext{position:absolute;top:50%;margin-top:-21px}
 #sgvPrev{left:8px}#sgvNext{right:8px}
-#sgvText{max-height:24vh;overflow-y:auto;padding:0 16px}
+#sgvText{min-height:56px;max-height:24vh;overflow-y:auto;padding:0 16px}
 #sgvText p{margin:8px 0;font-size:15px;line-height:1.45;animation:sgvLine .6s ease both}
 #sgvStrip{display:flex;gap:6px;overflow-x:auto;padding:10px;flex-shrink:0}
 #sgvStrip button{flex:0 0 56px;height:56px;padding:0;border:2px solid transparent;border-radius:8px;overflow:hidden;opacity:.55}
