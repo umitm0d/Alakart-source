@@ -51895,12 +51895,132 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
 
     // Bir alt sekmeye geçiş yapan ortak fonksiyon — hem sekme butonuna
     // tıklamada hem de aşağıdaki sağ/sol kaydırma (swipe) jestinde kullanılır.
+    // ---------- Tahmin kuponu: puan tablosundaki gol ortalamalarından Poisson tahmini ----------
+    function futbolKuponPredict(rows, home, away) {
+      const norm = (t) => String(t || '').toLocaleLowerCase('tr').replace(/[^a-z0-9çğıöşü]/g, '');
+      const find = (team) => {
+        const n = norm(team?.name);
+        return rows.find(r => r.team_id && String(r.team_id) === String(team?.id))
+          || (n && rows.find(r => [r.team, r.short].some(x => norm(x) === n)));
+      };
+      const h = find(home), a = find(away);
+      if (!h || !a || !(h.played >= 5) || !(a.played >= 5)) return null; // az veriyle tahmin yok
+      const games = rows.reduce((t, r) => t + (+r.played || 0), 0);
+      const avg = rows.reduce((t, r) => t + (+r.gf || 0), 0) / games;
+      if (!(avg > 0)) return null;
+      // 5 maçlık lig ortalaması ekleyerek küçük örneklerin abartılması önlenir
+      const rate = (goals, played) => ((+goals || 0) + 5 * avg) / (played + 5) / avg;
+      const xh = avg * rate(h.gf, +h.played) * rate(a.ga, +a.played) * 1.15;
+      const xa = avg * rate(a.gf, +a.played) * rate(h.ga, +h.played) * 0.85;
+      const dist = (x) => { const d = [Math.exp(-x)]; for (let k = 1; k <= 10; k++) d.push(d[k - 1] * x / k); return d; };
+      const dh = dist(xh), da = dist(xa);
+      let p1 = 0, px = 0, p2 = 0;
+      dh.forEach((u, i) => da.forEach((v, j) => { if (i > j) p1 += u * v; else if (i < j) p2 += u * v; else px += u * v; }));
+      const total = p1 + px + p2;
+      return p1 >= p2 ? { pick: '1', p: p1 / total } : { pick: '2', p: p2 / total };
+    }
+    // Kendi iddaa-lab kopyanın adresi, ör. 'https://KULLANICIADIN.github.io/iddaa-lab' (boşsa kullanılmaz)
+    const IDDAA_LAB_URL = '';
+    async function futbolIddaaLabHTML() {
+      if (!IDDAA_LAB_URL) return '';
+      try {
+        const res = await fetch(IDDAA_LAB_URL + '/data/coupons.json', { cache: 'no-cache' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        return (data.kinds || []).map(k => {
+          const sel = k.selections || [];
+          // maçlarından biri başlamış kupon gösterilmez
+          if (!sel.length || sel.some(x => !(Date.parse(x.date_utc) > Date.now()))) return '';
+          return `<div style="border:1px solid #00ff88; border-radius:10px; padding:10px 12px; margin-bottom:10px; color:var(--text);">
+            <div style="font-weight:800; margin-bottom:6px;">${esc2(k.title)} · oran ${(+k.total_odds).toFixed(2)} · %${Math.round(k.prob * 100)}</div>
+            ${sel.map(x => `<div style="font-size:13px; margin-bottom:6px;">${esc2(x.home)} - ${esc2(x.away)}<br><span style="color:#00ff88;">${esc2(x.label)}: ${esc2(x.outcome_name)} @ ${(+x.odd).toFixed(2)}</span></div>`).join('')}
+          </div>`;
+        }).join('');
+      } catch (e) { console.warn('iddaa-lab kuponları alınamadı:', e); return ''; }
+    }
+    // Kuponları repodaki gol iş akışı Firebase'e yazar
+    async function futbolGolHTML() {
+      if (!firebaseDB) return '';
+      try {
+        const data = (await firebaseDB.ref('golKuponlar').once('value')).val();
+        if (!data) return '';
+        const names = { guvenli: 'Güvenli kupon', gunluk2: 'Günün kuponu', gunluk34: '3-4 oran kuponu', ms: 'Maç sonucu kuponu' };
+        const order = Object.keys(names);
+        // yalnızca bekleyen ve hiçbir maçı başlamamış kuponlar
+        return (data.coupons || [])
+          .filter(c => names[c.kind] && c.status === 'bekliyor' && c.legs?.length && c.legs.every(l => l.ts * 1000 > Date.now()))
+          .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || b.p - a.p)
+          .slice(0, 4)
+          .map(c => `<div style="border:1px solid #ffc107; border-radius:10px; padding:10px 12px; margin-bottom:10px; color:var(--text);">
+            <div style="font-weight:800; margin-bottom:6px;">${names[c.kind]} · oran ${(+c.odd).toFixed(2)} · %${Math.round(c.p * 100)}</div>
+            ${c.legs.map(l => `<div style="font-size:13px; margin-bottom:6px;">${esc2(l.h)} - ${esc2(l.a)}<br><span style="color:#ffc107;">${esc2(l.pick)} @ ${(+l.odd).toFixed(2)}</span></div>`).join('')}
+          </div>`).join('');
+      } catch (e) { console.warn('gol kuponları alınamadı:', e); return ''; }
+    }
+    async function futbolKupon(offset) {
+      const box = document.getElementById('futbolContent');
+      if (!box) return;
+      const still = () => futbolCurrentSubTab === 'kupon' && box.dataset.kupon === String(offset);
+      box.dataset.kupon = String(offset);
+      const tabs = `<div style="display:flex; gap:8px; margin-bottom:12px;">${[0, 1, 2].map(o =>
+        `<button type="button" data-kupon-day="${o}" style="flex:1; padding:9px; border-radius:8px; border:1px solid ${o === offset ? '#00ff88' : 'rgba(255,255,255,0.15)'}; background:none; color:var(--text); font:inherit;">${futbolDayLabel(o)}</button>`).join('')}</div>`;
+      const show = (html) => {
+        if (!still()) return;
+        box.innerHTML = tabs + html;
+        box.querySelectorAll('[data-kupon-day]').forEach(b => { b.onclick = () => futbolKupon(+b.dataset.kuponDay); });
+      };
+      const getJson = async (q) => {
+        const res = await fetch(`${FUTBOL_DATA_PROXY_URL}/?${q}`, { cache: 'no-cache' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      };
+      show('<div style="text-align:center; padding:30px 0; color:#9a9aa8;">Maçlar analiz ediliyor...</div>');
+      try {
+        const day = futbolDayParamFor(offset);
+        const data = futbolDayCache[day] = await getJson('date=' + day);
+        const picks = [];
+        await Promise.all((data.leagues || []).map(async (lg) => {
+          const code = FUTBOL_DAY_LEAGUE_ID_MAP[lg.id];
+          if (!code) return;
+          const open = (lg.matches || []).filter(m => !m.started && !m.finished && !m.cancelled && !(Date.parse(m.kickoff) < Date.now()));
+          if (!open.length) return;
+          try {
+            const table = futbolDataCache[code] || (futbolDataCache[code] = await getJson('league=' + encodeURIComponent(code)));
+            const label = (FUTBOL_LEAGUES.find(l => l.code === code) || {}).label || code;
+            open.forEach(m => {
+              const r = futbolKuponPredict(table.standings || [], m.home, m.away);
+              if (r) picks.push({ ...r, m, label });
+            });
+          } catch (e) { /* bu ligin tablosu alınamadı */ }
+        }));
+        const lab = offset === 0 ? (await futbolGolHTML()) + (await futbolIddaaLabHTML()) : '';
+        const top = picks.sort((x, y) => y.p - x.p).slice(0, 5);
+        if (!top.length) { show(lab + '<div style="text-align:center; padding:30px 0; color:#9a9aa8;">Bu gün için tahmin yapılabilecek maç bulunamadı.</div>'); return; }
+        const all = top.reduce((t, x) => t * x.p, 1);
+        show(lab + top.map((x, i) => `<div style="border:1px solid rgba(255,255,255,0.1); border-radius:10px; padding:10px 12px; margin-bottom:8px;">
+            <div style="font-size:11.5px; color:#9a9aa8;">${esc2(x.label)} · ${esc2(futbolFmtTime(x.m.kickoff))}</div>
+            <div style="font-weight:700; color:var(--text); margin:4px 0;">${i + 1}. ${esc2(x.m.home?.name || '')} - ${esc2(x.m.away?.name || '')}</div>
+            <div style="color:#00ff88; font-size:13px;">Tahmin: MS ${x.pick} (${esc2((x.pick === '1' ? x.m.home?.name : x.m.away?.name) || '')}) · %${Math.round(x.p * 100)}</div>
+          </div>`).join('')
+          + `<div style="font-weight:800; color:var(--text); margin:12px 0 6px;">${top.length} maçın hepsinin tutma olasılığı: %${Math.max(1, Math.round(all * 100))}</div>
+          <div style="font-size:12px; color:#9a9aa8;">Puan tablosundaki gol ortalamalarına dayalı istatistik tahmindir; sakatlık, kadro ve oranlar hesaba katılmaz. Kazanç garantisi yoktur. 18+</div>`);
+      } catch (e) {
+        console.error('Kupon hazırlanamadı:', e);
+        show('<div style="text-align:center; padding:30px 0; color:#ff6b6b;">Maç verisi alınamadı, tekrar dene.</div>');
+      }
+    }
     function futbolSwitchSubTab(slug) {
+      if (futbolCurrentSubTab === 'kupon' && slug !== 'kupon') {
+        const el = document.getElementById('futbolLeagueTabs'); if (el) el.style.display = 'flex';
+      }
       if (slug === futbolCurrentSubTab) return;
       futbolCurrentSubTab = slug;
       renderFutbolSubTabs();
       renderFutbolTopTabs();
-      if (futbolCurrentSubTab === 'tv') {
+      if (futbolCurrentSubTab === 'kupon') {
+        ['futbolDayTabs', 'futbolLeagueTabs', 'futbolLoading', 'futbolError'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = 'none'; });
+        futbolKupon(0);
+      } else if (futbolCurrentSubTab === 'tv') {
         renderFutbolDayTabs();
         futbolLoadTv(futbolCurrentDayOffset);
       } else if (futbolCurrentSubTab === 'fikstur') {
@@ -51914,7 +52034,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         futbolRenderCurrentTab();
       }
     }
-    const FUTBOL_SUBTAB_ORDER = ['fikstur', 'tv', 'sezon', 'puan', 'sonuclar'];
+    const FUTBOL_SUBTAB_ORDER = ['fikstur', 'tv', 'sezon', 'puan', 'sonuclar', 'kupon'];
     // [fix: "futbolda sağ sol kaydırma yaparak sekmeler arası hızlı geçiş"]
     // #futbolContent üzerinde yatay swipe algılar; sola kaydırma bir sonraki
     // sekmeye, sağa kaydırma bir önceki sekmeye geçer (sekme sırası:
@@ -51963,7 +52083,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function renderFutbolSubTabs() {
       const wrap = document.getElementById('futbolSubTabs');
       if (!wrap) return;
-      const tabs = [['fikstur', 'Maçlar'], ['tv', 'TV'], ['sezon', 'Fikstür'], ['puan', 'Puan Durumu'], ['sonuclar', 'Sonuçlar']];
+      const tabs = [['fikstur', 'Maçlar'], ['tv', 'TV'], ['sezon', 'Fikstür'], ['puan', 'Puan Durumu'], ['sonuclar', 'Sonuçlar'], ['kupon', 'Kupon']];
       wrap.innerHTML = tabs.map(([slug, label]) => `
         <button type="button" class="futbol-subtab-btn" data-subtab="${slug}"
           style="flex:1; padding:10px 6px; background:none; border:none; border-bottom:2px solid ${slug === futbolCurrentSubTab ? '#00ff88' : 'transparent'}; color:${slug === futbolCurrentSubTab ? 'var(--text)' : 'var(--text-secondary)'}; font-size:13px; font-weight:${slug === futbolCurrentSubTab ? '700' : '500'}; cursor:pointer;">
@@ -59793,12 +59913,53 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     }, 3000);
     // ---- Sohbet Görselleri: tüm görseller + altındaki mesaj cümle cümle ----
     let sgvItems = [], sgvIndex = 0, sgvTimer = 0;
+    let sgvPicked = null; // seçim modunda seçili sıra numaraları
+    function sgvSelectMode(on) { sgvPicked = on ? new Set() : null; sgvPaint(); }
+    function sgvPaint() {
+      const sel = document.getElementById('sgvSelect');
+      sel.textContent = sgvPicked ? 'Vazgeç' : 'Seç';
+      document.getElementById('sgvAll').style.display = sgvPicked ? '' : 'none';
+      const del = document.getElementById('sgvDel');
+      del.style.display = sgvPicked ? '' : 'none';
+      del.textContent = 'Sil (' + (sgvPicked ? sgvPicked.size : 0) + ')';
+      document.querySelectorAll('#sgvStrip button').forEach((b, k) => b.classList.toggle('picked', !!sgvPicked && sgvPicked.has(k)));
+    }
+    async function sgvDelete() {
+      if (!forumCanDeleteChatMessage()) { showToast('Silme yetkin yok', 'error'); return; }
+      if (!sgvPicked || !sgvPicked.size) { showToast('Önce küçük resimlerden seç.', 'error'); return; }
+      if (!firebaseDB) { showToast('Bağlantı hazır değil.', 'error'); return; }
+      const v = document.getElementById('sgv');
+      const byMsg = new Map();
+      sgvPicked.forEach(k => {
+        const it = sgvItems[k];
+        if (!byMsg.has(it.id)) byMsg.set(it.id, new Set());
+        byMsg.get(it.id).add(it.src);
+      });
+      const count = sgvPicked.size;
+      v.style.display = 'none'; // onay penceresi öne gelsin
+      if (!(await customConfirm({ title: 'Görselleri sil', message: count + ' görsel kalıcı olarak silinecek. Emin misin?', danger: true, confirmText: 'Sil' }))) { v.style.display = 'flex'; return; }
+      let failed = 0;
+      for (const [id, gone] of byMsg) {
+        try {
+          const ref = firebaseDB.ref('chatMessages/' + sohbetCurrentCat + '/' + id);
+          const m = (await ref.once('value')).val();
+          if (!m) continue;
+          const all = Array.isArray(m.images) && m.images.length ? m.images : (m.image ? [m.image] : []);
+          const rest = all.filter(u => !gone.has(u));
+          if (rest.length === all.length) { failed++; continue; }
+          // Görseli kalmayan ve başka içeriği olmayan mesaj tamamen silinir
+          if (!rest.length && !m.text && !m.video && !m.topicId) await ref.remove();
+          else await ref.update({ image: rest[0] || null, images: rest.length > 1 ? rest : null });
+        } catch (e) { console.error('Görsel silinemedi:', e); failed++; }
+      }
+      showToast(failed ? 'Bazı görseller silinemedi.' : 'Görseller silindi.', failed ? 'error' : 'success');
+    }
     function sgvCollect() {
       const out = [];
       document.querySelectorAll('#sohbetMessagesList .sohbet-msg').forEach(msg => {
         const textEl = msg.querySelector('.sohbet-msg-text');
         const text = textEl ? textEl.innerText.trim() : '';
-        msg.querySelectorAll('.sgs-thumb img, img.sohbet-msg-image').forEach(im => out.push({ src: im.src, text }));
+        msg.querySelectorAll('.sgs-thumb img, img.sohbet-msg-image').forEach(im => out.push({ src: im.src, text, id: msg.dataset.msgId }));
       });
       return out;
     }
@@ -59808,10 +59969,16 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       v = document.createElement('div');
       v.id = 'sgv';
       v.style.display = 'none';
-      v.innerHTML = '<div class="sgv-head"><span id="sgvCount"></span><button type="button" id="sgvClose" title="Kapat" aria-label="Kapat">✕</button></div>'
+      v.innerHTML = '<div class="sgv-head"><span id="sgvCount"></span><span class="sgv-admin"><button type="button" id="sgvSelect">Seç</button><button type="button" id="sgvAll">Tümü</button><button type="button" id="sgvDel">Sil</button></span><button type="button" id="sgvClose" title="Kapat" aria-label="Kapat">✕</button></div>'
         + '<div class="sgv-stage"><img id="sgvImg" alt=""><button type="button" id="sgvPrev" aria-label="Önceki">‹</button><button type="button" id="sgvNext" aria-label="Sonraki">›</button></div>'
         + '<div id="sgvText"></div><div id="sgvStrip"></div>';
       document.body.appendChild(v);
+      v.querySelector('#sgvSelect').onclick = () => sgvSelectMode(!sgvPicked);
+      v.querySelector('#sgvAll').onclick = () => {
+        sgvPicked = new Set(sgvItems.map((_, k) => k));
+        sgvPaint();
+      };
+      v.querySelector('#sgvDel').onclick = sgvDelete;
       v.querySelector('#sgvClose').onclick = () => { v.style.display = 'none'; };
       v.querySelector('#sgvPrev').onclick = () => sgvShow(sgvIndex - 1);
       v.querySelector('#sgvNext').onclick = () => sgvShow(sgvIndex + 1);
@@ -59872,10 +60039,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         b.setAttribute('aria-label', 'Görsel ' + (k + 1));
         const t = document.createElement('img'); t.src = it.src; t.alt = '';
         b.appendChild(t);
-        b.onclick = () => sgvShow(k);
+        b.onclick = () => {
+          if (sgvPicked) { sgvPicked.has(k) ? sgvPicked.delete(k) : sgvPicked.add(k); sgvPaint(); }
+          sgvShow(k);
+        };
         strip.appendChild(b);
       });
       v.style.display = 'flex';
+      v.querySelector('.sgv-admin').style.display = forumCanDeleteChatMessage() ? '' : 'none';
+      sgvSelectMode(false);
       sgvShow(start);
       return true;
     }
@@ -80128,6 +80300,11 @@ html.tv-device #appsGrid#appsGrid.apps-grid.view-compact .app-name{font-size:14p
 #sgv button{cursor:pointer;color:#fff;border:0;background:rgba(255,255,255,.12)}
 .sgv-head{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;font-weight:700}
 #sgvClose,#sgvPrev,#sgvNext{width:42px;height:42px;border-radius:50%;font-size:20px}
+.sgv-admin{display:flex;gap:6px;margin-left:auto;margin-right:10px}
+.sgv-admin button{padding:8px 12px;border-radius:8px;font:inherit;font-size:13px}
+#sgv #sgvDel{background:#c62828}
+#sgvStrip button.picked{border-color:#ff3b3b;opacity:1;box-shadow:inset 0 0 0 3px #ff3b3b}
+#sgvStrip button.picked img{opacity:.4}
 .sgv-stage{position:relative;flex:1;min-height:0}
 #sgvImg{width:100%;height:100%;object-fit:contain}
 #sgvImg.in{animation:sgvImg .55s ease both}
