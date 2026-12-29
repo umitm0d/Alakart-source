@@ -967,7 +967,8 @@ def settle(coupons, results):
             continue
         sk = cp["kind"] == "skor"
         old_sk = sk and any("ft" in l for l in cp["legs"])
-        if cp["status"] != "bekliyor" and not (old_sk and "ms" not in cp):
+        yarim = cp["status"] == "kaybetti" and any("r" not in l for l in cp["legs"])  # kalan maçların skoru da yazılsın
+        if cp["status"] != "bekliyor" and not yarim and not (old_sk and "ms" not in cp):
             continue
         done = True
         for l in cp["legs"]:
@@ -1031,8 +1032,8 @@ def main():
     settle(coupons, results)
     score_track(state, coupons, now)
     surprise_track(state, coupons, results, now)
-    # sonuçlananlardan sadece tutan kuponlar saklanır
-    coupons = [c for c in coupons if c["status"] in ("bekliyor", "kazandı")]
+    # tutan da yatan da saklanır (yalnız kazananı göstermek yanıltıcı olur)
+    coupons = [c for c in coupons if c["status"] in ("bekliyor", "kazandı", "kaybetti")]
 
     table = build_calib(load("fs_matches.json"), load("fs_odds.json"))
     # sadece iddaa maçları; iddaa'da olmayan marketler (çoğunlukla İY/MS) aynı maçın Bet365 / William Hill oranından

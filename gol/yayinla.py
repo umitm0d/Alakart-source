@@ -1,5 +1,5 @@
 """Bekleyen kuponları Firebase'deki golKuponlar düğümüne yazar (site oradan okur)."""
-import json, os, time, urllib.request
+import hashlib, json, os, time, urllib.request
 from math import prod
 import kupon as K
 from google.oauth2 import service_account
@@ -23,12 +23,10 @@ coupons = [
     and all(leg["ts"] > time.time() for leg in c.get("legs", []))
 ]
 
-# son 3 günün tutan kuponları (sohbette duyurulur)
-kazanan = [{"kind": c["kind"], "odd": c["odd"],
-            "legs": [{k: leg[k] for k in ("h", "a", "pick", "odd", "ts")} for leg in c["legs"]]}
-           for c in data.get("coupons", [])
-           if c.get("kind") in KINDS and c.get("status") == "kazandı" and c.get("legs")
-           and time.time() - 3 * 86400 < max(leg["ts"] for leg in c["legs"]) < time.time() - 105 * 60]
+def anahtar(c):
+    """Kuponun değişmeyen kimliği: tür + maçlar + seçimler."""
+    ham = json.dumps([c["kind"], sorted([l["h"], l["a"], l["pick"], l["ts"]] for l in c["legs"])])
+    return hashlib.sha1(ham.encode("utf-8")).hexdigest()
 
 
 def tum_lig_kuponlari(now):
@@ -59,16 +57,38 @@ def tum_lig_kuponlari(now):
     return out
 
 
+yayinda = coupons  # sitede maçlardan önce gösterilenler
 coupons = tum_lig_kuponlari(int(time.time())) + coupons
 creds = service_account.Credentials.from_service_account_info(
     json.loads(os.environ["FIREBASE_SERVICE_ACCOUNT_JSON"]),
     scopes=["https://www.googleapis.com/auth/firebase.database",
             "https://www.googleapis.com/auth/userinfo.email"])
 creds.refresh(Request())
-req = urllib.request.Request(
-    os.environ["FIREBASE_DB_URL"].rstrip("/") + "/golKuponlar.json",
-    data=json.dumps({"updated": int(time.time()), "coupons": coupons, "kazanan": kazanan}).encode("utf-8"),
-    method="PUT",
-    headers={"Authorization": "Bearer " + creds.token, "Content-Type": "application/json"})
-urllib.request.urlopen(req, timeout=60).read()
+
+
+def db(yol, method="GET", veri=None):
+    req = urllib.request.Request(
+        os.environ["FIREBASE_DB_URL"].rstrip("/") + yol, method=method,
+        data=None if veri is None else json.dumps(veri).encode("utf-8"),
+        headers={"Authorization": "Bearer " + creds.token, "Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=60).read() or b"null")
+
+
+# Sonuç yalnızca daha önce sitede yayınlanmış kupon için duyurulur: kazanan da kaybeden de.
+yayinlanan = db("/golYayinlanan.json") or {}
+now = time.time()
+sonuclanan = {}
+for c in data.get("coupons", []):
+    status = c.get("status") or ""
+    durum = "kazandi" if status == "kazandı" else "kaybetti" if status.startswith("kayb") else None
+    if not durum or c.get("kind") not in KINDS or not c.get("legs") or anahtar(c) not in yayinlanan:
+        continue
+    if now - 3 * 86400 < max(l["ts"] for l in c["legs"]) < now - 105 * 60:
+        sonuclanan[anahtar(c)] = {"kind": c["kind"], "odd": c["odd"], "durum": durum,
+                                  "legs": [{k: l[k] for k in ("h", "a", "pick", "odd", "ts", "r", "score") if k in l} for l in c["legs"]]}
+
+db("/golKuponlar.json", "PUT", {"updated": int(now), "coupons": coupons, "sonuclanan": list(sonuclanan.values())})
+yeni = {anahtar(c): int(now) for c in yayinda if anahtar(c) not in yayinlanan}
+if yeni:
+    db("/golYayinlanan.json", "PATCH", yeni)
 print(f"{len(coupons)} kupon yazıldı")
