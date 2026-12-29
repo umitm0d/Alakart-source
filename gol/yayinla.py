@@ -18,6 +18,11 @@ coupons = [
     and all(leg["ts"] > time.time() for leg in c.get("legs", []))
 ]
 
+# son 3 günün tutan kuponları (sohbette duyurulur)
+kazanan = [{"kind": c["kind"], "odd": c["odd"]} for c in data.get("coupons", [])
+           if c.get("kind") in KINDS and c.get("status") == "kazandı" and c.get("legs")
+           and max(leg["ts"] for leg in c["legs"]) > time.time() - 3 * 86400]
+
 
 def tum_lig_kuponlari(now):
     """Bültendeki TÜM liglerin, iddaa oranı olan tüm pazarlarından beklenen getirisi (olasılık x oran) en yüksek seçimler."""
@@ -55,7 +60,7 @@ creds = service_account.Credentials.from_service_account_info(
 creds.refresh(Request())
 req = urllib.request.Request(
     os.environ["FIREBASE_DB_URL"].rstrip("/") + "/golKuponlar.json",
-    data=json.dumps({"updated": int(time.time()), "coupons": coupons}).encode("utf-8"),
+    data=json.dumps({"updated": int(time.time()), "coupons": coupons, "kazanan": kazanan}).encode("utf-8"),
     method="PUT",
     headers={"Authorization": "Bearer " + creds.token, "Content-Type": "application/json"})
 urllib.request.urlopen(req, timeout=60).read()
