@@ -38,20 +38,24 @@ def market_adlari():
 
 
 def tum_marketler(markets, adlar):
-    """[[market adı, [[seçenek, oran], ...]], ...] (sadece görüntüleme)."""
-    out = []
+    """Bilinen kodu olmayan her seçenek: {"x~market~seçenek": oran}. Kupona eklenir, sonucu otomatik hesaplanmaz."""
+    def temiz(t):  # Firebase anahtarında . $ # [ ] / olamaz
+        return re.sub(r"[$#\[\]~\x00-\x1f\x7f]", " ", str(t)).replace(".", ",").replace("/", "\u2215").strip()
+
+    out = {}
     for m in markets or []:
-        ad = adlar.get(f"{m.get('t')}_{m.get('st')}")
-        if not ad:
+        bilinen = market_odds([m])
+        if bilinen and all(k in KEYS for k in bilinen):
             continue
+        ad = adlar.get(f"{m.get('t')}_{m.get('st')}") or f"Market {m.get('t')}-{m.get('st')}"
         sov = str(m.get("sov") or "")
         if sov:
             ad, n = re.subn(r"\{[^}]*\}", sov, ad)
             if not n:
                 ad = f"{ad} ({sov})"
-        secenek = [[o["n"], o["odd"]] for o in m.get("o", []) if o.get("n") and (o.get("odd") or 0) > 1]
-        if secenek:
-            out.append([ad, secenek])
+        for o in m.get("o", []):
+            if o.get("n") and (o.get("odd") or 0) > 1:
+                out[f"x~{temiz(ad)}~{temiz(o['n'])}"] = round(float(o["odd"]), 2)
     return out
 
 
@@ -64,7 +68,7 @@ def bulten():
     now = time.time()
     adlar = market_adlari()
     if not adlar:
-        print("! market adları alınamadı, ek marketler yazılmayacak")
+        print("! market adları alınamadı, ek marketler kod numarasıyla yazılacak")
     events = [e for e in js["data"]["events"] if 0 < e.get("d", 0) - now < HORIZON]
 
     def detail(e):
@@ -77,12 +81,10 @@ def bulten():
         for e, markets in ex.map(detail, events):
             # Firebase anahtarında nokta olamaz: o2.5 -> o2_5
             o = {k.replace(".", "_"): v for k, v in market_odds(markets).items() if k in KEYS and v > 1}
+            o.update(tum_marketler(markets, adlar))
             if o:
                 out[str(e["i"])] = {"ts": e["d"], "lg": cname.get(e.get("ci"), ""),
                                     "h": e.get("hn", ""), "a": e.get("an", ""), "o": o}
-                x = tum_marketler(markets, adlar)
-                if x:  # metin olarak: market adlarındaki nokta Firebase anahtarı olmaz
-                    out[str(e["i"])]["x"] = json.dumps(x, ensure_ascii=False, separators=(",", ":"))
     return out
 
 
