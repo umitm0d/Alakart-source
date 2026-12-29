@@ -46,8 +46,7 @@ def form(maclar, t, evde):
     return satir, at, ye
 
 
-def analiz(h, a, ts, o, takim):
-    piyasa = fair({k.replace("_", "."): v for k, v in o.items() if not k.startswith("x~")})
+def incele(h, a, ts, takim):
     mh = [r for r in takim.get(h, []) if r[0] < ts - 3600][-10:]
     ma = [r for r in takim.get(a, []) if r[0] < ts - 3600][-10:]
     sh, hat, hye = form(mh, h, True)
@@ -58,19 +57,6 @@ def analiz(h, a, ts, o, takim):
     skor = [(i, j, exp(-lh - la) * lh ** i * la ** j / factorial(i) / factorial(j)) for i in range(10) for j in range(10)]
     # aralarındaki maçlar, bugünkü ev sahibinin gözünden
     ara = [(r[3], r[4]) if r[1] == h else (r[4], r[3]) for r in takim.get(h, []) if r[0] < ts - 3600 and a in r[1:3]][-5:]
-    aday = []
-    for k in SECIM:
-        oran = o.get(k.replace(".", "_"), 0)
-        if k not in piyasa or oran < MIN_ODD:
-            continue
-        p = (1 - w) * piyasa[k] + w * sum(q for i, j, q in skor if outcome(k, i, j, 0, 0))
-        if len(ara) >= 2:
-            wa = 0.02 * len(ara)
-            p = (1 - wa) * p + wa * sum(bool(outcome(k, i, j, 0, 0)) for i, j in ara) / len(ara)
-        aday.append((p, k))
-    if not aday:
-        return None
-    p, k = max(aday)
     t = [sh, sa]
     if ara:
         g, b = sum(i > j for i, j in ara), sum(i == j for i, j in ara)
@@ -78,6 +64,45 @@ def analiz(h, a, ts, o, takim):
     else:
         t.append("Aralarında kayıtlı maç yok")
     t.append(f"Beklenen gol: {lh:.1f} - {la:.1f}" if w else "Takım verisi az: yüzde yalnız orandan")
+    return t, w, skor, ara
+
+
+def karistir(k, p, w, skor, ara):
+    """Oran olasılığını form modeli ve aralarındaki maçlarla düzeltir (yalnız maç sonu bahisleri)."""
+    if k not in SECIM:
+        return p
+    p = (1 - w) * p + w * sum(q for i, j, q in skor if outcome(k, i, j, 0, 0))
+    if len(ara) >= 2:
+        wa = 0.02 * len(ara)
+        p = (1 - wa) * p + wa * sum(bool(outcome(k, i, j, 0, 0)) for i, j in ara) / len(ara)
+    return p
+
+
+_takim = None
+
+
+def kupon_analizi(h, a, ts, k=None, p=0):
+    """Kupon adayı için: (düzeltilmiş olasılık, analiz satırları, takım verisi yeterli mi)."""
+    global _takim
+    if _takim is None:
+        _takim = gecmis()
+    t, w, skor, ara = incele(h, a, ts, _takim)
+    return karistir(k, p, w, skor, ara), t, bool(w)
+
+
+def analiz(h, a, ts, o, takim):
+    piyasa = fair({k.replace("_", "."): v for k, v in o.items() if not k.startswith("x~")})
+    t, w, skor, ara = incele(h, a, ts, takim)
+    aday = []
+    for k in SECIM:
+        oran = o.get(k.replace(".", "_"), 0)
+        if k not in piyasa or oran < MIN_ODD:
+            continue
+        p = karistir(k, piyasa[k], w, skor, ara)
+        aday.append((p, k))
+    if not aday:
+        return None
+    p, k = max(aday)
     return {"k": k.replace(".", "_"), "p": round(p * 100), "t": t}
 
 

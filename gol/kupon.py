@@ -52,11 +52,11 @@ MIN_ODD = 5.50
 HIGH_TOTAL = 10.0
 MIN_LEGS, MAX_LEGS, POOL = 2, 5, 14
 DAILY2_MIN_ODD, DAILY2_MAX_ODD = 2.50, 7.00  # Günlük 2 kupon: max 3 maçlık, 2.50-7.00 oran, sadece iddaa
-DAILY2_SIZES, DAILY2_COUNT = (2, 3), 2
+DAILY2_SIZES, DAILY2_COUNT = (2, 3), 1
 DAILY34_MIN_ODD, DAILY34_MAX_ODD = 3.00, 4.00  # Günlük 3-4 oran: 1-2 kupon, 1-2-3 maç, MBS uyumlu, sadece iddaa
 DAILY34_SIZES, DAILY34_COUNT = (1, 2, 3), 2
 SAFE_MIN_ODD, SAFE_MAX_ODD = 2.50, 5.00      # Şeytanın Avukatı: 8 saatte bir 1-2 kupon, 2.50-5.00 oran
-SAFE_SIZES, SAFE_COUNT = (2, 3), 2
+SAFE_SIZES, SAFE_COUNT = (2, 3), 1
 SAFE_KEYS = {"1", "2", "dc1x", "dc12", "dcx2", "o1.5", "o2.5", "u2.5", "u3.5", "u4.5", "io0.5", "iu1.5", "kgv", "kgy"}
 SCORE_SIZES = [4, 5, 6]
 DAILY_SET = [
@@ -205,6 +205,12 @@ def estimate(table, k, p0):
     return max(0.01, min(0.99, p)), n
 
 
+def derin(e, k, p):
+    """Derin analiz: iki takımın formu ve aralarındaki maçlar olasılığı düzeltir."""
+    from analiz import kupon_analizi
+    return kupon_analizi(e["h"], e["a"], e["ts"], k, p)[0]
+
+
 def candidates(events, table, t0, t1, lo, hi, min_n, keys=None):
     out = []
     for e in events:
@@ -219,6 +225,7 @@ def candidates(events, table, t0, t1, lo, hi, min_n, keys=None):
             p, n = estimate(table, k, p0)
             if n < min_n:
                 continue
+            p = derin(e, k, p)
             out.append({"id": e["id"], "ts": e["ts"], "lg": e["lg"], "h": e["h"], "a": e["a"],
                         "k": k, "pick": label(k), "odd": odd, "p": round(p, 4), "p0": round(p0, 4),
                         "bk": "Bet365/WH" if k in e.get("ext", ()) else "iddaa", "mix": e.get("mix", {}).get(k, "iddaa"),
@@ -593,6 +600,7 @@ def safe_candidates(events, table, now, t1=None):
                 p, n = estimate(table, k, p0)
                 if n < 60:
                     continue
+                p = derin(e, k, p)
                 drift = (odd - op) / op if op else 0.0
                 if drift > 0.05:
                     continue  # oran yükselmiş: piyasa bu seçime karşı hareket ediyor -> ele

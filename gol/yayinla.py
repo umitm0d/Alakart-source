@@ -22,6 +22,19 @@ coupons = [
     and c.get("created", 0) == son[c.get("kind")]
     and all(leg["ts"] > time.time() for leg in c.get("legs", []))
 ]
+# Güvenli ve günün kuponundan yalnızca en olası 1'er tane (önceden hazırlanmış fazlalar da gizlenir)
+TEK = ("guvenli", "gunluk2")
+en_iyi = {c["kind"]: c for c in sorted(coupons, key=lambda c: c["p"])}
+coupons = [c for c in coupons if c["kind"] not in TEK or c is en_iyi[c["kind"]]]
+
+from analiz import kupon_analizi
+
+for c in coupons:
+    for leg in c["legs"]:
+        _, satirlar, yeterli = kupon_analizi(leg["h"], leg["a"], leg["ts"])
+        if yeterli:  # iki takımda da en az 3 maç yoksa analiz gösterme
+            leg["an"] = satirlar
+
 
 def anahtar(c):
     """Kuponun değişmeyen kimliği: tür + maçlar + seçimler."""
