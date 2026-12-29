@@ -14,7 +14,7 @@ from google.oauth2 import service_account
 
 from iddaa_collect import SB, ST, TR, UA, get_json, market_odds
 
-HORIZON = 48 * 3600
+HORIZON = 7 * 24 * 3600
 KEYS = {"1", "X", "2", "dc1x", "dc12", "dcx2", "o1.5", "u1.5", "o2.5", "u2.5", "o3.5", "u3.5",
         "kgv", "kgy", "i1", "iX", "i2"} | {"hf" + a + b for a in "102" for b in "102"}
 KEYS |= {"o0.5", "u0.5", "o4.5", "u4.5", "o5.5", "u5.5", "io0.5", "iu0.5", "io1.5", "iu1.5", "io2.5", "iu2.5", "ikgv", "ikgy"}
@@ -90,6 +90,10 @@ def nesine_ekle(out):
                 r["ns"] = es[0][3]
                 n += 1
         print(f"nesine: {len(maclar)} maç alındı, {n} maç eşleşti")
+        if not n:  # nedenini log'dan görebilmek için birer örnek
+            print("nesine örnek:", json.dumps((js["sg"]["EA"] or [{}])[0], ensure_ascii=False)[:600])
+            r = next(iter(out.values()), {})
+            print("iddaa örnek:", r.get("ts"), r.get("h"), "-", r.get("a"))
     except Exception as ex:
         print("! nesine oranları alınamadı:", repr(ex))
 
