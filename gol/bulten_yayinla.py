@@ -169,6 +169,11 @@ def bulten():
                 out[str(e["i"])] = {"ts": e["d"], "lg": cname.get(e.get("ci"), ""),
                                     "h": e.get("hn", ""), "a": e.get("an", ""), "o": o}
     nesine_ekle(out, ham, adlar)
+    try:
+        from analiz import oneri_ekle
+        oneri_ekle(out)
+    except Exception as ex:  # analiz bozulsa da bülten yazılsın
+        print("! analiz yapılamadı:", repr(ex))
     return out
 
 
