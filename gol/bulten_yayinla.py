@@ -82,7 +82,8 @@ def nesine_ekle(out):
             for m in e.get("MA") or []:
                 o = {x.get("N"): x.get("O") for x in m.get("OCA") or []}
                 if m.get("MTID") == 1 and all((o.get(n) or 0) > 1 for n in (1, 2, 3)):
-                    maclar.append((e.get("ESD") or 0, e.get("HN"), e.get("AN"), [o[1], o[2], o[3]]))
+                    # Nesine ESD milisaniye, iddaa ts saniye
+                    maclar.append(((e.get("ESD") or 0) / 1000, e.get("HN"), e.get("AN"), [o[1], o[2], o[3]]))
         n = 0
         for r in out.values():
             es = [x for x in maclar if abs(x[0] - r["ts"]) <= 600 and benzer(r["h"], x[1]) and benzer(r["a"], x[2])]
