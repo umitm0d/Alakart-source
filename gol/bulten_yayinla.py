@@ -1,6 +1,7 @@
 """iddaa futbol bültenini golBulten'e, biten maç skorlarını golSonuc'a yazar (mağaza oradan okur)."""
 import json
 import os
+import re
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,44 @@ from iddaa_collect import SB, ST, TR, get_json, market_odds
 HORIZON = 48 * 3600
 KEYS = {"1", "X", "2", "dc1x", "dc12", "dcx2", "o1.5", "u1.5", "o2.5", "u2.5", "o3.5", "u3.5",
         "kgv", "kgy", "i1", "iX", "i2"} | {"hf" + a + b for a in "102" for b in "102"}
+KEYS |= {"o0.5", "u0.5", "o4.5", "u4.5", "o5.5", "u5.5", "io0.5", "iu0.5", "io1.5", "iu1.5", "io2.5", "iu2.5", "ikgv", "ikgy"}
+KEYS |= {f"ics{a}-{b}" for a in range(10) for b in range(10)}  # ilk yarı skoru
+
+
+def market_adlari():
+    """iddaa market adları: {"t_st": ad}. Alınamazsa boş döner, bülten yine yazılır."""
+    out = {}
+
+    def gez(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if re.fullmatch(r"\d+_\d+", str(k)) and isinstance(v, dict) and isinstance(v.get("n"), str):
+                    out[k] = v["n"]
+                gez(v)
+        elif isinstance(x, list):
+            for v in x:
+                gez(v)
+
+    gez(get_json(f"{SB}/get_market_config"))
+    return out
+
+
+def tum_marketler(markets, adlar):
+    """[[market adı, [[seçenek, oran], ...]], ...] (sadece görüntüleme)."""
+    out = []
+    for m in markets or []:
+        ad = adlar.get(f"{m.get('t')}_{m.get('st')}")
+        if not ad:
+            continue
+        sov = str(m.get("sov") or "")
+        if sov:
+            ad, n = re.subn(r"\{[^}]*\}", sov, ad)
+            if not n:
+                ad = f"{ad} ({sov})"
+        secenek = [[o["n"], o["odd"]] for o in m.get("o", []) if o.get("n") and (o.get("odd") or 0) > 1]
+        if secenek:
+            out.append([ad, secenek])
+    return out
 
 
 def bulten():
@@ -23,6 +62,9 @@ def bulten():
     comps = get_json(f"{SB}/competitions") or {}
     cname = {c["i"]: c["n"] for c in comps.get("data") or []}
     now = time.time()
+    adlar = market_adlari()
+    if not adlar:
+        print("! market adları alınamadı, ek marketler yazılmayacak")
     events = [e for e in js["data"]["events"] if 0 < e.get("d", 0) - now < HORIZON]
 
     def detail(e):
@@ -38,6 +80,9 @@ def bulten():
             if o:
                 out[str(e["i"])] = {"ts": e["d"], "lg": cname.get(e.get("ci"), ""),
                                     "h": e.get("hn", ""), "a": e.get("an", ""), "o": o}
+                x = tum_marketler(markets, adlar)
+                if x:  # metin olarak: market adlarındaki nokta Firebase anahtarı olmaz
+                    out[str(e["i"])]["x"] = json.dumps(x, ensure_ascii=False, separators=(",", ":"))
     return out
 
 
