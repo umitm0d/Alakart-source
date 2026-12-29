@@ -14,9 +14,14 @@ with open(os.path.join(BASE, "docs", "data", "kuponlar.json"), encoding="utf-8")
 son = {}
 for c in data.get("coupons", []):
     son[c.get("kind")] = max(son.get(c.get("kind"), 0), c.get("created", 0))
+def ayak(leg):
+    return {**{k: leg[k] for k in ("h", "a", "pick", "odd", "ts", "id", "r", "score") if k in leg},
+               **({"k": leg["k"].replace(".", "_")} if leg.get("k") else {})}
+
+
 coupons = [
     {"kind": c["kind"], "odd": c["odd"], "p": c["p"], "status": c["status"],
-     "legs": [{k: leg[k] for k in ("h", "a", "pick", "odd", "ts")} for leg in c["legs"]]}
+     "legs": [ayak(leg) for leg in c["legs"]]}
     for c in data.get("coupons", [])
     if c.get("kind") in KINDS and c.get("status") == "bekliyor"
     and c.get("created", 0) == son[c.get("kind")]
@@ -100,7 +105,13 @@ for c in data.get("coupons", []):
         sonuclanan[anahtar(c)] = {"kind": c["kind"], "odd": c["odd"], "durum": durum,
                                   "legs": [{k: l[k] for k in ("h", "a", "pick", "odd", "ts", "r", "score") if k in l} for l in c["legs"]]}
 
-db("/golKuponlar.json", "PUT", {"updated": int(now), "coupons": coupons, "sonuclanan": list(sonuclanan.values())})
+# canlı takip: daha önce yayınlanmış, maçı başlamış ve son 24 saate ait kuponlar
+takip = [{"kind": c["kind"], "odd": c["odd"], "p": c["p"], "legs": [ayak(l) for l in c["legs"]]}
+         for c in data.get("coupons", [])
+         if c.get("kind") in KINDS and c.get("legs") and anahtar(c) in yayinlanan
+         and min(l["ts"] for l in c["legs"]) <= now and max(l["ts"] for l in c["legs"]) > now - 86400]
+
+db("/golKuponlar.json", "PUT", {"updated": int(now), "takip": takip, "coupons": coupons, "sonuclanan": list(sonuclanan.values())})
 yeni = {anahtar(c): int(now) for c in yayinda if anahtar(c) not in yayinlanan}
 if yeni:
     db("/golYayinlanan.json", "PATCH", yeni)

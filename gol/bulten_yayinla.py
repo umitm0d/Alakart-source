@@ -193,6 +193,14 @@ def sonuclar():
     return out
 
 
+def ozet(m):
+    """Liste için hafif kopya: yalnız maç sonucu ve önerilen bahis. Tamamı golBulten/maclar/{id}'de."""
+    tut = {"1", "X", "2", (m.get("an") or {}).get("k")}
+    return {**m, "o": {k: v for k, v in m["o"].items() if k in tut},
+            "no": {k: v for k, v in (m.get("no") or {}).items() if k in tut},
+            "ek": sum(k not in ("1", "X", "2") for k in m["o"])}
+
+
 def main():
     creds = service_account.Credentials.from_service_account_info(
         json.loads(os.environ["FIREBASE_SERVICE_ACCOUNT_JSON"]),
@@ -211,7 +219,9 @@ def main():
     if s:
         yaz("golSonuc", "PATCH", s)  # PATCH: eski sonuçlar silinmez
     b = bulten()
-    yaz("golBulten", "PUT", {"updated": int(time.time()), "maclar": b})
+    liste = {i: ozet(m) for i, m in b.items()}
+    yaz("golBulten", "PUT", {"updated": int(time.time()), "maclar": b, "liste": liste})
+    print(f"sayfa açılışında inen: {len(json.dumps(liste)) // 1024} KB (tam bülten {len(json.dumps(b)) // 1024} KB)")
     print(f"{len(b)} maç, {len(s)} sonuç yazıldı")
 
 
