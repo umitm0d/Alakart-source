@@ -111,7 +111,25 @@ takip = [{"kind": c["kind"], "odd": c["odd"], "p": c["p"], "legs": [ayak(l) for 
          if c.get("kind") in KINDS and c.get("legs") and anahtar(c) in yayinlanan
          and min(l["ts"] for l in c["legs"]) <= now and max(l["ts"] for l in c["legs"]) > now - 86400]
 
-db("/golKuponlar.json", "PUT", {"updated": int(now), "takip": takip, "coupons": coupons, "sonuclanan": list(sonuclanan.values())})
+# karne: yayınlanmış ve sonuçlanmış kuponlar golKarne'de birikir
+yeni_sonuc = {anahtar(c): {"kind": c["kind"], "odd": c["odd"], "ts": int(max(l["ts"] for l in c["legs"])),
+                           "w": c["status"] == "kazandı"}
+              for c in data.get("coupons", [])
+              if c.get("kind") in KINDS and c.get("legs") and anahtar(c) in yayinlanan
+              and (c.get("status") == "kazandı" or str(c.get("status")).startswith("kayb"))}
+if yeni_sonuc:
+    db("/golKarne.json", "PATCH", yeni_sonuc)
+gecmis_kupon = (db("/golKarne.json") or {}).values()
+karne = {}
+for kind in sorted(KINDS):
+    for gun in (7, 30):
+        l = [x for x in gecmis_kupon if x["kind"] == kind and x["ts"] > now - gun * 86400]
+        if l:  # n: kupon, w: tutan, don: her kupona 100 TL yatırılsaydı 100 TL başına dönüş
+            karne.setdefault(kind, {})[f"g{gun}"] = {
+                "n": len(l), "w": sum(x["w"] for x in l),
+                "don": round(100 * sum(x["odd"] for x in l if x["w"]) / len(l))}
+
+db("/golKuponlar.json", "PUT", {"karne": karne, "updated": int(now), "takip": takip, "coupons": coupons, "sonuclanan": list(sonuclanan.values())})
 yeni = {anahtar(c): int(now) for c in yayinda if anahtar(c) not in yayinlanan}
 if yeni:
     db("/golYayinlanan.json", "PATCH", yeni)
