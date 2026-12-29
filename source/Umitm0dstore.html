@@ -23353,7 +23353,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
          Dokununca tam ekran canlı izlemeye geçer; sağdaki X sadece bu kartı
          gizler (yayını durdurmaz), yeni bir yayın başlayınca tekrar görünür. -->
     <style>
-      #kuTebrik{flex-shrink:0;margin:6px 12px;border-radius:12px;padding:9px 12px;text-align:center;font-size:13px;color:#14130c;background:linear-gradient(90deg,#ffd54a,#fff3b0,#ffd54a);box-shadow:0 0 16px rgba(255,200,40,.6)}
+      #kuTebrik{cursor:pointer;flex-shrink:0;margin:6px 12px;border-radius:12px;padding:9px 12px;text-align:center;font-size:13px;color:#14130c;background:linear-gradient(90deg,#ffd54a,#fff3b0,#ffd54a);box-shadow:0 0 16px rgba(255,200,40,.6)}
       .ku-tebrik-ic{animation:kuGir .5s ease}
       @keyframes kuGir{from{opacity:0;transform:translateY(8px)}}
       .ku-dugmeler{display:flex;gap:8px;flex-shrink:0;margin:6px 12px}
@@ -59047,14 +59047,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const out = [];
       const hazir = KU_HAZIR.map(([ad, al, idler]) => {
         const k = al();
-        return { ad, odd: k.odd, m: k.maclar.map((x, i) => ({ id: idler[i][0], k: idler[i][1], odd: x.odd })) };
+        return { ad, odd: k.odd, detay: k.maclar.map(x => ({ h: x.ev, a: x.dep, pick: x.pick, odd: x.odd })), m: k.maclar.map((x, i) => ({ id: idler[i][0], k: idler[i][1], odd: x.odd })) };
       });
       await kuSonucYukle(hazir);
-      hazir.forEach(c => { if (kuDurum(c) === 'kazandi') out.push({ futbol: c.ad, odd: c.odd }); });
+      hazir.forEach(c => { if (kuDurum(c) === 'kazandi') out.push({ futbol: c.ad, odd: c.odd, legs: c.detay }); });
       // otomatik kuponlar: gol iş akışı kazananları golKuponlar/kazanan altına yazar
       const oto = (await firebaseDB.ref('golKuponlar/kazanan').once('value')).val() || [];
       const adlar = { guvenli: 'Güvenli Kupon', gunluk2: 'Günün Kuponu', gunluk34: '3-4 Oran Kuponu', ms: 'Maç Sonucu Kuponu' };
-      Object.values(oto).forEach(c => out.push({ futbol: adlar[c.kind] || 'Kupon', odd: c.odd }));
+      // maçları bilinmeyen ya da henüz bitmemiş kupon "kazandı" diye duyurulmaz (başlama + 105 dk)
+      Object.values(oto).forEach(c => { const legs = Object.values(c.legs || {}); if (legs.length && legs.every(l => l.ts * 1000 + 6300000 < Date.now())) out.push({ futbol: adlar[c.kind] || 'Kupon', odd: c.odd, legs }); });
       return out;
     }
     async function kuTebrikTara() {
@@ -59084,7 +59085,21 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     setInterval(() => { const v = document.getElementById('sohbetView'); if (v && v.style.display !== 'none' && !document.hidden) { kuDoldur(); } }, 60000);
 
     // ---- Kupon Yapanlar: kazanan / kaybeden / bekleyen ----
-    let kuTum = [], kuSekme = 'kazandi';
+    let kuTum = [], kuSekme = 'kazandi', kuSecilen = '';
+    const kuAnahtar = (c) => c.futbol ? c.futbol + c.odd : c.uid + '_' + c.ts;
+    function kuFutbolKartHTML(c) {
+      const zaman = (ts) => ts ? ` <small>${new Date(ts * 1000).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</small>` : '';
+      return `<div class="ku-kart kazandi"><div class="ku-sahip"><span>🏆 ${escapeHtml(c.futbol)}<small>ÜmitMod futbol kuponu</small></span></div>
+        ${c.legs.map(l => `<div class="ku-satir"><span>${escapeHtml(l.h)} - ${escapeHtml(l.a)}<br><b>${escapeHtml(l.pick)}</b> ✅${zaman(l.ts)}</span><b>${(+l.odd).toFixed(2)}</b></div>`).join('')}
+        <div class="ku-satir ku-top"><span>Toplam oran (${c.legs.length} maç)</span><b>${(+c.odd).toFixed(2)}</b></div><div class="ku-damga">KAZANDI</div></div>`;
+    }
+    // kazandı bandına dokununca o kupon "Kazanan" sekmesinde en üstte açılır
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest?.('#kuTebrik') || !kuKazananlar.length) return;
+      kuSecilen = kuAnahtar(kuKazananlar[kuSira % kuKazananlar.length]);
+      kuSekme = 'kazandi';
+      kuYapanlarAc();
+    });
     async function kuYapanlarYukle() {
       try {
         const val = (await firebaseDB.ref('kuponPaylasim').orderByChild('ts').limitToLast(200).once('value')).val() || {};
@@ -59115,13 +59130,15 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     function kuYapanlarCiz() {
       const grup = { kazandi: [], kaybetti: [], bekliyor: [] };
       kuTum.forEach(c => grup[kuDurum(c)]?.push(c));
+      grup.kazandi.unshift(...kuKazananlar.filter(c => c.futbol));
+      grup.kazandi.sort((a, b) => (kuAnahtar(b) === kuSecilen) - (kuAnahtar(a) === kuSecilen));
       document.querySelectorAll('#kuYapanlar [data-kusekme]').forEach(b => {
         const k = b.dataset.kusekme;
         b.classList.toggle('sec', k === kuSekme);
         b.querySelector('b').textContent = grup[k].length;
       });
       document.getElementById('kuYListe').innerHTML = grup[kuSekme].length
-        ? grup[kuSekme].map(c => `<small class="ku-tarih">${new Date(c.ts).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</small>${kuKartHTML(c)}${kuAdminMi() ? `<button type="button" class="ku-sil" data-kusil="${escapeHtml(c.id)}">🗑 Kuponu sil</button>` : ''}`).join('')
+        ? grup[kuSekme].map(c => c.futbol ? kuFutbolKartHTML(c) : `<small class="ku-tarih">${new Date(c.ts).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</small>${kuKartHTML(c)}${kuAdminMi() ? `<button type="button" class="ku-sil" data-kusil="${escapeHtml(c.id)}">🗑 Kuponu sil</button>` : ''}`).join('')
         : `<p>${{ kazandi: 'Henüz kazanan kupon yok.', kaybetti: 'Henüz kaybeden kupon yok.', bekliyor: 'Sonuç bekleyen kupon yok.' }[kuSekme]}</p>`;
     }
     function kuYapanlarAc() {

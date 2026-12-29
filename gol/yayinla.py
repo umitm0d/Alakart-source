@@ -24,9 +24,11 @@ coupons = [
 ]
 
 # son 3 günün tutan kuponları (sohbette duyurulur)
-kazanan = [{"kind": c["kind"], "odd": c["odd"]} for c in data.get("coupons", [])
+kazanan = [{"kind": c["kind"], "odd": c["odd"],
+            "legs": [{k: leg[k] for k in ("h", "a", "pick", "odd", "ts")} for leg in c["legs"]]}
+           for c in data.get("coupons", [])
            if c.get("kind") in KINDS and c.get("status") == "kazandı" and c.get("legs")
-           and max(leg["ts"] for leg in c["legs"]) > time.time() - 3 * 86400]
+           and time.time() - 3 * 86400 < max(leg["ts"] for leg in c["legs"]) < time.time() - 105 * 60]
 
 
 def tum_lig_kuponlari(now):
