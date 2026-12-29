@@ -10,11 +10,16 @@ KINDS = {"guvenli", "gunluk2", "gunluk34", "ms"}
 
 with open(os.path.join(BASE, "docs", "data", "kuponlar.json"), encoding="utf-8") as f:
     data = json.load(f)
+# her türden yalnızca en son hazırlanan grup yayınlanır (eski çalıştırmaların kuponları gözükmez)
+son = {}
+for c in data.get("coupons", []):
+    son[c.get("kind")] = max(son.get(c.get("kind"), 0), c.get("created", 0))
 coupons = [
     {"kind": c["kind"], "odd": c["odd"], "p": c["p"], "status": c["status"],
      "legs": [{k: leg[k] for k in ("h", "a", "pick", "odd", "ts")} for leg in c["legs"]]}
     for c in data.get("coupons", [])
     if c.get("kind") in KINDS and c.get("status") == "bekliyor"
+    and c.get("created", 0) == son[c.get("kind")]
     and all(leg["ts"] > time.time() for leg in c.get("legs", []))
 ]
 
