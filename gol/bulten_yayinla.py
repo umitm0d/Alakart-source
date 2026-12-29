@@ -3,14 +3,16 @@ import json
 import os
 import re
 import time
+import unicodedata
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
+import requests
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
 
-from iddaa_collect import SB, ST, TR, get_json, market_odds
+from iddaa_collect import SB, ST, TR, UA, get_json, market_odds
 
 HORIZON = 48 * 3600
 KEYS = {"1", "X", "2", "dc1x", "dc12", "dcx2", "o1.5", "u1.5", "o2.5", "u2.5", "o3.5", "u3.5",
@@ -59,6 +61,39 @@ def tum_marketler(markets, adlar):
     return out
 
 
+def sade(ad):
+    ad = str(ad or "").replace("İ", "i").lower().replace("ı", "i")
+    ad = unicodedata.normalize("NFD", ad).encode("ascii", "ignore").decode()
+    return [w for w in re.split(r"[^a-z0-9]+", ad) if w and w not in ("fc", "afc", "sc", "fk", "sk", "cf", "ac")]
+
+
+def benzer(a, b):
+    y = sade(b)
+    return any(len(w) >= 4 and any(len(z) >= 4 and w[:4] == z[:4] for z in y) for w in sade(a))
+
+
+def nesine_ekle(out):
+    """Eşleşen maçlara Nesine maç sonucu oranlarını ekler: "ns": [1, X, 2]. Hata olursa bülten aynen kalır."""
+    try:
+        js = requests.get("https://cdnbulten.nesine.com/api/bulten/getprebultenfull", timeout=40,
+                          headers={**UA, "Referer": "https://www.nesine.com/"}).json()
+        maclar = []
+        for e in js["sg"]["EA"]:
+            for m in e.get("MA") or []:
+                o = {x.get("N"): x.get("O") for x in m.get("OCA") or []}
+                if m.get("MTID") == 1 and all((o.get(n) or 0) > 1 for n in (1, 2, 3)):
+                    maclar.append((e.get("ESD") or 0, e.get("HN"), e.get("AN"), [o[1], o[2], o[3]]))
+        n = 0
+        for r in out.values():
+            es = [x for x in maclar if abs(x[0] - r["ts"]) <= 600 and benzer(r["h"], x[1]) and benzer(r["a"], x[2])]
+            if len(es) == 1:  # emin değilsek oran gösterme
+                r["ns"] = es[0][3]
+                n += 1
+        print(f"nesine: {len(maclar)} maç alındı, {n} maç eşleşti")
+    except Exception as ex:
+        print("! nesine oranları alınamadı:", repr(ex))
+
+
 def bulten():
     js = get_json(f"{SB}/events", {"st": 1, "type": 0, "version": 0})
     if not js or not js.get("isSuccess"):
@@ -85,6 +120,7 @@ def bulten():
             if o:
                 out[str(e["i"])] = {"ts": e["d"], "lg": cname.get(e.get("ci"), ""),
                                     "h": e.get("hn", ""), "a": e.get("an", ""), "o": o}
+    nesine_ekle(out)
     return out
 
 
