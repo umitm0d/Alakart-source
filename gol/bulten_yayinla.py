@@ -5,6 +5,7 @@ import re
 import time
 import unicodedata
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -39,26 +40,27 @@ def market_adlari():
     return out
 
 
-def tum_marketler(markets, adlar):
-    """Bilinen kodu olmayan her seçenek: {"x~market~seçenek": oran}. Kupona eklenir, sonucu otomatik hesaplanmaz."""
+def secenekler(m, adlar):
+    """Bir iddaa marketinin golBulten 'o' anahtarları: (anahtar, seçenek no, oran).
+    Bilinen kodu olmayanlar "x~market~seçenek" olur; kupona eklenir, sonucu otomatik hesaplanmaz."""
     def temiz(t):  # Firebase anahtarında . $ # [ ] / olamaz
         return re.sub(r"[$#\[\]~\x00-\x1f\x7f]", " ", str(t)).replace(".", ",").replace("/", "\u2215").strip()
 
-    out = {}
-    for m in markets or []:
-        bilinen = market_odds([m])
-        if bilinen and all(k in KEYS for k in bilinen):
-            continue
-        ad = adlar.get(f"{m.get('t')}_{m.get('st')}") or f"Market {m.get('t')}-{m.get('st')}"
-        sov = str(m.get("sov") or "")
-        if sov:
-            ad, n = re.subn(r"\{[^}]*\}", sov, ad)
-            if not n:
-                ad = f"{ad} ({sov})"
-        for o in m.get("o", []):
-            if o.get("n") and (o.get("odd") or 0) > 1:
-                out[f"x~{temiz(ad)}~{temiz(o['n'])}"] = round(float(o["odd"]), 2)
-    return out
+    bilinen = market_odds([m])
+    ek = not (bilinen and all(k in KEYS for k in bilinen))
+    ad = adlar.get(f"{m.get('t')}_{m.get('st')}") or f"Market {m.get('t')}-{m.get('st')}"
+    sov = str(m.get("sov") or "")
+    if sov:
+        ad, n = re.subn(r"\{[^}]*\}", sov, ad)
+        if not n:
+            ad = f"{ad} ({sov})"
+    for i, o in enumerate(m.get("o") or [], 1):
+        no, odd = o.get("no") or i, float(o.get("odd") or 0)
+        for k in market_odds([{**m, "o": [o]}]):
+            if k in KEYS:  # Firebase anahtarında nokta olamaz: o2.5 -> o2_5
+                yield k.replace(".", "_"), no, round(odd, 2)
+        if ek and o.get("n"):
+            yield f"x~{temiz(ad)}~{temiz(o['n'])}", no, round(odd, 2)
 
 
 def sade(ad):
@@ -72,8 +74,43 @@ def benzer(a, b):
     return any(len(w) >= 4 and any(len(z) >= 4 and w[:4] == z[:4] for z in y) for w in sade(a))
 
 
-def nesine_ekle(out):
-    """Eşleşen maçlara Nesine maç sonucu oranlarını ekler: "ns": [1, X, 2]. Hata olursa bülten aynen kalır."""
+def market_kimligi(t, st, sov):
+    try:
+        sov = float(sov or 0)
+    except ValueError:
+        sov = str(sov)
+    return str(t), str(st), sov
+
+
+def tekil(liste, kimlik):
+    """Aynı kimlikten birden fazla olan marketleri at (hangisi olduğu belirsiz)."""
+    say = Counter(map(kimlik, liste))
+    return {kimlik(m): m for m in liste if say[kimlik(m)] == 1}
+
+
+def nesine_marketleri(markets, nesine, adlar):
+    """Maç sonucu dışındaki Nesine oranları: {o anahtarı: oran}.
+    Nesine (MT, MST, SOV, N) = iddaa (t, st, sov, no)."""
+    nm = tekil(nesine, lambda m: market_kimligi(m.get("MT"), m.get("MST"), m.get("SOV")))
+    im = tekil(markets or [], lambda m: market_kimligi(m.get("t"), m.get("st"), m.get("sov")))
+    out = {}
+    for kimlik, m in im.items():
+        if kimlik not in nm:
+            continue
+        no = {x.get("N"): float(x.get("O") or 0) for x in nm[kimlik].get("OCA") or []}
+        idd = list(secenekler(m, adlar))
+        if set(no) != {n for _, n, _ in idd}:
+            continue
+        cift = [(k, no[n], odd) for k, n, odd in idd if no[n] > 1 and odd > 1]
+        # Oranlar birbirinden çok uzaksa yanlış eşleşmedir, gösterme
+        if all(0.75 <= a / b <= 1.33 for _, a, b in cift):
+            out.update({k: a for k, a, _ in cift if k not in ("1", "X", "2")})
+    return out
+
+
+def nesine_ekle(out, ham, adlar):
+    """Eşleşen maçlara Nesine oranlarını ekler: "ns": [1, X, 2], "no": {anahtar: oran}.
+    Hata olursa bülten aynen kalır."""
     try:
         js = requests.get("https://cdnbulten.nesine.com/api/bulten/getprebultenfull", timeout=40,
                           headers={**UA, "Referer": "https://www.nesine.com/"}).json()
@@ -83,18 +120,25 @@ def nesine_ekle(out):
                 o = {x.get("N"): x.get("O") for x in m.get("OCA") or []}
                 if m.get("MTID") == 1 and all((o.get(n) or 0) > 1 for n in (1, 2, 3)):
                     # Nesine ESD milisaniye, iddaa ts saniye
-                    maclar.append(((e.get("ESD") or 0) / 1000, e.get("HN"), e.get("AN"), [o[1], o[2], o[3]]))
-        n = 0
-        for r in out.values():
+                    maclar.append(((e.get("ESD") or 0) / 1000, e.get("HN"), e.get("AN"), [o[1], o[2], o[3]], e["MA"]))
+        n = ek = 0
+        for eid, r in out.items():
             es = [x for x in maclar if abs(x[0] - r["ts"]) <= 600 and benzer(r["h"], x[1]) and benzer(r["a"], x[2])]
             if len(es) == 1:  # emin değilsek oran gösterme
                 r["ns"] = es[0][3]
                 n += 1
-        print(f"nesine: {len(maclar)} maç alındı, {n} maç eşleşti")
+                no = nesine_marketleri(ham[eid], es[0][4], adlar)
+                if no:
+                    r["no"] = no
+                    ek += len(no)
+        print(f"nesine: {len(maclar)} maç alındı, {n} maç eşleşti, {ek} ek oran eklendi")
         if not n:  # nedenini log'dan görebilmek için birer örnek
             print("nesine örnek:", json.dumps((js["sg"]["EA"] or [{}])[0], ensure_ascii=False)[:600])
             r = next(iter(out.values()), {})
             print("iddaa örnek:", r.get("ts"), r.get("h"), "-", r.get("a"))
+        elif not ek:
+            print("nesine market örnek:", json.dumps(maclar[0][4][:4], ensure_ascii=False)[:900])
+            print("iddaa market örnek:", json.dumps(next(iter(ham.values()))[:4], ensure_ascii=False)[:900])
     except Exception as ex:
         print("! nesine oranları alınamadı:", repr(ex))
 
@@ -116,16 +160,15 @@ def bulten():
         ok = d and d.get("isSuccess") and d.get("data")
         return e, d["data"].get("m") if ok else e.get("m")
 
-    out = {}
+    out, ham = {}, {}
     with ThreadPoolExecutor(6) as ex:
         for e, markets in ex.map(detail, events):
-            # Firebase anahtarında nokta olamaz: o2.5 -> o2_5
-            o = {k.replace(".", "_"): v for k, v in market_odds(markets).items() if k in KEYS and v > 1}
-            o.update(tum_marketler(markets, adlar))
+            o = {k: odd for m in markets or [] for k, _, odd in secenekler(m, adlar) if odd > 1}
             if o:
+                ham[str(e["i"])] = markets
                 out[str(e["i"])] = {"ts": e["d"], "lg": cname.get(e.get("ci"), ""),
                                     "h": e.get("hn", ""), "a": e.get("an", ""), "o": o}
-    nesine_ekle(out)
+    nesine_ekle(out, ham, adlar)
     return out
 
 
