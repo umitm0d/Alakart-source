@@ -63,7 +63,7 @@ def tum_lig_kuponlari(now):
         if len(best) == 5:
             out.append({"kind": kind, "odd": round(prod(c["odd"] for c in best), 2),
                         "p": round(prod(c["p"] for c in best), 4), "status": "bekliyor",
-                        "legs": [{k: c[k] for k in ("h", "a", "pick", "odd", "ts")} for c in best]})
+                        "legs": [{k: c[k] for k in ("id", "k", "h", "a", "pick", "odd", "ts") if k in c} for c in best]})
     # İY/MS: 3 maç, en olası seçimler. iddaa oranı yoksa yabancı site oranı kullanılır ve işaretlenir.
     hf = K.candidates(events, table, now + K.MIN_LEAD, now + 36 * 3600, 1.70, 60.0, min_n=40,
                       keys={"hf" + x for x in K.HF})
@@ -71,7 +71,7 @@ def tum_lig_kuponlari(now):
     if len(best) == 3:
         out.append({"kind": "iymstum", "odd": round(prod(c["odd"] for c in best), 2),
                     "p": round(prod(c["p"] for c in best), 4), "status": "bekliyor",
-                    "legs": [{k: c[k] for k in ("h", "a", "pick", "odd", "ts", "bk")} for c in best]})
+                    "legs": [{k: c[k] for k in ("id", "k", "h", "a", "pick", "odd", "ts", "bk") if k in c} for c in best]})
     return out
 
 
@@ -129,6 +129,8 @@ for kind in sorted(KINDS):
                 "n": len(l), "w": sum(x["w"] for x in l),
                 "don": round(100 * sum(x["odd"] for x in l if x["w"]) / len(l))}
 
+if gecmis_kupon:
+    karne["ilk"] = int(min(x["ts"] for x in db("/golKarne.json").values()))
 db("/golKuponlar.json", "PUT", {"karne": karne, "updated": int(now), "takip": takip, "coupons": coupons, "sonuclanan": list(sonuclanan.values())})
 yeni = {anahtar(c): int(now) for c in yayinda if anahtar(c) not in yayinlanan}
 if yeni:

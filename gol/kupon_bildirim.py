@@ -66,6 +66,14 @@ def main():
             continue
         legs = list((c.get("m") or {}).values()) if isinstance(c.get("m"), dict) else c.get("m") or []
         d, saat = durum(legs, sonuc)
+        # tek maç kaldıysa ve diğerleri tuttuysa bir kez haber ver
+        if not d and len(legs) > 1 and cid + "_son" not in yapildi:
+            tek = [durum([l], sonuc)[0] for l in legs]
+            kalan = [l for l, t in zip(legs, tek) if t != "kazandi"]
+            if len(kalan) == 1 and kalan[0].get("ts", 0) > now - 2 * 3600:
+                tokenlar = [v["token"] for v in (db(f"fcmTokens/{c.get('uid')}") or {}).values() if v.get("token")]
+                giden += gonder(tokenlar, cid, "🔥 Son maç kaldı!", f"{kalan[0].get('h')} - {kalan[0].get('a')}")
+                db("golBildirim/" + cid + "_son", "PUT", int(now))
         if not d or saat < now - 12 * 3600:
             continue
         tokenlar = [v["token"] for v in (db(f"fcmTokens/{c.get('uid')}") or {}).values() if v.get("token")]
