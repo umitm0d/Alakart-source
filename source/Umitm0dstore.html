@@ -86,17 +86,23 @@
     };
   } catch(e){}
 
-  // 2) Active scroll/gesture guard (pauses heavy animations/blurs while dragging)
+  // 2) Active scroll/gesture guard (rAF-gated, no backdrop-filter thrash)
+  var scrollRaf = 0;
   function onScrollActivity() {
-    if (!isScrolling) {
-      isScrolling = true;
-      docEl.classList.add('umit-scrolling');
+    if (!scrollRaf) {
+      scrollRaf = requestAnimationFrame(function() {
+        scrollRaf = 0;
+        if (!isScrolling) {
+          isScrolling = true;
+          docEl.classList.add('umit-scrolling');
+        }
+      });
     }
     if (scrollTimer) clearTimeout(scrollTimer);
     scrollTimer = setTimeout(function() {
       isScrolling = false;
       docEl.classList.remove('umit-scrolling');
-    }, 160);
+    }, 220);
   }
   try {
     window.addEventListener('scroll', onScrollActivity, { passive: true, capture: true });
@@ -4148,8 +4154,7 @@ window.umitDiagLog=function(msg){
       position: relative;
       z-index: 90;
       overflow: hidden;
-      backdrop-filter: blur(8px) saturate(1.15);
-      -webkit-backdrop-filter: blur(8px) saturate(1.15);
+      background: rgba(10, 14, 22, 0.88);
       box-shadow: 0 1px 0 rgba(255,255,255,0.05) inset, 0 6px 18px -10px rgba(0,0,0,0.6);
     }
 
@@ -4169,9 +4174,8 @@ window.umitDiagLog=function(msg){
       pointer-events: none;
     }
     @keyframes marqueeTopSweep {
-      0% { background-position: 200% 0; opacity: 0.4; }
-      50% { opacity: 1; }
-      100% { background-position: -200% 0; opacity: 0.4; }
+      0%, 100% { opacity: 0.35; }
+      50% { opacity: 0.95; }
     }
     #marqueeBar::after {
       content: '';
@@ -4180,8 +4184,7 @@ window.umitDiagLog=function(msg){
       pointer-events: none;
 
       background: linear-gradient(100deg, color-mix(in srgb, var(--primary, #00ff88) 10%, transparent) 0%, transparent 22%, transparent 78%, color-mix(in srgb, var(--primary, #00ff88) 10%, transparent) 100%);
-      mix-blend-mode: screen;
-      opacity: 0.6;
+      opacity: 0.45;
       z-index: 1;
     }
 
@@ -13115,7 +13118,8 @@ body.low-perf .alarm-text {
       background: conic-gradient(from 0deg, #d966ff, #ff90d9, #c084fc, #d966ff);
     }
     @keyframes sohbetRoleBorderSpin {
-      to { background-position: 0 0; filter: hue-rotate(360deg); }
+      0%, 100% { opacity: 0.85; }
+      50% { opacity: 1; }
     }
     .sohbet-msg-body.role-admin { box-shadow: 0 4px 16px rgba(255,180,20,0.14); }
     .sohbet-msg-body.role-mod { box-shadow: 0 4px 16px rgba(79,168,255,0.14); }
@@ -42026,33 +42030,52 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // Bar ekranda görünürken buton barın hemen üstüne yükselir; bar yoksa/görünmüyorsa eski yerine döner.
     (function placeScrollTop() {
       /* Buton sağda durur; alt menü, mini radyo, forum barı gibi alttaki her şeyin ÜSTÜNE yerleşir */
-      let raf = 0, last = null;
+      let raf = 0, last = null, cachedPhone = null, cachedNodes = [], nodesDirty = true;
       const OBST = '#umitTabs,#radioMiniPlayer,#forumOnlineBar,.umit-teaser-btn,#sohbetView>.sohbet-input-sticky-wrap';
-      function update() {
+      function getNodes(phone) {
+        if (nodesDirty || cachedPhone !== phone) {
+          cachedPhone = phone;
+          cachedNodes = Array.from(document.querySelectorAll(phone ? OBST : '#forumOnlineBar'));
+          nodesDirty = false;
+        }
+        return cachedNodes;
+      }
+      function update(checkStyles) {
         raf = 0;
         const phone = !document.documentElement.classList.contains('tv-device') && window.innerWidth < 900;
         const H = window.innerHeight;
+        const W = window.innerWidth;
         let lift = 0;
-        document.querySelectorAll(phone ? OBST : '#forumOnlineBar').forEach(o => {
-          const r = o.getBoundingClientRect(), cs = getComputedStyle(o);
-          if (!r.height || cs.display === 'none' || cs.visibility === 'hidden') return;
-          if (r.bottom < H * 0.6 || r.top >= H) return; // yukarı sürüklenmiş ya da ekran dışı
-          if (phone && r.right < window.innerWidth - 70) return; // butonun sütununa değmiyor
+        const nodes = getNodes(phone);
+        for (let i = 0; i < nodes.length; i++) {
+          const o = nodes[i];
+          if (!o.isConnected) { nodesDirty = true; continue; }
+          if (o.style.display === 'none' || o.style.visibility === 'hidden') continue;
+          const r = o.getBoundingClientRect();
+          if (!r.height) continue;
+          if (checkStyles) {
+            const cs = getComputedStyle(o);
+            if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+          }
+          if (r.bottom < H * 0.6 || r.top >= H) continue;
+          if (phone && r.right < W - 70) continue;
           lift = Math.max(lift, Math.round(H - r.top + 12));
-        });
+        }
         if (phone && !lift) lift = 16;
         if (lift === last) return;
         last = lift;
         if (lift > 0) scrollToTopBtn.style.setProperty('bottom', lift + 'px', 'important');
         else scrollToTopBtn.style.removeProperty('bottom');
       }
-      function schedule() { if (!raf) raf = requestAnimationFrame(update); }
-      window.addEventListener('scroll', schedule, { passive: true });
-      window.addEventListener('resize', schedule);
-      document.addEventListener('click', () => setTimeout(schedule, 80), true);
-      document.addEventListener('pointerup', () => setTimeout(schedule, 350), true);
-      setInterval(schedule, 700);
-      schedule();
+      function schedule(checkStyles) {
+        if (checkStyles) nodesDirty = true;
+        if (!raf) raf = requestAnimationFrame(() => update(!!checkStyles));
+      }
+      window.addEventListener('scroll', () => schedule(false), { passive: true });
+      window.addEventListener('resize', () => schedule(true), { passive: true });
+      document.addEventListener('click', () => setTimeout(() => schedule(true), 80), { capture: true, passive: true });
+      document.addEventListener('pointerup', () => setTimeout(() => schedule(true), 350), { capture: true, passive: true });
+      schedule(true);
     })();
 
     // [fix: "yukarı çık butonuna kumanda navigasyonu ekle"] Önceden bu
@@ -42065,32 +42088,31 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     // tabindex sabit değeri kaldırıldı, aşağıdaki genel .visible mantığı
     // tabindex'i kendisi yönetiyor (bkz. scroll listener).
 
-    window.addEventListener('scroll', () => {
-      const scrollPosition = window.pageYOffset;
-
-      // Yukarı çıkma butonu - 300px sonra görünür
-      if (scrollPosition > 300) {
-        scrollToTopBtn.classList.add('visible');
-        // TV'de d-pad ızgarasına sadece GERÇEKTEN görünürken katılsın diye
-        // ekstra güvence: tabindex=0. (isElementVisible() zaten opacity/
-        // visibility üzerinden bunu doğru yönetiyor, bu sadece ek güvence.)
-        if (document.documentElement.classList.contains('tv-device')) {
-          scrollToTopBtn.setAttribute('tabindex', '0');
+    (function () {
+      let topRaf = 0, lastTopVis = null, lastVidHid = null;
+      const isTv = document.documentElement.classList.contains('tv-device');
+      function applyScrollButtons() {
+        topRaf = 0;
+        const scrollPosition = window.pageYOffset || document.documentElement.scrollTop || 0;
+        const topVis = scrollPosition > 300;
+        if (topVis !== lastTopVis) {
+          lastTopVis = topVis;
+          if (scrollToTopBtn) {
+            scrollToTopBtn.classList.toggle('visible', topVis);
+            if (isTv) scrollToTopBtn.setAttribute('tabindex', topVis ? '0' : '-1');
+          }
         }
-      } else {
-        scrollToTopBtn.classList.remove('visible');
-        if (document.documentElement.classList.contains('tv-device')) {
-          scrollToTopBtn.setAttribute('tabindex', '-1');
+        const vidHid = scrollPosition > 200;
+        if (vidHid !== lastVidHid) {
+          lastVidHid = vidHid;
+          if (videoBtn) videoBtn.classList.toggle('hidden', vidHid);
         }
       }
-
-      // Video balonu - 200px sonra kaybolur
-      if (scrollPosition > 200) {
-        videoBtn.classList.add('hidden');
-      } else {
-        videoBtn.classList.remove('hidden');
-      }
-    }, { passive: true });
+      window.addEventListener('scroll', () => {
+        if (!topRaf) topRaf = requestAnimationFrame(applyScrollButtons);
+      }, { passive: true });
+      applyScrollButtons();
+    })();
 
     // [fix TV] Yukarı çıkınca balon gizleniyor (tabindex=-1) ve odak kayboluyordu;
     // odağı forumda konu sahibinin profiline (yoksa ilk görünen öğeye) ver.
@@ -78289,17 +78311,17 @@ html.um-adapt .app-card *, html.um-adapt .app-card *::before, html.um-adapt .app
         if (heavy || !vis(tgt(b))) { try { b.pause(); paused.add(b); } catch (e) {} }
       }
     };
-    var endScroll = function () { scrolling = false; sweep(); scan(false); };
+    var endScroll = function () { scrolling = false; };
     window.addEventListener('scroll', function () {
       if (document.hidden) return;
-      if (!scrolling) { scrolling = true; scan(true); }
-      clearTimeout(st); st = setTimeout(endScroll, 160);
+      scrolling = true;
+      clearTimeout(st); st = setTimeout(endScroll, 220);
     }, { capture: true, passive: true });
     // Kaydırma dışı değişimler (ekran açılması, döndürme...) için seyrek bakım
     setInterval(function () {
       if (document.hidden || scrolling) return;
       sweep(); scan(false);
-    }, 2500);
+    }, 5000);
     document.addEventListener('visibilitychange', function () { if (!document.hidden) { sweep(); } });
   }
 
@@ -79573,12 +79595,12 @@ html #appsGrid#appsGrid.apps-grid .app-card :is(.download-btn,.favorite-btn-inli
 
 html:not(.tv-device) #appsGrid#appsGrid.apps-grid .app-card,
 html:not(.tv-device) body #forumView #forumTopicsList .forum-topic-card{
-  transition:top .1s linear,box-shadow .1s linear,border-color .15s linear;
+  transition:transform .12s ease-out,border-color .15s linear;
 }
 @media (hover:hover) and (pointer:fine){
   html:not(.tv-device) #appsGrid#appsGrid.apps-grid .app-card:hover,
   html:not(.tv-device) body #forumView #forumTopicsList .forum-topic-card:hover{
-    top:-3px; transform:none; box-shadow:0 8px 0 0 var(--k3-yan),0 9px 0 0 var(--primary)!important;
+    top:0; transform:translate3d(0,-3px,0); box-shadow:0 8px 0 0 var(--k3-yan),0 9px 0 0 var(--primary)!important;
   }
 }
 html:not(.tv-device) #appsGrid#appsGrid.apps-grid .app-card:active,
@@ -83362,12 +83384,19 @@ window.addEventListener('keydown',function(e){var k=e.keyCode;if(/^(Arrow|Tab)/.
     touch-action: manipulation;
   }
 }
-html.umit-scrolling *,
-html.umit-scrolling *::before,
-html.umit-scrolling *::after {
+/* Kaydırma sırasında tüm DOM'u (*) yeniden hesaplatmamak ve backdrop-filter katmanlarını yıkıp yeniden kurmamak için yalnızca ağır süs animasyonları hedeflenir */
+html.umit-scrolling .app-card,
+html.umit-scrolling .avatar-frame-admin,
+html.umit-scrolling .avatar-frame-mod,
+html.umit-scrolling .avatar-frame-supporter,
+html.umit-scrolling .sohbet-msg-body.role-admin::before,
+html.umit-scrolling .sohbet-msg-body.role-mod::before,
+html.umit-scrolling .sohbet-msg-body.role-broadcaster::before,
+html.umit-scrolling .sohbet-msg-body.role-supporter::before,
+html.umit-scrolling .new-badge,
+html.umit-scrolling .live-ball-btn,
+html.umit-scrolling .umit-teaser-btn {
   animation-play-state: paused !important;
-  -webkit-backdrop-filter: none !important;
-  backdrop-filter: none !important;
 }
 html.umit-ultra-perf *,
 html.umit-ultra-perf *::before,
@@ -83433,8 +83462,36 @@ html.thermal-soft .app-icon.logo-swap img.logo-swap-b {
 #appsGrid .app-card {
   -webkit-tap-highlight-color: transparent;
   touch-action: pan-y manipulation;
+  contain: layout style;
   content-visibility: visible !important;
   contain-intrinsic-size: none !important;
+}
+/* Uzun listelerde offscreen çizim maliyetini düşürür (3D kart gölgesi bozulmadan) */
+#forumView #forumTopicsList .forum-topic-card,
+.dm-thread-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+  contain: layout style;
+}
+.sohbet-msg-body,
+.dm-msg-row {
+  contain: layout style;
+}
+/* Masaüstü sabit barlarda aşırı ağır blur yerine hafif/akıcı katman */
+@media (min-width: 1025px) {
+  html:not(.tv-device) header,
+  html:not(.tv-device) .dm-header,
+  html:not(.tv-device) .dm-input-bar,
+  html:not(.tv-device) #sohbetView > .forum-toolbar,
+  html:not(.tv-device) #forumView > .forum-toolbar,
+  html:not(.tv-device) #forumTopicScreen > .forum-toolbar {
+    -webkit-backdrop-filter: blur(6px) !important;
+    backdrop-filter: blur(6px) !important;
+  }
+}
+/* Kaydırma listelerinde anında tepki için smooth scroll kaldırıldı */
+.notification-list {
+  scroll-behavior: auto !important;
 }
 #appsGrid .app-card :is(.download-btn, .favorite-btn-inline, .vt-check-btn) {
   -webkit-tap-highlight-color: transparent;
