@@ -52,6 +52,33 @@
 -->
 <html lang="tr">
 <head>
+  <script>
+  /* ÜmitMod Store APK: WebView'de Notification API yok, native köprüden (window.UmitNative) sağlanır. */
+  (function () {
+    var n = window.UmitNative;
+    if (!n || !n.notify) return;
+    var waiters = [];
+    function perm() { try { return n.permission(); } catch (e) { return 'denied'; } }
+    function N(title, opt) {
+      opt = opt || {};
+      try { n.notify(String(title || ''), String(opt.body || '')); } catch (e) {}
+      this.onclick = null;
+      this.close = function () {};
+    }
+    Object.defineProperty(N, 'permission', { get: perm });
+    N.requestPermission = function () {
+      return new Promise(function (resolve) {
+        var p = perm();
+        if (p !== 'default') return resolve(p);
+        waiters.push(function () { resolve(perm()); });
+        n.requestPermission();
+      });
+    };
+    window.__umitPermResult = function () { waiters.splice(0).forEach(function (f) { f(); }); };
+    window.Notification = N;
+    window.__umitNative = n;
+  })();
+  </script>
 <script id="umit-mobile-turbo-engine">(function(){
   if (window.__UMIT_TURBO__) return;
   window.__UMIT_TURBO__ = true;
@@ -26923,7 +26950,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           data: { url: url || '', id: id }
         };
 
-        if (!onClickAction) {
+        if (!onClickAction && !window.__umitNative) {
           try {
             if (navigator.serviceWorker && navigator.serviceWorker.ready) {
               const registration = await navigator.serviceWorker.ready;
@@ -28509,6 +28536,18 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const dbgLog = (msg) => { if (DBG) alert('[PushDebug] ' + msg); };
       try {
         dbgLog('registerFcmToken çağrıldı. fcmMessaging=' + !!fcmMessaging + ' user=' + !!user + ' firebaseReady=' + firebaseReady);
+        // APK: web push yok, native FCM token'ı aynı fcmTokens/{uid} yoluna yazılır.
+        if (window.__umitNative) {
+          const nativeToken = user && firebaseReady ? window.__umitNative.fcmToken() : '';
+          if (!nativeToken) return;
+          await firebaseDB.ref('fcmTokens/' + user.uid + '/' + nativeToken.replace(/[.#$/\[\]]/g, '_')).set({ token: nativeToken, ts: Date.now() });
+          await firebaseDB.ref('users/' + user.uid + '/notifForumEnabled').set(notifForumEnabled !== false);
+          await firebaseDB.ref('users/' + user.uid + '/notifSohbetEnabled').set(notifSohbetEnabled !== false);
+          await firebaseDB.ref('users/' + user.uid + '/notifSuperligEnabled').set(notifSuperligEnabled !== false);
+          try { const _q = await dbGet('quietHours', null); if (_q && typeof _q === 'object') await firebaseDB.ref('quietHours/' + user.uid).set(_q); } catch (_) {}
+          startFcmTokenRefreshWatcher(user);
+          return;
+        }
         if (!fcmMessaging || !user || !firebaseReady) { dbgLog('ERKEN ÇIKIŞ: fcmMessaging/user/firebaseReady eksik'); return; }
         if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
           dbgLog('ERKEN ÇIKIŞ: Notification.permission = ' + (typeof Notification !== 'undefined' ? Notification.permission : 'undefined'));
@@ -28557,12 +28596,13 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     //   döndüğünde): bazı tarayıcılar token rotasyonunu onTokenRefresh
     //   yerine sadece getToken() tekrar çağrıldığında yansıtıyor; bu
     //   yüzden olaya değil zamana da bağlı bir garanti ekleniyor.
+    window.__umitFcmToken = function () { if (currentUser) registerFcmToken(currentUser); };
     let fcmTokenRefreshWatcherStarted = false;
     function startFcmTokenRefreshWatcher(user) {
-      if (fcmTokenRefreshWatcherStarted || !fcmMessaging) return;
+      if (fcmTokenRefreshWatcherStarted || (!fcmMessaging && !window.__umitNative)) return;
       fcmTokenRefreshWatcherStarted = true;
       try {
-        if (typeof fcmMessaging.onTokenRefresh === 'function') {
+        if (fcmMessaging && typeof fcmMessaging.onTokenRefresh === 'function') {
           fcmMessaging.onTokenRefresh(() => { registerFcmToken(user); });
         }
       } catch (e) { dlog('onTokenRefresh kurulamadı:', e.message); }
@@ -33027,7 +33067,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         let hasToken = false, tgOk = false, tokenKnown = true;
         try { hasToken = (await firebaseDB.ref('fcmTokens/' + user.uid).once('value')).exists(); } catch (e) { tokenKnown = false; }
         try { tgOk = (await firebaseDB.ref('users/' + user.uid + '/telegram/id').once('value')).exists(); } catch (e) { tgOk = true; /* okunamadıysa rahatsız etme */ }
-        const pushOk = !notifSupported || (Notification.permission === 'granted' && (hasToken || !tokenKnown));
+        const pushOk = !notifSupported || (Notification.permission === 'granted' && (hasToken || !tokenKnown || (window.__umitNative && !window.__umitNative.fcmToken())));
         const needPush = notifSupported && !pushOk;
         const needTg = !tgOk;
         if (!needPush && !needTg) return;
