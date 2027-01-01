@@ -39271,6 +39271,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
     document.addEventListener('click', (e) => {
       if (!e.target.closest || !e.target.closest('#downloadProgressCancelBtn')) return;
       downloadProgressCancelledByUser = true;
+      try { if (window.UmitDownload) window.UmitDownload.cancel(); } catch (e) {}
       if (downloadProgressAbortController) {
         try { downloadProgressAbortController.abort(); } catch (e) {}
       }
@@ -39560,6 +39561,9 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         });
       }
 
+      // ÜmitMod Store APK: indirme ve kurulum uygulamanın kendi içinde (telefon ve TV). İndirici/tarayıcı gerekmez.
+      if (window.UmitDownload) { umitNativeDownload(url, appName, iconUrl); return; }
+
       // [v4-7] TV Box: uygulama içi indirme yerine Browsehere (yoksa Play Store) yönlendirmesi
       const __isTvDl = document.documentElement.classList.contains('tv-device');
       /* [istek: "Store APK indir deyince uygulamanın KENDİ İÇİNDE insin" — Send Files to TV tarzı]
@@ -39592,8 +39596,10 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
         let skipIndirici = false;
         try { skipIndirici = (Date.now() - Number(localStorage.getItem('umitPhoneNoIndirici') || 0)) < 86400000; } catch (e) {}
         if (!skipIndirici) {
+          // Tarayıcıda İndirici yüklü değilse browser_fallback_url sayesinde APK doğrudan iner.
+          const fallback = isAndroidWebView ? '' : 'S.browser_fallback_url=' + encodeURIComponent(new URL(url, location.href).href) + ';';
           const intentUrl = 'intent://download?url=' + encodeURIComponent(url) + '&name=' + encodeURIComponent(appName) +
-                            '#Intent;scheme=umitdl;package=com.umitmod.indirici;end';
+                            '#Intent;scheme=umitdl;package=com.umitmod.indirici;' + fallback + 'end';
           try {
             if (isAndroidWebView) {
               const ifr = document.createElement('iframe');
@@ -39607,7 +39613,8 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
           } catch (e) {}
           await new Promise(r => setTimeout(r, 1800));
           if (document.hidden) return; // İndirici açıldı
-          showIndiriciInstallCard(url, appName, true);
+          if (isAndroidWebView) showIndiriciInstallCard(url, appName, true);
+          else showBrowserDownloadCard(url, appName);
           return;
         }
       }
@@ -39725,6 +39732,50 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       }
     }
 
+    // ---- Store APK native indirme (window.UmitDownload) ----
+    function umitNativeDownload(url, appName, iconUrl) {
+      openDownloadProgressModal(appName, iconUrl);
+      let ok = false;
+      try { ok = window.UmitDownload.start(new URL(url, location.href).href, appName || '') !== false; } catch (e) {}
+      if (!ok) { closeDownloadProgressModal(); showToast('İndirme başlatılamadı', 'error'); }
+    }
+    // Native taraf ilerlemeyi buraya bildirir (sonuç mesajını Android kendisi gösterir).
+    window.__umitNativeDl = function (ev) {
+      if (!ev) return;
+      if (ev.state !== 'progress') { closeDownloadProgressModal(); return; }
+      const m = document.getElementById('downloadProgressModal');
+      if (m && m.style.display !== 'flex') openDownloadProgressModal(ev.name);
+      updateDownloadProgressModal(ev.received, ev.total);
+    };
+
+    // İndirici APK'sını indir (adres henüz gelmediyse önce sunucudan al; boş adres açma).
+    async function umitGetIndirici() {
+      let u = UMIT_INDIRICI_APK_URL;
+      if (!u) { try { const s = await umitLoadServers(); u = s && s.indiriciApk; } catch (e) {} }
+      if (!u) { showToast('İndirici adresi alınamadı, tekrar dene', 'error'); return; }
+      showToast('İndirici indiriliyor — kurduktan sonra tekrar İndir\'e bas', 'success');
+      if (isAndroidWebViewNow()) { try { window.open(u, '_blank'); } catch (e) {} }
+      else legacyDownloadFallback(u, 'UmitModIndirici');
+    }
+
+    // Tarayıcı (Chrome vb.): indirme kendiliğinden başlamadıysa tek dokunuşla doğrudan indir.
+    function showBrowserDownloadCard(url, appName) {
+      const c = umCard('İndirme başlamadı mı?', appName + ' için "Doğrudan indir"e bas.');
+      const webBtn = umBtn('Doğrudan indir', UM_ICO.dl, 'primary');
+      const getBtn = umBtn('ÜmitMod İndirici\'yi indir', UM_ICO.box, 'ghost');
+      const closeBtn = umBtn('Kapat', UM_ICO.x, 'ghost');
+      webBtn.addEventListener('click', () => {
+        closeBrowsehereChoice();
+        try { localStorage.setItem('umitPhoneNoIndirici', String(Date.now())); } catch (e) {}
+        legacyDownloadFallback(url, appName);
+      });
+      getBtn.addEventListener('click', () => { closeBrowsehereChoice(); umitGetIndirici(); });
+      closeBtn.addEventListener('click', closeBrowsehereChoice);
+      c.box.appendChild(webBtn); c.box.appendChild(getBtn); c.box.appendChild(closeBtn);
+      document.body.appendChild(c.m);
+      installBhDpad(c.m, closeBrowsehereChoice);
+    }
+
     // ---- [yeni] ÜmitMod İndirici yüklü değilse: önce İndirici'yi indirmeyi öner ----
     // ---- [yeni] Modern pencere yardımcıları (SVG ikonlar, logo) ----
     const UM_SVG = (p) => '<svg class="um-ico" viewBox="0 0 24 24" aria-hidden="true">' + p + '</svg>';
@@ -39763,7 +39814,7 @@ indirip öyle kullanınız. Aksi takdirde uygulama apkları cihaza inmez.
       const getBtn = umBtn('İndirici\'yi indir (önerilen)', UM_ICO.dl, 'primary');
       const webBtn = umBtn('Yine de tarayıcıyla indir', UM_ICO.globe, 'ghost');
       const closeBtn = umBtn('Kapat', UM_ICO.x, 'ghost');
-      getBtn.addEventListener('click', () => { try { window.open(UMIT_INDIRICI_APK_URL, '_blank'); } catch (e) {} showToast('İndirici indiriliyor — kurduktan sonra tekrar İndir\'e bas', 'success'); closeBrowsehereChoice(); });
+      getBtn.addEventListener('click', () => { closeBrowsehereChoice(); umitGetIndirici(); });
       webBtn.addEventListener('click', () => {
         closeBrowsehereChoice();
         if (phone) { try { localStorage.setItem('umitPhoneNoIndirici', String(Date.now())); } catch (e) {} try { if (isAndroidWebViewNow()) { window.open(url, '_blank'); showToast(appName + ' indiriliyor...', 'success'); } else { legacyDownloadFallback(url, appName); } } catch (e) {} return; }
